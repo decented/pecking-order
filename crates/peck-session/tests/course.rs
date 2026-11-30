@@ -59,6 +59,7 @@ fn ride_lap(use_launcher: bool) {
             target = Vec3::new(-19.8, 0., 0.);
             if (r.pos.with_y(0.) - target).length() < 1.3 && r.grounded {
                 bridge_aligned = true;
+                target = Vec3::new(x, 0., z);
             }
         }
         // Aim through the checkpoint and compensate a little for lateral momentum.

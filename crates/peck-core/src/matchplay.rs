@@ -12,7 +12,7 @@ pub use predicted_blast::RiderPredictor;
 mod remount;
 #[path = "weapons.rs"]
 mod weapons;
-pub const VERSION: u8 = 13;
+pub const VERSION: u8 = 14;
 pub const WAITING_FOR_RIVAL: u32 = u32::MAX;
 pub const FRAG_LIMIT: i16 = 25;
 pub const MATCH_TICKS: u32 = 60 * 600;
@@ -601,7 +601,13 @@ impl Game {
                 };
             }
             let previous = s.r;
-            move_on(self.rules.map, &mut s.r, i, self.rules.practice);
+            move_with_rules(
+                self.rules.map,
+                &mut s.r,
+                i,
+                self.rules.practice,
+                self.schema,
+            );
             if previous.livery != s.r.livery
                 && crate::Appearance::unpack(previous.livery).rider
                     != crate::Appearance::unpack(s.r.livery).rider

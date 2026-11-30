@@ -250,9 +250,8 @@ impl Rider {
                 }
     }
 }
-fn taper(speed: f32) -> f32 {
-    ((30. - speed) / 10.).clamp(0., 1.)
-}
+pub const GALLOP_SPEED: f32 = 24.;
+pub const MAX_RIDE_SPEED: f32 = 42.;
 fn accelerate(v: &mut Vec3, wish: Vec3, target: f32, accel: f32, factor: f32) {
     let add = (target - v.dot(wish)).clamp(0., accel * DT * factor);
     *v += wish * add;
@@ -261,6 +260,18 @@ pub fn move_tick(r: &mut Rider, i: Input, practice: bool) {
     move_on(ArenaId::Coop, r, i, practice)
 }
 pub fn move_on(map: ArenaId, r: &mut Rider, i: Input, practice: bool) {
+    move_with_rules(map, r, i, practice, crate::VERSION)
+}
+
+pub(crate) fn move_with_rules(map: ArenaId, r: &mut Rider, i: Input, practice: bool, schema: u8) {
+    let modern = schema >= 14;
+    let limit_speed = if modern { MAX_RIDE_SPEED } else { 30. };
+    let taper_range = if modern {
+        MAX_RIDE_SPEED - GALLOP_SPEED
+    } else {
+        10.
+    };
+    let taper = |speed: f32| ((limit_speed - speed) / taper_range).clamp(0., 1.);
     let a = i.yaw_rad();
     let (s, c) = (libm::sinf(a), libm::cosf(a));
     let forward = Vec3::new(s, 0., c);
@@ -328,7 +339,13 @@ pub fn move_on(map: ArenaId, r: &mut Rider, i: Input, practice: bool) {
             r.grounded = false;
         } else {
             // Keep braking and sideways grip strong. Forward thrust builds over several footfalls.
-            let along = r.vel.dot(wish).clamp(0., 8.);
+            // Side steps and reversing stay controlled. A forward run has room to open up.
+            let drive = if modern && i.forward > 0 {
+                GALLOP_SPEED
+            } else {
+                8.
+            };
+            let along = r.vel.dot(wish).clamp(0., drive);
             let drag = if r.slide > 0 { 0.26 } else { 6.8 };
             r.vel.x *= 1. - drag * DT;
             r.vel.z *= 1. - drag * DT;
@@ -336,7 +353,8 @@ pub fn move_on(map: ArenaId, r: &mut Rider, i: Input, practice: bool) {
                 r.vel += wish * along * drag * DT;
                 // Drive into a walkable incline against the projected gravity.
                 let grade = support.map_or(0., |n| (-wish.dot(n) / n.y.max(0.68)).clamp(0., 1.));
-                accelerate(&mut r.vel, wish, 8., 10. + 35. * grade, 1.);
+                let thrust = if modern && i.forward > 0 { 4.5 } else { 10. };
+                accelerate(&mut r.vel, wish, drive, thrust + 35. * grade, 1.);
             }
             r.vel.y = r.vel.y.min(0.);
         }
@@ -403,7 +421,7 @@ pub fn move_on(map: ArenaId, r: &mut Rider, i: Input, practice: bool) {
     } else {
         horizontal
     }
-    .min(30.);
+    .min(limit_speed);
     if horizontal > limit {
         r.vel.x *= limit / horizontal;
         r.vel.z *= limit / horizontal;

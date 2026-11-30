@@ -116,6 +116,12 @@ fn capture_combat_poses() -> Result<()> {
         ("impact-throw", Weapon::Laser, false, false),
         ("impact-landing", Weapon::Laser, false, false),
         ("impact-on-foot", Weapon::Laser, false, false),
+        ("coop-ink", Weapon::Laser, false, false),
+        ("coop-plain", Weapon::Laser, false, false),
+        ("gorge-ink", Weapon::Laser, false, false),
+        ("gorge-plain", Weapon::Laser, false, false),
+        ("outpost-ink", Weapon::Laser, false, false),
+        ("outpost-plain", Weapon::Laser, false, false),
     ] {
         snap.tick += 24;
         snap.own.shot = if local && weapon == Weapon::Laser {
@@ -386,13 +392,29 @@ fn capture_combat_poses() -> Result<()> {
             };
             snap.tick += 80;
         }
+        let mut settings = Settings::default();
+        if name.ends_with("-ink") || name.ends_with("-plain") {
+            let map = if name.starts_with("coop-") {
+                ArenaId::Coop
+            } else if name.starts_with("gorge-") {
+                ArenaId::RedGorge
+            } else {
+                ArenaId::Thornwatch
+            };
+            snap.arena.map = map;
+            snap.own = Rider::spawn_for(map, 1, 0);
+            snap.tick = 120;
+            snap.others[0].xyz = [0, -10000, 0];
+            snap.others[0].last_shot = 0;
+            settings.outlines = name.ends_with("-ink");
+        }
         scene.prepare(
             &queue,
             Some(&snap),
             (1024, 640),
             snap.tick as f32 / 60.,
             Camera::Rider(None),
-            &Settings::default(),
+            &settings,
         );
         let mut enc = device.create_command_encoder(&Default::default());
         {

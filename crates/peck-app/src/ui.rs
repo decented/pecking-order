@@ -741,10 +741,15 @@ pub fn paint(ui: &mut Ui, m: Menu<'_>) -> Option<Choice> {
             let rail = p.rect(31., h - 32., 127., 5.);
             p.ui.painter().rect_filled(rail, 1., Color32::from_gray(77));
             let speed = s.own.speed();
-            for (low, high, shade) in [(0., 8., PAPER), (8., 20., MINT), (20., 30., ORANGE)] {
+            for (low, high, shade) in [
+                (0., 8., PAPER),
+                (8., 20., MINT),
+                (20., peck_session::MAX_RIDE_SPEED, ORANGE),
+            ] {
                 if speed > low {
-                    let start = rail.left() + rail.width() * low / 30.;
-                    let end = rail.left() + rail.width() * speed.min(high) / 30.;
+                    let start = rail.left() + rail.width() * low / peck_session::MAX_RIDE_SPEED;
+                    let end =
+                        rail.left() + rail.width() * speed.min(high) / peck_session::MAX_RIDE_SPEED;
                     p.ui.painter().rect_filled(
                         Rect::from_min_max(pos2(start, rail.top()), pos2(end, rail.bottom())),
                         0.,

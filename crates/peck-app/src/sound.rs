@@ -236,11 +236,11 @@ impl Sound {
                     0.
                 },
         );
-        self.loops[2].set_speed(0.79 + speed.min(30.) * 0.025);
+        self.loops[2].set_speed(0.79 + speed.min(peck_session::MAX_RIDE_SPEED) * 0.021);
         self.loops[2].set_volume(
             cfg.ambience
                 * if active {
-                    0.06 + (speed / 26.).min(1.) * 0.72
+                    0.06 + (speed / peck_session::MAX_RIDE_SPEED).min(1.) * 0.72
                 } else {
                     0.035
                 },

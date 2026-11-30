@@ -81,11 +81,13 @@ struct Vertex {
     n: [f32; 3],
     rgb: [f32; 3],
     kind: f32,
+    crease: [u8; 4],
 }
 fn tri(out: &mut Vec<Vertex>, a: Vec3, b: Vec3, c: Vec3, rgb: [f32; 3], kind: f32) {
     let n = (b - a).cross(c - a).normalize_or_zero().to_array();
     for p in [a, b, c] {
         out.push(Vertex {
+            crease: [255, 255, 255, 0],
             p: p.to_array(),
             n,
             rgb,
@@ -221,6 +223,10 @@ fn arena_vertices(map: ArenaId) -> Result<Vec<Vertex>, String> {
                 return Err("Invalid triangle indices".into());
             }
             let surf_bank = hull.name.to_ascii_lowercase().contains("surf");
+            let ink = !matches!(
+                hull.kind,
+                "floor" | "net" | "oval" | "canyon_floor" | "savanna_floor"
+            );
             for t in indices.chunks_exact(3) {
                 let [a, b, c] = [
                     positions[t[0] as usize],
@@ -237,6 +243,27 @@ fn arena_vertices(map: ArenaId) -> Result<Vec<Vertex>, String> {
                     color,
                     if rideable { kind + 32. } else { kind },
                 );
+                if ink {
+                    let triangle = v.last_chunk_mut::<3>().unwrap();
+                    let corners = [a, b, c];
+                    for opposite in 0..3 {
+                        let start = graphics(corners[(opposite + 1) % 3]);
+                        let end = graphics(corners[(opposite + 2) % 3]);
+                        // A real lip belongs to a second, differently angled hull face.
+                        // An interior triangle diagonal belongs only to the current face.
+                        if hull.planes.iter().any(|&[x, y, z, distance]| {
+                            let plane = Vec3::new(x, y, z);
+                            graphics(normal).dot(plane).abs() < 0.94
+                                && (plane.dot(start) - distance).abs() < 0.003
+                                && (plane.dot(end) - distance).abs() < 0.003
+                        }) {
+                            for (index, vertex) in triangle.iter_mut().enumerate() {
+                                vertex.crease[3] = 255;
+                                vertex.crease[opposite] = if index == opposite { 255 } else { 0 };
+                            }
+                        }
+                    }
+                }
             }
         }
     }
@@ -336,6 +363,7 @@ fn ground_shadow(
     let spread = 1. + 0.14 * height.min(3.);
     let opacity = 0.53 / (1. + height * 0.47);
     let point = |u: f32, v: f32| Vertex {
+        crease: [255, 255, 255, 0],
         p: (at + (side * u * 0.30 + along * v * 0.51) * (scale * spread)).to_array(),
         n: [opacity, -1., v],
         rgb: [0.075, 0.091, 0.092],
@@ -469,7 +497,7 @@ impl Scene {
             source: wgpu::ShaderSource::Wgsl(include_str!("course.wgsl").into()),
         });
         let attributes =
-            wgpu::vertex_attr_array![0=>Float32x3,1=>Float32x3,2=>Float32x3,3=>Float32];
+            wgpu::vertex_attr_array![0=>Float32x3,1=>Float32x3,2=>Float32x3,3=>Float32,4=>Unorm8x4];
         let pipe = d.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
             label: Some("stadium"),
             layout: None,
@@ -478,7 +506,7 @@ impl Scene {
                 entry_point: Some("vs"),
                 compilation_options: Default::default(),
                 buffers: &[wgpu::VertexBufferLayout {
-                    array_stride: 40,
+                    array_stride: std::mem::size_of::<Vertex>() as u64,
                     step_mode: wgpu::VertexStepMode::Vertex,
                     attributes: &attributes,
                 }],
@@ -515,7 +543,7 @@ impl Scene {
                 entry_point: Some("vs"),
                 compilation_options: Default::default(),
                 buffers: &[wgpu::VertexBufferLayout {
-                    array_stride: 40,
+                    array_stride: std::mem::size_of::<Vertex>() as u64,
                     step_mode: wgpu::VertexStepMode::Vertex,
                     attributes: &attributes,
                 }],
@@ -1281,7 +1309,7 @@ impl Scene {
             }
             let fov = settings.fov
                 + if settings.speed_fov {
-                    s.own.speed().min(8.) * 0.9 + (s.own.speed() - 8.).clamp(0., 22.) * 0.47
+                    s.own.speed().min(peck_session::MAX_RIDE_SPEED) * 0.43
                 } else {
                     0.
                 };
@@ -1362,6 +1390,7 @@ impl Scene {
             uniform[j + 4..j + 7].copy_from_slice(&color);
         }
         uniform[48..64].copy_from_slice(&track_shadow::sunlight().to_cols_array());
+        uniform[67] = f32::from(settings.outlines && !self.paddock);
         uniform[64..67].copy_from_slice(&eye.to_array());
         q.write_buffer(&self.uniform, 0, bytemuck::cast_slice(&uniform));
         let mut palettes = vec![];

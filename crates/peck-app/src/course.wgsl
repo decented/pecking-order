@@ -6,9 +6,9 @@ struct Track { vp:mat4x4f, flashes:array<Flash,4>, sun:mat4x4f, eye:vec4f };
 @group(0) @binding(3) var surface:texture_2d<f32>;
 @group(0) @binding(4) var repeating:sampler;
 @group(0) @binding(5) var board_ink:texture_2d<f32>;
-struct Out { @builtin(position) clip:vec4f, @location(0) world:vec3f, @location(1) normal:vec3f, @location(2) color:vec3f, @location(3) kind:f32, @location(4) sun:vec3f };
-@vertex fn vs(@location(0) p:vec3f,@location(1) n:vec3f,@location(2) c:vec3f,@location(3) kind:f32)->Out {
- var o:Out; o.clip=track.vp*vec4f(p,1.);o.world=p;o.normal=n;o.color=c;o.kind=kind;
+struct Out { @builtin(position) clip:vec4f, @location(0) world:vec3f, @location(1) normal:vec3f, @location(2) color:vec3f, @location(3) kind:f32, @location(4) sun:vec3f, @location(5) crease:vec3f, @location(6) @interpolate(flat) has_crease:u32 };
+@vertex fn vs(@location(0) p:vec3f,@location(1) n:vec3f,@location(2) c:vec3f,@location(3) kind:f32,@location(4) crease:vec4f)->Out {
+ var o:Out; o.clip=track.vp*vec4f(p,1.);o.world=p;o.crease=crease.xyz;o.has_crease=u32(crease.w);o.normal=n;o.color=c;o.kind=kind;
  o.sun=(track.sun*vec4f(p,1.)).xyz;return o;
 }
 fn line(x:f32,period:f32,width:f32)->f32 {
@@ -169,6 +169,11 @@ fn noise(p:vec2f)->f32 {
  var lit=c*(vec3f(.49,.58,.66)+vec3f(.65,.53,.37)*diffuse*light);
  for(var k=0u;k<4u;k++){let f=track.flashes[k];if f.pos.w>0. {let d=f.pos.xyz-p;let fall=max(0.,1.-length(d)/f.pos.w);
     lit+=f.color.xyz*fall*fall*(.16+.62*max(0.,dot(n,d/max(length(d),.001))));}}
+ // Screen-space distance to selected physical edges, measured in pixels.
+ let edge=i.crease/max(fwidth(i.crease),vec3f(.0001));
+ let px=min(edge.x,min(edge.y,edge.z)); let range=distance(track.eye.xyz,p);
+ let ink=(1.-smoothstep(.45,1.6,px))*(1.-smoothstep(38.,115.,range))*track.eye.w;
+ if i.has_crease != 0u { lit=mix(lit,vec3f(.061,.067,.061),ink*.81); }
  let haze=smoothstep(65.,255.,distance(track.eye.xyz,p))*.27;
  return vec4f(mix(lit,vec3f(.90,.76,.60),haze),1.);
 }

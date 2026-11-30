@@ -59,7 +59,7 @@ fn strafe_turns_gain_speed_and_high_speed_gains_taper() {
         );
         r.vel.x
     }
-    assert!(gain(12.) > 0.5 && gain(25.) < gain(12.) * 0.6 && gain(30.).abs() < 0.001);
+    assert!(gain(12.) > 0.5 && gain(34.) < gain(12.) * 0.6 && gain(MAX_RIDE_SPEED).abs() < 0.001);
 }
 #[test]
 fn flap_stride_and_training_blast() {
@@ -86,7 +86,7 @@ fn flap_stride_and_training_blast() {
         true,
     );
     assert!(r.flapped && r.vel.y > 10. && (r.speed() - initial).abs() < 0.001);
-    let mut egg = rider(Vec3::new(0., 0.003, 16.), Vec3::Z * 29.);
+    let mut egg = rider(Vec3::new(0., 0.003, 16.), Vec3::Z * (MAX_RIDE_SPEED - 1.));
     move_tick(
         &mut egg,
         Input {
@@ -95,7 +95,7 @@ fn flap_stride_and_training_blast() {
         },
         true,
     );
-    assert!(egg.hp == 80 && egg.vel.y > 12. && egg.speed() <= 30.);
+    assert!(egg.hp == 80 && egg.vel.y > 12. && egg.speed() <= MAX_RIDE_SPEED + 0.001);
 }
 #[test]
 fn slide_has_a_finite_low_friction_window() {
@@ -225,27 +225,31 @@ fn a_rider_can_complete_the_outer_oval_on_both_banked_turns() {
 
 #[test]
 fn mounted_drive_builds_over_several_footfalls_and_brakes_on_release() {
-    let mut r = rider(Vec3::new(0., 0.003, -15.), Vec3::ZERO);
+    let mut r = rider(Vec3::new(54., 2.52, -41.), Vec3::ZERO);
+    let mut old = r;
     let input = Input {
         forward: 1,
         ..Default::default()
     };
-    for _ in 0..15 {
+    for tick in 1..=330 {
         move_tick(&mut r, input, false);
+        move_with_rules(ArenaId::Coop, &mut old, input, false, 13);
+        if [60, 120, 240, 330].contains(&tick) {
+            println!(
+                "tick {tick}: {:.2} m/s (previous {:.2})",
+                r.speed(),
+                old.speed()
+            );
+        }
+        if tick == 60 {
+            assert!((4.3..5.3).contains(&r.speed()) && (old.speed() - 8.).abs() < 0.15);
+        }
     }
-    assert!(
-        (2.3..2.8).contains(&r.speed()),
-        "quarter-second speed {}",
-        r.speed()
-    );
-    for _ in 0..45 {
-        move_tick(&mut r, input, false);
-    }
-    assert!((r.speed() - 8.).abs() < 0.05);
-    for _ in 0..15 {
+    assert!((r.speed() - GALLOP_SPEED).abs() < 0.3, "{}", r.speed());
+    for _ in 0..20 {
         move_tick(&mut r, Input::default(), false);
     }
-    assert!(r.speed() < 1.5);
+    assert!(r.speed() < 2.5);
 }
 
 #[test]

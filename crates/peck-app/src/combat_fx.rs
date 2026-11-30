@@ -101,6 +101,7 @@ impl Ray {
             .try_normalize()
             .unwrap_or_else(|| axis.normalize().any_orthonormal_vector());
         let point = |pos: Vec3, u: f32| Vertex {
+            crease: [255, 255, 255, 0],
             p: (pos
                 + side * u * (self.width + pos.distance(eye) * units_per_pixel * 3.) * self.power)
                 .to_array(),
@@ -174,6 +175,7 @@ impl Flash {
         let right = Vec3::Y.cross(dir).try_normalize().unwrap_or(Vec3::X);
         let up = dir.cross(right);
         let v = |x: f32, y: f32| Vertex {
+            crease: [255, 255, 255, 0],
             p: (self.centre + (right * x + up * y) * self.radius).to_array(),
             n: [self.strength, 1., y],
             rgb: self.color,

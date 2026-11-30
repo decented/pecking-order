@@ -50,7 +50,7 @@ pub fn data_dir() -> PathBuf {
         });
     base.join("pecking-order")
 }
-const MAGIC: &[u8; 8] = b"PECKRE13";
+const MAGIC: &[u8; 8] = b"PECKRE14";
 
 /// Select the newest readable record that contains at least one verified tick.
 pub fn latest_record(folder: &Path) -> Option<PathBuf> {
@@ -148,6 +148,7 @@ impl Playback {
             && &magic != b"PECKRE10"
             && &magic != b"PECKRE11"
             && &magic != b"PECKRE12"
+            && &magic != b"PECKRE13"
         {
             return Err(if &magic == b"PECKREC7" {
                 "Version 7 recording: replay using the 0.8.0 package"
@@ -178,6 +179,7 @@ impl Playback {
                 b"PECKRE10" => 10,
                 b"PECKRE11" => 11,
                 b"PECKRE12" => 12,
+                b"PECKRE13" => 13,
                 _ => VERSION,
             },
         )?;

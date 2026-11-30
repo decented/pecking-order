@@ -155,6 +155,7 @@ pub(super) fn draw(out: &mut Vec<Vertex>, map: ArenaId, index: usize, sign: Vec3
                 let (x, y) = corners[k];
                 let tex = uv + Vec2::new((x + 1.42) / 1.96, (0.48 - y) / 0.95) * 0.499;
                 out.push(Vertex {
+                    crease: [255, 255, 255, 0],
                     p: p(x, y, 0.074).to_array(),
                     n: [0., 0., face],
                     rgb: [tex.x, tex.y, 0.],
