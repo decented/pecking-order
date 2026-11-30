@@ -1,0 +1,428 @@
+use crate::ArenaId;
+use glam::Vec3;
+use serde::{Deserialize, Serialize};
+pub const HZ: u32 = 60;
+pub const DT: f32 = 1. / HZ as f32;
+pub const JUMP: u8 = 1;
+pub const SLIDE: u8 = 2;
+pub const FIRE: u8 = 4;
+pub const EGG_JUMP: u8 = 8;
+pub const RADIUS: f32 = 0.48;
+pub const HEIGHT: f32 = 2.1;
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq)]
+pub struct Input {
+    pub seq: u32,
+    pub view: u32,
+    pub forward: i8,
+    pub side: i8,
+    pub yaw: i16,
+    pub pitch: i16,
+    pub buttons: u8,
+    pub slot: u8,
+    pub livery: u64,
+}
+impl Input {
+    pub fn yaw_rad(self) -> f32 {
+        self.yaw as f32 * std::f32::consts::PI / 32768.
+    }
+    pub fn direction(self) -> Vec3 {
+        let a = self.yaw_rad();
+        let b = self.pitch as f32 * std::f32::consts::FRAC_PI_2 / 32768.;
+        Vec3::new(
+            libm::sinf(a) * libm::cosf(b),
+            libm::sinf(b),
+            libm::cosf(a) * libm::cosf(b),
+        )
+    }
+}
+/// Stance and wing state share one byte in a rival's snapshot.
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize)]
+pub struct RideMotion(u8);
+impl RideMotion {
+    pub fn new(crouched: bool, grounded: bool, flapped: bool) -> Self {
+        Self(u8::from(crouched) | (u8::from(grounded) << 1) | (u8::from(flapped) << 2))
+    }
+    pub fn crouched(self) -> bool {
+        self.0 & 1 != 0
+    }
+    pub fn grounded(self) -> bool {
+        self.0 & 2 != 0
+    }
+    pub fn flapped(self) -> bool {
+        self.0 & 4 != 0
+    }
+}
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq)]
+pub struct Rider {
+    pub kit: crate::Loadout,
+    pub livery: u64,
+    pub pos: Vec3,
+    pub vel: Vec3,
+    pub yaw: i16,
+    pub pitch: i16,
+    pub prev: u8,
+    pub grounded: bool,
+    pub flapped: bool,
+    pub slide: u8,
+    pub crouched: bool,
+    pub hp: i16,
+    pub heat: f32,
+    pub recharge: u8,
+    pub overheat: u8,
+    pub dead: u8,
+    pub score: i16,
+    pub shot: u32,
+    pub confirmed_hit: u32,
+    pub hurt_tick: u32,
+    pub hurt_side: i8,
+    pub hurt_bearing: i16,
+    pub hit_by: crate::Weapon,
+    pub attacker_rider: Option<u8>,
+    pub spawn_tick: u32,
+    pub spawn_yaw: i16,
+    pub beam: Vec3,
+    pub ack: u32,
+}
+impl Rider {
+    pub fn motion(&self) -> RideMotion {
+        RideMotion::new(self.crouched, self.grounded, self.flapped)
+    }
+
+    pub fn spawn_for(map: ArenaId, id: u64, life: u32) -> Self {
+        let mut r = Self::grid_start(map, id, life);
+        // Keep the intended eight-metre-per-second rolling start, even on a narrow shelf.
+        let radius = 12.;
+        let runway = |direction: Vec3| {
+            map.trace(r.pos + Vec3::Y * 0.015, direction * radius, RADIUS, HEIGHT)
+                .map_or(radius, |(t, _)| radius * t)
+        };
+        let original = r.vel.normalize();
+        let mut best = runway(original);
+        if best < radius {
+            let angle = libm::atan2f(original.x, original.z);
+            for step in [1, -1, 2, -2, 3, -3, 4, -4, 5, -5, 6, -6, 7, -7, 8] {
+                let heading = angle + step as f32 * std::f32::consts::FRAC_PI_8;
+                let travel = Vec3::new(libm::sinf(heading), 0., libm::cosf(heading));
+                let clear = runway(travel);
+                if clear > best {
+                    r.vel = travel * 8.;
+                    r.yaw = (heading * 10430.378) as i32 as i16;
+                    best = clear;
+                    if best >= radius {
+                        break;
+                    }
+                }
+            }
+        }
+        r
+    }
+    pub(crate) fn grid_start(map: ArenaId, id: u64, life: u32) -> Self {
+        let mut r = Self::spawn(id, life);
+        if map == ArenaId::Coop {
+            return r;
+        }
+        let locations = match map {
+            ArenaId::RedGorge => [
+                (-11., 0., -57.),
+                (18., 0., 51.),
+                (-43., 0., -29.),
+                (32.7, 9., -17.),
+                (-3., 0., -84.),
+                (15., 0., 84.),
+                (9., 0., -46.),
+                (-16., 0., 37.),
+                (41., 0., -56.),
+                (-37., 0., 68.),
+                (-28., 9., 23.),
+                (-6., 0., 36.),
+                (11., 0., -88.),
+                (-45., 0., 42.),
+                (38., 0., 72.),
+                (-4., 0., -9.),
+            ],
+            ArenaId::Thornwatch => [
+                (-12., 0., -51.),
+                (9., 0., 48.),
+                (-37., 0., -22.),
+                (25., 5.9, 16.),
+                (-1., 0., -86.),
+                (17., 0., 80.),
+                (23., 0., -53.),
+                (-12., 0., 33.),
+                (50., 0., -54.),
+                (-29., 0., 75.),
+                (-25., 5.9, 0.),
+                (-7., 0., 22.),
+                (22., 0., -84.),
+                (-55., 0., 46.),
+                (33., 0., 78.),
+                (-12., 0., -8.),
+            ],
+            ArenaId::Coop => unreachable!(),
+        };
+        let (x, y, z) =
+            locations[(id.wrapping_sub(1).wrapping_add(life as u64) as usize) % locations.len()];
+        r.pos = Vec3::new(x, y + 0.01, z);
+        let facing = (Vec3::ZERO - r.pos.with_y(0.)).normalize();
+        r.yaw = (libm::atan2f(facing.x, facing.z) * 10430.378) as i16;
+        r.vel = facing * 8.;
+        r
+    }
+    pub fn spawn(id: u64, life: u32) -> Self {
+        let spots = [
+            (-3., -39.),
+            (3., 39.),
+            (-18., 12.),
+            (18., -12.),
+            (-44., -51.),
+            (41., 55.),
+            (-12., 75.),
+            (14., -77.),
+            (39., 42.),
+            (-39., -42.),
+            (33., -65.),
+            (-33., 65.),
+            (22., 76.),
+            (-22., -76.),
+            (3., 82.),
+            (-3., -82.),
+        ];
+        let (x, z) = spots[(id.wrapping_sub(1).wrapping_add(life as u64) as usize) % spots.len()];
+        let dir = if z < 0. { 1. } else { -1. };
+        Self {
+            kit: Default::default(),
+            livery: 0,
+            pos: Vec3::new(x, 0.004, z),
+            vel: Vec3::Z * (8. * dir),
+            yaw: if dir > 0. { 0 } else { i16::MIN },
+            pitch: 0,
+            prev: 0,
+            grounded: true,
+            flapped: false,
+            slide: 0,
+            crouched: false,
+            hp: 100,
+            heat: 0.,
+            recharge: 0,
+            overheat: 0,
+            dead: 0,
+            score: 0,
+            shot: 0,
+            confirmed_hit: 0,
+            hurt_tick: 0,
+            hurt_side: 1,
+            hurt_bearing: 0,
+            hit_by: crate::Weapon::Laser,
+            attacker_rider: None,
+            spawn_tick: 0,
+            spawn_yaw: 0,
+            beam: Vec3::ZERO,
+            ack: 0,
+        }
+    }
+    /// Commands aimed in a previous life can still be in flight when the new bird arrives.
+    pub fn spawn_input(&self, mut input: Input) -> Input {
+        if input.view < self.spawn_tick {
+            input.yaw = self.spawn_yaw;
+            input.pitch = 0;
+            input.buttons &= !(FIRE | crate::MELEE);
+        }
+        input
+    }
+    pub fn speed(&self) -> f32 {
+        libm::sqrtf(self.vel.x * self.vel.x + self.vel.z * self.vel.z)
+    }
+    pub fn laser_power(&self) -> f32 {
+        ((self.speed() - 8.) / 12.).clamp(0., 1.)
+    }
+    pub fn laser_damage(&self) -> i16 {
+        libm::roundf(25. + 10. * self.laser_power()) as i16
+    }
+    pub fn eye(&self) -> Vec3 {
+        self.pos
+            + Vec3::Y
+                * if self.crouched {
+                    0.85
+                } else if self.kit.foot_ticks > 0 {
+                    1.25
+                } else {
+                    1.8
+                }
+    }
+}
+fn taper(speed: f32) -> f32 {
+    ((30. - speed) / 10.).clamp(0., 1.)
+}
+fn accelerate(v: &mut Vec3, wish: Vec3, target: f32, accel: f32, factor: f32) {
+    let add = (target - v.dot(wish)).clamp(0., accel * DT * factor);
+    *v += wish * add;
+}
+pub fn move_tick(r: &mut Rider, i: Input, practice: bool) {
+    move_on(ArenaId::Coop, r, i, practice)
+}
+pub fn move_on(map: ArenaId, r: &mut Rider, i: Input, practice: bool) {
+    let a = i.yaw_rad();
+    let (s, c) = (libm::sinf(a), libm::cosf(a));
+    let forward = Vec3::new(s, 0., c);
+    let right = Vec3::new(c, 0., -s);
+    let wish = forward * i.forward as f32 + right * i.side as f32;
+    let wish = if wish.length_squared() > 0. {
+        wish / libm::sqrtf(wish.length_squared())
+    } else {
+        wish
+    };
+    let turn = i.yaw.wrapping_sub(r.yaw);
+    let edge = i.buttons & !r.prev;
+    let speed = r.speed();
+    r.yaw = i.yaw;
+    r.pitch = i.pitch;
+    r.ack = i.seq;
+    r.livery = crate::Appearance::unpack(i.livery).pack();
+    if edge & SLIDE != 0 && r.grounded && speed > 2. {
+        r.slide = 60;
+    }
+    r.slide = if i.buttons & SLIDE == 0 {
+        0
+    } else {
+        r.slide.saturating_sub(1)
+    };
+    r.crouched = i.buttons & SLIDE != 0
+        || (r.crouched
+            && map
+                .trace(r.pos, Vec3::Y * (HEIGHT - 1.1), RADIUS, 1.1)
+                .is_some());
+    let height = if r.crouched {
+        1.1
+    } else if r.kit.foot_ticks > 0 {
+        1.5
+    } else {
+        HEIGHT
+    };
+    let support = map
+        .trace(r.pos, Vec3::NEG_Y * 0.035, RADIUS, height)
+        .map(|(_, n)| n);
+    r.grounded = support.is_some_and(|n| n.y > 0.68) && r.vel.y <= 0.5;
+    if r.kit.foot_ticks > 0 {
+        r.slide = 0;
+        if r.grounded {
+            r.vel.x *= 0.82;
+            r.vel.z *= 0.82;
+            if edge & JUMP != 0 {
+                r.vel.y = 5.4;
+                r.grounded = false;
+            }
+        }
+        accelerate(&mut r.vel, wish, 5., if r.grounded { 75. } else { 8. }, 1.);
+        if r.grounded && r.speed() > 5. {
+            let scale = 5. / r.speed();
+            r.vel.x *= scale;
+            r.vel.z *= scale;
+        }
+    } else if r.grounded {
+        r.flapped = false;
+        if i.buttons & JUMP != 0 {
+            r.vel.y = 8.4;
+            if i.side != 0 && turn.signum() == (i.side as i16).signum() {
+                r.vel += wish * (1.15 * taper(speed));
+            }
+            r.grounded = false;
+        } else {
+            // Keep braking and sideways grip strong. Forward thrust builds over several footfalls.
+            let along = r.vel.dot(wish).clamp(0., 8.);
+            let drag = if r.slide > 0 { 0.26 } else { 6.8 };
+            r.vel.x *= 1. - drag * DT;
+            r.vel.z *= 1. - drag * DT;
+            if r.slide == 0 && wish != Vec3::ZERO {
+                r.vel += wish * along * drag * DT;
+                // Drive into a walkable incline against the projected gravity.
+                let grade = support.map_or(0., |n| (-wish.dot(n) / n.y.max(0.68)).clamp(0., 1.));
+                accelerate(&mut r.vel, wish, 8., 10. + 35. * grade, 1.);
+            }
+            r.vel.y = r.vel.y.min(0.);
+        }
+    } else if edge & JUMP != 0 && !r.flapped {
+        r.vel.y = r.vel.y.max(0.) + 5.3;
+        r.flapped = true;
+    }
+    if !r.grounded && r.kit.foot_ticks == 0 {
+        let matching = i.side != 0 && turn.signum() == (i.side as i16).signum();
+        accelerate(
+            &mut r.vel,
+            wish,
+            if matching {
+                13.
+            } else if i.side == 0 {
+                8.
+            } else {
+                3.
+            },
+            if matching { 36. } else { 12. },
+            taper(speed),
+        );
+    }
+    if practice && edge & EGG_JUMP != 0 && r.hp > 20 && support.is_some() {
+        r.vel.y = 13.;
+        r.vel += forward * (4. * taper(speed));
+        r.hp -= 20;
+        r.grounded = false;
+    }
+    r.vel.y -= 23. * DT;
+    let speed_before_contact = r.speed();
+    let mut remaining = DT;
+    for _ in 0..4 {
+        let delta = r.vel * remaining;
+        if let Some((t, n)) = map.trace(r.pos, delta, RADIUS, height) {
+            // Adjacent convex pieces meet at an edge. A rounded foot can clear a
+            // low lip at walking height, including the top of an access ramp.
+            if n.y.abs() < 0.05
+                && support.is_some_and(|ground| ground.y > 0.68)
+                && i.buttons & JUMP == 0
+                && let Some(landing) = step_up(map, r.pos, delta, height)
+            {
+                r.pos = landing;
+                r.vel.y = 0.;
+                r.grounded = true;
+                break;
+            }
+            r.pos += delta * t + n * 0.001;
+            r.vel -= n * r.vel.dot(n).min(0.);
+            if n.y > 0.68 {
+                r.grounded = true;
+                r.flapped = false;
+            }
+            remaining *= 1. - t;
+        } else {
+            r.pos += delta;
+            break;
+        }
+    }
+    map.separate(&mut r.pos, &mut r.vel, RADIUS, height);
+    let horizontal = r.speed();
+    let limit = if horizontal > speed_before_contact {
+        speed_before_contact + (horizontal - speed_before_contact) * taper(speed_before_contact)
+    } else {
+        horizontal
+    }
+    .min(30.);
+    if horizontal > limit {
+        r.vel.x *= limit / horizontal;
+        r.vel.z *= limit / horizontal;
+    }
+    r.prev = i.buttons;
+}
+
+fn step_up(map: ArenaId, origin: Vec3, delta: Vec3, height: f32) -> Option<Vec3> {
+    const STEP: f32 = 0.34;
+    let lift = Vec3::Y * STEP;
+    let across = Vec3::new(delta.x, 0., delta.z);
+    if across.length_squared() < 0.00000001
+        || map.trace(origin, lift, RADIUS, height).is_some()
+        || map.trace(origin + lift, across, RADIUS, height).is_some()
+    {
+        return None;
+    }
+    let high = origin + lift + across;
+    let (t, n) = map.trace(high, -lift * 1.1, RADIUS, height)?;
+    let landed = high - lift * (1.1 * t) + n * 0.001;
+    (n.y > 0.68 && landed.y > origin.y + 0.002).then_some(landed)
+}

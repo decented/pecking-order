@@ -1,0 +1,12 @@
+[package]
+name = "peck-session"
+version.workspace = true
+edition.workspace = true
+[dependencies]
+peck-core = { path = "../peck-core" }
+fray-net.workspace = true
+bincode.workspace = true
+serde.workspace = true
+lz4_flex = { version = "=0.14.0", default-features = false, features = ["std","safe-encode","safe-decode","checked-decode"] }
+[dev-dependencies]
+fray-netlab.workspace = true

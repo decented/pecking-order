@@ -1,0 +1,202 @@
+//! Offscreen desktop benchmark of the normal arena renderer and eight active authority bots.
+use crate::{
+    scene::{DEPTH, Scene},
+    ui::Settings,
+};
+use peck_session::{authority::*, *};
+use std::time::{Duration, Instant};
+
+pub fn run(seconds: u32) -> Result<()> {
+    let ins = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
+    let adapter = pollster::block_on(ins.request_adapter(&Default::default()))?;
+    let info = adapter.get_info();
+    let (d, q) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
+        required_features: wgpu::Features::TIMESTAMP_QUERY,
+        ..Default::default()
+    }))?;
+    let fmt = wgpu::TextureFormat::Rgba8Unorm;
+    let make = |format| {
+        d.create_texture(&wgpu::TextureDescriptor {
+            label: Some("benchmark attachment"),
+            size: wgpu::Extent3d {
+                width: 1280,
+                height: 720,
+                depth_or_array_layers: 1,
+            },
+            format,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            view_formats: &[],
+        })
+        .create_view(&Default::default())
+    };
+    let color = make(fmt);
+    let depth = make(DEPTH);
+    let query = d.create_query_set(&wgpu::QuerySetDescriptor {
+        label: None,
+        ty: wgpu::QueryType::Timestamp,
+        count: 2,
+    });
+    let buf = |usage| {
+        d.create_buffer(&wgpu::BufferDescriptor {
+            label: None,
+            size: 256,
+            usage,
+            mapped_at_creation: false,
+        })
+    };
+    let resolved = buf(wgpu::BufferUsages::QUERY_RESOLVE | wgpu::BufferUsages::COPY_SRC);
+    let read = buf(wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST);
+    let mut scene = Scene::new(&d, &q, fmt, 256)?;
+    let settings = Settings::default();
+    let rules = Rules {
+        seats: 8,
+        bots: 8,
+        ..Default::default()
+    };
+    println!(
+        "{} / {} / {:?} / 1280x720 fixed Low, no HUD or presentation. Eight bots, alternating full-field overview and saddle camera. GPU timestamp per world pass.",
+        info.name, info.driver_info, info.backend
+    );
+    println!(
+        "window,frames,sim_ticks,matches,peak_simultaneous_blasts,mean_fps,cpu_p50_ms,cpu_p99_ms,gpu_p50_ms,gpu_p99_ms,work_p99_ms,interval_p99_ms,alloc_peak_MiB,reserved_peak_MiB,character_draws_mean,character_triangles_mean"
+    );
+    for window in 1..=2 {
+        let mut game = Game::new(rules, 246 + window);
+        let mut cpu = Vec::new();
+        let mut gpu = Vec::new();
+        let mut work = Vec::new();
+        let mut intervals = Vec::new();
+        let mut peak = 0;
+        let mut reserved = 0;
+        let mut blast = 0;
+        let mut ticks = 0;
+        let mut matches = 1;
+        let mut calls = 0u64;
+        let mut triangles = 0u64;
+        let start = Instant::now();
+        let mut deadline = start;
+        while start.elapsed().as_secs_f64() < f64::from(seconds) {
+            let begin = Instant::now();
+            let time = start.elapsed().as_secs_f64();
+            let due = (time * 60.).floor() as u64 + 1;
+            while ticks < due {
+                if game.outcome().is_some() {
+                    matches += 1;
+                    game = Game::new(rules, 246 + window + matches * 53);
+                }
+                game.tick(Time::at_tick(u64::from(game.tick_no + 1), HZ)?)?;
+                ticks += 1;
+            }
+            let overview = (time as u32 / (seconds / 2).clamp(1, 60)).is_multiple_of(2);
+            let frame = if overview {
+                game.broadcast_frame(1001)
+            } else {
+                game.snapshot(1001)
+            }
+            .ok_or("missing benchmark rider")?;
+            blast = blast.max(
+                frame
+                    .arena
+                    .objects
+                    .iter()
+                    .filter(|o| o.kind == ObjectKind::Explosion)
+                    .count(),
+            );
+            scene.prepare(
+                &q,
+                Some(&frame),
+                (1280, 720),
+                time as f32,
+                if overview {
+                    crate::scene::Camera::Trackside
+                } else {
+                    crate::scene::Camera::Rider(None)
+                },
+                &settings,
+            );
+            let mut enc = d.create_command_encoder(&Default::default());
+            {
+                let mut pass = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
+                    label: Some("timed stadium"),
+                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                        view: &color,
+                        resolve_target: None,
+                        depth_slice: None,
+                        ops: wgpu::Operations {
+                            load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                            store: wgpu::StoreOp::Store,
+                        },
+                    })],
+                    depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                        view: &depth,
+                        depth_ops: Some(wgpu::Operations {
+                            load: wgpu::LoadOp::Clear(1.),
+                            store: wgpu::StoreOp::Discard,
+                        }),
+                        stencil_ops: None,
+                    }),
+                    timestamp_writes: Some(wgpu::RenderPassTimestampWrites {
+                        query_set: &query,
+                        beginning_of_pass_write_index: Some(0),
+                        end_of_pass_write_index: Some(1),
+                    }),
+                    ..Default::default()
+                });
+                let (drawn, tris) = scene.draw(&mut pass);
+                calls += u64::from(drawn);
+                triangles += tris;
+            }
+            enc.resolve_query_set(&query, 0..2, &resolved, 0);
+            enc.copy_buffer_to_buffer(&resolved, 0, &read, 0, 16);
+            q.submit([enc.finish()]);
+            cpu.push(begin.elapsed().as_secs_f64() * 1000.);
+            let (tx, rx) = std::sync::mpsc::channel();
+            read.slice(..16).map_async(wgpu::MapMode::Read, move |r| {
+                let _ = tx.send(r);
+            });
+            d.poll(wgpu::PollType::wait_indefinitely())?;
+            rx.recv()??;
+            let bytes = read.slice(..16).get_mapped_range();
+            let ts: &[u64] = bytemuck::cast_slice(&bytes);
+            gpu.push(ts[1].wrapping_sub(ts[0]) as f64 * f64::from(q.get_timestamp_period()) * 1e-6);
+            drop(bytes);
+            read.unmap();
+            work.push(begin.elapsed().as_secs_f64() * 1000.);
+            if (work.len() == 1 || work.len() % 300 == 0)
+                && let Some(r) = d.generate_allocator_report()
+            {
+                peak = peak.max(r.total_allocated_bytes);
+                reserved = reserved.max(r.total_reserved_bytes);
+            }
+            deadline += Duration::from_secs_f64(1. / 60.);
+            std::thread::sleep(deadline.saturating_duration_since(Instant::now()));
+            if Instant::now().saturating_duration_since(deadline) > Duration::from_millis(20) {
+                deadline = Instant::now();
+            }
+            intervals.push(begin.elapsed().as_secs_f64() * 1000.);
+        }
+        for samples in [&mut cpu, &mut gpu, &mut work, &mut intervals] {
+            samples.sort_unstable_by(f64::total_cmp);
+        }
+        let n = cpu.len();
+        let sample = |s: &[f64], p: f64| s[((n - 1) as f64 * p).round() as usize];
+        println!(
+            "{window},{n},{ticks},{matches},{blast},{:.2},{:.2},{:.2},{:.2},{:.2},{:.2},{:.2},{:.2},{:.2},{:.2},{:.0}",
+            n as f64 / start.elapsed().as_secs_f64(),
+            sample(&cpu, 0.5),
+            sample(&cpu, 0.99),
+            sample(&gpu, 0.5),
+            sample(&gpu, 0.99),
+            sample(&work, 0.99),
+            sample(&intervals, 0.99),
+            peak as f64 / 1048576.,
+            reserved as f64 / 1048576.,
+            calls as f64 / n as f64,
+            triangles as f64 / n as f64
+        );
+    }
+    Ok(())
+}

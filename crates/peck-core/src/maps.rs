@@ -1,0 +1,99 @@
+//! Fixed arena data shared by authority, prediction and presentation.
+use crate::{Item, PADS, SIGNS, Vec3, arena};
+use serde::{Deserialize, Serialize};
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ArenaId {
+    #[default]
+    Coop,
+    RedGorge,
+    Thornwatch,
+}
+impl ArenaId {
+    pub const ALL: [Self; 3] = [Self::Coop, Self::RedGorge, Self::Thornwatch];
+    pub fn title(self) -> &'static str {
+        match self {
+            Self::Coop => "The Coop",
+            Self::RedGorge => "Red Gorge",
+            Self::Thornwatch => "Thornwatch",
+        }
+    }
+    pub fn description(self) -> &'static str {
+        match self {
+            Self::Coop => "Banked plywood and pit galleries. Carry speed along the high rim.",
+            Self::RedGorge => {
+                "A dry river cuts between sandstone shelves. Contest the weapon on the rock span."
+            }
+            Self::Thornwatch => {
+                "Race beneath acacias and through the hangars. The relay tower commands the yard."
+            }
+        }
+    }
+    pub fn hulls(self) -> &'static [arena::Hull] {
+        match self {
+            Self::Coop => arena::COURSE,
+            Self::RedGorge => arena::GORGE,
+            Self::Thornwatch => arena::OUTPOST,
+        }
+    }
+    pub fn pads(self) -> &'static [(Item, Vec3); 9] {
+        const G: [(Item, Vec3); 9] = layout([
+            [-15., 0., -50.],
+            [40., 0., 55.],
+            [-7., 0., -19.],
+            [13., 0., 44.],
+            [0., 9., 23.],
+            [-42., 0., -61.],
+            [17., 0., 75.],
+            [43., 0., -24.],
+            [-36., 0., 71.],
+        ]);
+        const T: [(Item, Vec3); 9] = layout([
+            [-5., 0., -34.],
+            [32., 0., 52.],
+            [-21., 0., -43.],
+            [19., 0., 34.],
+            [0., 8.25, 0.],
+            [-40., 0., -53.],
+            [-30., 0., 68.],
+            [49., 0., -41.],
+            [6., 0., 83.],
+        ]);
+        match self {
+            Self::Coop => &PADS,
+            Self::RedGorge => &G,
+            Self::Thornwatch => &T,
+        }
+    }
+    pub fn signs(self) -> &'static [Vec3; 6] {
+        const G: [Vec3; 6] = [
+            Vec3::new(-20., 1.9, -50.),
+            Vec3::new(19., 1.9, 45.),
+            Vec3::new(39., 1.9, -22.),
+            Vec3::new(-35., 1.9, 65.),
+            Vec3::new(5., 1.9, 36.),
+            Vec3::new(15., 1.9, -71.),
+        ];
+        const T: [Vec3; 6] = [
+            Vec3::new(-11., 1.9, -38.),
+            Vec3::new(13., 1.9, 42.),
+            Vec3::new(-37., 1.9, 28.),
+            Vec3::new(36., 1.9, -24.),
+            Vec3::new(-15., 1.9, 65.),
+            Vec3::new(18., 1.9, -63.),
+        ];
+        match self {
+            Self::Coop => &SIGNS,
+            Self::RedGorge => &G,
+            Self::Thornwatch => &T,
+        }
+    }
+}
+const fn layout(points: [[f32; 3]; 9]) -> [(Item, Vec3); 9] {
+    let mut pads = PADS;
+    let mut i = 0;
+    while i < 9 {
+        pads[i].1 = Vec3::from_array(points[i]);
+        i += 1;
+    }
+    pads
+}

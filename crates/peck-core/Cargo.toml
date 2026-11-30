@@ -1,0 +1,12 @@
+[package]
+name = "peck-core"
+version.workspace = true
+edition.workspace = true
+[dependencies]
+fray-session.workspace = true
+libm = "=0.2.16"
+glam.workspace = true
+serde.workspace = true
+bincode.workspace = true
+[build-dependencies]
+serde_json = "1"
