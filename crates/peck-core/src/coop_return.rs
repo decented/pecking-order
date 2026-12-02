@@ -54,6 +54,29 @@ pub fn guided_return_deck(rider: &Rider) -> Option<Vec3> {
     Some(nearest(rider.pos + motion.clamp_length_max(20.) * 0.55))
 }
 
+/// The oval's racing line sits about this far out from the end-bend centres.
+const RACING_LINE: f32 = 50.;
+
+/// For the HUD only: a point back on the racing line when a mounted rider's
+/// heading will carry them over the oval's outer lip within the next 2.5 s.
+pub fn turn_in_point(rider: &Rider) -> Option<Vec3> {
+    let motion = rider.vel.with_y(0.);
+    let out = radial(rider.pos);
+    if rider.kit.foot_ticks != 0
+        || rider.pos.y > 6.5
+        || return_deck(rider.pos).is_some()
+        || motion.length_squared() < 36.
+        || out.length_squared() < 45. * 45.
+        || out.dot(motion) <= 0.
+    {
+        return None;
+    }
+    let ahead = (rider.pos + motion * 2.5).with_y(0.);
+    let reach = radial(ahead);
+    (reach.length_squared() > 61.6 * 61.6)
+        .then(|| ahead - reach.normalize() * (reach.length() - RACING_LINE))
+}
+
 /// A tight turn at riding speed can carry the rider in a circle around the pad.
 pub fn ease_onto_deck(rider: &Rider, heading: Vec3, deck: Vec3) -> bool {
     let offset = (deck - rider.pos).with_y(0.);
@@ -215,6 +238,56 @@ pub(crate) fn move_rider(r: &mut Rider, takeoff: Option<Vec3>, schema: u8) {
 mod tests {
     use super::*;
     use crate::{ArenaId, Input, move_on};
+
+    #[test]
+    fn turn_in_warns_before_an_unsteered_grid_start_leaves_the_oval() {
+        let mut rider = Rider::spawn(1, 0);
+        rider.pos = Vec3::new(46., 0.16, -64.);
+        let direction = Vec3::new(0.415, 0., 0.91).normalize();
+        let yaw = (direction.x.atan2(direction.z) * 10430.378) as i16;
+        rider.vel = direction * 8.;
+        let input = Input {
+            yaw,
+            forward: 127,
+            ..Default::default()
+        };
+        let mut warned = None;
+        for tick in 0..60 * 30 {
+            if return_deck(rider.pos).is_some() {
+                let warned = warned.expect("the cue shows before the rider leaves the oval");
+                assert!(
+                    tick - warned >= 90,
+                    "warned only {} ticks ahead",
+                    tick - warned
+                );
+                return;
+            }
+            if warned.is_none()
+                && let Some(point) = turn_in_point(&rider)
+            {
+                assert!(radial(point).length() < 51.);
+                warned = Some(tick);
+            }
+            move_on(ArenaId::Coop, &mut rider, input, false);
+        }
+        panic!("an unsteered rider was expected to leave the oval");
+    }
+
+    #[test]
+    fn turn_in_stays_quiet_along_the_straight_and_across_the_infield() {
+        let mut rider = Rider::spawn(1, 0);
+        rider.pos = Vec3::new(50., 0.2, 0.);
+        rider.vel = Vec3::Z * 18.;
+        assert_eq!(turn_in_point(&rider), None);
+        // Crossing the infield toward the bank is not a mistake yet.
+        rider.pos = Vec3::new(30., 0.2, 0.);
+        rider.vel = Vec3::X * 18.;
+        assert_eq!(turn_in_point(&rider), None);
+        rider.pos = Vec3::new(52., 0.2, 0.);
+        assert!(turn_in_point(&rider).is_some());
+        rider.kit.foot_ticks = 1;
+        assert_eq!(turn_in_point(&rider), None);
+    }
 
     #[test]
     fn mounted_guide_accounts_for_momentum_between_springs() {

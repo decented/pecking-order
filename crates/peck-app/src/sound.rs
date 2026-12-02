@@ -1,7 +1,7 @@
 use crate::{scene::Viewpoint, ui::Settings};
 use peck_session::{
-    ArenaId, BLAST_TICKS, FRAG_LIMIT, HZ, KillRecord, MATCH_TICKS, Medal, ObjectKind, ObjectView,
-    ScoreEntry, Snapshot, Vec3, Weapon, medals,
+    ArenaId, BLAST_TICKS, HZ, KillRecord, MATCH_TICKS, Medal, ObjectKind, ObjectView, ScoreEntry,
+    Snapshot, Vec3, Weapon, medals,
 };
 use rodio::{Decoder, OutputStream, Sink, Source, buffer::SamplesBuffer};
 use std::{
@@ -660,7 +660,8 @@ impl Crowd {
             } else if left > FINALE_TICKS + 5 * HZ {
                 self.finale = false;
             }
-            let close = close_score(feed.scores, left);
+            let target = peck_session::frag_target(s.version, feed.scores.len());
+            let close = close_score(feed.scores, left, target);
             if close && !self.close {
                 wanted.push(self.cue(Reaction::Chant, 0.8, None));
             }
@@ -745,13 +746,13 @@ impl Crowd {
 
 /// The top two riders are a frag apart late in the match, or within a frag or two of the
 /// limit.
-fn close_score(scores: &[ScoreEntry], ticks_left: u32) -> bool {
+fn close_score(scores: &[ScoreEntry], ticks_left: u32, target: i16) -> bool {
     let mut frags: Vec<i16> = scores.iter().map(|e| e.frags).collect();
     frags.sort_unstable_by_key(|f| std::cmp::Reverse(*f));
     let [leader, second, ..] = frags[..] else {
         return false;
     };
-    leader >= 3 && leader - second <= 1 && (leader + 4 >= FRAG_LIMIT || ticks_left <= 60 * HZ)
+    leader >= 3 && leader - second <= 1 && (leader + 4 >= target || ticks_left <= 60 * HZ)
 }
 
 /// The Coop's grandstand runs along the east side of the bowl; the other arenas keep only

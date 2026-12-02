@@ -7,7 +7,7 @@
 //! display white when combat flashes are reduced.
 use super::{Vertex, graphics};
 use glam::{Mat4, Vec3};
-use peck_session::{CAKE_RESET_TICKS, CakeView, Input, Snapshot};
+use peck_session::{CakeView, Input, Snapshot};
 use std::f32::consts::{PI, TAU};
 use std::sync::OnceLock;
 
@@ -575,7 +575,7 @@ pub(super) fn draw(
     flames(light, model, view);
     // A loose cake quickens as it nears its reset.
     let urgency = if cake.carrier.is_none() && !cake.on_spawn {
-        1. - cake.reset_in as f32 / CAKE_RESET_TICKS as f32
+        1. - cake.reset_in as f32 / cake.reset_ticks.max(1) as f32
     } else {
         0.
     };

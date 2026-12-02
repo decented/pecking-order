@@ -15,12 +15,21 @@ pub struct Address {
 
 enum Update {
     Ready(Address),
+    /// A rematch opened a new recording.
+    Recording(PathBuf, Option<String>),
     RecordingFailed(String),
     HostFailed(String),
 }
 
+/// What the window asks of the authority thread.
+enum Command {
+    StartGrid,
+    /// Bring the room back to its lobby after the match, with this seed.
+    Rematch(u64),
+}
+
 pub struct DesktopHost {
-    start: Option<SyncSender<()>>,
+    start: Option<SyncSender<Command>>,
     worker: Option<JoinHandle<()>>,
     updates: Receiver<Update>,
     pub address: Option<Address>,
@@ -31,6 +40,7 @@ pub struct DesktopHost {
 impl DesktopHost {
     pub fn open(directory: &Path, rules: Rules, seed: u64) -> Result<Self> {
         let mut host = Host::open_desktop(directory, rules, seed)?;
+        let directory = directory.to_owned();
         let recording_path = host.runner.path.clone();
         let recording_error = host.runner.recording_error().map(str::to_owned);
         let (start, commands) = mpsc::sync_channel(1);
@@ -38,7 +48,7 @@ impl DesktopHost {
         let worker = thread::Builder::new()
             .name("lan-authority".into())
             .spawn(move || {
-                if let Err(error) = drive(&mut host, commands, &send) {
+                if let Err(error) = drive(&mut host, &directory, commands, &send) {
                     let _ = send.send(Update::HostFailed(error.to_string()));
                 }
             })?;
@@ -54,7 +64,13 @@ impl DesktopHost {
 
     pub fn start_grid(&self) {
         if let Some(start) = &self.start {
-            let _ = start.try_send(());
+            let _ = start.try_send(Command::StartGrid);
+        }
+    }
+    /// Return every rider to this room's lobby once the match has finished.
+    pub fn rematch(&self, seed: u64) {
+        if let Some(start) = &self.start {
+            let _ = start.try_send(Command::Rematch(seed));
         }
     }
 
@@ -63,6 +79,10 @@ impl DesktopHost {
             match self.updates.try_recv() {
                 Ok(Update::Ready(address)) => self.address = Some(address),
                 Ok(Update::RecordingFailed(error)) => self.recording_error = Some(error),
+                Ok(Update::Recording(path, error)) => {
+                    self.recording_path = path;
+                    self.recording_error = error;
+                }
                 Ok(Update::HostFailed(error)) => return Err(error.into()),
                 Err(mpsc::TryRecvError::Empty) => return Ok(()),
                 Err(mpsc::TryRecvError::Disconnected) => return Err("The LAN host stopped.".into()),
@@ -80,14 +100,26 @@ impl Drop for DesktopHost {
     }
 }
 
-fn drive(host: &mut Host, commands: Receiver<()>, updates: &mpsc::Sender<Update>) -> Result<()> {
+fn drive(
+    host: &mut Host,
+    directory: &Path,
+    commands: Receiver<Command>,
+    updates: &mpsc::Sender<Update>,
+) -> Result<()> {
     let period = Duration::from_secs_f64(1.0 / f64::from(HZ));
     let mut next = Instant::now();
     let mut announced = false;
     let mut recording_failed = host.runner.recording_error().is_some();
     loop {
         match commands.recv_timeout(next.saturating_duration_since(Instant::now())) {
-            Ok(()) => host.start_grid(),
+            Ok(Command::StartGrid) => host.start_grid(),
+            Ok(Command::Rematch(seed)) => {
+                if host.rematch(directory, seed)? {
+                    let error = host.runner.recording_error().map(str::to_owned);
+                    recording_failed = error.is_some();
+                    let _ = updates.send(Update::Recording(host.runner.path.clone(), error));
+                }
+            }
             Err(mpsc::RecvTimeoutError::Disconnected) => return host.runner.flush(),
             Err(mpsc::RecvTimeoutError::Timeout) => {
                 host.poll()?;

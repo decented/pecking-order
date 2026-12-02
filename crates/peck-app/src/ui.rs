@@ -1,7 +1,7 @@
 use egui::{Align2, Color32, FontFamily, FontId, Pos2, Rect, Stroke, TextureId, Ui, pos2, vec2};
 use peck_session::{
-    AimTarget, FRAG_LIMIT, GATES, Item, KillRecord, MATCH_TICKS, MedalAward, ScoreEntry, Snapshot,
-    Team, Weapon, team_frag_target, team_totals,
+    AimTarget, GATES, Item, KillRecord, MATCH_TICKS, MedalAward, ScoreEntry, Snapshot, Team,
+    Weapon, team_frag_target, team_totals,
 };
 pub const PAPER: Color32 = Color32::from_rgb(250, 240, 213);
 pub const INK: Color32 = Color32::from_rgb(23, 34, 39);
@@ -12,9 +12,13 @@ const MINT: Color32 = Color32::from_rgb(110, 237, 206);
 const COPPER: Color32 = Color32::from_rgb(232, 133, 74);
 const LOW_HEALTH: i16 = 30;
 mod cake_hud;
+mod hurt;
 mod progress;
+mod stats;
 pub mod training;
 const PICKUP_MARKER_HEIGHT: f32 = 1.65;
+/// How long a leave or restart button waits for its second press.
+const CONFIRM_SECONDS: f64 = 3.;
 #[derive(Clone, Copy, PartialEq)]
 pub enum Page {
     Lap,
@@ -293,9 +297,17 @@ pub struct Settings {
     pub controller_active: bool,
     pub fov: f32,
     pub bots: u8,
-    /// Arena skirmish rules: free-for-all or Team Frag. LAN rooms and the Cup
-    /// stay free-for-all.
+    /// Arena skirmish rules: free-for-all, Team Frag or King of the Cake.
+    /// The Cup stays free-for-all.
     pub skirmish_mode: peck_session::Mode,
+    /// Bots that fill a hosted LAN room, beside the people who join.
+    pub lan_bots: u8,
+    /// Gamepad aim: slowdown and follow on a visible rival. The full-tilt
+    /// turn boost applies either way. Mouse aim is never assisted.
+    pub aim_assist: bool,
+    /// A hosted LAN room's rules: free-for-all or Team Frag. King of the
+    /// Cake is local only, because the cake isn't sent to guests.
+    pub lan_mode: peck_session::Mode,
     /// Whether Basic training has been offered and finished.
     pub training: crate::basic_training::Record,
 }
@@ -355,6 +367,9 @@ impl Default for Settings {
             fov: 78.,
             bots: 7,
             skirmish_mode: peck_session::Mode::FreeForAll,
+            lan_bots: 0,
+            aim_assist: true,
+            lan_mode: peck_session::Mode::FreeForAll,
             training: Default::default(),
         }
     }
@@ -517,10 +532,44 @@ impl Panel<'_> {
         label: &str,
         hot: bool,
     ) -> egui::Response {
-        let r = self.rect(x, y, w, 41.);
-        let resp = self
+        self.button_with_id(egui::Id::new(label), x, y, w, label, hot)
+    }
+    /// A two-press button for leaving or restarting a live match. The first
+    /// press arms it for three seconds and the label asks again; keyboard and
+    /// pad focus stay on it because its id doesn't change with the label.
+    fn confirm_button(&mut self, x: f32, y: f32, w: f32, label: &str, again: &str) -> bool {
+        let id = egui::Id::new(("confirm", label));
+        let now = self.ui.input(|input| input.time);
+        let armed = self
             .ui
-            .interact(r, egui::Id::new(label), egui::Sense::click());
+            .data(|data| data.get_temp::<f64>(id))
+            .is_some_and(|at| now - at < CONFIRM_SECONDS);
+        if armed {
+            self.ui
+                .request_repaint_after(std::time::Duration::from_millis(250));
+        }
+        let shown = if armed { again } else { label };
+        let clicked = self.button_with_id(id, x, y, w, shown, armed).clicked();
+        if clicked && !armed {
+            self.ui.data_mut(|data| data.insert_temp(id, now));
+        } else if clicked {
+            self.ui.data_mut(|data| data.remove::<f64>(id));
+        } else if !armed {
+            self.ui.data_mut(|data| data.remove::<f64>(id));
+        }
+        clicked && armed
+    }
+    fn button_with_id(
+        &mut self,
+        id: egui::Id,
+        x: f32,
+        y: f32,
+        w: f32,
+        label: &str,
+        hot: bool,
+    ) -> egui::Response {
+        let r = self.rect(x, y, w, 41.);
+        let resp = self.ui.interact(r, id, egui::Sense::click());
         accessible_button(&resp, label);
         let color = if resp.hovered() || resp.has_focus() {
             MINT
@@ -553,6 +602,7 @@ impl Panel<'_> {
         resp
     }
     fn primary_button(&mut self, x: f32, y: f32, w: f32, label: &str) -> bool {
+        mark_primary(self.ui.ctx(), egui::Id::new(label));
         let confirm = unfocused_confirm(self.ui);
         self.button(x, y, w, label, true) || confirm
     }
@@ -607,6 +657,60 @@ fn accessible_radio(response: egui::Response, name: &str, checked: bool) {
             Toggled::False
         });
     });
+}
+
+fn primary_key() -> egui::Id {
+    egui::Id::new("menu primary button")
+}
+
+/// Remember this frame's primary button so the next arrow press can start from it.
+fn mark_primary(ctx: &egui::Context, id: egui::Id) {
+    ctx.data_mut(|data| data.insert_temp(primary_key(), id));
+}
+
+/// egui moves focus with the arrow keys only once something has it. With nothing
+/// focused, an arrow press starts from the highlighted primary button, and the
+/// first Down takes the next item in reading order (a Tab), so a full-width
+/// primary over two columns leads to the left one. Enter is never sent.
+pub fn arrow_focus(ctx: &egui::Context, events: &mut [egui::Event]) {
+    let primary = ctx.data_mut(|data| {
+        let id = data.get_temp::<egui::Id>(primary_key());
+        data.remove::<egui::Id>(primary_key());
+        id
+    });
+    let Some(primary) = primary else {
+        return;
+    };
+    if ctx.memory(|memory| memory.focused().is_some()) {
+        return;
+    }
+    let first = events.iter_mut().find_map(|event| match event {
+        egui::Event::Key {
+            key,
+            physical_key,
+            pressed: true,
+            modifiers,
+            ..
+        } if !modifiers.any()
+            && matches!(
+                key,
+                egui::Key::ArrowUp
+                    | egui::Key::ArrowDown
+                    | egui::Key::ArrowLeft
+                    | egui::Key::ArrowRight
+            ) =>
+        {
+            Some((key, physical_key))
+        }
+        _ => None,
+    });
+    if let Some((key, physical_key)) = first {
+        ctx.memory_mut(|memory| memory.request_focus(primary));
+        if *key == egui::Key::ArrowDown {
+            *key = egui::Key::Tab;
+            *physical_key = None;
+        }
+    }
 }
 
 fn unfocused_confirm(ui: &Ui) -> bool {
@@ -1405,6 +1509,18 @@ pub fn paint(ui: &mut Ui, m: Menu<'_>) -> Option<Choice> {
             display(56., 69., &seconds.to_string(), ORANGE);
             let team_banner =
                 team_target(m.scores).map(|target| format!("TEAM FRAG  /  FIRST TEAM TO {target}"));
+            // The same targets the HUD counts toward once the grid goes green.
+            let riders = m.scores.len().max(1 + frame.others.len());
+            let target_banner = match &frame.cake {
+                Some(cake) => format!(
+                    "KING OF THE CAKE  /  FIRST TO {} POINTS",
+                    cake.target_points()
+                ),
+                None => format!(
+                    "FIRST TO {} FRAGS  /  10-MINUTE LIMIT",
+                    peck_session::frag_target(frame.version, riders)
+                ),
+            };
             display(
                 134.,
                 17.,
@@ -1412,10 +1528,8 @@ pub fn paint(ui: &mut Ui, m: Menu<'_>) -> Option<Choice> {
                     &heat_banner
                 } else if let Some(banner) = &team_banner {
                     banner
-                } else if frame.cake.is_some() {
-                    "KING OF THE CAKE  /  FIRST TO 90 POINTS"
                 } else {
-                    "FIRST TO 25 FRAGS  /  10-MINUTE LIMIT"
+                    &target_banner
                 },
                 PAPER,
             );
@@ -1476,6 +1590,26 @@ pub fn paint(ui: &mut Ui, m: Menu<'_>) -> Option<Choice> {
             if let Some(note) = respawn_note {
                 p.text(x + 12., y + 67., 15., note, MINT, false);
             }
+            // Show who got you: a marker through walls with their health and range.
+            if finish.is_none()
+                && !m.scoreboard
+                && let Some(rival) = crate::scene::killer(s)
+            {
+                let rider = s.own.attacker_rider.map_or(0, usize::from);
+                let label = format!(
+                    "{}  ·  {} HP",
+                    race_name(m.scores, rival.id, rider).to_uppercase(),
+                    rival.hp
+                );
+                world_marker(
+                    &p,
+                    screen,
+                    &m,
+                    (peck_session::unpack(rival.xyz), 2.4, &label),
+                    p.rect(x, y, 300., if recall { 98. } else { 78. }),
+                    &[],
+                );
+            }
             if m.scoreboard {
                 cake_hud::standings(
                     &p,
@@ -1483,6 +1617,7 @@ pub fn paint(ui: &mut Ui, m: Menu<'_>) -> Option<Choice> {
                     if recall { 134. } else { 122. },
                     16,
                     m.scores,
+                    m.kills,
                     s,
                     "MATCH STANDINGS",
                 );
@@ -1490,7 +1625,8 @@ pub fn paint(ui: &mut Ui, m: Menu<'_>) -> Option<Choice> {
             return None;
         }
         let low_health = low_health(s);
-        if low_health && !m.settings.accessibility.reduce_flashes {
+        if low_health {
+            // A steady edge, not a flash: it stays with Reduce combat flashes.
             draw_low_health_edges(p.ui.painter(), screen, scale);
         }
         let sight = s.primary_sight(m.aim);
@@ -1743,7 +1879,11 @@ pub fn paint(ui: &mut Ui, m: Menu<'_>) -> Option<Choice> {
                 let score = if m.heat {
                     format!("{} FRAGS", s.own.score)
                 } else {
-                    format!("{} / {FRAG_LIMIT} frags", s.own.score)
+                    format!(
+                        "{} / {} frags",
+                        s.own.score,
+                        peck_session::frag_target(s.version, m.scores.len())
+                    )
                 };
                 p.text(31., 39., 27., &score, PAPER, true);
                 p.text(
@@ -1754,7 +1894,8 @@ pub fn paint(ui: &mut Ui, m: Menu<'_>) -> Option<Choice> {
                     if closing { ORANGE } else { PAPER },
                     true,
                 );
-                let (line, point) = race_position(m.scores, s.id, s.own.score);
+                let target = peck_session::frag_target(s.version, m.scores.len());
+                let (line, point) = race_position(m.scores, s.id, s.own.score, target);
                 p.text(
                     32.,
                     75.,
@@ -1899,6 +2040,9 @@ pub fn paint(ui: &mut Ui, m: Menu<'_>) -> Option<Choice> {
             Some(("Waiting for host updates", ORANGE))
         } else if knocked_off(s) {
             Some(("Knocked off · Remount for full health", ORANGE))
+        } else if s.spawn_shield().is_some() && s.own.spawn_tick == 0 {
+            // The v43 opening shield at green.
+            Some(("Opening shield · Held until you fire", MINT))
         } else if s.spawn_shield().is_some() {
             Some(("Back in the saddle · Shielded until you fire", MINT))
         } else {
@@ -1977,6 +2121,23 @@ pub fn paint(ui: &mut Ui, m: Menu<'_>) -> Option<Choice> {
                     };
                     markers[0] = Some((deck, 0.4, cue));
                 }
+            } else if outside.is_none()
+                && s.arena.map == peck_session::ArenaId::Coop
+                && s.own.hp > 0
+                && !crossing
+                && let Some(turn) = peck_session::coop_return::turn_in_point(&s.own)
+            {
+                // Warn while the rider can still hold the bank, not after the lip.
+                markers[0] = Some((turn, 0.6, "TURN IN"));
+                let to_turn = turn - s.own.pos;
+                let left = m.aim.x * to_turn.z - m.aim.z * to_turn.x > 0.;
+                let text = if left { "<  TURN IN" } else { "TURN IN  >" };
+                let painter = p.ui.painter();
+                let font = FontId::new(26. * scale, FontFamily::Name("Display".into()));
+                let label = painter.layout_no_wrap(text.to_owned(), font, ORANGE);
+                let bounds = Rect::from_center_size(p.xy(w * 0.5, h * 0.5 + 64.), label.size());
+                painter.rect_filled(bounds.expand2(vec2(10., 4.) * scale), 3., INK);
+                painter.galley(bounds.min, label, ORANGE);
             }
             if markers[0].is_none()
                 && !crossing
@@ -2469,16 +2630,17 @@ pub fn paint(ui: &mut Ui, m: Menu<'_>) -> Option<Choice> {
                 }
             }
         }
-        if let Some((points, fade)) =
-            incoming_hit_mark(&s.own, s.tick, m.viewpoint.yaw, screen.center(), scale)
-        {
-            for (width, color) in [(5.8, INK), (3.2, ORANGE)] {
-                p.ui.painter().add(egui::Shape::line(
-                    points.to_vec(),
-                    Stroke::new(width * scale, color.gamma_multiply(fade)),
-                ));
-            }
-        }
+        let hits = hurt::ledger(p.ui.ctx(), &s.own, s.tick);
+        hurt::draw(
+            p.ui.painter(),
+            &hits,
+            s.tick,
+            m.viewpoint.yaw,
+            screen,
+            screen.center(),
+            scale,
+            m.settings.accessibility.reduce_flashes,
+        );
         if s.own.confirmed_hit > 0 && s.tick.saturating_sub(s.own.confirmed_hit) < 13 {
             let t = s.tick.saturating_sub(s.own.confirmed_hit) as f32 / 13.;
             for d in [vec2(1., 1.), vec2(-1., 1.), vec2(-1., -1.), vec2(1., -1.)] {
@@ -2552,6 +2714,7 @@ pub fn paint(ui: &mut Ui, m: Menu<'_>) -> Option<Choice> {
                 95.,
                 (((h - 199.) / 22.) as usize).max(2),
                 m.scores,
+                m.kills,
                 s,
                 "MATCH STANDINGS",
             );
@@ -2677,6 +2840,20 @@ pub fn paint(ui: &mut Ui, m: Menu<'_>) -> Option<Choice> {
                             false,
                         );
                     }
+                    // Leaving or restarting a live match needs a second press.
+                    let live = !m.training.active && !m.target_practice && !practice;
+                    let guests = m
+                        .scores
+                        .iter()
+                        .filter(|e| e.id < 1001)
+                        .count()
+                        .saturating_sub(1);
+                    let leave_again = match m.lan_role {
+                        Some(LanRole::Host) if guests == 1 => "Again: ends for 1 guest",
+                        Some(LanRole::Host) if guests > 1 => "Again: ends for all guests",
+                        _ if m.heat || m.from_cup => "Again to forfeit the heat",
+                        _ => "Again to leave the match",
+                    };
                     for (j, (label, act)) in [
                         ("Resume", Choice::Resume),
                         ("Settings", Choice::Settings),
@@ -2711,6 +2888,8 @@ pub fn paint(ui: &mut Ui, m: Menu<'_>) -> Option<Choice> {
                         let y = base + 185. + j as f32 * 52.;
                         let chosen = if act == Choice::Resume {
                             p.primary_button(40., y, bw, label)
+                        } else if j == 2 && live {
+                            p.confirm_button(40., y, bw, label, leave_again)
                         } else {
                             p.button(40., y, bw, label, false)
                         };
@@ -2750,6 +2929,18 @@ pub fn paint(ui: &mut Ui, m: Menu<'_>) -> Option<Choice> {
                         };
                         if p.button(40., base + 386., bw, label, false) {
                             selected = Some(action);
+                        }
+                        controls_top += 52.;
+                    } else if live && m.lan_role.is_none() && !m.heat && !m.from_cup {
+                        // A skirmish restarts on the same arena with the same rules.
+                        if p.confirm_button(
+                            40.,
+                            controls_top,
+                            bw,
+                            "Restart match",
+                            "Again to restart",
+                        ) {
+                            selected = Some(Choice::Rematch);
                         }
                         controls_top += 52.;
                     }
@@ -3141,6 +3332,7 @@ pub fn paint(ui: &mut Ui, m: Menu<'_>) -> Option<Choice> {
                             PAPER,
                             true,
                         );
+                        p.text(40., base + 240., 17., &lobby_rules(lobby), MINT, false);
                         if let Some(seconds) = lobby.countdown {
                             let unit = if seconds == 1 { "second" } else { "seconds" };
                             p.announce(
@@ -3156,13 +3348,16 @@ pub fn paint(ui: &mut Ui, m: Menu<'_>) -> Option<Choice> {
                                 ORANGE,
                                 true,
                             );
-                        } else if hosting && lobby.riders.len() >= 2 {
+                        } else if hosting
+                            && !lobby.riders.is_empty()
+                            && lobby.riders.len() + usize::from(lobby.bots) >= 2
+                        {
                             if p.primary_button(40., base + 269., bw, "Start match") {
                                 return Some(Choice::StartGrid);
                             }
                         } else {
                             let hint = if hosting {
-                                "The match opens with at least two riders."
+                                "The match opens with a second rider, or add bots."
                             } else {
                                 "Waiting for the host to start."
                             };
@@ -3474,6 +3669,7 @@ pub fn paint(ui: &mut Ui, m: Menu<'_>) -> Option<Choice> {
                             base + 128.,
                             8,
                             m.scores,
+                            m.kills,
                             s.id,
                             "HEAT STANDINGS",
                         );
@@ -3595,11 +3791,13 @@ pub fn paint(ui: &mut Ui, m: Menu<'_>) -> Option<Choice> {
                             &p,
                             left,
                             base + 128.,
-                            (((h - base - 229. - award_room) / 22.) as usize).max(2),
+                            (((h - base - 269. - award_room) / 22.) as usize).max(2),
                             m.scores,
+                            m.kills,
                             s,
                             "FINAL STANDINGS",
                         );
+                        let bottom = match_line(&p, left, bottom + 6., m.scores, m.kills, s.id);
                         if let Some(report) = m.award {
                             progress::xp_card(
                                 &p,
@@ -3615,9 +3813,17 @@ pub fn paint(ui: &mut Ui, m: Menu<'_>) -> Option<Choice> {
                     }
                     let (again, action) = match m.lan_role {
                         Some(LanRole::Guest) => ("Find another room", Choice::Browse),
-                        Some(LanRole::Host) => ("Host another match", Choice::Rematch),
+                        Some(LanRole::Host) => ("Back to the room", Choice::Rematch),
                         None => ("Rematch", Choice::Rematch),
                     };
+                    if m.lan_role == Some(LanRole::Guest) {
+                        let note = if m.status.is_empty() {
+                            "Stay here: the host can bring everyone back to the room."
+                        } else {
+                            m.status
+                        };
+                        p.text(40., base + 312. + shift, 15., note, MINT, false);
+                    }
                     if p.primary_button(40., base + 338. + shift, bw, again) {
                         return Some(action);
                     }
@@ -3725,7 +3931,34 @@ fn finale_beat(p: &mut Panel<'_>, screen: Rect, h: f32, controller: bool) -> Opt
         .then_some(Choice::SkipFinale)
 }
 
-fn room_roster(p: &Panel<'_>, screen: Rect, base: f32, riders: &[u64], local: Option<u64>) {
+/// The room's rules in one line: mode, bot fill and, after the first, the round.
+fn lobby_rules(lobby: &peck_session::LobbyStatus) -> String {
+    let mode = match lobby.mode {
+        peck_session::Mode::Teams => "Team Frag",
+        _ => "Free-for-all",
+    };
+    let bots = match lobby.bots {
+        0 => "no bots".to_owned(),
+        n => format!(
+            "{n} {} bot{}",
+            ["Rookie", "Club", "Pro"][usize::from(lobby.difficulty.min(2))],
+            if n == 1 { "" } else { "s" }
+        ),
+    };
+    if lobby.round > 1 {
+        format!("{mode}   ·   {bots}   ·   match {}", lobby.round)
+    } else {
+        format!("{mode}   ·   {bots}")
+    }
+}
+
+fn room_roster(
+    p: &Panel<'_>,
+    screen: Rect,
+    base: f32,
+    riders: &[peck_session::LobbyRider],
+    local: Option<u64>,
+) {
     let left = screen.width() / p.scale - 304.;
     let shown = riders.len().min(16);
     let extra = usize::from(riders.len() > shown);
@@ -3733,10 +3966,15 @@ fn room_roster(p: &Panel<'_>, screen: Rect, base: f32, riders: &[u64], local: Op
     p.ui.painter()
         .rect_filled(p.rect(left, base + 146., 280., height), 3., INK);
     p.text(left + 15., base + 155., 21., "ROOM ROSTER", MINT, true);
-    for (row, &id) in riders.iter().take(shown).enumerate() {
+    for (row, entry) in riders.iter().take(shown).enumerate() {
+        let id = entry.id;
         let y = base + 188. + row as f32 * 23.;
         let you = Some(id) == local;
-        let rider = format!("Rider {id}");
+        let character = usize::from(entry.character).min(crate::garage::COUNCIL.len() - 1);
+        let shared = riders
+            .iter()
+            .any(|other| other.id != id && other.character == entry.character);
+        let rider = character_label(id, character, shared).into_owned();
         p.accessible_label(
             p.rect(left + 15., y, 249., 23.),
             egui::Id::new(("lobby rider", id)),
@@ -3929,29 +4167,23 @@ fn race_program(p: &mut Panel<'_>, screen: Rect, base: f32, m: Menu<'_>) -> Opti
             }
             action.clicked()
         };
-        let width = match choice {
-            Choice::Quit => {
-                if row(156., 193., "Replays", false) {
-                    selected = Some(Choice::ReplayLibrary);
-                }
-                101.
-            }
-            Choice::Practice => {
-                if row(220., 129., "Field guide", false) {
-                    selected = Some(Choice::FieldGuide);
-                }
-                171.
-            }
-            Choice::SelectSkirmish => {
-                if row(220., 129., "Basic training", false) {
-                    selected = Some(Choice::BasicTraining);
-                }
-                171.
-            }
-            _ => 309.,
+        // Make the left item first so Tab and the D-pad read each row left to right.
+        let (width, beside) = match choice {
+            Choice::Quit => (101., Some((156., 193., "Replays", Choice::ReplayLibrary))),
+            Choice::Practice => (171., Some((220., 129., "Field guide", Choice::FieldGuide))),
+            Choice::SelectSkirmish => (
+                171.,
+                Some((220., 129., "Basic training", Choice::BasicTraining)),
+            ),
+            _ => (309., None),
         };
         if row(40., width, label, false) {
             selected = Some(choice);
+        }
+        if let Some((x, w, title, action)) = beside
+            && row(x, w, title, false)
+        {
+            selected = Some(action);
         }
     }
     progress::challenges_panel(p, screen, m.settings, m.now);
@@ -4396,8 +4628,16 @@ fn controller_reference(
         egui::Slider::new(&mut settings.controller_sensitivity, 0.2..=3.0).fixed_decimals(2),
     );
     accessible_name(sensitivity, "Stick aim sensitivity");
-    if p.button(x + 16., y + 412., 224., "Restore default buttons", false) {
+    if p.button(x + 16., y + 412., 160., "Default buttons", false) {
         *bindings = Default::default();
+    }
+    let assist = if settings.aim_assist {
+        "Aim assist on"
+    } else {
+        "Aim assist off"
+    };
+    if p.button(x + 184., y + 412., width - 200., assist, false) {
+        settings.aim_assist = !settings.aim_assist;
     }
 }
 
@@ -5370,37 +5610,12 @@ fn match_seconds(tick: u32, started: Option<u32>, heat: Option<u32>) -> Option<u
     match_ticks_left(tick, started, heat).map(|ticks| ticks.div_ceil(60))
 }
 
-fn incoming_hit_mark(
-    rider: &peck_session::Rider,
-    tick: u32,
-    camera_yaw: i16,
-    centre: Pos2,
-    scale: f32,
-) -> Option<([Pos2; 5], f32)> {
-    const HOLD: u32 = 9;
-    const DURATION: u32 = 36;
-    let age = tick.checked_sub(rider.hurt_tick)?;
-    if rider.hurt_tick == 0 || rider.hurt_tick < rider.spawn_tick || age >= DURATION {
-        return None;
-    }
-    let opacity = 1. - age.saturating_sub(HOLD) as f32 / (DURATION - HOLD) as f32;
-    let angle =
-        f32::from(rider.hurt_bearing.wrapping_sub(camera_yaw)) * std::f32::consts::PI / 32768.;
-    let (sin, cos) = angle.sin_cos();
-    let outward = vec2(sin, -cos);
-    let across = vec2(-outward.y, outward.x);
-    // Keep the inner edge clear of the frag confirmation at every bearing.
-    let points = [(67., -20.), (73., -11.), (81., 0.), (73., 11.), (67., 20.)]
-        .map(|(along, side)| centre + (outward * along + across * side) * scale);
-    Some((points, opacity))
-}
-
 // The local snapshot and the reliable score table can arrive on different frames.
-fn race_position(scores: &[ScoreEntry], id: u64, own: i16) -> (String, bool) {
+fn race_position(scores: &[ScoreEntry], id: u64, own: i16, target: i16) -> (String, bool) {
     let Some(rival) = scores.iter().find(|e| e.id != id) else {
         return ("Waiting for a rival".into(), false);
     };
-    let point = own.max(rival.frags) >= FRAG_LIMIT - 1;
+    let point = own.max(rival.frags) >= target - 1;
     let name = race_name(scores, rival.id, usize::from(rival.rider));
     let label = match own.cmp(&rival.frags) {
         std::cmp::Ordering::Greater if point => "Match point · you".into(),
@@ -5493,7 +5708,7 @@ fn place_ordinal(place: u8) -> String {
     format!("{place}{suffix}")
 }
 
-fn match_result(scores: &[ScoreEntry], id: u64) -> Option<MatchResult> {
+fn match_result(scores: &[ScoreEntry], id: u64, version: u8) -> Option<MatchResult> {
     let own = scores.iter().find(|row| row.id == id)?;
     if let Some(team) = own.team() {
         return Some(team_result(scores, own, team));
@@ -5536,7 +5751,7 @@ fn match_result(scores: &[ScoreEntry], id: u64) -> Option<MatchResult> {
     };
     Some(MatchResult {
         headline,
-        reason: if leader.frags >= FRAG_LIMIT {
+        reason: if leader.frags >= peck_session::frag_target(version, scores.len()) {
             "Frag limit reached"
         } else {
             "Time expired"
@@ -5553,11 +5768,12 @@ fn standings_board(
     top: f32,
     capacity: usize,
     scores: &[peck_session::ScoreEntry],
+    kills: &[KillRecord],
     rider: u64,
     title: &str,
 ) -> f32 {
     if scores.iter().any(|entry| entry.team().is_some()) {
-        return team_standings(p, left, top, capacity, scores, rider, title);
+        return team_standings(p, left, top, capacity, scores, kills, rider, title);
     }
     let rows = scores.len().min(capacity);
     let own = scores.iter().position(|entry| entry.id == rider);
@@ -5571,7 +5787,8 @@ fn standings_board(
     );
     p.text(left + 18., top + 35., 12., "POS", PAPER, false);
     p.text(left + 58., top + 35., 12., "RIDER", PAPER, false);
-    p.text(left + 267., top + 35., 12., "FRAGS", PAPER, false);
+    p.text(left + 200., top + 35., 12., "FRAGS", PAPER, false);
+    p.text(left + 250., top + 35., 12., "DEATHS", PAPER, false);
     for line in 0..rows {
         let index = if line + 1 == rows {
             own.filter(|index| *index >= rows).unwrap_or(line)
@@ -5587,7 +5804,11 @@ fn standings_board(
         p.accessible_label(
             p.rect(left + 16., y, 282., 22.),
             egui::Id::new(("standings rider", title, entry.id)),
-            &format!("Place {position}, {name}{you}, {}", frag_count(entry.frags)),
+            &format!(
+                "Place {position}, {name}{you}, {}, {} deaths",
+                frag_count(entry.frags),
+                stats::deaths(kills, entry.id)
+            ),
         );
         p.text(left + 18., y, 15., &position.to_string(), ink, false);
         p.text(
@@ -5598,9 +5819,41 @@ fn standings_board(
             ink,
             false,
         );
-        p.text(left + 267., y, 15., &entry.frags.to_string(), ink, true);
+        p.text(left + 212., y, 15., &entry.frags.to_string(), ink, true);
+        let deaths = stats::deaths(kills, entry.id).to_string();
+        p.text(left + 267., y, 15., &deaths, ink, false);
     }
     top + 58. + rows as f32 * 22.
+}
+/// The viewer's own match under the final standings: best streak, unseats
+/// and the rival who fragged them most. Returns the strip's bottom edge.
+fn match_line(
+    p: &Panel<'_>,
+    left: f32,
+    top: f32,
+    scores: &[ScoreEntry],
+    kills: &[KillRecord],
+    rider: u64,
+) -> f32 {
+    let line = stats::line(kills, rider);
+    let mut parts = vec![
+        format!("Best streak {}", line.best_streak),
+        format!("Unseats {}", line.unseats),
+    ];
+    if let Some((id, character, count)) = line.nemesis {
+        let name = race_name(scores, id, usize::from(character));
+        parts.push(format!("Nemesis {name} ×{count}"));
+    }
+    let text = parts.join("   ·   ");
+    p.ui.painter()
+        .rect_filled(p.rect(left, top, 314., 30.), 2., INK);
+    p.text(left + 16., top + 6., 14., &text, MINT, false);
+    p.accessible_label(
+        p.rect(left + 16., top + 4., 282., 22.),
+        egui::Id::new("your match line"),
+        &format!("Your match: {text}"),
+    );
+    top + 30.
 }
 /// Team Frag standings: the team totals on top, then each side's riders under
 /// its own heading, leading side first. `scores` is sorted by frags.
@@ -5610,6 +5863,7 @@ fn team_standings(
     top: f32,
     capacity: usize,
     scores: &[ScoreEntry],
+    kills: &[KillRecord],
     rider: u64,
     title: &str,
 ) -> f32 {
@@ -5652,7 +5906,8 @@ fn team_standings(
     );
     p.text(left + 18., top + 70., 12., "POS", PAPER, false);
     p.text(left + 58., top + 70., 12., "RIDER", PAPER, false);
-    p.text(left + 267., top + 70., 12., "FRAGS", PAPER, false);
+    p.text(left + 200., top + 70., 12., "FRAGS", PAPER, false);
+    p.text(left + 250., top + 70., 12., "DEATHS", PAPER, false);
     for (line, (team, row)) in lines.iter().enumerate() {
         let y = top + 86. + line as f32 * 22.;
         let Some((position, entry)) = row else {
@@ -5673,7 +5928,7 @@ fn team_standings(
                 true,
             );
             p.text(
-                left + 267.,
+                left + 212.,
                 y + 1.,
                 15.,
                 &total.to_string(),
@@ -5690,9 +5945,10 @@ fn team_standings(
             p.rect(left + 16., y, 282., 22.),
             egui::Id::new(("standings rider", title, entry.id)),
             &format!(
-                "{}, place {position}, {name}{you}, {}",
+                "{}, place {position}, {name}{you}, {}, {} deaths",
                 team.name(),
-                frag_count(entry.frags)
+                frag_count(entry.frags),
+                stats::deaths(kills, entry.id)
             ),
         );
         team_glyph(
@@ -5710,7 +5966,9 @@ fn team_standings(
             ink,
             mine,
         );
-        p.text(left + 267., y, 15., &entry.frags.to_string(), ink, true);
+        p.text(left + 212., y, 15., &entry.frags.to_string(), ink, true);
+        let deaths = stats::deaths(kills, entry.id).to_string();
+        p.text(left + 267., y, 15., &deaths, ink, false);
     }
     top + height
 }
@@ -5792,7 +6050,7 @@ fn world_marker(
         text,
         PAPER,
     );
-    if cue > 0. {
+    if cue > 0. && frame.own.dead == 0 {
         painter.text(
             pos2(center.x, plate.bottom() - 2. * p.scale),
             Align2::CENTER_BOTTOM,
@@ -7828,6 +8086,27 @@ fn arena_keyboard(ui: &Ui, cards: &[egui::Id], selected: usize) -> (usize, bool)
 /// one line on the chosen mode below. Each option is a focusable radio
 /// button: click it, or focus it with Tab (or the d-pad) and press Enter,
 /// Space or the confirm button; Left and Right switch while focused.
+/// The skirmish setup's line for `mode` with `bots` opponents: the same
+/// targets the match will play to.
+fn mode_description(mode: peck_session::Mode, bots: u8) -> String {
+    use peck_session::{Mode, VERSION};
+    let riders = usize::from(bots) + 1;
+    match mode {
+        Mode::FreeForAll => format!(
+            "Every rider for themselves. First to {} frags.",
+            peck_session::frag_target(VERSION, riders)
+        ),
+        Mode::Teams => format!(
+            "Mint against Copper. First team to {} frags.",
+            team_frag_target(riders)
+        ),
+        Mode::Cake => format!(
+            "Hold the cake to score a point a second. First to {}.",
+            peck_session::cake_target_points(VERSION, riders)
+        ),
+    }
+}
+
 fn mode_selector(p: &mut Panel<'_>, y: f32, settings: &mut Settings) {
     use peck_session::Mode;
     const MODES: [(Mode, &str); 3] = [
@@ -7896,12 +8175,8 @@ fn mode_selector(p: &mut Panel<'_>, y: f32, settings: &mut Settings) {
         focused |= response.has_focus();
         x += width + gap;
     }
-    let description = match settings.skirmish_mode {
-        Mode::FreeForAll => "Every rider for themselves. First to 25 frags.",
-        Mode::Teams => "Mint against Copper. The first team to its frag target wins.",
-        Mode::Cake => cake_hud::DESCRIPTION,
-    };
-    p.text(left, y + 35., 14., description, INK, false);
+    let description = mode_description(settings.skirmish_mode, settings.bots);
+    p.text(left, y + 35., 14., &description, INK, false);
     if focused {
         let index = MODES
             .iter()
@@ -8032,13 +8307,9 @@ fn arena_menu(p: &mut Panel<'_>, screen: Rect, base: f32, m: Menu<'_>) -> Option
         INK,
         true,
     );
-    // The match mode belongs to the skirmish only: the LAN host shares this
-    // page but keeps free-for-all rooms, so it shows no selector.
-    let (button_y, back_y) = if m.page == Page::SkirmishSelect {
-        (base + 550., base + 600.)
-    } else {
-        (base + 524., base + 587.)
-    };
+    // The LAN host shares this page. Its rooms offer free-for-all and Team
+    // Frag with an optional bot fill; King of the Cake stays local.
+    let (button_y, back_y) = (base + 550., base + 600.);
     if m.page == Page::SkirmishSelect {
         combat_basics(p, screen, m.settings);
         mode_selector(p, base + 426., m.settings);
@@ -8059,11 +8330,48 @@ fn arena_menu(p: &mut Panel<'_>, screen: Rect, base: f32, m: Menu<'_>) -> Option
             }
         }
     } else {
+        use peck_session::Mode;
+        if m.settings.lan_mode == Mode::Cake {
+            m.settings.lan_mode = Mode::FreeForAll;
+        }
+        for (i, (mode, label)) in [
+            (Mode::FreeForAll, "Free-for-all"),
+            (Mode::Teams, "Team Frag"),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            if chip(
+                p,
+                [28. + i as f32 * 168., base + 426., 162., 30.],
+                label,
+                m.settings.lan_mode == mode,
+            ) {
+                m.settings.lan_mode = mode;
+            }
+        }
+        p.text(28., base + 470., 16., "Bot fill", INK, true);
+        p.ui.put(
+            p.rect(131., base + 467., 227., 28.),
+            egui::Slider::new(&mut m.settings.lan_bots, 0..=14),
+        );
+        p.text(28., base + 503., 16., "Bot skill", INK, true);
+        for (i, label) in ["Rookie", "Club", "Pro"].into_iter().enumerate() {
+            if chip(
+                p,
+                [116. + i as f32 * 84., base + 496., 79., 33.],
+                label,
+                m.settings.difficulty == i as u8,
+            ) {
+                m.settings.difficulty = i as u8;
+            }
+        }
+        let people = 16 - m.settings.lan_bots.min(14);
         p.text(
             28.,
-            base + 449.,
-            17.,
-            "Up to 16 riders on your local network.",
+            base + 532.,
+            14.,
+            &format!("Up to {people} people on your local network."),
             INK,
             false,
         );
@@ -8506,6 +8814,111 @@ mod race_hud_tests {
         assert!(!check(true, Modifiers::NONE, false));
         assert!(!check(false, Modifiers::ALT, false));
         assert!(!check(false, Modifiers::NONE, true));
+    }
+
+    #[test]
+    fn arrows_move_menu_focus_starting_from_the_primary_button() {
+        let ctx = egui::Context::default();
+        let mut fonts = egui::FontDefinitions::default();
+        let proportional = fonts.families[&FontFamily::Proportional].clone();
+        fonts
+            .families
+            .insert(FontFamily::Name("Display".into()), proportional);
+        ctx.set_fonts(fonts);
+        let labels = ["Enter the Cup", "Arena skirmish", "Movement course"];
+        let press = |key| egui::Event::Key {
+            key,
+            physical_key: Some(key),
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        };
+        let frame = |events: Vec<egui::Event>| {
+            let mut events = events;
+            arrow_focus(&ctx, &mut events);
+            let mut chosen = None;
+            let _ = ctx.run_ui(
+                egui::RawInput {
+                    events,
+                    ..Default::default()
+                },
+                |ui| {
+                    let mut p = Panel {
+                        ui,
+                        origin: egui::Pos2::ZERO,
+                        scale: 1.,
+                    };
+                    if p.primary_button(0., 0., 200., labels[0]) {
+                        chosen = Some(0);
+                    }
+                    for (i, label) in labels.iter().enumerate().skip(1) {
+                        if p.button(0., 50. * i as f32, 200., label, false) {
+                            chosen = Some(i);
+                        }
+                    }
+                },
+            );
+            (ctx.memory(|m| m.focused()), chosen)
+        };
+        assert_eq!(frame(vec![]), (None, None));
+        let down = || press(egui::Key::ArrowDown);
+        assert_eq!(frame(vec![down()]).0, Some(egui::Id::new(labels[1])));
+        assert_eq!(frame(vec![down()]).0, Some(egui::Id::new(labels[2])));
+        assert_eq!(frame(vec![press(egui::Key::Enter)]).1, Some(2));
+        assert_eq!(
+            frame(vec![press(egui::Key::ArrowUp)]).0,
+            Some(egui::Id::new(labels[1]))
+        );
+    }
+
+    #[test]
+    fn leaving_a_live_match_takes_two_presses_within_three_seconds() {
+        let ctx = egui::Context::default();
+        let mut fonts = egui::FontDefinitions::default();
+        let proportional = fonts.families[&FontFamily::Proportional].clone();
+        fonts
+            .families
+            .insert(FontFamily::Name("Display".into()), proportional);
+        ctx.set_fonts(fonts);
+        let at = egui::pos2(50., 20.);
+        let frame = |time: f64, click: bool| {
+            let mut events = vec![egui::Event::PointerMoved(at)];
+            if click {
+                for pressed in [true, false] {
+                    events.push(egui::Event::PointerButton {
+                        pos: at,
+                        button: egui::PointerButton::Primary,
+                        pressed,
+                        modifiers: egui::Modifiers::NONE,
+                    });
+                }
+            }
+            let mut left = false;
+            let _ = ctx.run_ui(
+                egui::RawInput {
+                    events,
+                    time: Some(time),
+                    ..Default::default()
+                },
+                |ui| {
+                    let mut p = Panel {
+                        ui,
+                        origin: egui::Pos2::ZERO,
+                        scale: 1.,
+                    };
+                    left = p.confirm_button(0., 0., 200., "Main menu", "Again to leave");
+                },
+            );
+            left
+        };
+        // egui hit-tests against the previous frame's layout.
+        assert!(!frame(-0.5, false));
+        assert!(!frame(0., true), "the first press only arms the button");
+        assert!(frame(1., true), "a second press inside the window leaves");
+        assert!(!frame(2., true));
+        assert!(!frame(5.5, false));
+        assert!(!frame(6., true), "an expired press has to be repeated");
+        assert!(frame(6.5, true));
     }
 
     #[test]
@@ -9318,7 +9731,7 @@ mod race_hud_tests {
             row(1007, 2, 2),
         ];
         assert_eq!(team_target(&scores), Some(24));
-        let result = match_result(&scores, 1).unwrap();
+        let result = match_result(&scores, 1, 41).unwrap();
         assert_eq!(result.headline, "Mint wins  ·  you won");
         assert_eq!(result.team, Some(Team::Mint));
         assert_eq!(result.reason, "Team target reached");
@@ -9330,9 +9743,12 @@ mod race_hud_tests {
             result.detail.as_deref(),
             Some("Mint 24 – 19 Copper  ·  first to 24")
         );
-        assert_eq!(match_result(&scores, 1002).unwrap().headline, "Mint wins");
+        assert_eq!(
+            match_result(&scores, 1002, 41).unwrap().headline,
+            "Mint wins"
+        );
         scores[1].frags = 13;
-        let draw = match_result(&scores, 1).unwrap();
+        let draw = match_result(&scores, 1, 41).unwrap();
         assert_eq!(draw.headline, "Draw  ·  24 all");
         assert_eq!(draw.team, None);
         // A free-for-all field has no team target.
@@ -9355,13 +9771,13 @@ mod race_hud_tests {
             ScoreEntry {
                 team: 0,
                 id: 1,
-                frags: FRAG_LIMIT,
+                frags: peck_session::FRAG_LIMIT,
                 rider: 0,
             },
             ScoreEntry {
                 team: 0,
                 id: 2,
-                frags: FRAG_LIMIT - 1,
+                frags: peck_session::FRAG_LIMIT - 1,
                 rider: 1,
             },
             ScoreEntry {
@@ -9371,10 +9787,10 @@ mod race_hud_tests {
                 rider: 2,
             },
         ];
-        let winner = match_result(&scores, 1).unwrap();
+        let winner = match_result(&scores, 1, 41).unwrap();
         assert_eq!(winner.reason, "Frag limit reached");
         assert_eq!(winner.detail.as_deref(), Some("Won by 1 frag"));
-        let loser = match_result(&scores, 3).unwrap();
+        let loser = match_result(&scores, 3, 41).unwrap();
         assert!(loser.headline.ends_with(" wins"));
         assert_eq!(loser.placement, "Place 3 of 3   ·   2 frags");
         assert_eq!(
@@ -9384,7 +9800,7 @@ mod race_hud_tests {
 
         scores[0].frags = 12;
         scores[1].frags = 12;
-        let joint_first = match_result(&scores, 2).unwrap();
+        let joint_first = match_result(&scores, 2, 41).unwrap();
         assert_eq!(joint_first.reason, "Time expired");
         assert_eq!(joint_first.headline, "You tied for first");
         assert_eq!(
@@ -9393,12 +9809,15 @@ mod race_hud_tests {
         );
         // Third behind a tie for first: the headline is the rider's own place.
         assert_eq!(
-            match_result(&scores, 3).unwrap().headline,
+            match_result(&scores, 3, 41).unwrap().headline,
             "You finished 3rd"
         );
         let mut four = scores.to_vec();
         four.push(ScoreEntry { id: 4, ..scores[2] });
-        assert_eq!(match_result(&four, 4).unwrap().headline, "You tied for 3rd");
+        assert_eq!(
+            match_result(&four, 4, 41).unwrap().headline,
+            "You tied for 3rd"
+        );
         assert_eq!(
             [1, 2, 3, 4, 11, 12, 13, 21, 22, 103, 111].map(place_ordinal),
             [
@@ -9406,49 +9825,6 @@ mod race_hud_tests {
                 "111th"
             ]
         );
-    }
-
-    #[test]
-    fn damage_mark_clears_the_confirmation_and_tracks_camera_yaw() {
-        let mut rider = peck_session::Exhibition::new().frame().unwrap().own;
-        rider.hurt_tick = 100;
-        rider.hurt_bearing = i16::MIN;
-        let centre = pos2(330., 220.);
-        for scale in [0.53, 440. / 680., 1.7] {
-            let banner =
-                Rect::from_center_size(centre + vec2(0., 35.) * scale, vec2(87., 22.) * scale);
-            for yaw in (0..=u16::MAX).step_by(128) {
-                let (points, _) =
-                    incoming_hit_mark(&rider, 105, yaw as i16, centre, scale).unwrap();
-                for line in points.windows(2) {
-                    for t in [0., 0.25, 0.5, 0.75, 1.] {
-                        assert!(!banner.expand(3. * scale).contains(line[0].lerp(line[1], t)));
-                    }
-                }
-            }
-            let (rear, _) = incoming_hit_mark(&rider, 105, 0, centre, scale).unwrap();
-            let (right, _) = incoming_hit_mark(&rider, 105, 16_384, centre, scale).unwrap();
-            let (ahead, _) = incoming_hit_mark(&rider, 105, i16::MIN, centre, scale).unwrap();
-            assert!(rear[2].y > banner.bottom());
-            assert!(right[2].x > centre.x && (right[2].y - centre.y).abs() < 0.01);
-            assert!(ahead[2].y < centre.y);
-        }
-    }
-
-    #[test]
-    fn damage_mark_holds_then_fades_and_ignores_the_previous_life() {
-        let mut rider = peck_session::Exhibition::new().frame().unwrap().own;
-        rider.hurt_tick = 100;
-        let opacity = |rider: &peck_session::Rider, tick| {
-            incoming_hit_mark(rider, tick, 0, Pos2::ZERO, 1.).map(|(_, opacity)| opacity)
-        };
-        assert_eq!(opacity(&rider, 99), None);
-        assert_eq!(opacity(&rider, 109), Some(1.));
-        assert!(opacity(&rider, 121).is_some_and(|a| (0.5..1.).contains(&a)));
-        assert!(opacity(&rider, 135).is_some_and(|a| (0. ..0.05).contains(&a)));
-        assert_eq!(opacity(&rider, 136), None);
-        rider.spawn_tick = 110;
-        assert_eq!(opacity(&rider, 115), None);
     }
 
     #[test]
@@ -9477,19 +9853,19 @@ mod race_hud_tests {
         };
         let field = [row(3, 24), row(2, 24), row(1, 19)];
         assert_eq!(
-            race_position(&field, 1, 19),
+            race_position(&field, 1, 19, peck_session::FRAG_LIMIT),
             ("2 rivals on match point".into(), true)
         );
         assert_eq!(
-            race_position(&field, 3, 24),
+            race_position(&field, 3, 24, peck_session::FRAG_LIMIT),
             ("Joint match point".into(), true)
         );
         assert_eq!(
-            race_position(&[row(3, 23), row(1, 23)], 1, 24),
+            race_position(&[row(3, 23), row(1, 23)], 1, 24, peck_session::FRAG_LIMIT),
             ("Match point · you".into(), true)
         );
         assert_eq!(
-            race_position(&[row(1, 6), row(3, 3)], 1, 6),
+            race_position(&[row(1, 6), row(3, 3)], 1, 6, peck_session::FRAG_LIMIT),
             ("You lead by 3".into(), false)
         );
     }
@@ -10142,4 +10518,30 @@ fn the_mode_selector_is_a_keyboard_radio_pair_on_the_skirmish_page_only() {
     shot.page = Page::HostSelect;
     let out = paint_page(&ctx, screen, &mut shot, &blank);
     assert_eq!(radios(&out), 0);
+}
+
+#[cfg(test)]
+mod target_text_tests {
+    use super::*;
+    use peck_session::Mode;
+
+    #[test]
+    fn skirmish_setup_states_the_target_the_match_will_play_to() {
+        assert_eq!(
+            mode_description(Mode::FreeForAll, 2),
+            "Every rider for themselves. First to 10 frags."
+        );
+        assert_eq!(
+            mode_description(Mode::FreeForAll, 7),
+            "Every rider for themselves. First to 25 frags."
+        );
+        assert_eq!(
+            mode_description(Mode::Cake, 7),
+            "Hold the cake to score a point a second. First to 35."
+        );
+        assert_eq!(
+            mode_description(Mode::Teams, 7),
+            "Mint against Copper. First team to 24 frags."
+        );
+    }
 }

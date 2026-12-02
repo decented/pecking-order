@@ -52,7 +52,7 @@ fn moving_target_rewind_matches_the_zero_delay_shot() {
     let mut recovered = 0;
     let mut baseline = 0;
     for trial in 0..100 {
-        let mut g = duel();
+        let mut g = duel().past_opening();
         let target = &mut g.seats.get_mut(&2).unwrap().r;
         target.pos = Vec3::new(-9. + trial as f32 * 0.10, 4., -25.);
         target.vel = Vec3::X * 20.;
@@ -673,7 +673,7 @@ fn holding_use_on_approach_swaps_once_until_released() {
 
 #[test]
 fn hit_confirmation_only_follows_damage_and_equipped_gear_replicates_before_firing() {
-    let mut game = duel();
+    let mut game = duel().past_opening();
     put(&mut game, 1, Vec3::new(-3., 0.005, -34.));
     put(&mut game, 2, Vec3::new(-3., 0.005, -27.));
     step(&mut game);
@@ -1035,7 +1035,7 @@ fn sights_follow_the_first_shootable_actor_and_ignore_temporary_birds() {
         (VERSION, 12., ObjectKind::Bird, false),
         (18, 4., ObjectKind::Bird, false),
     ] {
-        let mut game = duel();
+        let mut game = duel().past_opening();
         game.schema = schema;
         put(&mut game, 1, origin);
         put(&mut game, 2, origin + Vec3::Z * 9.);
@@ -1080,7 +1080,7 @@ fn primary_fire_pecks_a_close_visible_rival_and_preserves_other_weapons() {
         (Vec3::new(1.8, 0., 0.08), Weapon::Laser),
         (Vec3::new(0., 4., 1.3), Weapon::Laser),
     ] {
-        let mut game = duel();
+        let mut game = duel().past_opening();
         put(&mut game, 1, at);
         put(&mut game, 2, at + offset);
         let mut preview = game.snapshot(1).unwrap();
@@ -1106,7 +1106,7 @@ fn primary_fire_pecks_a_close_visible_rival_and_preserves_other_weapons() {
         }
     }
     // The thin enamel stanchion by the start line blocks a peck.
-    let mut covered = duel();
+    let mut covered = duel().past_opening();
     put(&mut covered, 1, Vec3::new(8.7, 1.11, -33.55));
     put(&mut covered, 2, Vec3::new(8.7, 1.11, -31.23));
     covered.seats.get_mut(&1).unwrap().last.buttons = FIRE;
@@ -1114,7 +1114,7 @@ fn primary_fire_pecks_a_close_visible_rival_and_preserves_other_weapons() {
     assert_eq!(covered.rider(1).unwrap().kit.last_weapon, Weapon::Laser);
     assert_eq!(covered.rider(2).unwrap().hp, 100);
     for weapon in [Weapon::Egg, Weapon::Seed, Weapon::Sling] {
-        let mut game = duel();
+        let mut game = duel().past_opening();
         put(&mut game, 1, at);
         put(&mut game, 2, at + Vec3::Z * 2.);
         let s = game.seats.get_mut(&1).unwrap();
@@ -1134,7 +1134,7 @@ fn dedicated_peck_follows_the_close_target_even_when_carrying_a_launcher() {
     let at = Vec3::new(0., 0.004, -18.);
     for schema in [27, VERSION] {
         for carrying_egg in [false, true] {
-            let mut game = duel();
+            let mut game = duel().past_opening();
             game.schema = schema;
             put(&mut game, 1, at);
             put(&mut game, 2, at + Vec3::new(0.8, 0., 1.8));
@@ -1174,7 +1174,7 @@ fn dedicated_peck_follows_the_close_target_even_when_carrying_a_launcher() {
 
 #[test]
 fn one_blast_credits_both_dismounted_jockeys_at_the_impact_tick() {
-    let mut g = duel();
+    let mut g = duel().past_opening();
     let at = Vec3::new(0., 0.004, -24.);
     g.seats.insert(3, g.start_seat(3, false));
     put(&mut g, 1, at - Vec3::Z * 10.);
@@ -1218,7 +1218,7 @@ fn one_blast_credits_both_dismounted_jockeys_at_the_impact_tick() {
 
 #[test]
 fn an_egg_landing_during_a_missed_peck_keeps_its_own_hit_feedback() {
-    let mut game = duel();
+    let mut game = duel().past_opening();
     let at = Vec3::new(0., 0.004, -24.);
     put(&mut game, 1, at - Vec3::Z * 10.);
     put(&mut game, 2, at);
@@ -1323,7 +1323,7 @@ fn a_remount_tap_waits_up_to_six_ticks_for_its_own_reachable_bird() {
 
 #[test]
 fn a_shot_looses_the_mount_and_only_the_next_hit_on_the_jockey_scores() {
-    let mut g = duel();
+    let mut g = duel().past_opening();
     g.seats.insert(3, g.start_seat(3, false));
     put(&mut g, 1, Vec3::new(0., 0.006, -32.));
     put(&mut g, 2, Vec3::new(0., 0.006, -24.));
@@ -1586,6 +1586,9 @@ fn short_gate_jumps_count_the_takeoff_until_landing() {
 /// respawn on the next tick, and its loose ostrich left on the field.
 fn knocked_out(schema: u8) -> Game {
     let mut g = Game::from_recorded_rules(Rules::default(), 19, schema).unwrap();
+    if schema >= OPENING_VERSION {
+        g = g.past_opening();
+    }
     for id in [1, 2] {
         g.seats.insert(id, Seat::new(g.grid_start(id, 0), false));
     }
@@ -1772,7 +1775,7 @@ fn v39_pickups_carry_more_return_sooner_and_eggs_reach_further() {
         assert_eq!(Balance::at(schema).pad_cooldown(Item::Zap), zap_pad * HZ);
         assert_eq!(Balance::at(schema).pad_cooldown(Item::Health), 15 * HZ);
         assert_eq!(Balance::at(schema).charge_ticks(0.), charge);
-        let mut g = duel();
+        let mut g = duel().past_opening();
         g.schema = schema;
         put(&mut g, 1, PADS[0].1);
         step(&mut g);
@@ -1815,7 +1818,7 @@ fn v39_pickups_carry_more_return_sooner_and_eggs_reach_further() {
 fn from_v39_a_direct_egg_unseats_and_a_frag_drops_every_loaded_slot() {
     for schema in [38, VERSION] {
         let v39 = schema >= SADDLE_RESPAWN_VERSION;
-        let mut g = duel();
+        let mut g = duel().past_opening();
         g.schema = schema;
         let rival = Vec3::new(0., 0.006, -24.);
         put(&mut g, 2, rival);

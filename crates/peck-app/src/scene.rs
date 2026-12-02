@@ -639,6 +639,33 @@ fn fallen_camera(
     (eye, target, (2. * half_angle.atan()).to_degrees().min(80.))
 }
 
+/// The rider who unseated the viewer, if the snapshot still carries them.
+pub fn killer(s: &Snapshot) -> Option<&peck_session::Remote> {
+    let id = s.eliminated_by.filter(|&id| id != s.id)?;
+    s.others.iter().find(|r| r.id == id)
+}
+
+/// Once the fall has played out, turn the fixed death camera to the killer so the
+/// player sees who got them and from where. The eye stays put.
+fn face_killer(s: &Snapshot, (eye, target, fov): (Vec3, Vec3, f32)) -> (Vec3, Vec3, f32) {
+    let Some(rival) = killer(s) else {
+        return (eye, target, fov);
+    };
+    let age = f32::from(peck_session::Remote::from_rider(s.id, s.own, s.tick).hurt_age);
+    let t = ((age - 50.) / 30.).clamp(0., 1.);
+    let turn = t * t * (3. - 2. * t);
+    if turn == 0. {
+        return (eye, target, fov);
+    }
+    let rival = graphics(peck_session::unpack(rival.xyz) + glam::Vec3::Y * 1.6);
+    // Swing the look direction, not the look-at point, so a far killer doesn't drag the
+    // ragdoll framing through the ground.
+    let from = (target - eye).normalize_or_zero();
+    let to = (rival - eye).normalize_or_zero();
+    let look = from.lerp(to, turn).normalize_or(from);
+    (eye, eye + look * eye.distance(target).max(1.), fov)
+}
+
 fn choose_fallen_eye(s: &Snapshot, body: peck_session::Remote, fall: &impact::FallPath) -> Vec3 {
     let first = graphics(fall.focus(0));
     let end = graphics(fall.focus(ragdoll::FRAMES as u8 - 1));
@@ -2015,7 +2042,12 @@ impl Scene {
             if matches!(camera, Camera::Opening) {
                 opening_camera(s)
             } else if matches!(camera, Camera::Fallen) {
-                fallen_camera(s, &mut self.fallen_shot, reduce_motion)
+                let view = fallen_camera(s, &mut self.fallen_shot, reduce_motion);
+                if reduce_motion {
+                    view
+                } else {
+                    face_killer(s, view)
+                }
             } else if matches!(camera, Camera::Finish) {
                 finish_camera(s, w as f32 / h.max(1) as f32)
             } else if let Camera::Vantage { eye, target, fov } = camera {
