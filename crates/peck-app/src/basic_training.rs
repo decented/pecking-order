@@ -869,11 +869,14 @@ mod tests {
                 }
             } else if !sitting && let Some(rookie) = rookie {
                 (input.yaw, input.pitch) = aim(s.own.eye(), rookie.pos + Vec3::Y * 1.2);
-                let far = rookie.pos.distance(s.own.pos) > 14.;
+                // Like a player, hold fire and keep building speed while the Rookie
+                // shows its v43 opening shield.
+                let shielded = s.others.iter().any(|r| r.id != s.id && r.motion.shielded());
+                let far = shielded || rookie.pos.distance(s.own.pos) > 14.;
                 // Gallop at the Rookie to build speed, then circle it while firing.
                 input.forward = if far { 127 } else { 60 };
                 input.side = if far { 0 } else { 127 };
-                input.buttons = peck_session::FIRE
+                input.buttons = if shielded { 0 } else { peck_session::FIRE }
                     | if s.own.grounded {
                         peck_session::JUMP
                     } else {
@@ -899,8 +902,9 @@ mod tests {
         assert!(clears(2, Step::Weapon), "a pad pickup then a shot");
         assert!(clears(3, Step::Remount), "knocked off, then back on");
         assert!(clears(4, Step::Frag), "a frag on the Rookie");
-        // A peck follows the laser hit in the same run.
-        assert!((1..=6).any(|seed| {
+        // A peck follows the laser hit in the same run. The scripted rider is crude,
+        // so only a few seeds manage it: about one in four, as before the v43 opening.
+        assert!((1..=12).any(|seed| {
             play(seed, 8_000, 0, true)
                 .iter()
                 .map(|(s, _)| *s)

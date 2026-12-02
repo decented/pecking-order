@@ -17,6 +17,19 @@ const COMPACT_INPUT: u8 = 0xf0;
 // One version byte, one received tick and four 24-byte commands.
 const INPUT_BYTES: usize = 1 + 4 + 4 * 24;
 
+/// The hello is [`HELLO`] then the rider's character index.
+fn hello(character: u8) -> Vec<u8> {
+    let mut bytes = HELLO.to_vec();
+    bytes.push(character);
+    bytes
+}
+fn hello_character(bytes: &[u8]) -> Option<u8> {
+    match bytes.strip_prefix(HELLO)? {
+        [character] if usize::from(*character) < RIDERS => Some(*character),
+        _ => None,
+    }
+}
+
 fn input_on_wire(bytes: Vec<u8>) -> Vec<u8> {
     let mut compressed = lz4_flex::block::compress(&bytes);
     if compressed.len() + 1 < bytes.len() {
@@ -37,12 +50,26 @@ fn input_from_wire(bytes: &[u8]) -> Option<Vec<u8>> {
     }
 }
 
-#[derive(Clone, serde::Serialize, serde::Deserialize)]
+/// The room as every guest sees it before the grid. From v41 it names each
+/// rider's character and carries the host's mode and bot fill.
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct LobbyStatus {
     pub arena: ArenaId,
-    pub riders: Vec<u64>,
+    pub riders: Vec<LobbyRider>,
+    /// Human seats in the room.
     pub seats: u8,
     pub countdown: Option<u8>,
+    pub mode: Mode,
+    pub bots: u8,
+    pub difficulty: u8,
+    /// Matches this room has started, counting the one about to start.
+    pub round: u16,
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct LobbyRider {
+    pub id: u64,
+    /// The rider's character index, as chosen in the garage.
+    pub character: u8,
 }
 
 #[derive(Default)]
@@ -151,6 +178,10 @@ pub struct Host {
     stop_after_finish: bool,
     grid: Option<GridLobby>,
     seats: u8,
+    rules: Rules,
+    /// Each player's chosen character, from their hello.
+    characters: BTreeMap<u64, u8>,
+    round: u16,
     pub notices: Vec<String>,
 }
 impl Host {
@@ -176,13 +207,16 @@ impl Host {
         runner: Runner,
         identity: &net::Identity,
     ) -> Self {
-        let cfg = config(path, rules.seats, beacon);
+        // Bots fill seats too: only the rest are open to people. The
+        // transport needs room for at least two.
+        let humans = rules.seats.saturating_sub(rules.bots).max(2);
+        let cfg = config(path, humans, beacon);
         let handle = net::host(
             &cfg,
             identity,
             net::RoomInfo {
                 name: rules.map.title().into(),
-                max_players: rules.seats,
+                max_players: humans,
             },
         );
         Self {
@@ -194,7 +228,10 @@ impl Host {
             next_id: 1,
             stop_after_finish: false,
             grid: None,
-            seats: rules.seats,
+            seats: humans,
+            rules,
+            characters: BTreeMap::new(),
+            round: 1,
             notices: vec![],
         }
     }
@@ -207,11 +244,13 @@ impl Host {
         self.grid = Some(GridLobby::default());
         self
     }
+    /// Riders needed on the grid: two people, or one beside at least one bot.
+    pub fn can_start(&self) -> bool {
+        self.players.len() + usize::from(self.rules.bots) >= 2 && !self.players.is_empty()
+    }
     pub fn start_grid(&mut self) {
-        if let Some(grid) = &mut self.grid
-            && grid.ticks_left.is_none()
-            && self.players.len() >= 2
-        {
+        if self.grid.as_ref().is_some_and(|g| g.ticks_left.is_none()) && self.can_start() {
+            let grid = self.grid.as_mut().expect("checked above");
             grid.ticks_left = Some(3 * HZ);
             self.publish_grid();
         }
@@ -220,9 +259,20 @@ impl Host {
         if let Some(grid) = &self.grid {
             let status = LobbyStatus {
                 arena: self.runner.game.arena(),
-                riders: self.players.keys().copied().collect(),
+                riders: self
+                    .players
+                    .keys()
+                    .map(|&id| LobbyRider {
+                        id,
+                        character: self.characters.get(&id).copied().unwrap_or(0),
+                    })
+                    .collect(),
                 seats: self.seats,
                 countdown: grid.ticks_left.map(|ticks| ticks.div_ceil(HZ) as u8),
+                mode: self.rules.mode,
+                bots: self.rules.bots,
+                difficulty: self.rules.difficulty,
+                round: self.round,
             };
             let mut message = GRID_STATUS.to_vec();
             message.extend(encode(&status));
@@ -233,6 +283,26 @@ impl Host {
     }
     fn finished(&self) -> bool {
         self.stop_after_finish && self.runner.game.outcome().is_some()
+    }
+    /// After a finished match, bring every connected rider back to this
+    /// room's lobby for another match with the same rules. A new recording
+    /// starts. Returns `false` while the match is still running.
+    pub fn rematch(&mut self, path: &Path, seed: u64) -> Result<bool> {
+        if !self.finished() {
+            return Ok(false);
+        }
+        self.runner.flush()?;
+        self.runner = Runner::new_optional(path, self.rules, seed)?;
+        self.snapshots.clear();
+        self.grid = Some(GridLobby::default());
+        self.round = self.round.saturating_add(1);
+        self.handle.set_open(true);
+        self.publish_grid();
+        Ok(true)
+    }
+    /// Players connected to the room.
+    pub fn riders(&self) -> usize {
+        self.players.len()
     }
     pub fn invitation(&self) -> Option<(String, String)> {
         let bound = self.handle.local_addr()?;
@@ -257,12 +327,12 @@ impl Host {
             match event {
                 HostEvent::Ready { .. } => self.notices.push("LAN room open".into()),
                 HostEvent::Failed { reason } => return Err(format!("Host closed: {reason}").into()),
-                HostEvent::PeerJoined { peer, .. } | HostEvent::Reliable { peer, .. }
-                    if finished =>
-                {
+                HostEvent::PeerJoined { peer, .. } if finished => {
                     self.handle
                         .disconnect_with_reason(peer, "This match has finished.");
                 }
+                // Riders stay on the results while the host decides on a rematch.
+                HostEvent::Reliable { .. } if finished => {}
                 HostEvent::PeerJoined { peer, .. } => {
                     self.pending.insert(peer, Instant::now());
                 }
@@ -270,9 +340,12 @@ impl Host {
                     self.pending.remove(&peer);
                     if let Some(id) = self.id(peer) {
                         self.players.remove(&id);
+                        self.characters.remove(&id);
                         self.snapshots.remove(&id);
                         if let Some(grid) = &mut self.grid {
-                            if self.players.len() < 2 {
+                            if self.players.is_empty()
+                                || self.players.len() + usize::from(self.rules.bots) < 2
+                            {
                                 grid.ticks_left = None;
                             }
                             self.publish_grid();
@@ -285,10 +358,13 @@ impl Host {
                     }
                 }
                 HostEvent::Reliable { peer, bytes } => {
-                    if bytes.as_ref() == HELLO && self.pending.remove(&peer).is_some() {
+                    if let Some(character) = hello_character(&bytes)
+                        && self.pending.remove(&peer).is_some()
+                    {
                         let id = self.next_id;
                         self.next_id += 1;
                         self.players.insert(id, peer);
+                        self.characters.insert(id, character);
                         self.handle
                             .send_reliable(peer, encode(&(VERSION, id)).into());
                         if self.grid.is_some() {
@@ -454,6 +530,10 @@ pub struct Client {
     pub id: Option<u64>,
     pub status: String,
     pub lobby: Option<LobbyStatus>,
+    /// The character this rider shows in the room roster.
+    pub character: u8,
+    /// Why the room closed after the match, while its results stay on screen.
+    pub closed: Option<String>,
     advanced: u32,
     retry_ticks: u8,
 }
@@ -473,9 +553,15 @@ impl Client {
             id: None,
             status: "Joining LAN room".into(),
             lobby: None,
+            character: 0,
+            closed: None,
             advanced: 0,
             retry_ticks: 0,
         }
+    }
+    pub fn with_character(mut self, character: u8) -> Self {
+        self.character = character;
+        self
     }
     pub fn poll(&mut self) -> Result<()> {
         while let Some(e) = self.handle.poll() {
@@ -491,7 +577,7 @@ impl Client {
                 }
                 ClientEvent::Connected { .. } => {
                     self.status = "Waiting for a seat…".into();
-                    self.handle.send_reliable(HELLO.to_vec().into());
+                    self.handle.send_reliable(hello(self.character).into());
                 }
                 ClientEvent::Reliable(b) => {
                     if let Some((VERSION, id)) = decode::<(u8, u64)>(&b, 32)
@@ -508,8 +594,16 @@ impl Client {
                             }
                         }
                     } else if let Some(grid) = b.strip_prefix(GRID_STATUS) {
-                        if self.id.is_some() && self.view.latest.is_none() {
-                            self.lobby = decode::<LobbyStatus>(grid, 2048)
+                        let Some(id) = self.id else { continue };
+                        if self.view.finished.is_some() {
+                            // The host reopened the room: back to the lobby.
+                            self.view = ClientView::default();
+                            self.view.expect_rider(id);
+                            self.advanced = 0;
+                            self.retry_ticks = 0;
+                        }
+                        if self.view.latest.is_none() {
+                            self.lobby = decode::<LobbyStatus>(grid, 4096)
                                 .filter(|lobby| lobby.riders.len() <= usize::from(lobby.seats));
                         }
                     } else {

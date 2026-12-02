@@ -38,6 +38,113 @@ impl Room {
     }
 }
 
+fn ids(lobby: &LobbyStatus) -> Vec<u64> {
+    lobby.riders.iter().map(|r| r.id).collect()
+}
+
+#[test]
+fn a_desktop_room_names_its_riders_fills_bots_and_returns_to_the_lobby() -> Result<()> {
+    let dir = std::env::temp_dir().join(format!("peck-lan-rematch-{}", std::process::id()));
+    let rules = Rules {
+        map: ArenaId::RedGorge,
+        bots: 4,
+        difficulty: 0,
+        mode: Mode::Teams,
+        ..Default::default()
+    };
+    let mut room = Room {
+        host: Host::open(&dir, rules, false, 42)?
+            .single_match()
+            .with_grid_lobby(),
+        clients: Vec::new(),
+    };
+    room.until(|r| r.host.handle.local_addr().is_some())?;
+    // One person and four bots may start: the grid needs two riders.
+    room.clients.push(room.dial(&dir).with_character(7));
+    room.until(|r| r.clients[0].lobby.is_some())?;
+    {
+        let lobby = room.clients[0].lobby.as_ref().unwrap();
+        assert_eq!(
+            lobby.riders,
+            [LobbyRider {
+                id: 1,
+                character: 7
+            }]
+        );
+        assert_eq!(
+            (lobby.mode, lobby.bots, lobby.difficulty),
+            (Mode::Teams, 4, 0)
+        );
+        assert_eq!((lobby.seats, lobby.round), (12, 1));
+    }
+    assert!(room.host.can_start());
+    room.clients.push(room.dial(&dir).with_character(12));
+    room.until(|r| {
+        r.clients.iter().all(|c| {
+            c.lobby
+                .as_ref()
+                .is_some_and(|l| l.riders.iter().map(|r| r.character).eq([7, 12]))
+        })
+    })?;
+    let first = room.host.runner.path.clone();
+    room.host.start_grid();
+    room.until(|r| r.clients.iter().all(|c| c.view.latest.is_some()))?;
+    let bots = |room: &Room| (1001..=1004).all(|id| room.host.runner.game.rider(id).is_some());
+    assert!(bots(&room));
+    // A rematch before the result does nothing.
+    assert!(!room.host.rematch(&dir, 43)?);
+    let started = room.clients[0].view.started.unwrap();
+    room.host.runner.game.tick_no = started + MATCH_TICKS - 1;
+    room.until(|r| r.clients.iter().all(|c| c.view.finished.is_some()))?;
+    // Guests stay connected on the results.
+    for _ in 0..30 {
+        room.host.poll()?;
+        room.host.step()?;
+        for c in &mut room.clients {
+            c.poll()?;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(room.host.riders(), 2);
+    assert!(room.host.rematch(&dir, 43)?);
+    assert_ne!(room.host.runner.path, first);
+    room.until(|r| {
+        r.clients.iter().all(|c| {
+            c.view.finished.is_none()
+                && c.view.latest.is_none()
+                && c.lobby
+                    .as_ref()
+                    .is_some_and(|l| l.round == 2 && ids(l) == [1, 2])
+        })
+    })?;
+    room.host.start_grid();
+    room.until(|r| r.clients.iter().all(|c| c.view.latest.is_some()))?;
+    assert!(bots(&room));
+    assert!(room.host.runner.game.rider(1).is_some() && room.host.runner.game.rider(2).is_some());
+    room.until(|r| {
+        r.clients[0].step(Input {
+            forward: 127,
+            ..Default::default()
+        });
+        r.clients[0]
+            .view
+            .latest
+            .as_ref()
+            .is_some_and(|frame| frame.own.ack > 0)
+    })?;
+    room.host.runner.flush()?;
+    assert_eq!(
+        replay(&room.host.runner.path)?,
+        room.host.runner.game.tick_no
+    );
+    // The first match's recording stays on disk (its clock was skipped
+    // ahead above, so it isn't replayed here).
+    assert!(first.exists());
+    drop(room);
+    std::fs::remove_dir_all(dir)?;
+    Ok(())
+}
+
 #[test]
 fn a_dedicated_room_records_ticks_only_while_seats_are_active() -> Result<()> {
     let dir = std::env::temp_dir().join(format!("peck-idle-host-{}", std::process::id()));
@@ -110,7 +217,7 @@ fn a_lan_grid_waits_for_the_host_and_restarts_after_a_guest_leaves() -> Result<(
     room.until(|r| {
         r.clients.iter().all(|client| {
             client.lobby.as_ref().is_some_and(|lobby| {
-                lobby.riders == [1, 2] && lobby.arena == rules.map && lobby.countdown.is_none()
+                ids(lobby) == [1, 2] && lobby.arena == rules.map && lobby.countdown.is_none()
             })
         })
     })?;
@@ -139,7 +246,7 @@ fn a_lan_grid_waits_for_the_host_and_restarts_after_a_guest_leaves() -> Result<(
         r.clients[0]
             .lobby
             .as_ref()
-            .is_some_and(|lobby| lobby.riders == [1] && lobby.countdown.is_none())
+            .is_some_and(|lobby| ids(lobby) == [1] && lobby.countdown.is_none())
     })?;
     assert_eq!(room.host.runner.game.tick_no, 0);
     room.clients.push(room.dial(&dir));
@@ -147,7 +254,7 @@ fn a_lan_grid_waits_for_the_host_and_restarts_after_a_guest_leaves() -> Result<(
         r.clients[1]
             .lobby
             .as_ref()
-            .is_some_and(|lobby| lobby.riders == [1, 3] && lobby.countdown.is_none())
+            .is_some_and(|lobby| ids(lobby) == [1, 3] && lobby.countdown.is_none())
     })?;
     room.host.start_grid();
     room.until(|r| {

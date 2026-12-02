@@ -1,4 +1,5 @@
 #![cfg_attr(target_os = "windows", windows_subsystem = "windows")]
+mod aim_assist;
 mod assets;
 mod basic_training;
 mod benchmark;
@@ -148,6 +149,7 @@ struct GameApp {
     pad_controls: controls::RideControls,
     pad_drive: glam::Vec2,
     pad_look: glam::Vec2,
+    aim_assist: aim_assist::Assist,
     pad_connected: bool,
     pad_navigation: Vec<egui::Event>,
     binding: Option<BindingEdit>,
@@ -259,6 +261,7 @@ impl GameApp {
             pad_controls: Default::default(),
             pad_drive: glam::Vec2::ZERO,
             pad_look: glam::Vec2::ZERO,
+            aim_assist: Default::default(),
             pad_connected: false,
             pad_navigation: Vec::new(),
             binding: None,
@@ -724,6 +727,9 @@ impl GameApp {
                     &data_dir(),
                     Rules {
                         map: self.settings.map,
+                        bots: self.settings.lan_bots.min(15),
+                        difficulty: self.settings.difficulty,
+                        mode: self.settings.lan_mode,
                         ..Default::default()
                     },
                     134,
@@ -757,7 +763,8 @@ impl GameApp {
                 };
                 let client = search
                     .join(addr)
-                    .ok_or("That room is full or has left the network")?;
+                    .ok_or("That room is full or has left the network")?
+                    .with_character(self.character());
                 self.link = Some(Link::Lan {
                     host: None,
                     client: Some(client),
@@ -768,7 +775,9 @@ impl GameApp {
                 let (addr, token) = parse_invitation(&self.address)?;
                 self.link = Some(Link::Lan {
                     host: None,
-                    client: Some(Client::dial(&data_dir(), addr, token)),
+                    client: Some(
+                        Client::dial(&data_dir(), addr, token).with_character(self.character()),
+                    ),
                 });
                 self.mode = opt;
                 self.reset();
@@ -972,6 +981,17 @@ impl GameApp {
                 self.replay_from_library = false;
                 self.set_page(Page::Home);
             }
+            Choice::Rematch
+                if let Some(Link::Lan {
+                    host: Some(host), ..
+                }) = &self.link =>
+            {
+                // The same room, the same riders: everyone returns to the lobby.
+                let seed = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map_or(135, |t| t.as_secs());
+                host.rematch(seed);
+            }
             Choice::Rematch => {
                 if let Some(runner) = self.link.as_mut().and_then(Link::recorder) {
                     runner.flush()?;
@@ -988,6 +1008,10 @@ impl GameApp {
     /// Whether starting `opt` from the current page should first show the
     /// Basic training offer: a heat or skirmish started from its own page, on a
     /// profile that has neither answered the offer nor finished training.
+    /// The garage character this player rides, for the LAN room roster.
+    fn character(&self) -> u8 {
+        peck_session::Appearance::unpack(self.settings.livery).rider as u8
+    }
     fn training_offer_due(&self, opt: Choice) -> bool {
         matches!(opt, Choice::Heat | Choice::Bots)
             && matches!(self.page, Page::Cup | Page::SkirmishSelect)
@@ -1316,7 +1340,7 @@ impl GameApp {
         let mut join = None;
         if let Some(Link::Search(b)) = &mut self.link {
             if self.mode == Choice::QuickJoin {
-                join = b.poll();
+                join = b.poll().map(|c| c.with_character(self.character()));
             } else {
                 b.refresh();
             }
@@ -1328,6 +1352,8 @@ impl GameApp {
             });
             self.set_page(Page::Waiting);
         }
+        let character = self.character();
+        let mut back_to_lobby = false;
         if let Some(Link::Lan { host, client }) = &mut self.link {
             if let Some(h) = host {
                 h.poll()?;
@@ -1343,18 +1369,27 @@ impl GameApp {
                                 address.token
                             );
                         }
-                        *client = Some(Client::dial(&data_dir(), address.socket, &address.token));
+                        *client = Some(
+                            Client::dial(&data_dir(), address.socket, &address.token)
+                                .with_character(character),
+                        );
                     }
                 }
             }
             if let Some(c) = client {
                 let old_countdown = c.lobby.as_ref().and_then(|lobby| lobby.countdown);
-                if c.view.finished.is_none()
+                let was_finished = c.view.finished.is_some();
+                if c.closed.is_none()
                     && let Err(error) = c.poll()
-                    && c.view.finished.is_none()
                 {
-                    return Err(error);
+                    if c.view.finished.is_none() {
+                        return Err(error);
+                    }
+                    // The results stay up; the room is gone.
+                    c.status = error.to_string();
+                    c.closed = Some(error.to_string());
                 }
+                back_to_lobby = was_finished && c.view.finished.is_none() && c.lobby.is_some();
                 let countdown = c.lobby.as_ref().and_then(|lobby| lobby.countdown);
                 if countdown != old_countdown
                     && let Some(sound) = &self.sound
@@ -1371,6 +1406,10 @@ impl GameApp {
                     .recorder
                     .observe(c.view.latest.as_ref(), c.view.kills.records());
             }
+        }
+        if back_to_lobby {
+            self.reset();
+            self.set_page(Page::Waiting);
         }
         if self.page == Page::Waiting && self.view().is_some_and(|v| v.latest.is_some()) {
             self.set_page(Page::Play);
@@ -1397,11 +1436,29 @@ impl GameApp {
             if riding && self.pad_look != glam::Vec2::ZERO {
                 let sensitivity = self.settings.controller_sensitivity;
                 let pitch_direction = if self.settings.invert_y { -1. } else { 1. };
-                self.yaw = (self.yaw + self.pad_look.x * 2.8 * sensitivity * DT)
-                    .rem_euclid(std::f32::consts::TAU);
-                self.pitch = (self.pitch
-                    + self.pad_look.y * 1.9 * sensitivity * DT * pitch_direction)
-                    .clamp(-1.48, 1.48);
+                let assist = self.settings.aim_assist;
+                let targets = self
+                    .view()
+                    .filter(|_| assist)
+                    .and_then(|v| {
+                        let scores: Vec<_> = v.scores.values().copied().collect();
+                        v.latest.as_ref().map(|s| aim_assist::targets(s, &scores))
+                    })
+                    .unwrap_or_default();
+                let (mut yaw, mut pitch) = (self.yaw, self.pitch);
+                self.aim_assist.step(
+                    self.pad_look,
+                    &mut yaw,
+                    &mut pitch,
+                    &targets,
+                    sensitivity,
+                    pitch_direction,
+                    assist,
+                    DT,
+                );
+                (self.yaw, self.pitch) = (yaw, pitch);
+            } else {
+                self.aim_assist.reset();
             }
             if self.grid_ticks != 0 && matches!(self.link, Some(Link::Local(_))) {
                 if riding {
@@ -2084,6 +2141,19 @@ impl GameApp {
             }
         };
         let mut raw = d.state.take_egui_input(&d.window);
+        // The arena list, replays, rebinding and riding keep the arrow keys.
+        if !matches!(
+            self.page,
+            Page::Play
+                | Page::Replay
+                | Page::Intro
+                | Page::SkirmishSelect
+                | Page::HostSelect
+                | Page::Controls
+        ) && !d.ctx.egui_wants_keyboard_input()
+        {
+            ui::arrow_focus(&d.ctx, &mut raw.events);
+        }
         raw.events.append(&mut self.pad_navigation);
         let mut choice = None;
         let output = d.ctx.run_ui(raw, |u| {
