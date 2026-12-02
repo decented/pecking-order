@@ -68,3 +68,7 @@ The three Rust crates separate deterministic game rules, the Fray authority and 
 The venue meshes, collision data, ostrich rigs, track equipment, crest and original audio ship in the game. Mounts share saddle and eye anchors and use a common gameplay hitbox. Barlow Condensed is distributed under the [SIL Open Font License](assets/fonts/OFL.txt). Race calls use Flite speech synthesis.
 
 The packaged game features 31 members of the 600 Billion Bitcoin council, used with permission. The game credits accompany the release. A clean source build uses an original club jockey and numbered grid badges. The council roster, models and portraits are supplied separately for official builds. Both editions share the same Rust gameplay and networking code.
+
+## License
+
+The game's source code and original art and audio are released under the [MIT License](LICENSE). Barlow Condensed remains under the [SIL Open Font License](assets/fonts/OFL.txt). The council roster, models and portraits are not part of this repository or its license.
