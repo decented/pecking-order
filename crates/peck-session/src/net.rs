@@ -1,6 +1,6 @@
 use crate::{
     authority::{Command, Delivery, Target},
-    *,
+    snapshot_wire, *,
 };
 pub use fray_net::LanRoom;
 use fray_net::{self as net, ClientEvent, HostEvent, PeerId};
@@ -11,6 +11,44 @@ use std::{
     time::{Duration, Instant},
 };
 const HELLO: &[u8] = &[b'P', b'E', b'C', b'K', VERSION, b'J', b'O', b'I', b'N'];
+const FINAL_FRAME: &[u8] = b"PECKFIN";
+const GRID_STATUS: &[u8] = b"PECKGRD";
+const COMPACT_INPUT: u8 = 0xf0;
+// One version byte, one received tick and four 24-byte commands.
+const INPUT_BYTES: usize = 1 + 4 + 4 * 24;
+
+fn input_on_wire(bytes: Vec<u8>) -> Vec<u8> {
+    let mut compressed = lz4_flex::block::compress(&bytes);
+    if compressed.len() + 1 < bytes.len() {
+        compressed.insert(0, COMPACT_INPUT);
+        compressed
+    } else {
+        bytes
+    }
+}
+
+fn input_from_wire(bytes: &[u8]) -> Option<Vec<u8>> {
+    if let Some(compressed) = bytes.strip_prefix(&[COMPACT_INPUT]) {
+        let mut output = [0; INPUT_BYTES];
+        let len = lz4_flex::block::decompress_into(compressed, &mut output).ok()?;
+        (len == INPUT_BYTES && output[0] == VERSION).then(|| output.to_vec())
+    } else {
+        (bytes.len() == INPUT_BYTES && bytes[0] == VERSION).then(|| bytes.to_vec())
+    }
+}
+
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
+pub struct LobbyStatus {
+    pub arena: ArenaId,
+    pub riders: Vec<u64>,
+    pub seats: u8,
+    pub countdown: Option<u8>,
+}
+
+#[derive(Default)]
+struct GridLobby {
+    ticks_left: Option<u32>,
+}
 pub fn config(path: &Path, seats: u8, beacon: bool) -> net::NetConfig {
     let mut cfg = net::NetConfig::new(path, format!("pecking-order/{VERSION}")).lan_only();
     cfg.max_room_players = seats;
@@ -28,7 +66,10 @@ struct SnapshotPace {
     samples: u32,
     healthy_windows: u32,
     overflows: u64,
+    initial_sent: Option<u32>,
 }
+pub(crate) const MAX_SNAPSHOT_INTERVAL: u32 = 12;
+
 impl Default for SnapshotPace {
     fn default() -> Self {
         Self {
@@ -38,22 +79,35 @@ impl Default for SnapshotPace {
             samples: 0,
             healthy_windows: 0,
             overflows: 0,
+            initial_sent: None,
         }
     }
 }
 impl SnapshotPace {
     fn should_send(&mut self, tick: u32, echoed: Option<u32>, overflows: u64) -> bool {
+        let Some(ack) = echoed else {
+            // Send the first frame immediately. Allow time for it to reach the
+            // client before filling a limited link with more complete frames.
+            let due = self.initial_sent.is_none_or(|sent| tick - sent >= 3);
+            if due {
+                self.initial_sent = Some(tick);
+            }
+            return due;
+        };
         if overflows > self.overflows {
             self.interval = self.interval.max(2);
             self.healthy_windows = 0;
         }
         self.overflows = overflows;
-        if let Some(ack) = echoed {
-            let age = tick.saturating_sub(ack);
-            self.min_age = self.min_age.min(age);
-            self.age_sum += age.min(180);
-            self.samples += 1;
+        let age = tick.saturating_sub(ack);
+        if self.min_age == u32::MAX && age >= HZ / 5 {
+            // Give a slow-starting peer room while the echo baseline settles.
+            // Healthy feedback can bring the rate back up from 15 Hz.
+            self.interval = 4;
         }
+        self.min_age = self.min_age.min(age);
+        self.age_sum += age.min(180);
+        self.samples += 1;
         if self.samples >= HZ / 2 {
             let mean = self.age_sum / self.samples;
             // At a slower cadence an echoed snapshot can be up to one interval older.
@@ -65,7 +119,7 @@ impl SnapshotPace {
                     } else {
                         1
                     })
-                .min(12);
+                .min(MAX_SNAPSHOT_INTERVAL);
                 self.healthy_windows = 0;
             } else if mean <= baseline.saturating_add(3) {
                 self.healthy_windows += 1;
@@ -82,48 +136,103 @@ impl SnapshotPace {
         tick.is_multiple_of(self.interval)
     }
 }
-/// One tag leaves room for either an LZ4 block or an uncompressed authority snapshot.
-fn wire_snapshot(mut source: Vec<u8>) -> Vec<u8> {
-    let mut coded = lz4_flex::block::compress(&source);
-    if coded.len() < source.len() {
-        coded.insert(0, 1);
-        coded
-    } else {
-        source.insert(0, 0);
-        source
-    }
+#[derive(Default)]
+struct PeerSnapshots {
+    pace: SnapshotPace,
+    encoder: snapshot_wire::Encoder,
 }
 pub struct Host {
     pub runner: Runner,
     pub handle: net::HostHandle,
     pending: BTreeMap<PeerId, Instant>,
     players: BTreeMap<u64, PeerId>,
-    rate: BTreeMap<u64, SnapshotPace>,
+    snapshots: BTreeMap<u64, PeerSnapshots>,
     next_id: u64,
+    stop_after_finish: bool,
+    grid: Option<GridLobby>,
+    seats: u8,
     pub notices: Vec<String>,
 }
 impl Host {
     pub fn open(path: &Path, rules: Rules, beacon: bool, seed: u64) -> Result<Self> {
         let runner = Runner::new(path, rules, seed)?;
         let identity = net::Identity::load_or_create(path)?;
+        Ok(Self::open_with_runner(
+            path, rules, beacon, runner, &identity,
+        ))
+    }
+    pub fn open_desktop(path: &Path, rules: Rules, seed: u64) -> Result<Self> {
+        let runner = Runner::new_optional(path, rules, seed)?;
+        let identity =
+            net::Identity::load_or_create(path).unwrap_or_else(|_| net::Identity::ephemeral());
+        Ok(Self::open_with_runner(path, rules, true, runner, &identity)
+            .single_match()
+            .with_grid_lobby())
+    }
+    fn open_with_runner(
+        path: &Path,
+        rules: Rules,
+        beacon: bool,
+        runner: Runner,
+        identity: &net::Identity,
+    ) -> Self {
         let cfg = config(path, rules.seats, beacon);
         let handle = net::host(
             &cfg,
-            &identity,
+            identity,
             net::RoomInfo {
                 name: rules.map.title().into(),
                 max_players: rules.seats,
             },
         );
-        Ok(Self {
+        Self {
             runner,
             handle,
             pending: BTreeMap::new(),
             players: BTreeMap::new(),
-            rate: BTreeMap::new(),
+            snapshots: BTreeMap::new(),
             next_id: 1,
+            stop_after_finish: false,
+            grid: None,
+            seats: rules.seats,
             notices: vec![],
-        })
+        }
+    }
+    /// Desktop rooms host one match. Dedicated rooms keep their existing lifecycle.
+    pub fn single_match(mut self) -> Self {
+        self.stop_after_finish = true;
+        self
+    }
+    pub fn with_grid_lobby(mut self) -> Self {
+        self.grid = Some(GridLobby::default());
+        self
+    }
+    pub fn start_grid(&mut self) {
+        if let Some(grid) = &mut self.grid
+            && grid.ticks_left.is_none()
+            && self.players.len() >= 2
+        {
+            grid.ticks_left = Some(3 * HZ);
+            self.publish_grid();
+        }
+    }
+    fn publish_grid(&self) {
+        if let Some(grid) = &self.grid {
+            let status = LobbyStatus {
+                arena: self.runner.game.arena(),
+                riders: self.players.keys().copied().collect(),
+                seats: self.seats,
+                countdown: grid.ticks_left.map(|ticks| ticks.div_ceil(HZ) as u8),
+            };
+            let mut message = GRID_STATUS.to_vec();
+            message.extend(encode(&status));
+            for &peer in self.players.values() {
+                self.handle.send_reliable(peer, message.clone().into());
+            }
+        }
+    }
+    fn finished(&self) -> bool {
+        self.stop_after_finish && self.runner.game.outcome().is_some()
     }
     pub fn invitation(&self) -> Option<(String, String)> {
         let bound = self.handle.local_addr()?;
@@ -143,10 +252,17 @@ impl Host {
         })
     }
     pub fn poll(&mut self) -> Result<()> {
+        let finished = self.finished();
         while let Some(event) = self.handle.poll() {
             match event {
                 HostEvent::Ready { .. } => self.notices.push("LAN room open".into()),
                 HostEvent::Failed { reason } => return Err(format!("Host closed: {reason}").into()),
+                HostEvent::PeerJoined { peer, .. } | HostEvent::Reliable { peer, .. }
+                    if finished =>
+                {
+                    self.handle
+                        .disconnect_with_reason(peer, "This match has finished.");
+                }
                 HostEvent::PeerJoined { peer, .. } => {
                     self.pending.insert(peer, Instant::now());
                 }
@@ -154,10 +270,17 @@ impl Host {
                     self.pending.remove(&peer);
                     if let Some(id) = self.id(peer) {
                         self.players.remove(&id);
-                        self.rate.remove(&id);
-                        self.runner
-                            .events
-                            .push(Action::Leave(id, format!("{reason:?}")));
+                        self.snapshots.remove(&id);
+                        if let Some(grid) = &mut self.grid {
+                            if self.players.len() < 2 {
+                                grid.ticks_left = None;
+                            }
+                            self.publish_grid();
+                        } else if !finished {
+                            self.runner
+                                .events
+                                .push(Action::Leave(id, format!("{reason:?}")));
+                        }
                         self.notices.push(format!("Rider {id} left"));
                     }
                 }
@@ -166,9 +289,13 @@ impl Host {
                         let id = self.next_id;
                         self.next_id += 1;
                         self.players.insert(id, peer);
-                        self.runner.events.push(Action::Join(id));
                         self.handle
                             .send_reliable(peer, encode(&(VERSION, id)).into());
+                        if self.grid.is_some() {
+                            self.publish_grid();
+                        } else {
+                            self.runner.events.push(Action::Join(id));
+                        }
                         self.notices.push(format!("Rider {id} joined"));
                     } else {
                         self.handle
@@ -176,11 +303,14 @@ impl Host {
                     }
                 }
                 HostEvent::Lossy { peer, bytes } => {
-                    if let Some(id) = self.id(peer)
+                    if !finished
+                        && self.grid.is_none()
+                        && let Some(id) = self.id(peer)
                         && bytes.len() <= 1024
                         && self.runner.events.len() < 4096
+                        && let Some(bytes) = input_from_wire(&bytes)
                     {
-                        self.runner.events.push(Action::Input(id, bytes.to_vec()));
+                        self.runner.events.push(Action::Input(id, bytes));
                     }
                 }
             }
@@ -205,8 +335,71 @@ impl Host {
             .map(|(&id, _)| id)
     }
     pub fn step(&mut self) -> Result<()> {
+        let idle = self.players.is_empty() && self.runner.game.bot_count() == 0;
+        if self.finished() || (idle && self.runner.events.is_empty()) {
+            return Ok(());
+        }
+        if let Some(grid) = &mut self.grid {
+            let Some(ticks) = &mut grid.ticks_left else {
+                return Ok(());
+            };
+            *ticks -= 1;
+            if *ticks > 0 {
+                if ticks.is_multiple_of(HZ) {
+                    self.publish_grid();
+                }
+                return Ok(());
+            }
+            self.grid = None;
+            self.runner
+                .events
+                .extend(self.players.keys().copied().map(Action::Join));
+        }
         let tick = self.runner.game.tick_no + 1;
-        for c in self.runner.step()? {
+        let commands = self.runner.step_with_snapshots(|game, id| {
+            let Some(&peer) = self.players.get(&id) else {
+                return false;
+            };
+            if self.stop_after_finish && game.outcome().is_some() {
+                return true;
+            }
+            let overflows = self
+                .handle
+                .link_stats(peer)
+                .map_or(0, |stats| stats.lossy_send_overflows);
+            self.snapshots.entry(id).or_default().pace.should_send(
+                tick,
+                game.last_received_snapshot(id),
+                overflows,
+            )
+        })?;
+        let finished = self.finished();
+        if idle || finished {
+            self.runner.flush()?;
+        }
+        if finished {
+            self.handle.set_open(false);
+            for peer in std::mem::take(&mut self.pending).into_keys() {
+                self.handle
+                    .disconnect_with_reason(peer, "This match has finished.");
+            }
+            // Deliver the podium frame before the reliable standings let the UI finish.
+            for command in &commands {
+                if let Command::Send {
+                    target: Target::Player(id),
+                    delivery: Delivery::Lossy,
+                    bytes,
+                } = command
+                    && let Some(&peer) = self.players.get(&id.0)
+                {
+                    let mut frame = Vec::with_capacity(FINAL_FRAME.len() + bytes.len());
+                    frame.extend_from_slice(FINAL_FRAME);
+                    frame.extend_from_slice(bytes);
+                    self.handle.send_reliable(peer, frame.into());
+                }
+            }
+        }
+        for c in commands {
             match c {
                 Command::Send {
                     target: Target::Player(id),
@@ -216,17 +409,17 @@ impl Host {
                     if let Some(&p) = self.players.get(&id.0) {
                         match delivery {
                             Delivery::Reliable => self.handle.send_reliable(p, bytes.into()),
-                            Delivery::Lossy => {
-                                let rate = self.rate.entry(id.0).or_default();
-                                let overflows = self
-                                    .handle
-                                    .link_stats(p)
-                                    .map_or(0, |s| s.lossy_send_overflows);
+                            Delivery::Lossy if !finished => {
                                 let echoed = self.runner.game.last_received_snapshot(id.0);
-                                if rate.should_send(tick, echoed, overflows) {
-                                    self.handle.send_lossy(p, wire_snapshot(bytes).into());
-                                }
+                                let packet = self
+                                    .snapshots
+                                    .entry(id.0)
+                                    .or_default()
+                                    .encoder
+                                    .packet(tick, echoed, bytes);
+                                self.handle.send_lossy(p, packet.into());
                             }
+                            Delivery::Lossy => {} // The final frame was sent reliably above.
                         }
                     }
                 }
@@ -260,7 +453,9 @@ pub struct Client {
     pub view: ClientView,
     pub id: Option<u64>,
     pub status: String,
+    pub lobby: Option<LobbyStatus>,
     advanced: u32,
+    retry_ticks: u8,
 }
 impl Client {
     pub fn dial(path: &Path, addr: SocketAddr, token: &str) -> Self {
@@ -277,18 +472,46 @@ impl Client {
             view: ClientView::default(),
             id: None,
             status: "Joining LAN room".into(),
+            lobby: None,
             advanced: 0,
+            retry_ticks: 0,
         }
     }
     pub fn poll(&mut self) -> Result<()> {
         while let Some(e) = self.handle.poll() {
             match e {
-                ClientEvent::Progress { stage } => self.status = format!("Joining: {stage:?}"),
-                ClientEvent::Connected { .. } => self.handle.send_reliable(HELLO.to_vec().into()),
+                ClientEvent::Progress { stage } => {
+                    self.status = match stage {
+                        net::JoinStage::Preparing => "Preparing the LAN connection…",
+                        net::JoinStage::FindingHost => "Looking for the host…",
+                        net::JoinStage::Connecting => "Connecting to the host…",
+                        net::JoinStage::Handshake => "Checking the room invite…",
+                    }
+                    .into();
+                }
+                ClientEvent::Connected { .. } => {
+                    self.status = "Waiting for a seat…".into();
+                    self.handle.send_reliable(HELLO.to_vec().into());
+                }
                 ClientEvent::Reliable(b) => {
-                    if let Some((VERSION, id)) = decode::<(u8, u64)>(&b, 32) {
+                    if let Some((VERSION, id)) = decode::<(u8, u64)>(&b, 32)
+                        && self.id.is_none()
+                    {
                         self.id = Some(id);
+                        self.view.expect_rider(id);
                         self.status.clear();
+                    } else if let Some(frame) = b.strip_prefix(FINAL_FRAME) {
+                        if self.id.is_some() {
+                            self.view.receive(frame);
+                            if self.view.latest.is_some() {
+                                self.lobby = None;
+                            }
+                        }
+                    } else if let Some(grid) = b.strip_prefix(GRID_STATUS) {
+                        if self.id.is_some() && self.view.latest.is_none() {
+                            self.lobby = decode::<LobbyStatus>(grid, 2048)
+                                .filter(|lobby| lobby.riders.len() <= usize::from(lobby.seats));
+                        }
                     } else {
                         self.view.standings(&b);
                     }
@@ -296,6 +519,9 @@ impl Client {
                 ClientEvent::Lossy(b) => {
                     if self.id.is_some() {
                         self.view.receive_wire(&b);
+                        if self.view.latest.is_some() {
+                            self.lobby = None;
+                        }
                     }
                 }
                 ClientEvent::Disconnected { reason } => {
@@ -317,6 +543,13 @@ impl Client {
                         net::FailReason::NotAdmitted => {
                             "Invite declined. Ask the host for a fresh copy.".into()
                         }
+                        net::FailReason::PunchFailed => {
+                            "Couldn’t connect to the host. Check the address or ask for a fresh invite.".into()
+                        }
+                        net::FailReason::Network(detail) if detail.starts_with("endpoint: ") => {
+                            eprintln!("LAN socket setup failed: {detail}");
+                            "LAN play couldn’t start on this device. Check network settings or choose Main menu for a local race.".into()
+                        }
                         other => other.to_string().into(),
                     });
                 }
@@ -330,18 +563,28 @@ impl Client {
         Ok(())
     }
     pub fn step(&mut self, input: Input) {
-        if self.id.is_some() {
-            let lead = self.view.input_lead();
-            // Fill the initial prediction lead one extra command per tick; include each
-            // in the redundant packet so a late first datagram can still recover.
-            if self.advanced < lead {
-                let b = self.view.packet(input);
-                self.handle.send_lossy(b.into());
+        if self.id.is_some() && self.view.latest.is_some() && self.view.finished.is_none() {
+            if self.view.waiting_for_input_ack() {
+                if self.retry_ticks == 0
+                    && let Some(bytes) = self.view.unacknowledged()
+                {
+                    self.handle.send_lossy(input_on_wire(bytes).into());
+                }
+                self.retry_ticks = (self.retry_ticks + 1) % 3;
+                return;
+            }
+            self.retry_ticks = 0;
+            let filling_lead = self.advanced < self.view.input_lead();
+            if filling_lead {
+                // The next redundant packet already carries this extra command.
+                self.view.queue_input(input);
                 self.advanced += 1;
             }
-            let packet = self.view.packet(input);
-            if self.view.input_send_due() {
-                self.handle.send_lossy(packet.into());
+            self.view.queue_input(input);
+            if (filling_lead || self.view.input_send_due())
+                && let Some(packet) = self.view.unacknowledged()
+            {
+                self.handle.send_lossy(input_on_wire(packet).into());
             }
         }
     }
@@ -396,6 +639,48 @@ impl Browse {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn repeated_lan_inputs_keep_the_canonical_recording_bytes() {
+        let bytes = encode(&Inputs {
+            version: VERSION,
+            received: 400,
+            frames: std::array::from_fn(|i| Input {
+                seq: 420 - i as u32,
+                yaw: 3175,
+                buttons: FIRE,
+                ..Input::default()
+            }),
+        });
+        let packet = input_on_wire(bytes.clone());
+        assert_eq!(bytes.len(), INPUT_BYTES);
+        assert!(packet.len() < bytes.len());
+        assert_eq!(input_from_wire(&packet), Some(bytes.clone()));
+        assert_eq!(input_from_wire(&bytes), Some(bytes));
+        assert!(input_from_wire(&[COMPACT_INPUT, 0]).is_none());
+    }
+
+    #[test]
+    fn the_first_frame_sends_immediately_and_retries_until_acknowledged() {
+        let mut peer = SnapshotPace::default();
+        for tick in 10..20 {
+            assert_eq!(
+                peer.should_send(tick, None, 0),
+                (tick - 10).is_multiple_of(3)
+            );
+        }
+        assert!(peer.should_send(20, Some(19), 0));
+        assert!(peer.should_send(21, Some(19), 0));
+    }
+
+    #[test]
+    fn a_slow_first_echo_starts_with_a_lower_snapshot_rate() {
+        let mut peer = SnapshotPace::default();
+        assert!(peer.should_send(82, None, 0));
+        assert!(peer.should_send(100, Some(82), 0));
+        assert!(!peer.should_send(101, Some(82), 0));
+        assert!(peer.should_send(104, Some(86), 0));
+    }
 
     #[test]
     fn an_external_queue_slows_only_the_affected_peer() {

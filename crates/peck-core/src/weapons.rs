@@ -1,4 +1,5 @@
 use super::*;
+pub(super) const DIRECT_RANGE: f32 = 140.;
 pub(super) const EGG_GRAVITY: f32 = 13.;
 pub(super) fn push_owner(map: ArenaId, r: &mut Rider, p: Vec3) -> bool {
     let closest = r.pos + Vec3::Y * (p.y - r.pos.y).clamp(0.2, 1.65);
@@ -18,15 +19,111 @@ pub(super) struct Shot {
     pub damage: i16,
     pub view: u32,
 }
+pub(super) struct LineHit {
+    pub end: Vec3,
+    pub target: Option<AimTarget>,
+    pub sign: Option<usize>,
+    pub wall: bool,
+}
+
+pub(super) fn fire_line(
+    map: ArenaId,
+    signs: &[u8; 6],
+    eye: Vec3,
+    dir: Vec3,
+    weapon: Weapon,
+    bodies: impl Iterator<Item = HitBody>,
+    birds: impl Iterator<Item = (u32, Vec3)>,
+) -> LineHit {
+    let range = if weapon == Weapon::Peck {
+        2.6
+    } else {
+        DIRECT_RANGE
+    };
+    let wall = map.trace(eye, dir * range, 0., 0.);
+    let mut distance = wall.map_or(range, |(t, _)| t * range);
+    let mut target = None;
+    for body in bodies {
+        if let Some(t) = ray_capsule(eye, dir, &body)
+            && t < distance
+        {
+            distance = t;
+            target = Some(AimTarget::Rider(body.id));
+        }
+    }
+    if let Some((id, t)) = companion::intersect(birds, eye, dir, distance, 0.) {
+        distance = t;
+        target = Some(AimTarget::LooseBird(id));
+    }
+    let sign = sign_intersection(map, signs, eye, dir, distance);
+    if let Some((_, t)) = sign {
+        distance = t;
+        target = None;
+    }
+    LineHit {
+        end: eye + dir * distance,
+        target,
+        sign: sign.map(|(i, _)| i),
+        wall: wall.is_some(),
+    }
+}
+
+pub(super) fn peck_line(
+    map: ArenaId,
+    signs: &[u8; 6],
+    eye: Vec3,
+    aim: Vec3,
+    bodies: impl Iterator<Item = HitBody>,
+) -> Option<Vec3> {
+    let mut best = None;
+    let mut nearest = 2.61;
+    for body in bodies {
+        let center = body.pos + Vec3::Y * (eye.y - body.pos.y).clamp(RADIUS, body.height - RADIUS);
+        let delta = center - eye;
+        let horizontal = delta.with_y(0.);
+        if horizontal.dot(aim.with_y(0.)) <= 0. || delta.length_squared() > 3.08 * 3.08 {
+            continue;
+        }
+        let line = if ray_capsule(eye, aim, &body).is_some_and(|t| t <= 2.6) {
+            aim
+        } else {
+            let to_body = delta.normalize_or_zero();
+            if to_body.dot(aim) < 0.84 {
+                continue;
+            }
+            to_body
+        };
+        let Some(t) = ray_capsule(eye, line, &body) else {
+            continue;
+        };
+        if t <= 2.6
+            && t < nearest
+            && !map.occluded(eye, eye + line * t)
+            && sign_intersection(map, signs, eye, line, t).is_none()
+        {
+            nearest = t;
+            best = Some(line);
+        }
+    }
+    best
+}
+/// Select the slot before deciding whether this input can use a close target.
+pub(super) fn prepare_attack(r: &mut Rider, input: Input, edge: u8, schema: u8) -> bool {
+    r.kit.choose(input.equipment_slot(), edge & CYCLE != 0);
+    let primary = input.buttons & FIRE != 0 && r.kit.handheld() == Weapon::Laser;
+    let manual = schema >= 28 && input.buttons & MELEE != 0;
+    schema >= 18 && r.kit.foot_ticks == 0 && r.recharge <= 1 && (primary || manual)
+}
+
 pub(super) fn trigger(
     id: u64,
     r: &mut Rider,
     input: Input,
-    edge: u8,
     tick: u32,
     seen: u32,
+    close: Option<Vec3>,
+    schema: u8,
 ) -> Option<Shot> {
-    r.kit.choose(input.slot, edge & CYCLE != 0);
     if r.overheat > 0 {
         r.overheat -= 1;
         if r.overheat == 0 {
@@ -36,7 +133,7 @@ pub(super) fn trigger(
         r.heat = (r.heat - (25. + 25. * r.laser_power()) * DT).max(0.);
     }
     r.recharge = r.recharge.saturating_sub(1);
-    let peck = input.buttons & MELEE != 0 && r.kit.foot_ticks == 0;
+    let peck = (input.buttons & MELEE != 0 || close.is_some()) && r.kit.foot_ticks == 0;
     let weapon = if peck { Weapon::Peck } else { r.kit.handheld() };
     let fire = peck || input.buttons & FIRE != 0;
     if r.recharge > 0 {
@@ -44,7 +141,7 @@ pub(super) fn trigger(
     }
     let damage = match weapon {
         Weapon::Zap => {
-            let needed = Weapon::charge_ticks(r.laser_power());
+            let needed = Balance::at(schema).charge_ticks(r.laser_power());
             if fire {
                 r.kit.charge = r.kit.charge.saturating_add(1);
                 if r.kit.charge < needed {
@@ -73,7 +170,7 @@ pub(super) fn trigger(
         Weapon::Seed => 9,
     };
     r.kit.charge = 0;
-    if weapon.ammo() > 0 {
+    if weapon.uses_ammo() {
         let slot = &mut r.kit.slots[(r.kit.selected - 1) as usize];
         slot.ammo = slot.ammo.saturating_sub(1);
         if slot.ammo == 0 {
@@ -87,14 +184,23 @@ pub(super) fn trigger(
     Some(Shot {
         id,
         eye: r.eye(),
-        dir: input.direction(),
+        dir: close.unwrap_or_else(|| input.direction()),
         velocity: r.vel,
         weapon,
         damage,
-        view: input.view.min(seen).clamp(tick.saturating_sub(15), tick),
+        view: input
+            .view
+            .min(seen)
+            .clamp(tick.saturating_sub(MAX_REWIND_TICKS), tick),
     })
 }
-fn object(kind: ObjectKind, owner: u64, pos: Vec3, vel: Vec3, expires: u32) -> MovingObject {
+pub(super) fn object(
+    kind: ObjectKind,
+    owner: u64,
+    pos: Vec3,
+    vel: Vec3,
+    expires: u32,
+) -> MovingObject {
     MovingObject {
         id: 0,
         livery: 0,
@@ -157,7 +263,7 @@ pub(super) fn sign_intersection(
         .min_by(|a, b| a.1.total_cmp(&b.1))
 }
 impl Game {
-    fn damage(
+    pub(super) fn damage(
         &mut self,
         owner: u64,
         target: u64,
@@ -165,16 +271,27 @@ impl Game {
         buck: bool,
         weapon: Weapon,
         source: Vec3,
+        direct: bool,
     ) {
-        let attacker = self
-            .rider(owner)
-            .filter(|_| owner != target)
-            .map(|r| Appearance::unpack(r.livery).rider as u8);
+        // Team Frag: a teammate's weapon, peck or blast does nothing at all.
+        if self.allies(owner, target) {
+            self.team_audit.blocked += 1;
+            return;
+        }
+        // Spawn protection (v39) ignores the hit entirely: no damage, no hit
+        // confirmation and no record.
+        if self.rider(target).is_some_and(|r| self.shielded(&r)) {
+            return;
+        }
+        let killer = self.rider(owner).filter(|_| owner != target);
+        let attacker = killer.map(|r| Appearance::unpack(r.livery).rider as u8);
+        // King of the Cake: an unseat or frag of the carrier knocks it loose.
+        let cake_carrier = self.cake_carrier() == Some(target);
         let Some(seat) = self.seats.get_mut(&target) else {
             return;
         };
         let r = &mut seat.r;
-        if r.hp <= 0 {
+        if r.hp <= 0 || (self.schema >= 19 && r.kit.recovering_on_foot()) {
             return;
         }
         r.attacker_rider = attacker;
@@ -191,9 +308,56 @@ impl Game {
             };
         }
         r.hurt_tick = self.tick_no;
+        self.team_audit.hits.push((owner, target));
         r.hp = (r.hp - damage).max(0);
-        if r.hp == 0 {
-            if r.kit.selected > 0 {
+        let unseated = self.schema >= 19
+            && r.kit.foot_ticks == 0
+            && (r.hp == 0 || buck)
+            && !self.rules.practice;
+        let mut flags = 0;
+        if weapon == Weapon::Peck && buck {
+            flags |= crate::kill_flags::FAST_PECK;
+        }
+        if direct {
+            flags |= crate::kill_flags::DIRECT_EGG;
+        }
+        if cake_carrier {
+            flags |= crate::kill_flags::CAKE;
+        }
+        // The record observes the hit; it never feeds back into the simulation.
+        let record = killer.map(|k| {
+            let high = !k.grounded
+                && self
+                    .rules
+                    .map
+                    .trace(k.pos, Vec3::NEG_Y * crate::AIRBORNE_HEIGHT, 0., 0.)
+                    .is_none();
+            let flags = flags | if high { crate::kill_flags::AIRBORNE } else { 0 };
+            crate::KillRecord::between(self.tick_no, (owner, &k), (target, r), weapon, flags)
+        });
+        if unseated {
+            companion::eject(&mut self.field, target, r, &mut seat.mount_target);
+            if let Some(mut record) = record {
+                record.flags |= crate::kill_flags::UNSEAT;
+                self.feed.push(record);
+            }
+        } else if r.hp == 0 {
+            if let Some(eliminator) = &mut seat.eliminator {
+                *eliminator = owner;
+            }
+            if self.schema >= SADDLE_RESPAWN_VERSION {
+                // From v39 every loaded slot falls with the jockey.
+                for slot in r.kit.slots {
+                    drop_item(
+                        self.rules.map,
+                        &mut self.field,
+                        target,
+                        r.pos,
+                        slot,
+                        self.tick_no,
+                    );
+                }
+            } else if r.kit.selected > 0 {
                 drop_item(
                     self.rules.map,
                     &mut self.field,
@@ -208,7 +372,11 @@ impl Game {
                 && let Some(s) = self.seats.get_mut(&owner)
             {
                 s.r.score += 1;
+                s.frags.award(self.tick_no);
                 self.kills[weapon as usize] += 1;
+                if let Some(record) = record {
+                    self.feed.push(record);
+                }
             }
             self.standings_changed = true;
         } else if buck && r.kit.foot_ticks == 0 {
@@ -225,6 +393,14 @@ impl Game {
             && let Some(shooter) = self.seats.get_mut(&owner)
         {
             shooter.r.confirmed_hit = self.tick_no;
+            if weapon == Weapon::Peck
+                && let Some(at) = &mut shooter.last_peck_hit
+            {
+                *at = self.tick_no;
+            }
+            if unseated && let Some(at) = &mut shooter.last_unseat {
+                *at = self.tick_no;
+            }
         }
     }
     pub(super) fn shoot(&mut self, shot: Shot) {
@@ -272,30 +448,33 @@ impl Game {
             .find(|(t, _)| *t <= view)
             .unwrap_or(&self.history[0])
             .1;
-        let range = if weapon == Weapon::Peck { 2.6 } else { 140. };
-        let wall = self.rules.map.trace(eye, dir * range, 0., 0.);
-        let mut distance = wall.map_or(range, |(t, _)| t * range);
-        let mut target = None;
-        for body in bodies {
-            if body.id != id
-                && let Some(t) = ray_capsule(eye, dir, body)
-                && t < distance
-            {
-                distance = t;
-                target = Some(body.id);
-            }
-        }
-        if let Some((index, t)) =
-            sign_intersection(self.rules.map, &self.field.sign_damage, eye, dir, distance)
-        {
+        let hit = fire_line(
+            self.rules.map,
+            &self.field.sign_damage,
+            eye,
+            dir,
+            weapon,
+            // Spawn protection (v39): the line passes through a shielded rider.
+            bodies
+                .iter()
+                .filter(|b| b.id != id && !self.shielded_id(b.id))
+                .cloned(),
+            self.bird_targets(),
+        );
+        if let Some(index) = hit.sign {
             self.field.sign_damage[index] =
                 self.field.sign_damage[index].saturating_add(damage as u8);
-            target = None;
-            distance = t;
         }
-        let end = eye + dir * distance;
+        let end = hit.end;
         self.seats.get_mut(&id).unwrap().r.beam = end;
-        if let Some(target) = target {
+        if let Some(AimTarget::LooseBird(bird_id)) = hit.target {
+            // Team Frag: a teammate's shot never startles a teammate's ostrich.
+            if !self.teammates_bird(id, bird_id)
+                && let Some(bird) = self.field.objects.iter_mut().find(|o| o.id == bird_id)
+            {
+                companion::spook(bird, dir, (self.schema >= 26).then_some(self.rules.map));
+            }
+        } else if let Some(AimTarget::Rider(target)) = hit.target {
             let Some(r) = self.rider(target) else { return };
             let closing = (velocity - r.vel).dot(dir);
             let amount = if weapon == Weapon::Peck {
@@ -310,8 +489,9 @@ impl Game {
                 weapon == Weapon::Peck && closing >= 15.,
                 weapon,
                 eye,
+                false,
             );
-        } else if wall.is_some() && matches!(weapon, Weapon::Laser | Weapon::Zap) {
+        } else if hit.wall && matches!(weapon, Weapon::Laser | Weapon::Zap) {
             if self
                 .field
                 .objects
@@ -336,7 +516,22 @@ impl Game {
             ));
         }
     }
-    fn explode(&mut self, o: &MovingObject, direct: Option<u64>) {
+    /// The loose ostrich `bird` belongs to a teammate of `shooter`.
+    fn teammates_bird(&self, shooter: u64, bird: u32) -> bool {
+        self.field
+            .objects
+            .iter()
+            .find(|o| o.id == bird)
+            .is_some_and(|o| self.allies(shooter, o.owner))
+    }
+    fn bird_targets(&self) -> impl Iterator<Item = (u32, Vec3)> + '_ {
+        self.field
+            .objects
+            .iter()
+            .filter(|o| self.schema >= 19 && o.kind.is_bird())
+            .map(|o| (o.id, o.pos))
+    }
+    pub(super) fn explode(&mut self, o: &MovingObject, direct: Option<u64>) {
         for (i, p) in self.rules.map.signs().iter().enumerate() {
             if p.distance_squared(o.pos) < 5. {
                 self.field.sign_damage[i] = 100;
@@ -354,30 +549,42 @@ impl Game {
             let distance = delta.length();
             if Some(id) == direct {
                 let closing = (o.launch - r.vel).dot(o.vel.normalize_or_zero());
-                self.damage(o.owner, id, 80, closing >= 15., Weapon::Egg, o.pos);
-            } else if distance < 2. && !self.rules.map.occluded(o.pos, closest) {
+                // From v39 any direct egg hit knocks the jockey out of the saddle.
+                let buck = closing >= 15. || self.schema >= SADDLE_RESPAWN_VERSION;
+                self.damage(o.owner, id, 80, buck, Weapon::Egg, o.pos, true);
+            } else if distance < Balance::at(self.schema).egg_splash().0
+                && !self.rules.map.occluded(o.pos, closest)
+            {
+                // The egg jump keeps its two-metre reach in every version.
+                if id == o.owner && distance >= 2. {
+                    continue;
+                }
                 if id == o.owner {
                     let rider = &mut self.seats.get_mut(&id).unwrap().r;
                     push_owner(self.rules.map, rider, o.pos);
-                    self.damage(id, id, 20, false, Weapon::Egg, o.pos);
+                    self.damage(id, id, 20, false, Weapon::Egg, o.pos, false);
                     if self.rules.practice
                         && let Some(seat) = self.seats.get_mut(&id)
                         && seat.trial.gate == 5
                         && seat.trial.start != 0
                     {
                         let (x, z, _) = GATES[5];
-                        if (seat.r.pos.x - x).powi(2) + (seat.r.pos.z - z).powi(2) < 18. {
+                        if (seat.r.pos.x - x).powi(2) + (seat.r.pos.z - z).powi(2)
+                            < GATE_RADIUS_SQUARED
+                        {
                             seat.trial.pass(self.tick_no);
                         }
                     }
                 } else {
+                    let (radius, peak) = Balance::at(self.schema).egg_splash();
                     self.damage(
                         o.owner,
                         id,
-                        (40. * (1. - distance / 2.)).ceil() as i16,
+                        (peak * (1. - distance / radius)).ceil() as i16,
                         false,
                         Weapon::Egg,
                         o.pos,
+                        false,
                     );
                 }
             }
@@ -392,12 +599,15 @@ impl Game {
     }
     pub(super) fn advance_field(&mut self) {
         let tick = self.tick_no;
+        // Eggs and seeds fly through a rider with spawn protection (v39).
         let bodies: Vec<_> = self
             .seats
             .iter()
-            .filter(|(_, s)| s.r.hp > 0)
+            .filter(|(_, s)| s.r.hp > 0 && !self.shielded(&s.r))
             .map(|(&id, s)| hit_body(id, s.r))
             .collect();
+        let birds: Vec<_> = self.bird_targets().collect();
+        let mut scares = Vec::new();
         let mut retained = Vec::new();
         for mut o in std::mem::take(&mut self.field.objects) {
             match o.kind {
@@ -424,6 +634,17 @@ impl Game {
                             limit = Some(d);
                         }
                     }
+                    let mut bird_hit = companion::intersect(
+                        birds.iter().copied(),
+                        o.pos,
+                        dir,
+                        limit.unwrap_or(step.length()),
+                        if egg { 0.20 } else { 0.035 },
+                    );
+                    if let Some((_, d)) = bird_hit {
+                        limit = Some(d);
+                        hit = None;
+                    }
                     if let Some((i, t)) = sign_intersection(
                         self.rules.map,
                         &self.field.sign_damage,
@@ -435,6 +656,7 @@ impl Game {
                             self.field.sign_damage[i].saturating_add(if egg { 80 } else { 9 });
                         limit = Some(t);
                         hit = None;
+                        bird_hit = None;
                     }
                     if let Some(d) = limit {
                         o.pos += dir * (d - 0.015).max(0.);
@@ -442,13 +664,28 @@ impl Game {
                         o.pos += step;
                     }
                     if limit.is_some() || tick >= o.expires {
+                        if let Some((id, _)) = bird_hit {
+                            scares.push((id, dir, o.owner));
+                        }
                         if egg {
+                            for &(id, at) in &birds {
+                                let delta = at + Vec3::Y - o.pos;
+                                if delta.length_squared() < 9.
+                                    && !self.rules.map.occluded(o.pos, at + Vec3::Y)
+                                {
+                                    scares.push((id, delta, o.owner));
+                                }
+                            }
                             self.explode(&o, hit);
                         } else if let Some(id) = hit {
-                            self.damage(o.owner, id, 9, false, Weapon::Seed, o.pos - dir);
+                            self.damage(o.owner, id, 9, false, Weapon::Seed, o.pos - dir, false);
                         }
                         continue;
                     }
+                }
+                kind if self.schema >= 19 && kind.is_bird() => {
+                    let owner = self.rider(o.owner);
+                    companion::advance(self.rules.map, &mut o, owner);
                 }
                 ObjectKind::Bird | ObjectKind::ReturningBird => {
                     if o.kind == ObjectKind::ReturningBird {
@@ -531,8 +768,20 @@ impl Game {
             retained.push(o);
         }
         self.field.objects.extend(retained);
+        for (id, direction, owner) in scares {
+            // Team Frag: a teammate's egg never startles a teammate's ostrich.
+            if !self.teammates_bird(owner, id)
+                && let Some(bird) = self.field.objects.iter_mut().find(|o| o.id == id)
+            {
+                companion::spook(
+                    bird,
+                    direction,
+                    (self.schema >= 26).then_some(self.rules.map),
+                );
+            }
+        }
     }
-    pub(super) fn interact(&mut self) {
+    pub(super) fn interact(&mut self, jumps: &[u64]) {
         let tick = self.tick_no;
         for (&id, s) in &mut self.seats {
             let r = &mut s.r;
@@ -540,59 +789,106 @@ impl Game {
                 continue;
             }
             let use_key = s.last.buttons & USE != 0;
+            // From v15 a held use stays armed until it actually replaces a slot.
+            let held_swap = self.schema >= 15;
             for (i, &(item, p)) in self.rules.map.pads().iter().enumerate() {
-                if self.field.pads[i] > tick || r.pos.distance_squared(p) > 2.65 {
+                if self.field.pads[i] > tick || !Balance::at(self.schema).on_pad(r.pos, p) {
                     continue;
                 }
                 if let Some(weapon) = item.weapon() {
-                    let Some(old) = r.kit.collect(
+                    let Some(old) = r.kit.collect_at(
                         Slot {
                             weapon,
-                            ammo: weapon.ammo(),
+                            ammo: Balance::at(self.schema).ammo(weapon),
                         },
                         use_key && !s.used,
+                        Balance::at(self.schema),
                     ) else {
                         continue;
                     };
+                    if held_swap && old.ammo > 0 {
+                        s.used = true;
+                    }
                     drop_item(self.rules.map, &mut self.field, id, r.pos, old, tick);
-                } else if r.hp < 100 {
+                } else if r.hp < 100 && (self.schema < 19 || r.kit.foot_ticks == 0) {
                     r.hp = (r.hp + 25).min(100);
                 } else {
                     continue;
                 }
-                self.field.pads[i] = tick + item.cooldown();
+                self.field.pads[i] = tick + Balance::at(self.schema).pad_cooldown(item);
                 self.pickups[item as usize] += 1;
             }
-            let near = self.field.objects.iter().position(|o| {
-                matches!(
-                    o.kind,
-                    ObjectKind::EggDrop | ObjectKind::SeedDrop | ObjectKind::ZapDrop
-                ) && r.pos.distance_squared(o.pos) < 2.65
-                    && (o.owner != id || o.expires.saturating_sub(tick) < 19 * HZ)
-            });
-            if let Some(index) = near {
-                let o = &self.field.objects[index];
-                let weapon = match o.kind {
-                    ObjectKind::EggDrop => Weapon::Egg,
-                    ObjectKind::SeedDrop => Weapon::Seed,
-                    _ => Weapon::Zap,
-                };
-                if let Some(old) = r.kit.collect(
-                    Slot {
-                        weapon,
-                        ammo: o.ammo,
-                    },
-                    use_key && !s.used,
-                ) {
-                    self.field.objects.remove(index);
-                    drop_item(self.rules.map, &mut self.field, id, r.pos, old, tick);
+            let mut nearby_drops =
+                self.field
+                    .objects
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(index, o)| {
+                        let weapon = o.kind.dropped_weapon()?;
+                        let distance = r.pos.distance_squared(o.pos);
+                        (distance < 2.65 && o.reclaim_delay(id, tick) == 0).then_some((
+                            index,
+                            distance,
+                            Slot {
+                                weapon,
+                                ammo: o.ammo,
+                            },
+                        ))
+                    });
+            let try_collect = |(index, distance, pickup)| {
+                let mut kit = r.kit;
+                let old = kit.collect_at(pickup, use_key && !s.used, Balance::at(self.schema))?;
+                Some((index, distance, kit, old))
+            };
+            let collected = if self.schema >= 34 {
+                nearby_drops
+                    .filter_map(try_collect)
+                    .min_by(|a, b| a.1.total_cmp(&b.1).then_with(|| a.0.cmp(&b.0)))
+            } else {
+                // Old recordings tried only the first drop in range.
+                nearby_drops.next().and_then(try_collect)
+            };
+            if let Some((index, _, kit, old)) = collected {
+                r.kit = kit;
+                self.field.objects.remove(index);
+                if held_swap && old.ammo > 0 {
+                    s.used = true;
                 }
+                drop_item(self.rules.map, &mut self.field, id, r.pos, old, tick);
             }
-            s.used = use_key;
+            s.used = use_key && (!held_swap || s.used);
             if r.kit.foot_ticks == 0 {
                 continue;
             }
             r.kit.foot_ticks = r.kit.foot_ticks.saturating_add(1);
+            if self.schema >= 19 {
+                let bird = self.field.objects.iter().position(|o| {
+                    o.owner == id && o.kind.is_bird() && self.rules.map.can_mount(r, o.pos)
+                });
+                let jump = jumps.binary_search(&id).is_ok();
+                // A tap just before contact can finish once the saddle is reachable.
+                // Only a fresh on-foot jump starts the six-tick window.
+                let pending_jump = self.schema >= 24 && r.kit.mounting > 0;
+                if self.schema >= 24 {
+                    r.kit.mounting = if jump {
+                        6
+                    } else {
+                        r.kit.mounting.saturating_sub(1)
+                    };
+                }
+                if let Some(index) = bird
+                    .filter(|_| (use_key || jump || pending_jump) && !r.kit.recovering_on_foot())
+                {
+                    let bird = self.field.objects.remove(index);
+                    r.pos = bird.pos;
+                    r.vel = bird.vel.clamp_length_max(MAX_RIDE_SPEED);
+                    r.hp = 100;
+                    r.kit.foot_ticks = 0;
+                    r.kit.mounting = 0;
+                    s.mount_target = bird.id;
+                }
+                continue;
+            }
             let bird = if !use_key {
                 None
             } else if self.schema < 11 {

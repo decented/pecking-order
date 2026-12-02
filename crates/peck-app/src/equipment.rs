@@ -3,6 +3,8 @@ use crate::scene::graphics;
 use character_render::{CharDraw, CharacterAsset, CharacterRenderer};
 use glam::{Mat4, Vec3};
 use peck_session::{Item, ObjectKind, Snapshot, Weapon, unpack};
+#[path = "jockey_anim.rs"]
+pub(crate) mod anim;
 pub const MODELS: [(&str, &[u8]); 9] = [
     (
         "egg-launcher",
@@ -75,7 +77,7 @@ pub fn pit_color(item: Item) -> [f32; 3] {
 }
 
 /// Model-space palm and joint used by each of the source rigs.
-fn palm_socket(asset: &CharacterAsset, name: &str) -> Result<(usize, Vec3), String> {
+pub(crate) fn palm_socket(asset: &CharacterAsset, name: &str) -> Result<(usize, Vec3), String> {
     let rest = asset.rest_pose();
     if let Some(i) = asset.node_index("hand.R") {
         return Ok((i, Vec3::Y * 0.045));
@@ -103,11 +105,66 @@ fn palm_socket(asset: &CharacterAsset, name: &str) -> Result<(usize, Vec3), Stri
 pub struct Model {
     pub asset: CharacterAsset,
     id: usize,
+    bounds: SkinBounds,
     palette: Vec<Mat4>,
-    motion: Vec<Vec<Vec<Mat4>>>,
-    palms: Vec<Vec<Vec3>>,
+    /// How a jockey is posed from the snapshot, for the jockey models.
+    anim: Option<anim::Rig>,
+    /// A rider whose rig cannot be animated holds this pose: palm and crown, in model space.
+    still: Option<(Vec3, crate::rival_marker::Crown)>,
+    /// How a fragged jockey's ragdoll is read onto this rig, for the jockey models.
+    rig: Option<crate::scene::ragdoll::Rig>,
 }
 pub struct Equipment(pub Vec<Model>);
+/// A standing jockey is this tall in metres.
+pub(crate) const JOCKEY_HEIGHT: f32 = 1.56;
+/// A posed ragdoll waiting to be drawn; the draw borrows its palette.
+pub struct Fallen {
+    livery: u64,
+    model: Mat4,
+    palette: Vec<Mat4>,
+}
+/// A jockey posed for this frame; the draw borrows its palette.
+pub struct Posed {
+    livery: u64,
+    model: Mat4,
+    palette: Vec<Mat4>,
+    /// Where the right palm is, in world space.
+    pub palm: Vec3,
+    /// The head's marker points, in world space.
+    pub head: crate::rival_marker::Crown,
+}
+impl Model {
+    /// Run `solve` on this model's rig, remember where the body ended up for a ragdoll, and
+    /// gather what the weapon and the target marker need.
+    fn posed(
+        &self,
+        state: &mut anim::State,
+        livery: u64,
+        tick: u32,
+        solve: impl FnOnce(&mut anim::State, &anim::Rig) -> (Mat4, anim::Solved),
+    ) -> Option<Posed> {
+        let rig = self.anim.as_ref()?;
+        let (model, solved) = solve(state, rig);
+        state.remember(tick, model, &solved);
+        Some(Posed {
+            livery,
+            palm: model.transform_point3(solved.palm),
+            head: solved.crown.map(|p| model.transform_point3(p)),
+            palette: solved.palette,
+            model,
+        })
+    }
+    fn held_still(&self, livery: u64, model: Mat4) -> Posed {
+        let (palm, crown) = self.still.unwrap_or_default();
+        Posed {
+            livery,
+            palm: model.transform_point3(palm),
+            head: crown.map(|p| model.transform_point3(p)),
+            palette: self.palette.clone(),
+            model,
+        }
+    }
+}
 impl Equipment {
     pub fn load(
         d: &wgpu::Device,
@@ -155,59 +212,46 @@ impl Equipment {
                 0.,
                 &mut palette,
             );
-            let mut motion = Vec::new();
-            let mut palms = Vec::new();
+            let mut anim = None;
+            let mut still = None;
+            let mut rig = None;
             if jockey {
+                let head = crate::rival_marker::CrownMesh::new(&asset, u64::MAX)?;
                 let (joint, local_palm) = palm_socket(&asset, name)?;
-                for (action, idle) in [
-                    ("Ride", false),
-                    ("Run", false),
-                    ("Buck", false),
-                    ("Run", true),
-                ] {
-                    let mut poses = Vec::new();
-                    let mut positions = Vec::new();
-                    let index = asset
-                        .clips
-                        .iter()
-                        .position(|c| c.name.eq_ignore_ascii_case(action));
-                    for phase in 0..if idle { 1 } else { 12 } {
-                        let mut pose = Vec::new();
-                        let mut local = Default::default();
-                        asset.sample(
-                            index,
-                            index.map_or(0., |i| asset.clips[i].duration * phase as f32 / 12.),
-                            &mut local,
-                        );
-                        if idle {
-                            // Opposite planted strides average into a balanced, two-foot stance.
-                            let mut opposite = Default::default();
-                            asset.sample(
-                                index,
-                                index.map_or(0., |i| asset.clips[i].duration * 0.5),
-                                &mut opposite,
-                            );
-                            local.blend(&opposite, 0.5);
-                        }
-                        let mut nodes = Vec::new();
-                        asset.model_space(&local, &mut nodes);
-                        asset.palette_from(&nodes, &mut pose);
-                        positions.push(nodes[joint].transform_point3(local_palm));
-                        poses.push(pose);
-                    }
-                    motion.push(poses);
-                    palms.push(positions);
-                }
+                let scale = JOCKEY_HEIGHT * asset.fit.x_axis.x;
+                let nodes = {
+                    let mut nodes = Vec::new();
+                    asset.model_space(&anim::stance(&asset), &mut nodes);
+                    nodes
+                };
+                still = Some((
+                    nodes[joint].transform_point3(local_palm),
+                    head.posed(&asset, &palette),
+                ));
+                // The balanced stance a jockey holds on foot is where a ragdoll starts.
+                let to_world = Mat4::from_scale(Vec3::splat(JOCKEY_HEIGHT)) * asset.fit;
+                rig = crate::scene::ragdoll::Rig::new(&asset, nodes, to_world.inverse());
+                anim = anim::Rig::new(&asset, (joint, local_palm), scale, head);
             }
             models.push(Model {
+                bounds: SkinBounds::new(&asset),
                 asset,
                 id,
                 palette,
-                motion,
-                palms,
+                anim,
+                still,
+                rig,
             });
         }
         Ok(Self(models))
+    }
+
+    pub fn bounds(&self, handle: usize) -> Option<&SkinBounds> {
+        let index = handle.checked_sub(self.0.first()?.id)?;
+        self.0
+            .get(index)
+            .filter(|model| model.id == handle)
+            .map(|model| &model.bounds)
     }
     pub fn glove(&self, right: bool, frame: Mat4, appearance: u64) -> CharDraw<'_> {
         let m = &self.0[7 + peck_session::RIDERS + usize::from(right)];
@@ -215,10 +259,6 @@ impl Equipment {
         draw.tints = crate::garage::paint(appearance);
         draw.outline = false;
         draw
-    }
-    pub fn palm(&self, draw: &CharDraw<'_>, livery: u64, clip: usize, frame: usize) -> Vec3 {
-        let rider = &self.0[7 + peck_session::Appearance::unpack(livery).rider];
-        draw.model.transform_point3(rider.palms[clip][frame % 12])
     }
     pub fn mechanical_glove(&self, livery: u64, palm: Vec3, aim: Vec3) -> Option<CharDraw<'_>> {
         let rider = &self.0[7 + peck_session::Appearance::unpack(livery).rider];
@@ -278,38 +318,83 @@ impl Equipment {
             &m.palette,
         )
     }
-    pub fn jockey(
+    /// Pose a jockey on foot from this frame's snapshot.
+    pub fn jockey_pose(
         &self,
+        state: &mut anim::State,
         livery: u64,
         pos: Vec3,
-        yaw: f32,
-        clip: usize,
-        frame: usize,
-    ) -> CharDraw<'_> {
+        frame: &anim::Frame,
+    ) -> Posed {
         let m = &self.0[7 + peck_session::Appearance::unpack(livery).rider];
-        CharDraw::new(
-            m.id,
+        let place = |yaw: f32| {
             Mat4::from_translation(pos)
                 * Mat4::from_rotation_y(yaw)
-                * Mat4::from_scale(Vec3::splat(1.56))
-                * m.asset.fit,
-            &m.motion[clip][frame % 12],
-        )
+                * Mat4::from_scale(Vec3::splat(JOCKEY_HEIGHT))
+                * m.asset.fit
+        };
+        m.posed(state, livery, frame.tick, |state, rig| {
+            let solved = state.on_foot(rig, &m.asset, frame);
+            (place(solved.yaw), solved)
+        })
+        .unwrap_or_else(|| m.held_still(livery, place(frame.aim_yaw)))
     }
-    pub fn mounted(&self, saddle: Mat4, livery: u64, frame: usize) -> CharDraw<'_> {
+    /// Pose a jockey in the saddle, `saddle` being the seat in world space.
+    pub fn seated_pose(
+        &self,
+        state: &mut anim::State,
+        saddle: Mat4,
+        livery: u64,
+        seat: &anim::Seat,
+    ) -> Posed {
         let m = &self.0[7 + peck_session::Appearance::unpack(livery).rider];
         let (offset, height) = if peck_session::Appearance::unpack(livery).rider == 0 {
             (0.12, 1.13)
         } else {
             (0.10, 1.10)
         };
-        CharDraw::new(
-            m.id,
-            saddle
-                * Mat4::from_translation(Vec3::Y * offset)
-                * Mat4::from_scale(Vec3::splat(height)),
-            &m.motion[0][frame % 12],
-        )
+        let model = saddle
+            * Mat4::from_translation(Vec3::Y * offset)
+            * Mat4::from_scale(Vec3::splat(height));
+        m.posed(state, livery, seat.tick, |state, rig| {
+            (model, state.seated(rig, &m.asset, seat))
+        })
+        .unwrap_or_else(|| m.held_still(livery, model))
+    }
+    pub fn posed<'a>(&'a self, body: &'a Posed) -> CharDraw<'a> {
+        let m = &self.0[7 + peck_session::Appearance::unpack(body.livery).rider];
+        CharDraw::new(m.id, body.model, &body.palette)
+    }
+    /// A fragged jockey's pose for the skeleton `joints` (graphics space): the model
+    /// matrix that places it and the joint palette to draw with. A jockey who was drawn
+    /// alive a moment ago fades from that last pose, so nothing pops on the hit that kills.
+    pub fn ragdoll(
+        &self,
+        livery: u64,
+        joints: &crate::scene::ragdoll::Joints,
+        last: Option<(&anim::Handoff, u32)>,
+    ) -> Option<Fallen> {
+        let m = &self.0[7 + peck_session::Appearance::unpack(livery).rider];
+        let mut nodes = m.rig.as_ref()?.pose(joints);
+        let model = Mat4::from_scale(Vec3::splat(JOCKEY_HEIGHT)) * m.asset.fit;
+        if let Some((live, age)) = last {
+            let weight = age as f32 / anim::HANDOFF_TICKS as f32;
+            if weight < 1. {
+                let live: Vec<Mat4> = live.nodes.iter().map(|n| model.inverse() * *n).collect();
+                nodes = anim::hand_off(&live, &nodes, weight);
+            }
+        }
+        let mut palette = Vec::new();
+        m.asset.palette_from(&nodes, &mut palette);
+        Some(Fallen {
+            livery,
+            model,
+            palette,
+        })
+    }
+    pub fn fallen<'a>(&'a self, body: &'a Fallen) -> CharDraw<'a> {
+        let m = &self.0[7 + peck_session::Appearance::unpack(body.livery).rider];
+        CharDraw::new(m.id, body.model, &body.palette)
     }
     pub fn populate<'a>(
         &'a self,
@@ -329,7 +414,9 @@ impl Equipment {
             let a = i as f32 * 2.3999631;
             let pos = Vec3::new(a.cos() * 121., -3.1, a.sin() * 182.);
             let model = if i % 3 == 0 { 5 } else { 6 };
-            submit(model, self.place(model, pos, a, 5. + (i % 4) as f32 * 1.7));
+            let mut scenery = self.place(model, pos, a, 5. + (i % 4) as f32 * 1.7);
+            scenery.outline = false;
+            submit(model, scenery);
         }
         let Some(s) = f else { return };
         if !s.practice {
@@ -392,7 +479,57 @@ impl Equipment {
         }
     }
 }
-/// Test the whole rigid prop against the six clip planes, with space for its ink outline.
+
+pub struct SkinBounds(Vec<(usize, Vec3, Vec3)>);
+
+impl SkinBounds {
+    pub fn new(asset: &CharacterAsset) -> Self {
+        let mut boxes =
+            vec![(Vec3::splat(f32::INFINITY), Vec3::splat(f32::NEG_INFINITY)); asset.joint_count()];
+        for vertex in &asset.vertices {
+            let position = Vec3::from_array(vertex.pos);
+            for (joint, weight) in vertex.joints.into_iter().zip(vertex.weights) {
+                if weight > 0. {
+                    let (min, max) = &mut boxes[usize::from(joint)];
+                    *min = min.min(position);
+                    *max = max.max(position);
+                }
+            }
+        }
+        Self(
+            boxes
+                .into_iter()
+                .enumerate()
+                .filter(|(_, (min, _))| min.is_finite())
+                .map(|(joint, (min, max))| (joint, (min + max) * 0.5, (max - min) * 0.5))
+                .collect(),
+        )
+    }
+
+    pub fn visible(&self, clip: Mat4, palette: &[Mat4]) -> bool {
+        let mut low = Vec3::splat(f32::INFINITY);
+        let mut high = Vec3::splat(f32::NEG_INFINITY);
+        // Each skinned vertex lies in the convex hull of its weighted joint positions.
+        for &(joint, centre, extent) in &self.0 {
+            let Some(matrix) = palette.get(joint) else {
+                return true;
+            };
+            let centre = matrix.transform_point3(centre);
+            let extent = matrix.x_axis.truncate().abs() * extent.x
+                + matrix.y_axis.truncate().abs() * extent.y
+                + matrix.z_axis.truncate().abs() * extent.z;
+            low = low.min(centre - extent);
+            high = high.max(centre + extent);
+        }
+        !low.is_finite()
+            || bounds_visible(
+                clip,
+                (low - Vec3::splat(0.0005), high + Vec3::splat(0.0005)),
+            )
+    }
+}
+
+/// Test the whole model against the six clip planes, with space for its ink outline.
 fn bounds_visible(clip: Mat4, (low, high): (Vec3, Vec3)) -> bool {
     let centre = ((low + high) * 0.5).extend(1.);
     let extent = (high - low) * 0.5;
@@ -423,6 +560,18 @@ pub fn weapon_color(weapon: Weapon) -> [f32; 3] {
 #[cfg(test)]
 mod visibility_tests {
     use super::*;
+    #[test]
+    fn an_offscreen_rest_pose_can_move_into_view_through_its_joint_palette() {
+        let asset = CharacterAsset::ground_disc(1., [1.; 3]);
+        let bounds = SkinBounds::new(&asset);
+        let clip = Mat4::perspective_rh(1.1, 1., 0.1, 100.)
+            * Mat4::from_translation(Vec3::new(15., 0., -8.));
+
+        assert!(!bounds.visible(clip, &[Mat4::IDENTITY]));
+        assert!(bounds.visible(clip, &[Mat4::from_translation(Vec3::X * -10.)]));
+        assert!(bounds.visible(clip, &[]));
+    }
+
     #[test]
     fn near_plane_and_screen_edges_keep_partially_visible_props() {
         let vp = Mat4::perspective_rh(90_f32.to_radians(), 1., 0.1, 100.);

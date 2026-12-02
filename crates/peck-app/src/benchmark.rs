@@ -1,30 +1,58 @@
-//! Offscreen desktop benchmark of the normal arena renderer and eight active authority bots.
+//! Offscreen desktop benchmark of the arena renderer with active authority bots.
 use crate::{
     scene::{DEPTH, Scene},
-    ui::Settings,
+    ui::{GraphicsPreset, Settings},
 };
 use peck_session::{authority::*, *};
 use std::time::{Duration, Instant};
 
-pub fn run(seconds: u32) -> Result<()> {
+pub fn run(
+    seconds: u32,
+    rules: Rules,
+    output: (u32, u32),
+    scale: Option<f32>,
+    high_shadows: bool,
+    antialias: bool,
+    recommended: bool,
+) -> Result<()> {
     let ins = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
     let adapter = pollster::block_on(ins.request_adapter(&Default::default()))?;
     let info = adapter.get_info();
     let (d, q) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
         required_features: wgpu::Features::TIMESTAMP_QUERY,
+        memory_hints: crate::gpu::MEMORY,
         ..Default::default()
     }))?;
     let fmt = wgpu::TextureFormat::Rgba8Unorm;
-    let make = |format| {
+    let mut settings = Settings {
+        output: if output == (1920, 1080) { 2 } else { 1 },
+        ..Settings::default()
+    };
+    let preset = GraphicsPreset::recommended(info.device_type);
+    if recommended {
+        preset.apply(&mut settings);
+    }
+    if high_shadows {
+        settings.shadows = 2;
+    }
+    if let Some(scale) = scale {
+        settings.scale = scale;
+    }
+    settings.antialias |= antialias;
+    let world = (
+        (output.0 as f32 * settings.scale).round() as u32,
+        (output.1 as f32 * settings.scale).round() as u32,
+    );
+    let make = |(width, height), format, usage| {
         d.create_texture(&wgpu::TextureDescriptor {
             label: Some("benchmark attachment"),
             size: wgpu::Extent3d {
-                width: 1280,
-                height: 720,
+                width,
+                height,
                 depth_or_array_layers: 1,
             },
             format,
-            usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+            usage,
             mip_level_count: 1,
             sample_count: 1,
             dimension: wgpu::TextureDimension::D2,
@@ -32,8 +60,13 @@ pub fn run(seconds: u32) -> Result<()> {
         })
         .create_view(&Default::default())
     };
-    let color = make(fmt);
-    let depth = make(DEPTH);
+    let attachment = wgpu::TextureUsages::RENDER_ATTACHMENT;
+    let color = make(output, fmt, attachment);
+    let depth = make(world, DEPTH, attachment);
+    // The same HDR target, bloom chain and resolve as the game window.
+    let mut post = crate::composite::bloom::Post::new(&d, &q, fmt);
+    post.configure(&d, &q, world, &settings);
+    let levels = post.levels();
     let query = d.create_query_set(&wgpu::QuerySetDescriptor {
         label: None,
         ty: wgpu::QueryType::Timestamp,
@@ -49,19 +82,41 @@ pub fn run(seconds: u32) -> Result<()> {
     };
     let resolved = buf(wgpu::BufferUsages::QUERY_RESOLVE | wgpu::BufferUsages::COPY_SRC);
     let read = buf(wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST);
-    let mut scene = Scene::new(&d, &q, fmt, 256)?;
-    let settings = Settings::default();
-    let rules = Rules {
-        seats: 8,
-        bots: 8,
-        ..Default::default()
-    };
+    let mut scene = Scene::new(
+        &d,
+        &q,
+        crate::composite::bloom::HDR,
+        256 << settings.texture,
+    )?;
+    let bots = rules.bots;
     println!(
-        "{} / {} / {:?} / 1280x720 fixed Low, no HUD or presentation. Eight bots, alternating full-field overview and saddle camera. GPU timestamp per world pass.",
-        info.name, info.driver_info, info.backend
+        "{} / {} / {:?} / {}x{} offscreen, {}x{} arena, {}{}{}. {bots} bots on {}. Alternating full-field overview and saddle camera. HDR RGBA16F arena with a {levels}-level bloom chain on frames with emissive combat light. GPU timing covers the arena, bloom and tonemap resolve.",
+        info.name,
+        info.driver_info,
+        info.backend,
+        output.0,
+        output.1,
+        world.0,
+        world.1,
+        if recommended {
+            preset.label()
+        } else {
+            "Low effects"
+        },
+        if high_shadows {
+            " with High shadows"
+        } else {
+            ""
+        },
+        if settings.antialias {
+            " with edge smoothing"
+        } else {
+            ""
+        },
+        rules.map.title(),
     );
     println!(
-        "window,frames,sim_ticks,matches,peak_simultaneous_blasts,mean_fps,cpu_p50_ms,cpu_p99_ms,gpu_p50_ms,gpu_p99_ms,work_p99_ms,interval_p99_ms,alloc_peak_MiB,reserved_peak_MiB,character_draws_mean,character_triangles_mean"
+        "window,frames,sim_ticks,matches,peak_simultaneous_blasts,mean_fps,cpu_p50_ms,cpu_p99_ms,gpu_p50_ms,gpu_p99_ms,work_p99_ms,interval_p99_ms,alloc_peak_MiB,reserved_peak_MiB,character_draws_mean,character_triangles_mean,shots_seen,emissive_frames_pct,bloom_frames_pct"
     );
     for window in 1..=2 {
         let mut game = Game::new(rules, 246 + window);
@@ -76,6 +131,9 @@ pub fn run(seconds: u32) -> Result<()> {
         let mut matches = 1;
         let mut calls = 0u64;
         let mut triangles = 0u64;
+        let mut shots = std::collections::HashSet::new();
+        let mut emissive = 0u64;
+        let bloomed = post.bloomed_frames();
         let start = Instant::now();
         let mut deadline = start;
         while start.elapsed().as_secs_f64() < f64::from(seconds) {
@@ -105,10 +163,20 @@ pub fn run(seconds: u32) -> Result<()> {
                     .filter(|o| o.kind == ObjectKind::Explosion)
                     .count(),
             );
+            shots.extend(
+                frame
+                    .others
+                    .iter()
+                    .filter(|r| r.last_shot > 0)
+                    .map(|r| (r.id, r.last_shot)),
+            );
+            if frame.own.shot > 0 {
+                shots.insert((frame.id, frame.own.shot));
+            }
             scene.prepare(
                 &q,
                 Some(&frame),
-                (1280, 720),
+                world,
                 time as f32,
                 if overview {
                     crate::scene::Camera::Trackside
@@ -122,7 +190,7 @@ pub fn run(seconds: u32) -> Result<()> {
                 let mut pass = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
                     label: Some("timed stadium"),
                     color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                        view: &color,
+                        view: post.target().ok_or("missing HDR target")?,
                         resolve_target: None,
                         depth_slice: None,
                         ops: wgpu::Operations {
@@ -141,7 +209,7 @@ pub fn run(seconds: u32) -> Result<()> {
                     timestamp_writes: Some(wgpu::RenderPassTimestampWrites {
                         query_set: &query,
                         beginning_of_pass_write_index: Some(0),
-                        end_of_pass_write_index: Some(1),
+                        end_of_pass_write_index: None,
                     }),
                     ..Default::default()
                 });
@@ -149,6 +217,18 @@ pub fn run(seconds: u32) -> Result<()> {
                 calls += u64::from(drawn);
                 triangles += tris;
             }
+            emissive += u64::from(scene.emissive());
+            post.resolve(
+                &mut enc,
+                &q,
+                &color,
+                scene.emissive(),
+                Some(wgpu::RenderPassTimestampWrites {
+                    query_set: &query,
+                    beginning_of_pass_write_index: None,
+                    end_of_pass_write_index: Some(1),
+                }),
+            );
             enc.resolve_query_set(&query, 0..2, &resolved, 0);
             enc.copy_buffer_to_buffer(&resolved, 0, &read, 0, 16);
             q.submit([enc.finish()]);
@@ -184,7 +264,7 @@ pub fn run(seconds: u32) -> Result<()> {
         let n = cpu.len();
         let sample = |s: &[f64], p: f64| s[((n - 1) as f64 * p).round() as usize];
         println!(
-            "{window},{n},{ticks},{matches},{blast},{:.2},{:.2},{:.2},{:.2},{:.2},{:.2},{:.2},{:.2},{:.2},{:.2},{:.0}",
+            "{window},{n},{ticks},{matches},{blast},{:.2},{:.2},{:.2},{:.2},{:.2},{:.2},{:.2},{:.2},{:.2},{:.2},{:.0},{},{:.1},{:.1}",
             n as f64 / start.elapsed().as_secs_f64(),
             sample(&cpu, 0.5),
             sample(&cpu, 0.99),
@@ -195,7 +275,10 @@ pub fn run(seconds: u32) -> Result<()> {
             peak as f64 / 1048576.,
             reserved as f64 / 1048576.,
             calls as f64 / n as f64,
-            triangles as f64 / n as f64
+            triangles as f64 / n as f64,
+            shots.len(),
+            emissive as f64 * 100. / n as f64,
+            (post.bloomed_frames() - bloomed) as f64 * 100. / n as f64,
         );
     }
     Ok(())

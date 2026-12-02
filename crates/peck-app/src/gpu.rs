@@ -1,33 +1,48 @@
 use crate::scene::{CREST, DEPTH, Scene};
 use egui_wgpu::{Renderer, ScreenDescriptor};
 use peck_session::{Result, Snapshot};
-use std::sync::Arc;
-use winit::window::Window;
+use std::{
+    sync::{Arc, mpsc},
+    time::Instant,
+};
+use winit::{
+    dpi::{LogicalSize, PhysicalSize},
+    window::Window,
+};
+
+pub const DEFAULT_WINDOW_SIZE: LogicalSize<f64> = LogicalSize::new(1200., 720.);
+/// Small allocator blocks. The default reserves 128 to 256 MiB blocks, so a few MiB over a
+/// block boundary doubled the reservation; on an iGPU that memory is taken from system RAM.
+pub const MEMORY: wgpu::MemoryHints = wgpu::MemoryHints::MemoryUsage;
 pub struct Display {
     pub window: Arc<Window>,
+    instance: wgpu::Instance,
     surface: wgpu::Surface<'static>,
     d: wgpu::Device,
     q: wgpu::Queue,
     cfg: wgpu::SurfaceConfiguration,
     depth: wgpu::TextureView,
-    bloom: crate::bloom::Bloom,
-    bloom_source: Option<wgpu::BindGroup>,
+    /// HDR world target, bloom chain and tonemapped resolve into the surface.
+    post: crate::composite::bloom::Post,
     output: u8,
-    scaled: Option<wgpu::TextureView>,
     render_size: (u32, u32),
+    last_world_present: Option<Instant>,
+    frame_interval: f32,
     scale: f32,
     tune_frames: u16,
     elapsed: f32,
-    texture: u8,
-    blitter: wgpu::util::TextureBlitter,
-    pub scene: Scene,
+    requested_texture: Option<u8>,
+    loaded_texture: Option<u8>,
+    scene_load: Option<mpsc::Receiver<Result<Scene>>>,
+    pub scene: Option<Scene>,
     eg: Renderer,
     pub state: egui_winit::State,
     pub ctx: egui::Context,
     pub crest: egui::TextureHandle,
     pub portraits: egui::TextureHandle,
     pub plans: [egui::TextureHandle; 3],
-    pub poster: egui::TextureHandle,
+    pub menu_art: egui::TextureHandle,
+    pub recommended_graphics: crate::ui::GraphicsPreset,
 }
 fn depth(d: &wgpu::Device, w: u32, h: u32) -> wgpu::TextureView {
     d.create_texture(&wgpu::TextureDescriptor {
@@ -61,6 +76,18 @@ fn achievable_rate(target: u16, cap: u16, refresh_millihertz: Option<u32>) -> f3
         .filter(|v| *v > 0)
         .map_or(requested, |v| requested.min(v as f32 / 1000.))
 }
+
+pub fn fit_window(requested: PhysicalSize<u32>, monitor: PhysicalSize<u32>) -> PhysicalSize<u32> {
+    let width = monitor.width.saturating_sub(40).max(1);
+    let height = monitor.height.saturating_sub(72).max(1);
+    let scale = (f64::from(width) / f64::from(requested.width.max(1)))
+        .min(f64::from(height) / f64::from(requested.height.max(1)))
+        .min(1.);
+    PhysicalSize::new(
+        (f64::from(requested.width) * scale).floor().max(1.) as u32,
+        (f64::from(requested.height) * scale).floor().max(1.) as u32,
+    )
+}
 impl Display {
     pub fn new(window: Arc<Window>, settings: &mut crate::ui::Settings) -> Result<Self> {
         let ins = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
@@ -70,20 +97,16 @@ impl Display {
             compatible_surface: Some(&surface),
             ..Default::default()
         }))?;
+        use crate::ui::GraphicsPreset;
+        let recommended_graphics = GraphicsPreset::recommended(adapter.get_info().device_type);
         if settings.hardware_preset {
-            let quality = match adapter.get_info().device_type {
-                wgpu::DeviceType::DiscreteGpu => 2,
-                wgpu::DeviceType::IntegratedGpu => 1,
-                _ => 0,
-            };
-            settings.texture = quality;
-            settings.effects = quality;
-            settings.shadows = quality;
-            settings.detail = quality;
+            recommended_graphics.apply(settings);
             settings.hardware_preset = false;
         }
-        let texture = settings.texture;
-        let (d, q) = pollster::block_on(adapter.request_device(&Default::default()))?;
+        let (d, q) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
+            memory_hints: MEMORY,
+            ..Default::default()
+        }))?;
         let mut cfg = surface
             .get_default_config(&adapter, size.width.max(1), size.height.max(1))
             .ok_or("missing surface config")?;
@@ -97,14 +120,7 @@ impl Display {
         }
         surface.configure(&d, &cfg);
         let depth = depth(&d, cfg.width, cfg.height);
-        let scene = Scene::new(
-            &d,
-            &q,
-            cfg.format,
-            [256, 512, 1024][usize::from(texture.min(2))],
-        )?;
-        let bloom = crate::bloom::Bloom::new(&d, cfg.format);
-        let blitter = wgpu::util::TextureBlitter::new(&d, cfg.format);
+        let post = crate::composite::bloom::Post::new(&d, &q, cfg.format);
         let render_size = (cfg.width, cfg.height);
         let ctx = egui::Context::default();
         let mut fonts = egui::FontDefinitions::default();
@@ -128,6 +144,14 @@ impl Display {
             None,
         );
         let im = image::load_from_memory(CREST)?.to_rgba8();
+        let mut icon = image::RgbaImage::new(64, 64);
+        let height = (60 * im.height() / im.width()).clamp(1, 60);
+        let badge = image::imageops::thumbnail(&im, 60, height);
+        image::imageops::overlay(&mut icon, &badge, 2, i64::from((64 - height) / 2));
+        let icon = winit::window::Icon::from_rgba(icon.into_raw(), 64, 64).ok();
+        #[cfg(windows)]
+        winit::platform::windows::WindowExtWindows::set_taskbar_icon(&*window, icon.clone());
+        window.set_window_icon(icon);
         let crest = ctx.load_texture(
             "Crest",
             egui::ColorImage::from_rgba_unmultiplied(
@@ -136,12 +160,10 @@ impl Display {
             ),
             Default::default(),
         );
-        let art = image::load_from_memory(include_bytes!(
-            "../../../assets/runtime/salt-flats-programme.png"
-        ))?
-        .to_rgba8();
-        let poster = ctx.load_texture(
-            "Salt Flats race print",
+        let art = image::load_from_memory(include_bytes!("../../../assets/runtime/coop-menu.png"))?
+            .to_rgba8();
+        let menu_art = ctx.load_texture(
+            "Coop match still",
             egui::ColorImage::from_rgba_unmultiplied(
                 [art.width() as usize, art.height() as usize],
                 art.as_raw(),
@@ -182,30 +204,80 @@ impl Display {
         let eg = Renderer::new(&d, cfg.format, Default::default());
         Ok(Self {
             window,
+            instance: ins,
             surface,
             d,
             q,
             cfg,
             depth,
-            bloom,
-            bloom_source: None,
+            post,
             output: 0,
-            scaled: None,
             render_size,
-            scale: 1.,
+            last_world_present: None,
+            frame_interval: 0.,
+            scale: settings.scale.clamp(0.4, 1.),
             tune_frames: 0,
             elapsed: 0.,
-            texture,
-            blitter,
-            scene,
+            requested_texture: None,
+            loaded_texture: None,
+            scene_load: None,
+            scene: None,
             eg,
             state,
             ctx,
             crest,
-            poster,
+            menu_art,
             portraits,
             plans: plans.try_into().ok().expect("three courses"),
+            recommended_graphics,
         })
+    }
+    pub fn load_scene(&mut self, texture: u8) -> Result<()> {
+        let texture = texture.min(2);
+        if let Some(load) = &self.scene_load {
+            let result = match load.try_recv() {
+                Ok(result) => result,
+                Err(mpsc::TryRecvError::Empty) => return Ok(()),
+                Err(mpsc::TryRecvError::Disconnected) => Err("Arena loader stopped".into()),
+            };
+            self.scene_load = None;
+            if self.requested_texture == Some(texture) {
+                self.scene = Some(result?);
+                self.loaded_texture = Some(texture);
+            } else {
+                self.requested_texture = None;
+            }
+        }
+        if self.loaded_texture == Some(texture) {
+            self.requested_texture = Some(texture);
+        } else if self.requested_texture != Some(texture) {
+            self.requested_texture = Some(texture);
+            let (send, receive) = mpsc::channel();
+            let device = self.d.clone();
+            let queue = self.q.clone();
+            let format = crate::composite::bloom::HDR;
+            std::thread::Builder::new()
+                .name("arena-loader".into())
+                .spawn(move || {
+                    let result = Scene::new(
+                        &device,
+                        &queue,
+                        format,
+                        [256, 512, 1024][usize::from(texture)],
+                    );
+                    let _ = send.send(result.map_err(Into::into));
+                })?;
+            self.scene_load = Some(receive);
+        }
+        Ok(())
+    }
+    pub fn retry_scene(&mut self) {
+        if self.scene.is_none() && self.scene_load.is_none() {
+            self.requested_texture = None;
+        }
+    }
+    pub fn textures_loading(&self) -> bool {
+        self.scene_load.is_some()
     }
     pub fn resize(&mut self, w: u32, h: u32) {
         if w == 0 || h == 0 {
@@ -216,52 +288,46 @@ impl Display {
         self.surface.configure(&self.d, &self.cfg);
         self.render_size = (0, 0);
     }
+    pub fn apply_window_size(&mut self, output: u8) {
+        if self.window.fullscreen().is_some() || self.output == output {
+            return;
+        }
+        self.output = output;
+        let requested = match output {
+            1 => PhysicalSize::new(1280, 720),
+            2 => PhysicalSize::new(1920, 1080),
+            _ => DEFAULT_WINDOW_SIZE.to_physical(self.window.scale_factor()),
+        };
+        let fitted = self
+            .window
+            .current_monitor()
+            .map_or(requested, |monitor| fit_window(requested, monitor.size()));
+        let _ = self.window.request_inner_size(fitted);
+    }
     pub fn prepare(
         &mut self,
         f: Option<&Snapshot>,
         clock: f32,
         settings: &crate::ui::Settings,
         camera: crate::scene::Camera,
-        dt: f32,
+        frame_time: Option<f32>,
     ) {
-        if self.window.fullscreen().is_none() && self.output != settings.output {
-            self.output = settings.output;
-            if matches!(self.output, 1 | 2) {
-                let (w, h) = if self.output == 1 {
-                    (1280, 720)
-                } else {
-                    (1920, 1080)
-                };
-                let _ = self
-                    .window
-                    .request_inner_size(winit::dpi::PhysicalSize::new(w, h));
-            }
-        }
-        if self.texture != settings.texture {
-            match Scene::new(
-                &self.d,
-                &self.q,
-                self.cfg.format,
-                [256, 512, 1024][usize::from(settings.texture.min(2))],
-            ) {
-                Ok(scene) => {
-                    self.scene = scene;
-                    self.texture = settings.texture;
-                }
-                Err(e) => eprintln!("Loading graphics: {e}"),
-            }
-        }
         if settings.dynamic {
-            self.tune_frames += 1;
-            self.elapsed += dt;
-            if self.tune_frames >= 45 {
-                let fps = f32::from(self.tune_frames) / self.elapsed.max(0.001);
-                let refresh = self
-                    .window
-                    .current_monitor()
-                    .and_then(|screen| screen.refresh_rate_millihertz());
-                let target = achievable_rate(settings.target, settings.cap, refresh);
-                self.scale = tuned_scale(self.scale, fps, target);
+            if let Some(dt) = frame_time {
+                self.tune_frames += 1;
+                self.elapsed += dt;
+                if self.tune_frames >= 45 {
+                    let fps = f32::from(self.tune_frames) / self.elapsed.max(0.001);
+                    let refresh = self
+                        .window
+                        .current_monitor()
+                        .and_then(|screen| screen.refresh_rate_millihertz());
+                    let target = achievable_rate(settings.target, settings.cap, refresh);
+                    self.scale = tuned_scale(self.scale, fps, target);
+                    self.tune_frames = 0;
+                    self.elapsed = 0.;
+                }
+            } else {
                 self.tune_frames = 0;
                 self.elapsed = 0.;
             }
@@ -275,37 +341,14 @@ impl Display {
             (self.cfg.width as f32 * self.scale).round().max(1.) as u32,
             (self.cfg.height as f32 * self.scale).round().max(1.) as u32,
         );
-        let bloom = settings.effects >= 2;
-        if self.render_size != size || self.bloom_source.is_some() != bloom {
+        if self.render_size != size {
             self.render_size = size;
             self.depth = depth(&self.d, size.0, size.1);
-            self.scaled = (bloom || size != (self.cfg.width, self.cfg.height)).then(|| {
-                self.d
-                    .create_texture(&wgpu::TextureDescriptor {
-                        label: Some("scaled stadium"),
-                        size: wgpu::Extent3d {
-                            width: size.0,
-                            height: size.1,
-                            depth_or_array_layers: 1,
-                        },
-                        mip_level_count: 1,
-                        sample_count: 1,
-                        dimension: wgpu::TextureDimension::D2,
-                        format: self.cfg.format,
-                        usage: wgpu::TextureUsages::RENDER_ATTACHMENT
-                            | wgpu::TextureUsages::TEXTURE_BINDING,
-                        view_formats: &[],
-                    })
-                    .create_view(&Default::default())
-            });
-            self.bloom_source = self
-                .scaled
-                .as_ref()
-                .filter(|_| bloom)
-                .map(|src| self.bloom.bind(&self.d, src));
         }
-        self.scene
-            .prepare(&self.q, f, self.render_size, clock, camera, settings);
+        self.post.configure(&self.d, &self.q, size, settings);
+        if let Some(scene) = &mut self.scene {
+            scene.prepare(&self.q, f, self.render_size, clock, camera, settings);
+        }
     }
     pub fn draw(&mut self, output: egui::FullOutput, draw_world: bool) {
         self.state
@@ -314,14 +357,29 @@ impl Display {
         for (id, delta) in &output.textures_delta.set {
             self.eg.update_texture(&self.d, &self.q, *id, delta);
         }
-        let frame = match self.surface.get_current_texture() {
-            wgpu::CurrentSurfaceTexture::Success(t)
-            | wgpu::CurrentSurfaceTexture::Suboptimal(t) => t,
-            wgpu::CurrentSurfaceTexture::Outdated | wgpu::CurrentSurfaceTexture::Lost => {
-                self.resize(self.cfg.width, self.cfg.height);
-                return;
+        let (frame, suboptimal) = match self.surface.get_current_texture() {
+            wgpu::CurrentSurfaceTexture::Success(t) => (Some(t), false),
+            wgpu::CurrentSurfaceTexture::Suboptimal(t) => (Some(t), true),
+            wgpu::CurrentSurfaceTexture::Outdated => {
+                let size = self.window.inner_size();
+                self.resize(size.width, size.height);
+                (None, false)
             }
-            _ => return,
+            wgpu::CurrentSurfaceTexture::Lost => {
+                if let Ok(surface) = self.instance.create_surface(self.window.clone()) {
+                    self.surface = surface;
+                    let size = self.window.inner_size();
+                    self.resize(size.width, size.height);
+                }
+                (None, false)
+            }
+            _ => (None, false),
+        };
+        let Some(frame) = frame else {
+            for id in &output.textures_delta.free {
+                self.eg.free_texture(id);
+            }
+            return;
         };
         let target = frame.texture.create_view(&Default::default());
         let mut enc = self.d.create_command_encoder(&Default::default());
@@ -343,12 +401,14 @@ impl Display {
                 },
             })
         };
-        if draw_world {
+        if let Some(scene) = self.scene.as_ref().filter(|_| draw_world)
+            && let Some(world) = self.post.target()
+        {
             {
                 let mut pass = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
                     label: Some("arena"),
                     color_attachments: &[attachment(
-                        self.scaled.as_ref().unwrap_or(&target),
+                        world,
                         wgpu::LoadOp::Clear(wgpu::Color {
                             r: 0.67,
                             g: 0.79,
@@ -366,13 +426,10 @@ impl Display {
                     }),
                     ..Default::default()
                 });
-                self.scene.draw(&mut pass);
+                scene.draw(&mut pass);
             }
-            if let Some(group) = &self.bloom_source {
-                self.bloom.draw(&mut enc, group, &target);
-            } else if let Some(src) = &self.scaled {
-                self.blitter.copy(&self.d, &mut enc, src, &target);
-            }
+            self.post
+                .resolve(&mut enc, &self.q, &target, scene.emissive(), None);
         }
         {
             let pass = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
@@ -391,8 +448,40 @@ impl Display {
         }
         self.q.submit(extra.into_iter().chain([enc.finish()]));
         frame.present();
+        if draw_world {
+            let now = Instant::now();
+            if let Some(last) = self.last_world_present.replace(now) {
+                let interval = now.duration_since(last).as_secs_f32();
+                if interval > 0.45 {
+                    self.frame_interval = 0.;
+                } else if self.frame_interval == 0. {
+                    self.frame_interval = interval;
+                } else {
+                    self.frame_interval += (interval - self.frame_interval) * 0.10;
+                }
+            }
+        } else {
+            self.last_world_present = None;
+            self.frame_interval = 0.;
+        }
+        if suboptimal {
+            let size = self.window.inner_size();
+            self.resize(size.width, size.height);
+        }
         for id in &output.textures_delta.free {
             self.eg.free_texture(id);
+        }
+    }
+
+    pub fn render_status(&self) -> String {
+        let (width, height) = self.render_size;
+        if self.frame_interval > 0. {
+            format!(
+                "{:.0} fps   ·   {width} × {height} arena",
+                self.frame_interval.recip()
+            )
+        } else {
+            format!("{width} × {height} arena")
         }
     }
 }
@@ -400,6 +489,18 @@ impl Display {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn window_presets_fit_the_monitor_and_keep_their_aspect() {
+        let requested = PhysicalSize::new(1920, 1080);
+        assert_eq!(
+            fit_window(requested, PhysicalSize::new(2560, 1440)),
+            requested
+        );
+        let fitted = fit_window(requested, PhysicalSize::new(1280, 800));
+        assert!(fitted.width < 1280 && fitted.height < 800);
+        assert!((f64::from(fitted.width) / f64::from(fitted.height) - 16. / 9.).abs() < 0.01);
+    }
 
     #[test]
     fn render_resolution_tracks_the_achievable_frame_budget() {

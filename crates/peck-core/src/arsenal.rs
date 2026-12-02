@@ -35,13 +35,9 @@ impl Weapon {
             Self::Sling => "Slingshot",
         }
     }
-    pub fn ammo(self) -> u8 {
-        match self {
-            Self::Egg => 6,
-            Self::Seed => 8,
-            Self::Zap => 3,
-            _ => 0,
-        }
+    /// Whether firing spends a round from the selected slot.
+    pub fn uses_ammo(self) -> bool {
+        matches!(self, Self::Egg | Self::Seed | Self::Zap)
     }
     pub fn refire_ticks(self) -> u8 {
         match self {
@@ -52,9 +48,6 @@ impl Weapon {
             Self::Peck => 42,
             Self::Sling => 27,
         }
-    }
-    pub fn charge_ticks(power: f32) -> u8 {
-        (60. - 24. * power.clamp(0., 1.)).round() as u8
     }
     pub fn projectile_speed(self) -> Option<f32> {
         match self {
@@ -86,10 +79,16 @@ pub struct Loadout {
     pub charge: u8,
     pub last_weapon: Weapon,
     pub foot_ticks: u16,
+    /// Remaining buffered jump ticks from v24. Before v19 this counted held mount ticks.
     pub mounting: u8,
     pub last_laser: u32,
 }
 impl Loadout {
+    /// The jockey has a brief recovery window after ejection or respawning on foot.
+    pub fn recovering_on_foot(self) -> bool {
+        (1..=18).contains(&self.foot_ticks)
+    }
+
     pub fn handheld(self) -> Weapon {
         if self.selected > 0 {
             self.slots[(self.selected - 1) as usize].weapon
@@ -99,13 +98,20 @@ impl Loadout {
             Weapon::Laser
         }
     }
-    pub fn collect(&mut self, pickup: Slot, swap: bool) -> Option<Slot> {
+    /// Collect under the current rules.
+    #[cfg(test)]
+    pub(crate) fn collect(&mut self, pickup: Slot, swap: bool) -> Option<Slot> {
+        self.collect_at(pickup, swap, Balance::current())
+    }
+    /// Collect `pickup`, topping up a matching slot to its capacity under `rules`.
+    pub fn collect_at(&mut self, pickup: Slot, swap: bool, rules: Balance) -> Option<Slot> {
         if let Some(index) = self.slots.iter().position(|s| s.weapon == pickup.weapon) {
             let slot = &mut self.slots[index];
-            if slot.ammo >= pickup.weapon.ammo() {
+            let capacity = rules.ammo(pickup.weapon);
+            if slot.ammo >= capacity {
                 return None;
             }
-            slot.ammo = (slot.ammo + pickup.ammo).min(pickup.weapon.ammo());
+            slot.ammo = (slot.ammo + pickup.ammo).min(capacity);
             return Some(Slot::default());
         }
         let index = self
@@ -152,11 +158,86 @@ impl Item {
             Self::Health => None,
         }
     }
-    pub fn cooldown(self) -> u32 {
-        match self {
-            Self::Health => 15 * HZ,
-            Self::Zap => 45 * HZ,
+}
+/// Every rule number that differs between rules versions. The simulation and
+/// the client both read them here, with the version being played or replayed,
+/// so a replay of an older match explains and draws that match's rules.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Balance {
+    schema: u8,
+}
+impl Balance {
+    /// The rules of version `schema`.
+    pub const fn at(schema: u8) -> Self {
+        Self { schema }
+    }
+    /// The rules this build plays live.
+    pub const fn current() -> Self {
+        Self::at(crate::VERSION)
+    }
+    /// The v39 saddle respawn and weapon balance.
+    fn v39(self) -> bool {
+        self.schema >= crate::SADDLE_RESPAWN_VERSION
+    }
+    /// Ammo in a pickup, and the most one slot holds. From v39 each pickup
+    /// carries more, so pickups stay in hand for longer.
+    pub fn ammo(self, weapon: Weapon) -> u8 {
+        let v39 = self.v39();
+        match weapon {
+            Weapon::Egg if v39 => 10,
+            Weapon::Seed if v39 => 12,
+            Weapon::Zap if v39 => 4,
+            Weapon::Egg => 6,
+            Weapon::Seed => 8,
+            Weapon::Zap => 3,
+            _ => 0,
+        }
+    }
+    /// Zap Cannon charge time at laser `power`. From v39 a full charge takes
+    /// 0.6 s at a walk and 0.37 s at full laser power.
+    pub fn charge_ticks(self, power: f32) -> u8 {
+        if self.v39() {
+            (36. - 14. * power.clamp(0., 1.)).round() as u8
+        } else {
+            (60. - 24. * power.clamp(0., 1.)).round() as u8
+        }
+    }
+    /// Pad respawn time. From v39 weapon pads return much sooner; health is
+    /// unchanged.
+    pub fn pad_cooldown(self, item: Item) -> u32 {
+        if self.v39() {
+            return match item {
+                Item::Health => 15 * HZ,
+                Item::Zap => 12 * HZ,
+                Item::Egg | Item::Seed => 8 * HZ,
+            };
+        }
+        match item {
+            Item::Health => 15 * HZ,
+            Item::Zap => 45 * HZ,
             _ => 20 * HZ,
+        }
+    }
+    /// Egg splash reach in metres, measured to the nearest point of a rider's
+    /// body, and the splash damage at the centre.
+    pub fn egg_splash(self) -> (f32, f32) {
+        if self.v39() { (4., 60.) } else { (2., 40.) }
+    }
+    /// How far from a body's middle (a metre above its feet) a blast can
+    /// stand and still have reached that body: the splash reach plus the
+    /// 1.5 m allowance for body height and quantised positions.
+    pub fn egg_blast_reach(self) -> f32 {
+        self.egg_splash().0 + 1.5
+    }
+    /// Whether a rider at `pos` collects from the pad at `pad`. From v39 a
+    /// column over the pad, so a rider hopping across it still collects.
+    pub fn on_pad(self, pos: Vec3, pad: Vec3) -> bool {
+        if self.v39() {
+            let dy = pos.y - pad.y;
+            pos.with_y(0.).distance_squared(pad.with_y(0.)) <= 2.2 * 2.2
+                && (-1.63..=3.5).contains(&dy)
+        } else {
+            pos.distance_squared(pad) <= 2.65
         }
     }
 }
@@ -184,20 +265,38 @@ pub enum ObjectKind {
     ZapDrop,
     Scorch,
 }
+impl ObjectKind {
+    pub fn is_bird(self) -> bool {
+        matches!(self, Self::Bird | Self::ReturningBird)
+    }
+
+    pub fn dropped_weapon(self) -> Option<Weapon> {
+        match self {
+            Self::EggDrop => Some(Weapon::Egg),
+            Self::SeedDrop => Some(Weapon::Seed),
+            Self::ZapDrop => Some(Weapon::Zap),
+            _ => None,
+        }
+    }
+}
+pub const BIRD_FLEE_TICKS: u8 = 34;
 pub const BLAST_TICKS: u32 = 25;
 
 #[derive(Clone, Copy, Debug, Serialize, Deserialize)]
 pub struct ObjectView {
     pub velocity: [i8; 3],
+    /// Remaining lifetime, or remaining flee ticks for a persistent bird (v19+).
     pub life_left: u8,
     pub id: u32,
     pub kind: ObjectKind,
     pub livery: u64,
     pub xyz: [i16; 3],
+    /// Object heading, or the viewer's reclaim delay for weapon drops in v34+.
     pub yaw: i16,
 }
 #[derive(Default, Clone, Debug, Serialize, Deserialize)]
 pub struct ArenaView {
+    pub own_bird: u32,
     pub map: ArenaId,
     pub sign_damage: [u8; 6],
     pub timers: [u16; 9],
@@ -218,18 +317,47 @@ pub(crate) struct MovingObject {
     pub yaw: i16,
 }
 impl MovingObject {
-    pub(crate) fn view(&self, tick: u32) -> ObjectView {
+    pub(crate) fn reclaim_delay(&self, rider: u64, tick: u32) -> u32 {
+        if self.owner == rider {
+            self.expires
+                .saturating_sub(tick)
+                .saturating_sub(19 * HZ - 1)
+        } else {
+            0
+        }
+    }
+
+    pub(crate) fn view(&self, tick: u32, schema: u8) -> ObjectView {
         ObjectView {
             velocity: self.vel.to_array().map(|v| v.round() as i8),
-            life_left: self.expires.saturating_sub(tick).min(255) as u8,
+            life_left: if schema >= 19 && self.kind.is_bird() {
+                self.ammo
+            } else {
+                self.expires.saturating_sub(tick).min(255) as u8
+            },
             id: self.id,
             kind: self.kind,
             livery: self.livery,
-            xyz: self.pos.to_array().map(|v| (v * 128.) as i16),
+            xyz: crate::pack(self.pos),
             yaw: self.yaw,
         }
     }
 }
+impl ObjectView {
+    pub fn reclaim_delay(&self, schema: u8) -> u16 {
+        if schema >= 34 && self.kind.dropped_weapon().is_some() {
+            self.yaw.max(0) as u16
+        } else {
+            0
+        }
+    }
+
+    pub fn spook_age(&self, schema: u8) -> Option<u8> {
+        (schema >= 19 && self.kind.is_bird() && (1..=BIRD_FLEE_TICKS).contains(&self.life_left))
+            .then(|| BIRD_FLEE_TICKS - self.life_left)
+    }
+}
+
 #[derive(Clone, Default, Serialize, Deserialize)]
 pub(crate) struct Field {
     pub sign_damage: [u8; 6],
@@ -243,7 +371,7 @@ impl Field {
         object.id = self.serial;
         self.objects.push(object);
     }
-    pub fn view(&self, map: ArenaId, tick: u32, eye: Vec3) -> ArenaView {
+    pub fn view(&self, map: ArenaId, tick: u32, eye: Vec3, owner: u64, schema: u8) -> ArenaView {
         let mut candidates: Vec<_> = self
             .objects
             .iter()
@@ -251,6 +379,10 @@ impl Field {
             .collect();
         candidates.sort_by(|a, b| {
             let priority = |o: &MovingObject| match o.kind {
+                kind if kind.is_bird() && o.owner == owner => -2,
+                kind if schema >= 22 && kind.is_bird() && o.pos.distance_squared(eye) < 8. * 8. => {
+                    -1
+                }
                 ObjectKind::Egg | ObjectKind::Explosion => 0,
                 ObjectKind::Bird | ObjectKind::ReturningBird => 1,
                 ObjectKind::Scorch => 3,
@@ -262,15 +394,40 @@ impl Field {
                     .total_cmp(&b.pos.distance_squared(eye))
             })
         });
+        let objects = candidates
+            .into_iter()
+            .take(18)
+            .map(|o| {
+                let mut view = o.view(tick, schema);
+                if schema >= 34 && o.kind.dropped_weapon().is_some() {
+                    view.yaw = o.reclaim_delay(owner, tick).min(i16::MAX as u32) as i16;
+                }
+                view
+            })
+            .collect();
+        self.view_with_objects(map, tick, owner, objects)
+    }
+    pub fn broadcast_view(&self, map: ArenaId, tick: u32, owner: u64, schema: u8) -> ArenaView {
+        let objects = self.objects.iter().map(|o| o.view(tick, schema)).collect();
+        self.view_with_objects(map, tick, owner, objects)
+    }
+    fn view_with_objects(
+        &self,
+        map: ArenaId,
+        tick: u32,
+        owner: u64,
+        objects: Vec<ObjectView>,
+    ) -> ArenaView {
         ArenaView {
+            own_bird: self
+                .objects
+                .iter()
+                .find(|o| o.kind.is_bird() && o.owner == owner)
+                .map_or(0, |o| o.id),
             map,
             sign_damage: self.sign_damage,
             timers: self.pads.map(|t| t.saturating_sub(tick).min(65535) as u16),
-            objects: candidates
-                .into_iter()
-                .take(18)
-                .map(|o| o.view(tick))
-                .collect(),
+            objects,
         }
     }
 }

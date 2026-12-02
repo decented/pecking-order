@@ -1,7 +1,65 @@
-//! Depth-tested emissive ribbons. Width includes a pixel footprint for distant shots.
+//! Depth-tested emissive combat effects. Colours are HDR: values above 1.0 bloom.
+//! Width includes a pixel footprint for distant shots.
 use super::{Vertex, graphics};
 use glam::Vec3;
-use peck_session::Weapon;
+use peck_session::{ArenaId, Balance, ObjectKind, Snapshot, Weapon};
+
+/// Ticks a laser beam stays live, then the ticks of its cooling afterglow.
+const LASER_LIVE: u32 = 7;
+const LASER_AFTERGLOW: u32 = 5;
+
+/// The renderer for every ribbon, flash, decal and soft shadow in the effects range.
+pub(super) fn pipeline(
+    d: &wgpu::Device,
+    course: &wgpu::ShaderModule,
+    format: wgpu::TextureFormat,
+    attributes: &[wgpu::VertexAttribute],
+) -> wgpu::RenderPipeline {
+    let shader = d.create_shader_module(wgpu::ShaderModuleDescriptor {
+        label: Some("emissive combat effects"),
+        source: wgpu::ShaderSource::Wgsl(include_str!("vfx.wgsl").into()),
+    });
+    d.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+        label: Some("emissive combat effects"),
+        layout: None,
+        vertex: wgpu::VertexState {
+            module: course,
+            entry_point: Some("vs"),
+            compilation_options: Default::default(),
+            buffers: &[wgpu::VertexBufferLayout {
+                array_stride: std::mem::size_of::<Vertex>() as u64,
+                step_mode: wgpu::VertexStepMode::Vertex,
+                attributes,
+            }],
+        },
+        fragment: Some(wgpu::FragmentState {
+            module: &shader,
+            entry_point: Some("energy"),
+            compilation_options: Default::default(),
+            targets: &[Some(wgpu::ColorTargetState {
+                format,
+                blend: Some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING),
+                write_mask: wgpu::ColorWrites::ALL,
+            })],
+        }),
+        depth_stencil: Some(wgpu::DepthStencilState {
+            format: super::DEPTH,
+            depth_write_enabled: Some(false),
+            depth_compare: Some(wgpu::CompareFunction::LessEqual),
+            stencil: Default::default(),
+            bias: Default::default(),
+        }),
+        primitive: Default::default(),
+        multisample: Default::default(),
+        multiview_mask: None,
+        cache: None,
+    })
+}
+
+/// The simulation's laser power for a ground speed in m/s: 0 at a trot, 1 at full gallop.
+pub(super) fn laser_power(speed: f32) -> f32 {
+    ((speed - 8.) / 12.).clamp(0., 1.)
+}
 
 #[derive(Clone, Copy)]
 pub(super) struct Shot {
@@ -9,34 +67,109 @@ pub(super) struct Shot {
     age: u32,
     end: Vec3,
     power: f32,
+    /// Laser power of the shooter when the shot was drawn.
+    heat: f32,
+    fired: u32,
 }
 impl Shot {
-    pub fn recent(weapon: Weapon, end: Vec3, fired: u32, now: u32) -> Option<Self> {
+    pub fn recent(weapon: Weapon, end: Vec3, fired: u32, now: u32, speed: f32) -> Option<Self> {
         let age = now.checked_sub(fired)?;
-        (fired != 0 && age < 7).then(|| Self {
+        let window = if weapon == Weapon::Laser {
+            LASER_LIVE + LASER_AFTERGLOW
+        } else {
+            LASER_LIVE
+        };
+        (fired != 0 && age < window).then(|| Self {
             weapon,
             age,
             end: graphics(end),
-            power: (1. - age as f32 / 7.).sqrt(),
+            power: (1. - age.min(LASER_LIVE) as f32 / LASER_LIVE as f32).sqrt(),
+            heat: laser_power(speed),
+            fired,
         })
     }
-    pub fn eyes(self, rays: &mut Vec<Ray>, eyes: [Vec3; 2]) {
-        if self.weapon == Weapon::Laser {
+    /// Twin eye lasers with a white-hot core, a halo that widens and brightens with
+    /// laser power, flares at the eyes and the far end, then a brief cooling afterglow.
+    pub fn eyes(self, rays: &mut Vec<Ray>, flashes: &mut Vec<Flash>, eyes: [Vec3; 2]) {
+        if self.weapon != Weapon::Laser {
+            return;
+        }
+        let heat = self.heat;
+        let phase = self.age as f32 * 1.9 + (self.fired % 17) as f32;
+        if self.age < LASER_LIVE {
+            let flicker =
+                1. + 0.10 * (1. + heat) * (self.age as f32 * 2.7 + self.fired as f32).sin();
             for eye in eyes {
-                rays.push(Ray::new(
-                    eye,
+                rays.push(
+                    Ray::new(
+                        eye,
+                        self.end,
+                        [1., 0.10, 0.03],
+                        0.040 + 0.035 * heat,
+                        self.power,
+                    )
+                    .glow((2.4 + 2.2 * heat) * flicker)
+                    .beam(3., 4.5 + 2. * heat, phase),
+                );
+            }
+            if self.age < 3 {
+                let strength = 1. - self.age as f32 / 3.;
+                for eye in eyes {
+                    flashes.push(Flash::flare(
+                        eye,
+                        [1., 0.34, 0.16],
+                        2.6 + 1.6 * heat,
+                        0.045 + 0.030 * heat,
+                        strength,
+                    ));
+                }
+            }
+            if self.age < 5 {
+                let t = self.age as f32 / 5.;
+                flashes.push(Flash::flare(
                     self.end,
-                    [1., 0.085, 0.018],
-                    0.032,
-                    self.power,
+                    [1., 0.42, 0.18],
+                    3. + 2.5 * heat,
+                    0.20 + 0.16 * heat + 0.10 * t,
+                    (1. - t).powf(1.5),
                 ));
+                let toward = (eyes[0] - self.end).normalize_or_zero();
+                splash(
+                    rays,
+                    self.end,
+                    toward,
+                    self.age,
+                    5 + (3. * heat) as u32,
+                    self.fired,
+                    [1., 0.62, 0.26],
+                );
+            }
+        } else {
+            // Afterglow: the channel cools from red to ember and thins while its haze wavers.
+            let t = (self.age - LASER_LIVE) as f32 / LASER_AFTERGLOW as f32;
+            let fade = (1. - t).powi(2);
+            for eye in eyes {
+                rays.push(
+                    Ray::new(
+                        eye,
+                        self.end,
+                        [1., 0.07 + 0.05 * fade, 0.02],
+                        (0.040 + 0.035 * heat) * (1. - 0.45 * t),
+                        0.75 * fade,
+                    )
+                    .glow(1.2 + 0.8 * heat)
+                    .beam(4., 3.5 + heat, phase),
+                );
             }
         }
     }
     pub fn muzzle(self, rays: &mut Vec<Ray>, start: Vec3, forward: Vec3) {
-        let (end, color, width) = match self.weapon {
-            Weapon::Seed => (start + forward * 0.27, [1., 0.58, 0.08], 0.065),
-            Weapon::Egg => (start + forward * 0.15, [1., 0.46, 0.06], 0.08),
+        if self.age >= LASER_LIVE {
+            return;
+        }
+        let (end, color, width, glow) = match self.weapon {
+            Weapon::Seed => (start + forward * 0.27, [1., 0.58, 0.08], 0.065, 2.4),
+            Weapon::Egg => (start + forward * 0.15, [1., 0.46, 0.06], 0.08, 2.4),
             Weapon::Zap => {
                 let axis = self.end - start;
                 let reach = axis.length();
@@ -53,33 +186,139 @@ impl Shot {
                     let bend = (std::f32::consts::PI * t).sin() * reach.min(14.) * 0.035;
                     let next =
                         start + axis * t + (side * phase.sin() + up * (phase * 1.73).cos()) * bend;
-                    rays.push(Ray::new(last, next, [0.44, 0.20, 1.], 0.052, self.power));
+                    rays.push(
+                        Ray::new(last, next, [0.44, 0.20, 1.], 0.052, self.power)
+                            .glow(3.4 + 1.6 * self.heat),
+                    );
                     if k % 3 == 1 && k < count && self.age < 4 {
                         let spark = next + (next - last) * 0.40 + up * bend * 1.2;
-                        rays.push(Ray::new(
-                            next,
-                            spark,
-                            [0.30, 0.62, 1.],
-                            0.016,
-                            0.68 * self.power,
-                        ));
+                        rays.push(
+                            Ray::new(next, spark, [0.30, 0.62, 1.], 0.016, 0.68 * self.power)
+                                .glow(2.6),
+                        );
                     }
                     last = next;
                 }
                 return;
             }
-            Weapon::Sling => (self.end, [0.90, 0.66, 0.25], 0.009),
+            Weapon::Sling => (self.end, [0.90, 0.66, 0.25], 0.009, 1.),
             _ => return,
         };
-        rays.push(Ray::new(start, end, color, width, self.power));
+        rays.push(Ray::new(start, end, color, width, self.power).glow(glow));
     }
 }
+
+/// A short spray of hot sparks thrown back off a struck surface. Bounded per hit.
+fn splash(
+    rays: &mut Vec<Ray>,
+    at: Vec3,
+    toward: Vec3,
+    age: u32,
+    count: u32,
+    seed: u32,
+    color: [f32; 3],
+) {
+    let t = age as f32 / 60.;
+    let side = toward.any_orthonormal_vector();
+    let up = toward.cross(side);
+    for k in 0..count.min(10) {
+        let a = k as f32 * 2.399963 + (seed % 31) as f32 * 0.61;
+        let spread = 0.55 + 0.35 * (a * 1.7).sin().abs();
+        let dir = (toward + (side * a.cos() + up * a.sin()) * spread).normalize_or_zero();
+        let speed = 4.5 + 2.5 * (a * 2.3).cos().abs();
+        let head = at + dir * speed * t - Vec3::Y * (4.9 * t * t);
+        let tail = head - dir * (0.10 + 0.6 * t);
+        rays.push(
+            Ray::new(tail, head, color, 0.010, 1. - age as f32 / 10.)
+                .glow(2.8 * (1. - age as f32 / 10.)),
+        );
+    }
+}
+
+/// Bright sparks off a struck rider; `outward` points away from the body.
+pub(super) fn hit_sparks(
+    rays: &mut Vec<Ray>,
+    flashes: &mut Vec<Flash>,
+    at: Vec3,
+    outward: Vec3,
+    age: u32,
+    detail: u8,
+    seed: u64,
+) {
+    if age >= 10 {
+        return;
+    }
+    // Throw the spray up and out so it clears the silhouette from most viewpoints.
+    splash(
+        rays,
+        at + outward * 0.08,
+        (outward + Vec3::Y * 0.9).normalize_or_zero(),
+        age,
+        6 + u32::from(detail.min(2)) * 2,
+        seed as u32,
+        [1., 0.76, 0.38],
+    );
+    if age < 4 {
+        flashes.push(Flash::flare(
+            at + outward * 0.14,
+            [1., 0.66, 0.32],
+            2.4,
+            0.16 + 0.03 * age as f32,
+            1. - age as f32 / 4.,
+        ));
+    }
+}
+
+/// The finishing hit throws a wider, longer spray than any other: it is the reward beat.
+/// The caller drops it entirely under Reduced combat flashes.
+pub(super) fn kill_sparks(
+    rays: &mut Vec<Ray>,
+    flashes: &mut Vec<Flash>,
+    at: Vec3,
+    outward: Vec3,
+    age: u32,
+    detail: u8,
+    seed: u64,
+) {
+    if age >= 16 {
+        return;
+    }
+    let t = age as f32 / 60.;
+    let fade = 1. - age as f32 / 16.;
+    let side = outward.any_orthonormal_vector();
+    let up = outward.cross(side);
+    for k in 0..8 + u32::from(detail.min(2)) * 2 {
+        let a = k as f32 * 2.399963 + (seed % 37) as f32 * 0.43;
+        let spread = 0.8 + 0.5 * (a * 1.3).sin().abs();
+        let dir = (outward + Vec3::Y * 0.5 + (side * a.cos() + up * a.sin()) * spread)
+            .normalize_or_zero();
+        let speed = 6. + 4. * (a * 2.1).cos().abs();
+        let head = at + dir * speed * t - Vec3::Y * (4.9 * t * t);
+        let tail = head - dir * (0.14 + 0.9 * t);
+        rays.push(Ray::new(tail, head, [1., 0.72, 0.34], 0.012, fade).glow(3.2 * fade));
+    }
+    if age < 5 {
+        flashes.push(Flash::flare(
+            at + outward * 0.1,
+            [1., 0.7, 0.35],
+            2.8,
+            0.30 + 0.05 * age as f32,
+            1. - age as f32 / 5.,
+        ));
+    }
+}
+
 pub(super) struct Ray {
     start: Vec3,
     end: Vec3,
     color: [f32; 3],
+    glow: f32,
     width: f32,
     power: f32,
+    mode: f32,
+    /// Minimum half width in pixels, so distant shots stay readable.
+    pixels: f32,
+    phase: f32,
 }
 impl Ray {
     fn new(start: Vec3, end: Vec3, color: [f32; 3], width: f32, power: f32) -> Self {
@@ -87,32 +326,54 @@ impl Ray {
             start,
             end,
             color,
+            glow: 1.,
             width,
             power,
+            mode: 0.,
+            pixels: 3.,
+            phase: 0.,
         }
     }
-    pub fn ribbon(&self, vertices: &mut Vec<Vertex>, eye: Vec3, units_per_pixel: f32) {
+    fn glow(self, glow: f32) -> Self {
+        Self { glow, ..self }
+    }
+    fn beam(self, mode: f32, pixels: f32, phase: f32) -> Self {
+        Self {
+            mode,
+            pixels,
+            phase,
+            ..self
+        }
+    }
+    /// `cap` limits the HDR intensity; 1.0 keeps the effect out of the bloom chain.
+    pub fn ribbon(&self, vertices: &mut Vec<Vertex>, eye: Vec3, units_per_pixel: f32, cap: f32) {
         let axis = self.end - self.start;
-        if axis.length_squared() < 0.00001 {
+        if axis.length_squared() < 0.00001 || self.power <= 0. {
             return;
         }
         let side = axis
             .cross(eye - self.start)
             .try_normalize()
             .unwrap_or_else(|| axis.normalize().any_orthonormal_vector());
-        let point = |pos: Vec3, u: f32| Vertex {
+        let glow = self.glow.min(cap);
+        let rgb = self.color.map(|c| c * glow);
+        let length = axis.length();
+        let point = |pos: Vec3, u: f32, along: f32| Vertex {
             crease: [255, 255, 255, 0],
             p: (pos
-                + side * u * (self.width + pos.distance(eye) * units_per_pixel * 3.) * self.power)
-                .to_array(),
-            n: [self.power, 0., 0.],
-            rgb: self.color,
+                + side
+                    * u
+                    * (self.width + pos.distance(eye) * units_per_pixel * self.pixels)
+                    * self.power.max(0.35))
+            .to_array(),
+            n: [self.power, self.mode, self.phase + along],
+            rgb,
             kind: u,
         };
-        let a = point(self.start, -1.);
-        let b = point(self.start, 1.);
-        let c = point(self.end, 1.);
-        let d = point(self.end, -1.);
+        let a = point(self.start, -1., 0.);
+        let b = point(self.start, 1., 0.);
+        let c = point(self.end, 1., length);
+        let d = point(self.end, -1., length);
         vertices.extend([a, b, c, a, c, d]);
     }
 }
@@ -125,11 +386,17 @@ pub(super) fn zap_charge(
     charge: u8,
     tick: u32,
     speed: f32,
+    rules: Balance,
 ) {
     if charge == 0 {
         return;
     }
-    let max = 60. - 24. * ((speed - 8.) / 12.).clamp(0., 1.);
+    // Full at the charge length of the rules being played or replayed.
+    let max = f32::from(
+        rules
+            .charge_ticks(peck_session::laser_power_at(speed))
+            .max(1),
+    );
     let t = (f32::from(charge) / max).min(1.);
     let offset = |x: f32, y: f32, z: f32| gun.transform_point3(Vec3::new(x, y, z));
     let left = offset(-0.13, 0.44, 0.91);
@@ -141,6 +408,8 @@ pub(super) fn zap_charge(
         radius: 0.035 + t * 0.065,
         strength: 0.65 + t * 0.3,
         color: [0.35, 0.31, 1.],
+        glow: 1.4 + 2.2 * t * t,
+        flare: false,
     });
     for lamp in 0..(t * 3.).ceil() as u8 {
         flashes.push(Flash {
@@ -148,37 +417,50 @@ pub(super) fn zap_charge(
             radius: 0.024 * gun.x_axis.truncate().length(),
             strength: 0.95,
             color: [0.20, 0.76, 1.],
+            glow: 1.6,
+            flare: false,
         });
     }
     let rib = offset(-0.065, 0.428, 0.90 + 0.03 * pulse);
     let next = offset(0.067, 0.45 + 0.022 * pulse, 0.91);
     for (a, b) in [(left, rib), (rib, crown), (crown, next), (next, right)] {
-        rays.push(Ray::new(
-            a,
-            b,
-            [0.27, 0.21, 1.],
-            0.006 + 0.013 * t,
-            0.70 + 0.30 * t,
-        ));
+        rays.push(
+            Ray::new(a, b, [0.27, 0.21, 1.], 0.006 + 0.013 * t, 0.70 + 0.30 * t)
+                .glow(1.5 + 1.8 * t),
+        );
     }
 }
 
 pub(super) struct Flash {
     color: [f32; 3],
+    glow: f32,
     pub centre: Vec3,
     pub radius: f32,
     pub strength: f32,
+    /// A muzzle or impact flare, dropped entirely with Reduced combat flashes.
+    pub flare: bool,
 }
 impl Flash {
-    pub fn draw(&self, out: &mut Vec<Vertex>, eye: Vec3) {
+    fn flare(centre: Vec3, color: [f32; 3], glow: f32, radius: f32, strength: f32) -> Self {
+        Self {
+            color,
+            glow,
+            centre,
+            radius,
+            strength,
+            flare: true,
+        }
+    }
+    pub fn draw(&self, out: &mut Vec<Vertex>, eye: Vec3, cap: f32) {
         let dir = (eye - self.centre).normalize_or_zero();
         let right = Vec3::Y.cross(dir).try_normalize().unwrap_or(Vec3::X);
         let up = dir.cross(right);
+        let glow = self.glow.min(cap);
         let v = |x: f32, y: f32| Vertex {
             crease: [255, 255, 255, 0],
             p: (self.centre + (right * x + up * y) * self.radius).to_array(),
             n: [self.strength, 1., y],
-            rgb: self.color,
+            rgb: self.color.map(|c| c * glow),
             kind: x,
         };
         let [a, b, c, d] = [v(-1., -1.), v(1., -1.), v(1., 1.), v(-1., 1.)];
@@ -232,13 +514,7 @@ pub(super) fn projectile(
                 pos - velocity * t - Vec3::Y * (6.5 * t * t)
             };
             let power = 0.55 - 0.10 * k as f32;
-            rays.push(Ray::new(
-                trail(k),
-                trail(k + 1),
-                [1., 0.58, 0.20],
-                0.028,
-                power,
-            ));
+            rays.push(Ray::new(trail(k), trail(k + 1), [1., 0.58, 0.20], 0.028, power).glow(1.6));
         }
     }
 }
@@ -257,24 +533,30 @@ pub(super) fn egg_burst(
     let fade = 1. - t;
     let radius = 2. * (1. - (1. - t * 2.8).max(0.).powi(2));
     if t < 0.56 {
+        let k = 1. - t / 0.56;
         flashes.push(Flash {
             centre: pos + Vec3::Y * 0.11,
             color: [1., 0.39, 0.026],
             radius: 0.16 + 0.83 * (t * 7.).min(1.),
-            strength: (1. - t / 0.56).powi(2),
+            strength: k * k,
+            glow: 1.5 + 3.5 * k,
+            flare: false,
         });
         for j in 0..24 {
             let edge = |j: usize| {
                 let a = j as f32 * TAU / 24.;
                 pos + Vec3::new(a.cos() * radius, 0.055 + t * 0.18, a.sin() * radius)
             };
-            rays.push(Ray::new(
-                edge(j),
-                edge(j + 1),
-                [1., 0.55, 0.16],
-                0.068 * (1. - t),
-                1. - t / 0.56,
-            ));
+            rays.push(
+                Ray::new(
+                    edge(j),
+                    edge(j + 1),
+                    [1., 0.55, 0.16],
+                    0.068 * (1. - t),
+                    1. - t / 0.56,
+                )
+                .glow(1.4 + 1.6 * k),
+            );
         }
     }
     for j in 0..(8 + usize::from(detail.min(2)) * 4) {
@@ -305,5 +587,282 @@ pub(super) fn egg_burst(
             [0.83, 0.61, 0.37],
             4.,
         );
+    }
+}
+
+/// Client-side burn marks for the authoritative scorch points.
+///
+/// Snapshots carry neither age nor direction and drop distant scorches when their 18
+/// object slots fill, so marks are cached by object id with their surface, the beam's
+/// approach and the tick they were first seen. Up to `MARKS` stay after leaving the
+/// snapshot; the oldest go first.
+#[derive(Default)]
+pub(super) struct Effects {
+    marks: Vec<Mark>,
+    map: Option<ArenaId>,
+    tick: u32,
+    /// Whether the last prepared frame holds light above display white.
+    pub emissive: bool,
+}
+
+struct Mark {
+    id: u32,
+    centre: Vec3,
+    normal: Vec3,
+    along: Vec3,
+    length: f32,
+    width: f32,
+    born: u32,
+}
+
+const MARKS: usize = 64;
+const DECAL_RANGE: f32 = 60.;
+const COOL_TICKS: u32 = 300;
+
+impl Effects {
+    /// Draw every cached burn within range. Returns whether any ember still glows.
+    pub fn scorches(
+        &mut self,
+        map: ArenaId,
+        s: &Snapshot,
+        eye: Vec3,
+        out: &mut Vec<Vertex>,
+        cap: f32,
+    ) -> bool {
+        // A new arena or an earlier tick is a new match: start clean, and treat marks
+        // already on the walls as cold.
+        let rejoined = self.map != Some(map) || s.tick < self.tick;
+        if rejoined {
+            self.marks.clear();
+            self.map = Some(map);
+        }
+        self.tick = s.tick;
+        for o in s
+            .arena
+            .objects
+            .iter()
+            .filter(|o| o.kind == ObjectKind::Scorch)
+        {
+            if self.marks.iter().any(|m| m.id == o.id) {
+                continue;
+            }
+            let pos = graphics(peck_session::unpack(o.xyz));
+            if self.marks.len() >= MARKS {
+                self.marks.remove(0);
+            }
+            self.marks
+                .push(Mark::new(map, s, o.id, pos, eye, !rejoined));
+        }
+        let mut glowing = false;
+        for mark in &self.marks {
+            let range = mark.centre.distance(eye);
+            if range > DECAL_RANGE || mark.length == 0. {
+                continue;
+            }
+            let fade = 1. - ((range - 46.) / (DECAL_RANGE - 46.)).clamp(0., 1.);
+            let age = s.tick.saturating_sub(mark.born) as f32 / 60.;
+            let ember = (-age / 1.15).exp() * (1. - ((age - 3.) / 2.).clamp(0., 1.));
+            glowing |= ember * fade > 0.03;
+            let cool = 1. - ember;
+            let glow = (3.4 * ember).min(cap);
+            let color = [1., 0.55 - 0.37 * cool, 0.20 - 0.16 * cool].map(|c| c * glow);
+            let side = mark.normal.cross(mark.along);
+            let lift = mark.normal * (0.006 + range * 0.00012);
+            let corner = |u: f32, v: f32| Vertex {
+                crease: [255, 255, 255, 0],
+                p: (mark.centre
+                    + lift
+                    + side * (u * mark.width * 0.5)
+                    + mark.along * (v * mark.length * 0.5))
+                    .to_array(),
+                n: [fade, 2., v],
+                rgb: color,
+                kind: u,
+            };
+            let [a, b, c, d] = [
+                corner(-1., -1.),
+                corner(1., -1.),
+                corner(1., 1.),
+                corner(-1., 1.),
+            ];
+            out.extend([a, b, c, a, c, d]);
+        }
+        glowing
+    }
+}
+
+impl Mark {
+    /// `watching` is false on the first frame of a match, when every burn is old.
+    fn new(map: ArenaId, s: &Snapshot, id: u32, pos: Vec3, eye: Vec3, watching: bool) -> Self {
+        // The shooter whose beam ended here, if the shot is still in the snapshot. Only a
+        // burn matched to a shot this moment starts hot: an old scorch that first enters
+        // the 18-object view as the rider approaches is already cold.
+        let near = |end: Vec3| end.distance_squared(pos) < 0.5 * 0.5;
+        let recent = |tick: u32| tick > 0 && s.tick.saturating_sub(tick) < 8;
+        let shooter = if recent(s.own.shot) && near(graphics(s.own.beam)) {
+            Some(graphics(s.own.eye()))
+        } else {
+            s.others
+                .iter()
+                .find(|r| recent(r.last_shot) && near(graphics(peck_session::unpack(r.end))))
+                .map(|r| graphics(r.position()) + Vec3::Y * 1.6)
+        };
+        let born = if watching && shooter.is_some() {
+            s.tick
+        } else {
+            s.tick.saturating_sub(COOL_TICKS)
+        };
+        let approach = (pos - shooter.unwrap_or(eye)).normalize_or_zero();
+        // Lay the burn against the actual collision plane. Try the beam's own direction
+        // first, then the six axes. Trace deltas are in simulation axes.
+        let hit = std::iter::once(graphics(approach * 0.3))
+            .chain(
+                [
+                    Vec3::X,
+                    Vec3::NEG_X,
+                    Vec3::Y,
+                    Vec3::NEG_Y,
+                    Vec3::Z,
+                    Vec3::NEG_Z,
+                ]
+                .map(|ray| ray * 0.14),
+            )
+            .filter(|delta| delta.length_squared() > 0.)
+            .filter_map(|delta| {
+                map.trace(graphics(pos), delta, 0., 0.)
+                    .map(|(t, n)| (t * delta.length(), pos + graphics(delta) * t, graphics(n)))
+            })
+            .min_by(|a, b| a.0.total_cmp(&b.0));
+        // Cache a miss as an empty mark so it is not traced again every frame.
+        let Some((surface, normal)) = hit.and_then(|(_, at, n)| Some((at, n.try_normalize()?)))
+        else {
+            return Self {
+                id,
+                centre: pos,
+                normal: Vec3::Y,
+                along: Vec3::X,
+                length: 0.,
+                width: 0.,
+                born,
+            };
+        };
+        let graze = 1. - approach.dot(normal).abs();
+        let along = (approach - normal * approach.dot(normal))
+            .try_normalize()
+            .unwrap_or_else(|| normal.any_orthonormal_vector());
+        let jitter = ((id as f32) * 12.9898).sin().abs();
+        Self {
+            id,
+            centre: surface,
+            normal,
+            along,
+            length: 0.6 + 0.6 * graze.max(0.2 * jitter),
+            width: 0.30 + 0.10 * jitter,
+            born,
+        }
+    }
+}
+
+/// Whether any of `points` may fall in the view: false only when all of them lie outside one
+/// clip plane, which is widened by a margin so ribbons widened to a minimum pixel size stay in.
+fn any_in_view(view: glam::Mat4, points: impl Iterator<Item = Vec3>) -> bool {
+    let clip: Vec<_> = points.map(|p| view * p.extend(1.)).collect();
+    let outside = |plane: fn(glam::Vec4) -> bool| clip.iter().all(|c| plane(*c));
+    !(clip.is_empty()
+        || outside(|c| c.x < -1.1 * c.w)
+        || outside(|c| c.x > 1.1 * c.w)
+        || outside(|c| c.y < -1.1 * c.w)
+        || outside(|c| c.y > 1.1 * c.w)
+        || outside(|c| c.z < 0.)
+        || outside(|c| c.z > c.w))
+}
+
+/// Whether any triangle in `vertices` (a triangle list) may cover a pixel of the view.
+pub(super) fn in_view(view: glam::Mat4, vertices: &[Vertex]) -> bool {
+    vertices
+        .chunks_exact(3)
+        .any(|tri| any_in_view(view, tri.iter().map(|v| Vec3::from_array(v.p))))
+}
+
+/// Whether a burn in `vertices` that still glows may cover a pixel of the view. A burn's
+/// colour is its ember glow, 3.4 times the ember, which `Effects::scorches` counts as glowing
+/// from 0.03.
+pub(super) fn ember_in_view(view: glam::Mat4, vertices: &[Vertex]) -> bool {
+    vertices.chunks_exact(3).any(|tri| {
+        tri.iter().any(|v| v.rgb[0] >= 0.1)
+            && any_in_view(view, tri.iter().map(|v| Vec3::from_array(v.p)))
+    })
+}
+
+/// Whether a point light may light anything in the view, tested by its bounding box.
+pub(super) fn light_in_view(view: glam::Mat4, centre: Vec3, reach: f32) -> bool {
+    let corner = |k: u32| {
+        Vec3::new(
+            [-1., 1.][(k & 1) as usize],
+            [-1., 1.][(k >> 1 & 1) as usize],
+            [-1., 1.][(k >> 2) as usize],
+        )
+    };
+    any_in_view(view, (0..8).map(|k| centre + corner(k) * reach))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use peck_session::{Game, ObjectView, Rules};
+
+    #[test]
+    fn only_burns_matched_to_a_shot_start_hot() {
+        let game = Game::new(
+            Rules {
+                bots: 1,
+                ..Default::default()
+            },
+            42,
+        );
+        let mut snap = game.snapshot(1001).unwrap();
+        snap.arena.objects.clear();
+        snap.own.shot = 0;
+        snap.tick = 600;
+        let eye = snap.own.eye();
+        let (dir, range) = (0..72)
+            .find_map(|k| {
+                let a = k as f32 * 0.0873;
+                let dir = Vec3::new(a.sin(), -0.02, a.cos()).normalize();
+                let (t, n) = snap.arena.map.trace(eye, dir * 40., 0., 0.)?;
+                (n.y.abs() < 0.5).then_some((dir, 40. * t))
+            })
+            .expect("a wall around the spawn");
+        let end = eye + dir * range;
+        let scorch = |id| ObjectView {
+            velocity: [0; 3],
+            id,
+            kind: ObjectKind::Scorch,
+            life_left: 255,
+            livery: 0,
+            xyz: (end - dir * 0.04).to_array().map(|c| (c * 128.) as i16),
+            yaw: 0,
+        };
+        let map = snap.arena.map;
+        let mut fx = Effects::default();
+        let mut out = Vec::new();
+        assert!(!fx.scorches(map, &snap, graphics(eye), &mut out, f32::INFINITY));
+        snap.tick += 1;
+        snap.arena.objects.push(scorch(7));
+        assert!(
+            !fx.scorches(map, &snap, graphics(eye), &mut out, f32::INFINITY),
+            "an old burn entering the view stays cold"
+        );
+        assert_eq!(out.len(), 6, "the cold burn is still drawn");
+        snap.tick += 1;
+        snap.own.shot = snap.tick;
+        snap.own.beam = end;
+        snap.arena.objects.push(scorch(8));
+        out.clear();
+        assert!(
+            fx.scorches(map, &snap, graphics(eye), &mut out, f32::INFINITY),
+            "a burn from the shot just fired glows"
+        );
+        assert_eq!(out.len(), 12);
     }
 }

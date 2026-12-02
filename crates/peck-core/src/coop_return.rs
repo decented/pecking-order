@@ -1,0 +1,532 @@
+//! Spring decks in the service apron behind the Coop's banked oval.
+use crate::{Rider, Vec3, arena};
+pub const HALF_WIDTH: f32 = 2.5;
+pub const HALF_DEPTH: f32 = 1.35;
+
+pub const DECKS: [Vec3; 8] = [
+    Vec3::new(65., 0., 0.),
+    Vec3::new(-65., 0., 0.),
+    Vec3::new(0., 0., 106.8),
+    Vec3::new(0., 0., -106.8),
+    Vec3::new(55.7, 0., 80.2),
+    Vec3::new(-55.7, 0., 80.2),
+    Vec3::new(55.7, 0., -80.2),
+    Vec3::new(-55.7, 0., -80.2),
+];
+
+/// The end straights have a narrower apron. Keep a walking lane beside those beds.
+pub fn half_depth(deck: Vec3) -> f32 {
+    if deck.x == 0. { 0.80 } else { HALF_DEPTH }
+}
+
+fn radial(pos: Vec3) -> Vec3 {
+    Vec3::new(pos.x, 0., pos.z - pos.z.clamp(-43., 43.))
+}
+
+pub fn inward(deck: Vec3) -> Vec3 {
+    -radial(deck).normalize()
+}
+
+fn nearest(pos: Vec3) -> Vec3 {
+    DECKS
+        .into_iter()
+        .min_by(|a, b| {
+            pos.distance_squared(*a)
+                .total_cmp(&pos.distance_squared(*b))
+        })
+        .unwrap()
+}
+
+pub fn return_deck(pos: Vec3) -> Option<Vec3> {
+    (pos.y < 4.65 && radial(pos).length_squared() > 61.6 * 61.6).then(|| nearest(pos))
+}
+
+/// Allow for the distance a mounted rider will travel while reacting to the HUD.
+pub fn guided_return_deck(rider: &Rider) -> Option<Vec3> {
+    let deck = return_deck(rider.pos)?;
+    let motion = rider.vel.with_y(0.);
+    if rider.kit.foot_ticks != 0
+        || motion.length_squared() < 36.
+        || deck.distance_squared(rider.pos) < 36.
+    {
+        return Some(deck);
+    }
+    Some(nearest(rider.pos + motion.clamp_length_max(20.) * 0.55))
+}
+
+/// A tight turn at riding speed can carry the rider in a circle around the pad.
+pub fn ease_onto_deck(rider: &Rider, heading: Vec3, deck: Vec3) -> bool {
+    let offset = (deck - rider.pos).with_y(0.);
+    let toward = offset.normalize_or_zero();
+    rider.kit.foot_ticks == 0
+        && rider.speed() < 10.
+        && offset.length_squared() < 25.
+        && heading.with_y(0.).normalize_or_zero().dot(toward) < 0.35
+        && rider.vel.dot(toward) < 3.
+}
+
+/// Give the HUD a point on the apron when riding straight at the deck would hit the bank.
+pub fn approach_waypoint(pos: Vec3, deck: Vec3) -> Option<Vec3> {
+    let start = pos.with_y(0.3);
+    let travel = deck.with_y(start.y) - start;
+    let (t, normal) = crate::ArenaId::Coop.trace(start, travel, crate::RADIUS, crate::HEIGHT)?;
+    let turn = start + travel * t + normal * 3.;
+    // Leave a rider's width between the turn and the perimeter rail.
+    let limit_x = arena::HALF_WIDTH - 1.1;
+    let limit_z = arena::HALF_LENGTH - 1.1;
+    Some(Vec3::new(
+        turn.x.clamp(-limit_x, limit_x),
+        0.,
+        turn.z.clamp(-limit_z, limit_z),
+    ))
+}
+
+/// When chasing a loose ostrich on the apron, walk around an intervening live
+/// spring. The jockey only needs to reach the saddle from one side.
+pub fn chase_waypoint(rider: &Rider, bird: Vec3) -> Option<Vec3> {
+    let deck = return_deck(rider.pos)?;
+    if rider.kit.foot_ticks == 0 || return_deck(bird).is_none() || rider.pos.y > 1. {
+        return None;
+    }
+    let from = rider.pos.with_y(0.);
+    if from.distance_squared(deck) > 16. * 16. {
+        return None;
+    }
+    let forward = inward(deck);
+    let side = forward.cross(Vec3::Y);
+    let bed_depth = half_depth(deck);
+    let crosses = |a: Vec3, b: Vec3| {
+        // Separating axes for a line segment and the rotated deck rectangle.
+        let mid = (a + b) * 0.5 - deck;
+        let half = (b - a) * 0.5;
+        let (x, z) = (mid.dot(side), mid.dot(forward));
+        let (dx, dz) = (half.dot(side), half.dot(forward));
+        x.abs() <= HALF_WIDTH + dx.abs()
+            && z.abs() <= bed_depth + dz.abs()
+            && (x * dz - z * dx).abs() <= HALF_WIDTH * dz.abs() + bed_depth * dx.abs()
+    };
+    let mount_edge = |at: Vec3| {
+        // Leave enough room to finish a jump beside a bird parked on the deck.
+        let delta = (bird - at).with_y(0.);
+        let reach = (1.85_f32.powi(2) - bird.y.powi(2)).max(0.).sqrt();
+        bird.with_y(0.) - delta.clamp_length_max(reach)
+    };
+    if !crosses(from, mount_edge(from)) {
+        return None;
+    }
+    let clear = |a: Vec3, b: Vec3| {
+        !crosses(a, b)
+            && crate::ArenaId::Coop
+                .trace(a + Vec3::Y * 0.12, b - a, crate::RADIUS, 1.5)
+                .is_none()
+    };
+    let width = side * (HALF_WIDTH + 0.45);
+    let depth = forward * (bed_depth + 0.32);
+    let skirt = [
+        deck + depth,
+        deck + depth + width,
+        deck + width,
+        deck + width - depth,
+        deck - depth,
+        deck - depth - width,
+        deck - width,
+        deck - width + depth,
+    ];
+    let mut best = None;
+    for entry in skirt {
+        if from.distance_squared(entry) < 0.02 || !clear(from, entry) {
+            continue;
+        }
+        for exit in skirt {
+            let goal = mount_edge(exit);
+            if clear(entry, exit) && clear(exit, goal) {
+                let length = from.distance(entry) + entry.distance(exit) + exit.distance(goal);
+                if best.is_none_or(|(d, _)| length < d) {
+                    best = Some((length, entry));
+                }
+            }
+        }
+    }
+    best.map(|(_, at)| at)
+}
+
+fn deck_offset(pos: Vec3, deck: Vec3, forward: Vec3) -> (f32, f32) {
+    let delta = pos - deck;
+    (delta.dot(forward.cross(Vec3::Y)).abs(), delta.dot(forward))
+}
+
+fn launch(r: &mut Rider, forward: Vec3) {
+    r.vel = Vec3::Y * 18.5 + forward;
+    r.grounded = false;
+    r.flapped = false;
+    r.slide = 0;
+}
+
+fn foot_overlaps_deck(pos: Vec3, deck: Vec3, forward: Vec3, depth: f32) -> bool {
+    let (side, along) = deck_offset(pos, deck, forward);
+    let dx = (side - HALF_WIDTH).max(0.);
+    let dz = (along.abs() - depth).max(0.);
+    dx * dx + dz * dz <= crate::RADIUS * crate::RADIUS
+}
+
+pub(crate) fn move_rider(r: &mut Rider, takeoff: Option<Vec3>, schema: u8) {
+    // The service apron is playable. Crossing the actual safety net or falling
+    // below the foundation instead returns the rider to the closest spring.
+    if r.pos.y < -3.
+        || r.pos.x.abs() > arena::HALF_WIDTH + 0.12
+        || r.pos.z.abs() > arena::HALF_LENGTH + 0.12
+    {
+        r.pos = nearest(r.pos) + Vec3::Y * 0.01;
+        r.vel = Vec3::ZERO;
+        r.grounded = true;
+    }
+    if r.pos.y > 6.5 || radial(r.pos).length_squared() < 60. * 60. {
+        return;
+    }
+    let deck = nearest(r.pos);
+    let forward = inward(deck);
+    let (side, along) = deck_offset(r.pos, deck, forward);
+    let depth = if schema >= 29 {
+        half_depth(deck)
+    } else {
+        HALF_DEPTH
+    };
+    let jumped_on_spring = takeoff.is_some_and(|start| {
+        start.y < 0.4
+            && (foot_overlaps_deck(start, deck, forward, depth)
+                || foot_overlaps_deck(r.pos, deck, forward, depth))
+    });
+    if jumped_on_spring
+        || (r.grounded && r.pos.y < 0.4 && side <= HALF_WIDTH && along.abs() <= depth)
+    {
+        launch(r, forward);
+    } else if r.vel.y > 0.
+        && r.pos.y >= 5.15
+        && side < HALF_WIDTH + 1.4
+        && (-2.8..4.).contains(&along)
+    {
+        // Clear the tall outside lip first, then push across the racing surface.
+        r.vel.x = forward.x * 18.;
+        r.vel.z = forward.z * 18.;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{ArenaId, Input, move_on};
+
+    #[test]
+    fn mounted_guide_accounts_for_momentum_between_springs() {
+        let mut rider = Rider::spawn(1, 0);
+        rider.pos = Vec3::new(65.5, 0.01, -46.);
+        rider.vel = Vec3::Z * 16.6;
+        assert_eq!(guided_return_deck(&rider), Some(DECKS[0]));
+        rider.kit.foot_ticks = 1;
+        assert_eq!(guided_return_deck(&rider), Some(DECKS[6]));
+        rider.kit.foot_ticks = 0;
+        rider.vel = Vec3::ZERO;
+        assert_eq!(guided_return_deck(&rider), Some(DECKS[6]));
+    }
+
+    #[test]
+    fn following_the_guide_boards_the_spring_on_a_tight_turn() {
+        let mut rider = Rider::spawn(1, 0);
+        rider.pos = Vec3::new(60., 0.01, 86.);
+        rider.vel = Vec3::Y.cross(radial(rider.pos).normalize()) * 12.;
+        let mut yaw = rider.vel.x.atan2(rider.vel.z);
+        rider.grounded = true;
+        let mut eased = false;
+        for _ in 0..240 {
+            let deck = guided_return_deck(&rider).unwrap();
+            let turn = approach_waypoint(rider.pos, deck);
+            let offset = turn.unwrap_or(deck) - rider.pos;
+            let steer = (offset.x.atan2(offset.z) - yaw + std::f32::consts::PI)
+                .rem_euclid(std::f32::consts::TAU)
+                - std::f32::consts::PI;
+            let ease =
+                turn.is_none() && ease_onto_deck(&rider, Vec3::new(yaw.sin(), 0., yaw.cos()), deck);
+            eased |= ease;
+            yaw += steer.clamp(-2_f32.to_radians(), 2_f32.to_radians());
+            let input = Input {
+                yaw: (yaw * 10430.378) as i32 as i16,
+                forward: i8::from(!ease),
+                ..Default::default()
+            };
+            move_on(ArenaId::Coop, &mut rider, input, false);
+            if rider.vel.y > 15. {
+                break;
+            }
+        }
+        assert!(eased && rider.vel.y > 15.);
+    }
+
+    #[test]
+    fn a_jockey_can_round_each_spring_to_reach_a_loose_bird() {
+        for deck in DECKS {
+            let along = inward(deck).cross(Vec3::Y);
+            for bird in [deck, deck + along * 6., deck - along * 6.] {
+                let mut rider = Rider::spawn(1, 0);
+                rider.pos = deck
+                    + along
+                        * if (bird - deck).dot(along) < 0. {
+                            8.
+                        } else {
+                            -8.
+                        }
+                    + Vec3::Y * 0.01;
+                rider.vel = Vec3::ZERO;
+                rider.kit.foot_ticks = 60;
+                for _ in 0..240 {
+                    if ArenaId::Coop.can_mount(&rider, bird) {
+                        break;
+                    }
+                    let delta = chase_waypoint(&rider, bird).unwrap_or(bird) - rider.pos;
+                    let input = Input {
+                        yaw: (libm::atan2f(delta.x, delta.z) * 10430.378) as i32 as i16,
+                        forward: 1,
+                        ..Default::default()
+                    };
+                    move_on(ArenaId::Coop, &mut rider, input, false);
+                    assert!(rider.vel.y < 10., "unexpected launch at {deck}");
+                }
+                assert!(ArenaId::Coop.can_mount(&rider, bird), "{deck} to {bird}");
+            }
+        }
+    }
+
+    #[test]
+    fn each_deck_returns_mounted_and_dismounted_riders_without_input_or_lost_health() {
+        for deck in DECKS {
+            let forward = inward(deck);
+            let side = forward.cross(Vec3::Y);
+            for foot in [0, 240] {
+                for offset in [-2.35, 0., 2.35] {
+                    let mut rider = Rider::spawn(1, 0);
+                    rider.pos = deck + side * offset + Vec3::Y * 0.02;
+                    rider.vel = Vec3::ZERO;
+                    rider.hp = 13;
+                    rider.kit.foot_ticks = foot;
+                    let mut peak = 0.0f32;
+                    let mut landed = None;
+                    for tick in 1..=180 {
+                        move_on(ArenaId::Coop, &mut rider, Input::default(), false);
+                        peak = peak.max(rider.pos.y);
+                        if peak > 5. && rider.grounded && rider.vel.y <= 0.5 {
+                            landed = Some(tick);
+                            break;
+                        }
+                    }
+                    assert!(
+                        landed.is_some() && radial(rider.pos).length() < 59.,
+                        "deck {deck}, foot {foot}, offset {offset}, end {}, peak {peak}, landed {landed:?}",
+                        rider.pos
+                    );
+                    assert_eq!(rider.hp, 13);
+                }
+            }
+        }
+    }
+    #[test]
+    fn jumping_as_the_feet_cross_a_spring_launches_on_first_contact() {
+        for deck in DECKS {
+            let side = inward(deck).cross(Vec3::Y);
+            for foot in [false, true] {
+                let mut rider = Rider::spawn(1, 0);
+                rider.kit.foot_ticks = if foot { 1 } else { 0 };
+                rider.pos = deck - side * 7. + Vec3::Y * 0.001;
+                rider.vel = side * if foot { 5. } else { 16. };
+                let run = Input {
+                    forward: 1,
+                    yaw: (libm::atan2f(side.x, side.z) * 10430.378) as i32 as i16,
+                    ..Default::default()
+                };
+                let mut launch_tick = None;
+                for tick in 1..=180 {
+                    let mut walking = rider;
+                    move_on(ArenaId::Coop, &mut walking, run, false);
+                    if launch_tick.is_none() && walking.vel.y > 15. {
+                        let jump = Input {
+                            buttons: crate::JUMP,
+                            ..run
+                        };
+                        let mut previous = rider;
+                        crate::movement::move_with_rules(
+                            ArenaId::Coop,
+                            &mut previous,
+                            jump,
+                            false,
+                            22,
+                        );
+                        assert!(previous.vel.y < 9.);
+                        move_on(ArenaId::Coop, &mut rider, jump, false);
+                        assert!(rider.vel.y > 18., "{deck:?} on foot {foot}");
+                        launch_tick = Some(tick);
+                    } else {
+                        rider = walking;
+                    }
+                    if launch_tick.is_some() && rider.grounded && radial(rider.pos).length() < 59. {
+                        break;
+                    }
+                }
+                assert!(
+                    launch_tick.is_some() && rider.grounded && radial(rider.pos).length() < 59.
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn riding_into_the_old_outer_wall_now_returns_to_the_infield() {
+        let mut original = Rider::spawn(1, 0);
+        original.pos = Vec3::new(65., 0.01, 0.);
+        original.vel = Vec3::ZERO;
+        let mut current = original;
+        let input = Input {
+            forward: 1,
+            yaw: -16384,
+            ..Default::default()
+        };
+        for _ in 0..156 {
+            crate::movement::move_with_rules(ArenaId::Coop, &mut original, input, false, 16);
+            move_on(ArenaId::Coop, &mut current, input, false);
+        }
+        assert!(original.pos.x > 62. && original.pos.y < 0.1);
+        assert!(current.pos.x < 46. && current.hp == original.hp);
+        println!(
+            "Identical forward input for 2.6 s: old {}, current {}",
+            original.pos, current.pos
+        );
+    }
+
+    #[test]
+    fn ride_from_the_infield_over_the_lip_then_back_from_the_service_lane() {
+        let mut rider = Rider::spawn(1, 0);
+        let mut ticks = 0;
+        let mut visited_apron = false;
+        for (x, z) in [(-3., -53.), (65., -53.), (65., 0.)] {
+            let mut reached = false;
+            for _ in 0..1800 {
+                let delta = Vec3::new(x, 0., z) - rider.pos.with_y(0.);
+                if delta.length() < 1.2 || (z == 0. && rider.vel.y > 15.) {
+                    reached = true;
+                    break;
+                }
+                let input = Input {
+                    yaw: (libm::atan2f(delta.x, delta.z) * 10430.378) as i32 as i16,
+                    forward: i8::from(rider.speed() < 9.),
+                    ..Default::default()
+                };
+                move_on(ArenaId::Coop, &mut rider, input, true);
+                ticks += 1;
+                visited_apron |= return_deck(rider.pos).is_some() && rider.pos.y < 0.3;
+            }
+            assert!(reached, "failed to reach ({x}, {z}) from {}", rider.pos);
+        }
+        assert!(visited_apron);
+        for _ in 0..180 {
+            move_on(ArenaId::Coop, &mut rider, Input::default(), true);
+        }
+        assert!(rider.pos.x < 58. && rider.grounded, "{}", rider.pos);
+        println!(
+            "Reached the east spring in {ticks} ticks and landed at {}",
+            rider.pos
+        );
+    }
+
+    #[test]
+    fn the_marked_route_is_rideable_from_both_straights_and_all_around_the_bends() {
+        let mut starts = Vec::new();
+        for side in [-1., 1.] {
+            for z in [-41., -25., -9., 7., 23., 39.] {
+                starts.push(Vec3::new(side * 64., 0.01, z));
+            }
+            for segment in 0..32 {
+                let angle = (segment as f32 + 0.5) * std::f32::consts::PI / 32.;
+                for radius in [62.55, 63.5, 66., 75.] {
+                    let x = (side * radius * angle.cos()).clamp(-66.8, 66.8);
+                    let z = (side * (43. + radius * angle.sin())).clamp(-107.7, 107.7);
+                    starts.push(Vec3::new(x, 0.01, z));
+                }
+            }
+            starts.push(Vec3::new(side * 66.8, 0.01, 107.7));
+            starts.push(Vec3::new(side * 66.8, 0.01, -107.7));
+        }
+        for start in starts {
+            let mut rider = Rider::spawn(1, 0);
+            rider.pos = start;
+            rider.vel = Vec3::ZERO;
+            let mut launched = false;
+            for _ in 0..1800 {
+                let mut input = Input::default();
+                if !launched && let Some(at) = return_deck(rider.pos) {
+                    let delta = at - rider.pos;
+                    input.forward = 1;
+                    input.yaw = (libm::atan2f(delta.x, delta.z) * 10430.378) as i32 as i16;
+                }
+                move_on(ArenaId::Coop, &mut rider, input, false);
+                launched |= rider.vel.y > 15.;
+                if launched && rider.grounded && radial(rider.pos).length() < 59. {
+                    break;
+                }
+            }
+            assert!(
+                launched && radial(rider.pos).length() < 59.,
+                "from {start} ended at {}",
+                rider.pos
+            );
+        }
+    }
+
+    #[test]
+    fn the_spring_guide_points_around_the_bank_until_the_deck_is_reachable() {
+        for side in [-1., 1.] {
+            for end in [-1., 1.] {
+                let mut rider = Rider::spawn(1, 0);
+                rider.pos = Vec3::new(side * 63., 0.01, end * 41.);
+                rider.vel = Vec3::ZERO;
+                let deck = return_deck(rider.pos).unwrap();
+                let turn = approach_waypoint(rider.pos, deck).unwrap();
+                assert!(approach_waypoint(rider.pos, turn).is_none());
+                let mut saw_spring = false;
+                for _ in 0..900 {
+                    let target = approach_waypoint(rider.pos, deck).unwrap_or(deck);
+                    saw_spring |= target == deck;
+                    let delta = target - rider.pos;
+                    let input = Input {
+                        forward: 1,
+                        yaw: (libm::atan2f(delta.x, delta.z) * 10430.378) as i32 as i16,
+                        ..Default::default()
+                    };
+                    move_on(ArenaId::Coop, &mut rider, input, false);
+                    if rider.vel.y > 15. {
+                        break;
+                    }
+                }
+                assert!(saw_spring && rider.vel.y > 15.);
+            }
+        }
+    }
+
+    #[test]
+    fn an_escape_beyond_the_safety_net_returns_to_the_arena() {
+        for outside in [
+            Vec3::new(-75., 6., 3.),
+            Vec3::new(68.65, 1.26, 8.),
+            Vec3::new(-4., 1.26, -109.65),
+            Vec3::new(26., -8., 118.),
+            Vec3::new(0., -5., 0.),
+        ] {
+            let mut rider = Rider::spawn(1, 0);
+            rider.pos = outside;
+            for _ in 0..150 {
+                move_on(ArenaId::Coop, &mut rider, Input::default(), false);
+            }
+            assert!(
+                rider.grounded && radial(rider.pos).length() < 59.,
+                "{}",
+                rider.pos
+            );
+        }
+    }
+}

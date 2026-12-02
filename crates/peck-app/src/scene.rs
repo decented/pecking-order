@@ -1,15 +1,30 @@
+#[cfg(test)]
+#[path = "cake_capture.rs"]
+mod cake_capture;
+#[path = "cake_mesh.rs"]
+mod cake_mesh;
 #[path = "combat_fx.rs"]
 mod combat_fx;
 #[path = "impact.rs"]
 mod impact;
+#[cfg(test)]
+#[path = "jockey_capture.rs"]
+mod jockey_capture;
 #[path = "marshal_board.rs"]
 mod marshal_board;
+#[path = "ragdoll.rs"]
+pub(crate) mod ragdoll;
+#[cfg(test)]
+#[path = "ragdoll_capture.rs"]
+mod ragdoll_capture;
+#[path = "training_gate.rs"]
+mod training_gate;
 use bytemuck::{Pod, Zeroable};
 use character_render::{CharDraw, CharView, CharacterAsset, CharacterRenderer};
 use combat_fx::Shot;
 use glam::{Mat4, Vec3};
 use peck_session::ArenaId;
-use peck_session::{GATES, Input, Snapshot, unpack};
+use peck_session::{GATES, Input, Snapshot, Weapon, unpack};
 use wgpu::util::DeviceExt;
 pub const ARENA: &[u8] = include_bytes!("../../../assets/runtime/course.glb");
 pub const BIRD: &[u8] = include_bytes!("../../../assets/runtime/copper-kite.glb");
@@ -46,14 +61,59 @@ fn mount_index(livery: u64, pos: Vec3, eye: Vec3, detail: u8) -> usize {
             0
         }
 }
+struct MountPose {
+    crown: crate::rival_marker::Crown,
+    model: Mat4,
+    palette: Vec<Mat4>,
+    saddle: Mat4,
+    pupils: [Vec3; 2],
+}
+
+// All mount assets are fitted to one unit tall. Leave clearance above the crest
+// and use the eye joint to frame shorter-necked breeds without moving the aim ray.
+const SADDLE_DROP: f32 = 1.065;
+const SADDLE_FOV: f32 = 78.;
+
+struct SaddleView {
+    reach: f32,
+    scale: f32,
+}
+impl SaddleView {
+    fn new(eyes: Vec3) -> Self {
+        let half_angle = (SADDLE_FOV.to_radians() * 0.5).tan();
+        // The resting eyes sit at most 70 percent of the way down the reference view.
+        let reach = ((SADDLE_DROP - eyes.y) / (0.4 * half_angle) - eyes.z).max(0.23);
+        Self {
+            reach,
+            // Keep the eye joint at its original depth against nearby scenery.
+            scale: (eyes.z + 0.23) / (eyes.z + reach),
+        }
+    }
+
+    fn model(&self, camera: Mat4, fov: f32, travel: f32, lift: f32, swing: f32) -> Mat4 {
+        let lens = ((fov.to_radians() * 0.5).tan() / (SADDLE_FOV.to_radians() * 0.5).tan()).min(1.);
+        // The fitted saddle model compresses lateral neck travel. Lean into the
+        // stroke about the rider's eye while the camera itself stays level.
+        camera
+            * Mat4::from_rotation_y(-0.30 * swing)
+            * Mat4::from_scale(Vec3::new(lens, lens, 1.) * self.scale)
+            * Mat4::from_translation(Vec3::new(0., lift - SADDLE_DROP, self.reach + travel))
+    }
+}
+
 struct Mount {
+    bounds: crate::equipment::SkinBounds,
+    head_bounds: [crate::rival_marker::CrownMesh; 3],
+    shadow: rider_shadow::Rig,
     clips: crate::gait::MountClips,
     body_mask: u64,
     kit_masks: [[u64; 3]; 3],
     toes: [usize; 2],
     pupils: [usize; 2],
     eye_node: usize,
+    neck_base: usize,
     eye_rest_inverse: Mat4,
+    saddle_view: SaddleView,
     asset: CharacterAsset,
     handle: usize,
     saddle: usize,
@@ -73,6 +133,13 @@ pub const CREST: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/crest.png"));
 pub const DEPTH: wgpu::TextureFormat = wgpu::TextureFormat::Depth32Float;
 pub fn graphics(p: Vec3) -> Vec3 {
     Vec3::new(p.x, p.y, -p.z)
+}
+/// Place the course posts and their HUD marker on the same arena surface.
+pub fn course_surface(map: ArenaId, point: Vec3) -> Vec3 {
+    let y = map
+        .trace(point.with_y(25.), Vec3::NEG_Y * 28., 0., 0.)
+        .map_or(point.y, |(t, _)| 25. - t * 28.);
+    point.with_y(y)
 }
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
@@ -272,21 +339,48 @@ fn arena_vertices(map: ArenaId) -> Result<Vec<Vertex>, String> {
     }
     Ok(v)
 }
+#[path = "rider_shadow.rs"]
+mod rider_shadow;
 #[path = "stadium.rs"]
 mod stadium;
 #[path = "track_shadow.rs"]
 mod track_shadow;
-fn mesh(map: ArenaId) -> Result<Vec<Vertex>, String> {
+/// Parts of an arena mesh that lower detail tiers leave out.
+#[derive(Clone, Copy, Default)]
+struct Detail {
+    /// The tail of the course that Ultra low and Low leave out: the trackside dressing and
+    /// the crowd quads finer than their tier.
+    tail: [u32; 2],
+    /// Trailing vertices that are drawn before the rest when the whole arena is drawn: skins
+    /// that sit a few centimetres proud of the walls hide those walls from the depth test, so
+    /// the walls' fragments are never shaded.
+    early: u32,
+}
+fn mesh(map: ArenaId) -> Result<(Vec<Vertex>, Detail), String> {
+    let mut detail = Detail::default();
     let mut v = arena_vertices(map)?;
     if map == ArenaId::Coop {
         stadium::dress(&mut v);
+        // The crowd and then the skins and boards follow the stands, hulls and walls they
+        // stand on or sit a few centimetres proud of, so they still win depth ties at range.
+        let crowd = stadium::crowd_tiers(&mut v);
+        let core = v.len();
+        stadium::trackside(&mut v);
+        detail.tail = crowd.map(|n| (n + v.len() - core) as u32);
     } else {
         stadium::landscape(&mut v, map);
+        // Skins, floor detail and props go last so that Low and Ultra low can leave them out.
+        let core = v.len();
+        stadium::dressing(&mut v, map);
+        let tail = (v.len() - core) as u32;
+        detail.tail = [tail; 2];
+        detail.early = tail;
     }
-    Ok(v)
+    Ok((v, detail))
 }
 #[derive(Clone, Copy)]
 struct Reaction {
+    ground_tilt: glam::Quat,
     hp: u8,
     side: f32,
     mounted: bool,
@@ -300,7 +394,7 @@ fn shown_weapon(
     shot: u32,
     now: u32,
 ) -> peck_session::Weapon {
-    if shot > 0 && now.saturating_sub(shot) < 7 && fired.ammo() > 0 {
+    if shot > 0 && now.saturating_sub(shot) < 7 && fired.uses_ammo() {
         fired
     } else {
         held
@@ -308,6 +402,36 @@ fn shown_weapon(
 }
 fn spent_egg(weapon: peck_session::Weapon, fired: u32, now: u32) -> bool {
     weapon == peck_session::Weapon::Egg && fired > 0 && now.saturating_sub(fired) < 24
+}
+
+// The local neck axes follow the sloping neck. Roll reaches sideways and twist
+// keeps the bill pointing into the reach. A point behind the mount drops out.
+fn peck_swing(yaw: i16, to_impact: Vec3, reach: f32) -> f32 {
+    let line = to_impact.with_y(0.).normalize_or_zero();
+    let (x, z) = (f32::from(yaw) / 10430.378).sin_cos();
+    let forward = line.dot(Vec3::new(x, 0., z)).max(0.);
+    let side = line.dot(Vec3::new(z, 0., -x));
+    1.8 * side * forward * reach
+}
+
+fn peck_turn(swing: f32) -> glam::Quat {
+    glam::Quat::from_axis_angle(Vec3::new(0., -0.5, 0.75_f32.sqrt()), swing)
+}
+
+// The first fully extended pose in the authored Strike clip is at 0.15 seconds.
+const STRIKE_CONTACT: f32 = 0.15;
+
+fn peck_extension(weapon: peck_session::Weapon, fired: u32, now: u32) -> Option<f32> {
+    let age = now.checked_sub(fired)?;
+    if weapon != peck_session::Weapon::Peck || fired == 0 || age >= 24 {
+        return None;
+    }
+    let travel = if age <= 3 {
+        age as f32 / 3.
+    } else {
+        (23 - age) as f32 / 20.
+    };
+    Some(travel * travel * (3. - 2. * travel))
 }
 fn impact_pose(r: &Reaction, tick: u32) -> Mat4 {
     if r.hit == 0 {
@@ -327,11 +451,47 @@ fn impact_pose(r: &Reaction, tick: u32) -> Mat4 {
 #[derive(Clone, Copy)]
 pub enum Camera {
     Opening,
+    Finish,
+    Fallen,
     Rider(Option<Input>),
     Trackside,
     Chase,
     RideChase(Input, bool),
     Preview(ArenaId),
+    /// An orbit around the riders in the frame, `angle` radians about the vertical and
+    /// `radius` metres out. The podium and the living menu backdrop use it.
+    Podium {
+        angle: f32,
+        radius: f32,
+    },
+    /// A fixed shot placed by the caller, in graphics coordinates.
+    Vantage {
+        eye: Vec3,
+        target: Vec3,
+        fov: f32,
+    },
+}
+/// A fixed wide shot of `focus` from the side `offset` points to, pulled in where cover is in the way.
+pub fn vantage(s: &Snapshot, focus: Vec3, offset: Vec3, fov: f32) -> Camera {
+    let (eye, target, fov) = camera_arm(s, focus, offset, fov);
+    Camera::Vantage { eye, target, fov }
+}
+/// Orbit the riders in the frame. The centre is where they stand, so a caller shifts it
+/// across the screen with `Scene::view_shift` rather than by moving the camera.
+fn podium_camera(s: &Snapshot, angle: f32, radius: f32) -> (Vec3, Vec3, f32) {
+    let count = s.others.len().max(1) as f32;
+    let centre = s
+        .others
+        .iter()
+        .fold(Vec3::ZERO, |sum, rider| sum + rider.position())
+        / count;
+    let focus = centre + Vec3::Y * 1.25;
+    let offset = Vec3::new(
+        angle.sin() * radius,
+        0.9 + radius * 0.09,
+        angle.cos() * radius,
+    );
+    camera_arm(s, focus, offset, 40.)
 }
 fn ground_shadow(
     out: &mut Vec<Vertex>,
@@ -393,6 +553,270 @@ fn opening_camera(s: &Snapshot) -> (Vec3, Vec3, f32) {
     };
     camera_arm(s, focus, offset, 47.)
 }
+#[derive(Clone, Copy)]
+struct FallenShot {
+    rider: u64,
+    map: ArenaId,
+    hurt_tick: u32,
+    eye: Vec3,
+}
+
+/// The three points that tell the camera where the fallen jockey is: feet, torso and head.
+fn fallen_points(j: &ragdoll::Joints) -> [Vec3; 3] {
+    [
+        j[ragdoll::ANKLE[0]].midpoint(j[ragdoll::ANKLE[1]]),
+        j[ragdoll::PELVIS],
+        j[ragdoll::CROWN],
+    ]
+}
+
+/// The kill records this client holds, live or replayed, for telling how each rider fell.
+pub fn note_kills(records: &[peck_session::KillRecord]) {
+    impact::note_kills(records);
+}
+
+/// The death camera. The eye is chosen once per knockout and then holds. The aim follows
+/// the tumble through a window of the whole pre-computed fall, so the picture glides rather
+/// than lurching with every bounce. With Reduced camera motion the aim and the lens hold
+/// still too, wide enough for the entire fall.
+fn fallen_camera(
+    s: &Snapshot,
+    shot: &mut Option<FallenShot>,
+    reduce_motion: bool,
+) -> (Vec3, Vec3, f32) {
+    let body = peck_session::Remote::from_rider(s.id, s.own, s.tick);
+    let fall = impact::fall(s.arena.map, s, &body);
+    let eye = match *shot {
+        Some(last)
+            if last.rider == s.id
+                && last.map == s.arena.map
+                && last.hurt_tick == s.own.hurt_tick =>
+        {
+            last.eye
+        }
+        _ => {
+            let eye = choose_fallen_eye(s, body, &fall);
+            *shot = Some(FallenShot {
+                rider: s.id,
+                map: s.arena.map,
+                hurt_tick: s.own.hurt_tick,
+                eye,
+            });
+            eye
+        }
+    };
+    if reduce_motion {
+        // One steady frame: back the eye away along its own sightline until the whole fall
+        // fits, then open the lens just far enough to hold it.
+        let points: Vec<Vec3> = (0..ragdoll::FRAMES)
+            .step_by(4)
+            .flat_map(|age| *fall.joints(age as u8))
+            .collect();
+        let (low, high) = points.iter().fold(
+            (Vec3::splat(f32::MAX), Vec3::splat(f32::MIN)),
+            |(lo, hi), p| (lo.min(*p), hi.max(*p)),
+        );
+        let target = (low + high) * 0.5;
+        let radius = points.iter().map(|p| p.distance(target)).fold(0., f32::max);
+        let away = (eye - target).normalize_or_zero();
+        let wanted = ((radius + 0.7) / 0.62).max(eye.distance(target));
+        let (eye, _, _) = camera_arm(s, graphics(target), graphics(away * wanted), 47.);
+        let to = (target - eye).normalize_or_zero();
+        let widest = points
+            .iter()
+            .map(|p| to.dot((*p - eye).normalize_or_zero()).clamp(-1., 1.).acos())
+            .fold(0., f32::max);
+        let fov = (2. * (widest + 0.10)).to_degrees().clamp(40., 84.);
+        return (eye, target, fov);
+    }
+    let age = usize::from(body.hurt_age.min(119));
+    let (from, to) = (age.saturating_sub(8), (age + 8).min(ragdoll::FRAMES - 1));
+    let target = (from..=to).map(|a| fall.focus(a as u8)).sum::<Vec3>() / (to - from + 1) as f32;
+    let distance = eye.distance(target);
+    // Keep both the airborne jockey and the distant landing readable from this fixed position.
+    let half_angle =
+        (47_f32.to_radians() * 0.5).tan() * (distance.clamp(3., 5.4) / distance.max(0.1)).max(0.35);
+    (eye, target, (2. * half_angle.atan()).to_degrees().min(80.))
+}
+
+fn choose_fallen_eye(s: &Snapshot, body: peck_session::Remote, fall: &impact::FallPath) -> Vec3 {
+    let first = graphics(fall.focus(0));
+    let end = graphics(fall.focus(ragdoll::FRAMES as u8 - 1));
+    // The long throws are framed from the middle of the flight, in profile.
+    let travel = (end - first).with_y(0.);
+    let forward = travel
+        .try_normalize()
+        .unwrap_or_else(|| graphics(fall.trajectory().blow.dir));
+    let yaw = Input {
+        yaw: body.yaw,
+        ..Default::default()
+    }
+    .yaw_rad();
+    let facing = Vec3::new(yaw.sin(), 0., yaw.cos());
+    let preferred = Vec3::new(facing.z, 0., -facing.x) * -f32::from(body.hurt_side);
+    let side = Vec3::Y.cross(forward) * Vec3::Y.cross(forward).dot(preferred).signum();
+    let anchor = first.lerp(end, 0.5);
+    // Pull back and rise above a long fall to keep the rider and the arena in the opening shot.
+    let drop = (first.y - anchor.y - 1.8).max(0.);
+    let pullback = 1. + drop * 0.09 + travel.length() * 0.11;
+    let high_drop = (drop - 3.).max(0.);
+    let offset = (side * 3. + forward * 1.2) * pullback + Vec3::Y * (2.2 + drop * 0.52 + high_drop);
+    // The body can roll end-on between a clear takeoff and landing. Sample the whole
+    // tumble before committing to one camera.
+    let references = (0..ragdoll::FRAMES as u8).step_by(6).map(|age| {
+        let points = fallen_points(fall.joints(age)).map(graphics);
+        // A loose bird loses six percent of its horizontal speed per tick.
+        let ticks = i32::from(age.saturating_sub(body.hurt_age));
+        let coast_seconds = 0.94 * (1. - 0.94_f32.powi(ticks)) / (60. * 0.06);
+        (points, coast_seconds)
+    });
+    let references: Vec<_> = references.collect();
+    let rays = references.len() * 3;
+    let birds = s
+        .arena
+        .objects
+        .iter()
+        .filter(|o| o.kind.is_bird())
+        .map(|o| {
+            // A loose mount coasts after ejection. A short motion estimate keeps a
+            // bird crossing the foreground from immediately masking the fallen rider.
+            let velocity = Vec3::from_array(o.velocity.map(f32::from)).with_y(0.);
+            let yaw = f32::from(o.yaw) * std::f32::consts::PI / 32768.;
+            let shape = glam::Mat3::from_diagonal(Vec3::new(0.68, 0.78, 0.88).recip())
+                * glam::Mat3::from_rotation_y(-yaw);
+            (unpack(o.xyz) + Vec3::Y * 1.2, shape, velocity)
+        });
+    let riders = s
+        .others
+        .iter()
+        .filter(|r| r.id != s.id && r.hp > 0)
+        .map(|r| {
+            let radii = if r.mounted {
+                Vec3::new(0.94, 1.44, 0.94)
+            } else {
+                Vec3::new(0.42, 0.83, 0.42)
+            };
+            (
+                r.position() + Vec3::Y * radii.y,
+                glam::Mat3::from_diagonal(radii.recip()),
+                Vec3::ZERO,
+            )
+        });
+    let actors: Vec<_> = birds.chain(riders).collect();
+    let score = |eye| {
+        // Leave room for the upright rider to fall past the camera.
+        let start = first;
+        let travel = end - start;
+        let eye_sim = graphics(eye);
+        let t = ((eye_sim - start).dot(travel) / travel.length_squared().max(0.001)).clamp(0., 1.);
+        let room = eye_sim.distance(start + travel * t);
+        let mut terrain_clear = 0;
+        let mut actor_clear = 0;
+        for (points, coast) in &references {
+            for &at in points {
+                if s.arena.map.occluded(eye_sim, at) {
+                    continue;
+                }
+                terrain_clear += 1;
+                let obscured = actors.iter().any(|(centre, shape, velocity)| {
+                    let ray = *shape * (at - eye_sim);
+                    let inv_length = ray.length_squared().max(0.0001).recip();
+                    let blocked = |from: Vec3| {
+                        let nearest = (-from.dot(ray) * inv_length).clamp(0., 1.);
+                        (from + ray * nearest).length_squared() < 1.
+                    };
+                    let from = *shape * (eye_sim - *centre);
+                    // Contact with a wall or another rider can stop the bird early.
+                    blocked(from)
+                        || (*velocity != Vec3::ZERO
+                            && blocked(from - *shape * (*velocity * *coast)))
+                });
+                if !obscured {
+                    actor_clear += 1;
+                }
+            }
+        }
+        // Measure the head-to-ankle span perpendicular to the sightline. Once
+        // the silhouette is broad enough, keep the preferred broadcast angle.
+        let profile = references
+            .iter()
+            .map(|&([foot, torso, head], _)| {
+                let view = (torso - eye_sim).normalize_or_zero();
+                ((head - foot).cross(view).length() * 100.).min(90.) as u32
+            })
+            .min()
+            .unwrap_or(0);
+        let above = high_drop == 0. || eye.y > start.y;
+        (terrain_clear, room >= 1.8, actor_clear, above, profile)
+    };
+    let (mut eye, _, fov) = camera_arm(s, anchor, offset, 47.);
+    let mut visible = score(eye);
+    let horizontal = offset.with_y(0.).length();
+    for other in [
+        Vec3::new(-offset.x, offset.y, -offset.z),
+        Vec3::new(offset.z, offset.y, -offset.x),
+        Vec3::new(-offset.z, offset.y, offset.x),
+        Vec3::Y * (4.4 + high_drop) + forward * 0.35,
+        forward * horizontal + Vec3::Y * offset.y,
+        -forward * horizontal + Vec3::Y * offset.y,
+        side * horizontal + Vec3::Y * offset.y,
+        -side * horizontal + Vec3::Y * offset.y,
+    ] {
+        if visible == (rays, true, rays, true, 90) {
+            break;
+        }
+        let (candidate, _, _) = camera_arm(s, anchor, other, fov);
+        let n = score(candidate);
+        if n > visible {
+            eye = candidate;
+            visible = n;
+        }
+    }
+    eye
+}
+fn finish_camera(s: &Snapshot, aspect: f32) -> (Vec3, Vec3, f32) {
+    let yaw = Input {
+        yaw: s.own.yaw,
+        ..Default::default()
+    }
+    .yaw_rad();
+    let forward = Vec3::new(yaw.sin(), 0., yaw.cos());
+    let side = Vec3::new(yaw.cos(), 0., -yaw.sin());
+    let mounted = s.own.kit.foot_ticks == 0;
+    let height = if !mounted {
+        0.91
+    } else if s.own.crouched {
+        0.77
+    } else {
+        1.32
+    };
+    let focus = s.own.pos + Vec3::Y * height;
+
+    let offset = (forward * 3.6 + side * 3.3 + Vec3::Y * 0.94) * if mounted { 1. } else { 0.78 };
+    let fov = if s.own.crouched { 51. } else { 44. };
+    let minimum = if mounted { 3.6 } else { 2.65 };
+    let (mut eye, subject, _) = camera_arm(s, focus, offset, fov);
+    // Near a wall, try the far side of the jockey before settling for a tight shot.
+    for alternate in [
+        Vec3::new(-offset.x, offset.y, -offset.z),
+        Vec3::new(-offset.z, offset.y, offset.x),
+    ] {
+        if eye.distance_squared(subject) >= minimum * minimum {
+            break;
+        }
+        let (candidate, _, _) = camera_arm(s, focus, alternate, fov);
+        if candidate.distance_squared(subject) > eye.distance_squared(subject) {
+            eye = candidate;
+        }
+    }
+    let distance = eye.distance(subject);
+    // Hold the vertical framing if all camera positions are close to cover.
+    let half_angle = (fov.to_radians() * 0.5).tan() * (minimum / distance.max(0.1)).max(1.);
+    let fov = (2. * half_angle.atan()).to_degrees().min(75.);
+    let right = (subject - eye).cross(Vec3::Y).normalize_or_zero();
+    let half_width = distance * (fov.to_radians() * 0.5).tan() * aspect;
+    (eye, subject - right * half_width * 0.14, fov)
+}
 fn chase_camera(s: &Snapshot) -> (Vec3, Vec3, f32) {
     let yaw = f32::from(s.own.yaw) / 10430.378;
     let bearing = s
@@ -406,7 +830,7 @@ fn chase_camera(s: &Snapshot) -> (Vec3, Vec3, f32) {
     let arm = -bearing * 5.9 + bearing.cross(Vec3::Y) * 2.4 + Vec3::Y * 1.85;
     camera_arm(s, focus, arm, 53.)
 }
-fn ride_chase(s: &Snapshot, aim: Input, wide: bool, fov: f32) -> (Vec3, Vec3, f32) {
+fn ride_chase(s: &Snapshot, aim: Input, wide: bool) -> (Vec3, Vec3) {
     let eye = s.own.eye();
     let dir = aim.direction();
     let side = Vec3::new(aim.yaw_rad().cos(), 0., -aim.yaw_rad().sin());
@@ -421,12 +845,48 @@ fn ride_chase(s: &Snapshot, aim: Input, wide: bool, fov: f32) -> (Vec3, Vec3, f3
         .map
         .trace(eye, offset, 0.20, 0.30)
         .map_or(1., |(t, _)| (t - 0.045).max(0.));
-    (
-        graphics(eye + offset * fraction),
-        graphics(eye + dir * 9.),
-        fov,
-    )
+    (graphics(eye + offset * fraction), graphics(eye + dir * 9.))
 }
+#[derive(Default)]
+struct ChaseArm {
+    previous: Option<(f32, f32, u32, bool)>,
+    first_person: bool,
+}
+
+impl ChaseArm {
+    /// Pull in immediately at a wall, then ease back out along the current
+    /// clear sightline. Mouse look and the aiming point follow input directly.
+    fn extend(&mut self, room: f32, clock: f32, spawn: u32, wide: bool) -> f32 {
+        let distance = match self.previous {
+            Some((prior, time, life, was_wide))
+                if spawn == life && wide == was_wide && (0.0..0.5).contains(&(clock - time)) =>
+            {
+                let blend = 1. - (-9. * (clock - time)).exp();
+                room.min(prior + (room - prior) * blend)
+            }
+            _ => {
+                self.first_person = false;
+                room
+            }
+        };
+        self.previous = Some((distance, clock, spawn, wide));
+        distance
+    }
+
+    fn pose(&mut self, s: &Snapshot, aim: Input, wide: bool, clock: f32) -> Option<(Vec3, Vec3)> {
+        let (allowed, target) = ride_chase(s, aim, wide);
+        let pivot = graphics(s.own.eye());
+        let offset = allowed - pivot;
+        let distance = self.extend(offset.length(), clock, s.own.spawn_tick, wide);
+        let minimum = if s.own.kit.foot_ticks > 0 { 0.90 } else { 1.12 };
+        // Keep the lens out of the rider model. Require more clearance to
+        // return to chase so a skim along a wall doesn't flicker between views.
+        let reopen = if self.first_person { 0.35 } else { 0. };
+        self.first_person = distance < minimum + reopen;
+        (!self.first_person).then(|| (pivot + offset.normalize_or_zero() * distance, target))
+    }
+}
+
 fn camera_arm(s: &Snapshot, focus: Vec3, offset: Vec3, fov: f32) -> (Vec3, Vec3, f32) {
     let room = |d| {
         s.arena
@@ -450,10 +910,14 @@ fn camera_arm(s: &Snapshot, focus: Vec3, offset: Vec3, fov: f32) -> (Vec3, Vec3,
     (graphics(focus + arm), graphics(focus), fov)
 }
 struct MapMesh {
-    group: wgpu::BindGroup,
+    groups: [wgpu::BindGroup; 2],
     world: wgpu::Buffer,
-    count: u32,
-    full_count: u32,
+    /// The arena mesh inside `arena` and `legacy_arena`, and what lower tiers leave out.
+    course: std::ops::Range<u32>,
+    detail: Detail,
+    arena: std::ops::Range<u32>,
+    legacy_arena: std::ops::Range<u32>,
+    paddock: std::ops::Range<u32>,
 }
 struct Footprint {
     point: Vec3,
@@ -461,17 +925,72 @@ struct Footprint {
     birth: f32,
     side: f32,
 }
+#[derive(Clone, Copy, Default)]
+pub struct Viewpoint {
+    pub position: Vec3,
+    pub yaw: i16,
+}
+
+impl Viewpoint {
+    pub(super) fn from_camera(eye: Vec3, focus: Vec3) -> Self {
+        let forward = graphics(focus - eye);
+        Self {
+            position: graphics(eye),
+            yaw: (forward.x.atan2(forward.z) * (32768. / std::f32::consts::PI)).round() as i32
+                as i16,
+        }
+    }
+}
+
+#[derive(Default)]
+pub enum ShotPoseSource {
+    #[default]
+    Recorded,
+    Local(Option<(Weapon, f32)>),
+}
+
+impl ShotPoseSource {
+    fn at(&self, frame: &Snapshot, clock: f32) -> Option<(Weapon, f32)> {
+        match *self {
+            Self::Recorded => (frame.own.shot > 0).then_some((
+                frame.own.kit.last_weapon,
+                frame.tick.saturating_sub(frame.own.shot) as f32,
+            )),
+            Self::Local(shot) => shot
+                .filter(|_| frame.own.hp > 0)
+                .map(|(weapon, fired)| (weapon, (clock - fired).max(0.) * peck_session::HZ as f32)),
+        }
+    }
+}
+
 pub struct Scene {
+    training_gates: [Vec<Vertex>; GATES.len()],
+    pub show_course_gates: bool,
+    pub pace_marker: Option<crate::practice_pace::Marker>,
+    pub shot_pose: ShotPoseSource,
     boards: marshal_board::Boards,
     show_boards: bool,
     footprints: Vec<Footprint>,
-    pub planted_side: Option<usize>,
-    strides: crate::gait::Strides,
+    chase_arm: ChaseArm,
+    fallen_shot: Option<FallenShot>,
+    pub strides: crate::gait::Strides,
+    jockey_grip: crate::gait::JockeyGrip,
     wings: std::collections::BTreeMap<u64, crate::gait::Wings>,
+    faceoffs: crate::gait::Faceoffs,
     maps: Vec<MapMesh>,
     map: ArenaId,
+    /// The arena whose shadows are in the shared sun atlas.
+    sun: track_shadow::Sunlight,
+    sunlit: Option<ArenaId>,
+    /// Detail tier: 0 Ultra low, 1 Low, 2 Medium and up.
+    tier: u8,
+    device: wgpu::Device,
+    legacy_springs: bool,
     reactions: std::collections::BTreeMap<u64, Reaction>,
-    pipe: wgpu::RenderPipeline,
+    /// Per-rider pose state: stride, blends, hit flinch and the last drawn body.
+    jockeys: std::collections::BTreeMap<u64, crate::equipment::anim::State>,
+    pipelines: [wgpu::RenderPipeline; 2],
+    cast_riders: bool,
     uniform: wgpu::Buffer,
     paddock: bool,
     dynamic: wgpu::Buffer,
@@ -479,11 +998,18 @@ pub struct Scene {
     fx_end: u32,
     fx_pipe: wgpu::RenderPipeline,
     fx_group: wgpu::BindGroup,
+    fx: combat_fx::Effects,
     chars: CharacterRenderer,
     mounts: Vec<Mount>,
     gear: crate::equipment::Equipment,
 
+    pub target_markers: Vec<crate::rival_marker::TargetMarker>,
     pub matrix: Mat4,
+    pub viewpoint: Viewpoint,
+    pub first_person: bool,
+    /// Slides the picture sideways, as a fraction of half the screen width, so the subject
+    /// sits in the open part of a menu rather than behind its panel.
+    pub view_shift: f32,
 }
 impl Scene {
     pub fn new(
@@ -498,78 +1024,49 @@ impl Scene {
         });
         let attributes =
             wgpu::vertex_attr_array![0=>Float32x3,1=>Float32x3,2=>Float32x3,3=>Float32,4=>Unorm8x4];
-        let pipe = d.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: Some("stadium"),
-            layout: None,
-            vertex: wgpu::VertexState {
-                module: &shader,
-                entry_point: Some("vs"),
-                compilation_options: Default::default(),
-                buffers: &[wgpu::VertexBufferLayout {
-                    array_stride: std::mem::size_of::<Vertex>() as u64,
-                    step_mode: wgpu::VertexStepMode::Vertex,
-                    attributes: &attributes,
-                }],
-            },
-            fragment: Some(wgpu::FragmentState {
-                module: &shader,
-                entry_point: Some("fs"),
-                compilation_options: Default::default(),
-                targets: &[Some(format.into())],
-            }),
-            depth_stencil: Some(wgpu::DepthStencilState {
-                format: DEPTH,
-                depth_write_enabled: Some(true),
-                depth_compare: Some(wgpu::CompareFunction::LessEqual),
-                stencil: Default::default(),
-                bias: Default::default(),
-            }),
-            primitive: Default::default(),
-            multisample: Default::default(),
-            multiview_mask: None,
-            cache: None,
+        let pipelines = [0., 1.].map(|cast| {
+            d.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                label: Some("stadium"),
+                layout: None,
+                vertex: wgpu::VertexState {
+                    module: &shader,
+                    entry_point: Some("vs"),
+                    compilation_options: Default::default(),
+                    buffers: &[wgpu::VertexBufferLayout {
+                        array_stride: std::mem::size_of::<Vertex>() as u64,
+                        step_mode: wgpu::VertexStepMode::Vertex,
+                        attributes: &attributes,
+                    }],
+                },
+                fragment: Some(wgpu::FragmentState {
+                    module: &shader,
+                    entry_point: Some("fs"),
+                    compilation_options: wgpu::PipelineCompilationOptions {
+                        constants: &[("CAST_RIDERS", cast)],
+                        ..Default::default()
+                    },
+                    targets: &[Some(format.into())],
+                }),
+                depth_stencil: Some(wgpu::DepthStencilState {
+                    format: DEPTH,
+                    depth_write_enabled: Some(true),
+                    depth_compare: Some(wgpu::CompareFunction::LessEqual),
+                    stencil: Default::default(),
+                    bias: Default::default(),
+                }),
+                primitive: Default::default(),
+                multisample: Default::default(),
+                multiview_mask: None,
+                cache: None,
+            })
         });
         let uniform = d.create_buffer(&wgpu::BufferDescriptor {
             label: None,
-            size: 272,
+            size: ((72 + rider_shadow::FLOATS) * 4) as u64,
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
-        let fx_pipe = d.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: Some("emissive combat effects"),
-            layout: None,
-            vertex: wgpu::VertexState {
-                module: &shader,
-                entry_point: Some("vs"),
-                compilation_options: Default::default(),
-                buffers: &[wgpu::VertexBufferLayout {
-                    array_stride: std::mem::size_of::<Vertex>() as u64,
-                    step_mode: wgpu::VertexStepMode::Vertex,
-                    attributes: &attributes,
-                }],
-            },
-            fragment: Some(wgpu::FragmentState {
-                module: &shader,
-                entry_point: Some("energy_fs"),
-                compilation_options: Default::default(),
-                targets: &[Some(wgpu::ColorTargetState {
-                    format,
-                    blend: Some(wgpu::BlendState::ALPHA_BLENDING),
-                    write_mask: wgpu::ColorWrites::ALL,
-                })],
-            }),
-            depth_stencil: Some(wgpu::DepthStencilState {
-                format: DEPTH,
-                depth_write_enabled: Some(false),
-                depth_compare: Some(wgpu::CompareFunction::LessEqual),
-                stencil: Default::default(),
-                bias: Default::default(),
-            }),
-            primitive: Default::default(),
-            multisample: Default::default(),
-            multiview_mask: None,
-            cache: None,
-        });
+        let fx_pipe = combat_fx::pipeline(d, &shader, format, &attributes);
         let fx_group = d.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("effects camera"),
             layout: &fx_pipe.get_bind_group_layout(0),
@@ -600,54 +1097,76 @@ impl Scene {
             mipmap_filter: wgpu::MipmapFilterMode::Linear,
             ..Default::default()
         });
+        let sun = track_shadow::Sunlight::new(d);
         let mut maps = Vec::new();
         for map in ArenaId::ALL {
-            let mut v = mesh(map)?;
-            let count = v.len() as u32;
+            // Share the course between both recordings' spring layouts in one draw.
+            let mut v = Vec::new();
+            if map == ArenaId::Coop {
+                stadium::end_springs(&mut v, true);
+            }
+            let start = v.len() as u32;
+            let (course, detail) = mesh(map)?;
+            v.extend(course);
+            let course = start..v.len() as u32;
+            let legacy_arena = 0..v.len() as u32;
+            if map == ArenaId::Coop {
+                stadium::end_springs(&mut v, false);
+            }
+            let arena = start..v.len() as u32;
             if map == ArenaId::Coop {
                 stadium::paddock(&mut v);
             }
+            let paddock = arena.end..v.len() as u32;
             let world = d.create_buffer_init(&wgpu::util::BufferInitDescriptor {
                 label: Some("arena"),
                 contents: bytemuck::cast_slice(&v),
                 usage: wgpu::BufferUsages::VERTEX,
             });
-            let (sun_atlas, sun_sampler) = track_shadow::bake(d, q, &world, count);
-            let group = d.create_bind_group(&wgpu::BindGroupDescriptor {
-                label: Some("Track materials"),
-                layout: &pipe.get_bind_group_layout(0),
-                entries: &[
-                    wgpu::BindGroupEntry {
-                        binding: 5,
-                        resource: wgpu::BindingResource::TextureView(&stencils),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 3,
-                        resource: wgpu::BindingResource::TextureView(&surface),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 4,
-                        resource: wgpu::BindingResource::Sampler(&wrap),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 0,
-                        resource: uniform.as_entire_binding(),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 1,
-                        resource: wgpu::BindingResource::TextureView(&sun_atlas),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 2,
-                        resource: wgpu::BindingResource::Sampler(&sun_sampler),
-                    },
-                ],
+            // Send each arena's upload on its own, so the staging copies of all three never
+            // sit in host memory together.
+            q.submit([]);
+            let (sun_atlas, sun_sampler) = (&sun.depth, &sun.sampler);
+            let groups = pipelines.each_ref().map(|pipe| {
+                d.create_bind_group(&wgpu::BindGroupDescriptor {
+                    label: Some("Track materials"),
+                    layout: &pipe.get_bind_group_layout(0),
+                    entries: &[
+                        wgpu::BindGroupEntry {
+                            binding: 5,
+                            resource: wgpu::BindingResource::TextureView(&stencils),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 3,
+                            resource: wgpu::BindingResource::TextureView(&surface),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 4,
+                            resource: wgpu::BindingResource::Sampler(&wrap),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 0,
+                            resource: uniform.as_entire_binding(),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 1,
+                            resource: wgpu::BindingResource::TextureView(sun_atlas),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 2,
+                            resource: wgpu::BindingResource::Sampler(sun_sampler),
+                        },
+                    ],
+                })
             });
             maps.push(MapMesh {
-                group,
+                groups,
                 world,
-                count,
-                full_count: v.len() as u32,
+                course,
+                detail,
+                arena,
+                legacy_arena,
+                paddock,
             });
         }
         let dynamic = d.create_buffer(&wgpu::BufferDescriptor {
@@ -698,8 +1217,23 @@ impl Scene {
                 return Err("Missing bird body".into());
             }
             let eye_node = asset.node_index("anchor_eyes").ok_or("Missing eye joint")?;
-            let eye_rest_inverse = asset.node_transform(&asset.rest_pose(), eye_node).inverse();
+            let eye_rest = asset.node_transform(&asset.rest_pose(), eye_node);
+            let eye_rest_inverse = eye_rest.inverse();
+            let saddle_view =
+                SaddleView::new(asset.fit.transform_point3(eye_rest.w_axis.truncate()));
+            let crown = |hat| {
+                crate::rival_marker::CrownMesh::new(
+                    &asset,
+                    body_mask | hat | kit_masks[1][1] | kit_masks[1][2],
+                )
+            };
             mounts.push(Mount {
+                head_bounds: [
+                    crown(kit_masks[0][0])?,
+                    crown(kit_masks[0][1])?,
+                    crown(kit_masks[0][2])?,
+                ],
+                shadow: rider_shadow::Rig::new(&asset)?,
                 toes: [
                     asset.node_index("toe_L").ok_or("missing left toe")?,
                     asset.node_index("toe_R").ok_or("missing right toe")?,
@@ -715,9 +1249,12 @@ impl Scene {
                         .ok_or("missing right pupil")?,
                 ],
                 eye_node,
+                neck_base: asset.node_index("neck_1").ok_or("Missing neck joint")?,
                 eye_rest_inverse,
+                saddle_view,
                 clips: crate::gait::MountClips::new(&asset)?,
                 bit,
+                bounds: crate::equipment::SkinBounds::new(&asset),
                 asset,
                 saddle,
                 saddle_basis_inverse,
@@ -729,15 +1266,29 @@ impl Scene {
             gear,
             mounts,
             reactions: Default::default(),
+            jockeys: Default::default(),
+            training_gates: std::array::from_fn(training_gate::mesh),
+            show_course_gates: true,
+            pace_marker: None,
+            shot_pose: Default::default(),
             boards: marshal_board::Boards::new(d),
             show_boards: false,
             strides: Default::default(),
             wings: Default::default(),
+            faceoffs: Default::default(),
             footprints: Vec::new(),
-            planted_side: None,
-            pipe,
+            chase_arm: Default::default(),
+            jockey_grip: Default::default(),
+            fallen_shot: None,
+            pipelines,
+            cast_riders: false,
             maps,
             map: ArenaId::Coop,
+            sun,
+            sunlit: None,
+            tier: 2,
+            device: d.clone(),
+            legacy_springs: false,
             uniform,
             paddock: false,
             dynamic,
@@ -745,17 +1296,26 @@ impl Scene {
             fx_end: 0,
             fx_pipe,
             fx_group,
+            fx: Default::default(),
             chars,
 
+            target_markers: Vec::new(),
             matrix: Mat4::IDENTITY,
+            viewpoint: Viewpoint::default(),
+            first_person: false,
+            view_shift: 0.,
         })
     }
     pub fn clear_motion_history(&mut self) {
         self.reactions.clear();
+        self.jockeys.clear();
         self.wings.clear();
+        self.faceoffs = Default::default();
         self.strides = Default::default();
+        self.jockey_grip = Default::default();
         self.footprints.clear();
-        self.planted_side = None;
+        self.fallen_shot = None;
+        self.chase_arm = Default::default();
     }
     pub fn prepare(
         &mut self,
@@ -766,40 +1326,87 @@ impl Scene {
         camera: Camera,
         settings: &crate::ui::Settings,
     ) {
+        self.legacy_springs = f.is_some_and(|s| s.version < 29);
         self.map = match camera {
             Camera::Preview(map) => map,
             _ => f.map_or(ArenaId::Coop, |s| s.arena.map),
         };
+        if self.sunlit != Some(self.map) {
+            let map = &self.maps[self.map as usize];
+            // Skins and props that Low leaves out never cast shadows in any preset.
+            let casters = map.arena.start..map.arena.end - map.detail.early;
+            self.sun.bake(&self.device, q, &map.world, casters);
+            self.sunlit = Some(self.map);
+        }
+        let chase = if let (Camera::RideChase(input, wide), Some(frame)) = (camera, f) {
+            self.chase_arm.pose(frame, input, wide, clock)
+        } else {
+            self.chase_arm = Default::default();
+            None
+        };
+        if !matches!(camera, Camera::Fallen) {
+            self.fallen_shot = None;
+        }
         let preview = matches!(camera, Camera::Preview(_));
         let (aim, cinematic) = match camera {
             Camera::Rider(aim) => (aim, false),
+            Camera::RideChase(aim, _) => (Some(aim), chase.is_some()),
             Camera::Trackside
             | Camera::Opening
+            | Camera::Finish
+            | Camera::Fallen
             | Camera::Chase
-            | Camera::RideChase(_, _)
+            | Camera::Podium { .. }
+            | Camera::Vantage { .. }
             | Camera::Preview(_) => (None, true),
         };
+        self.first_person = !cinematic;
+        let jockey_view = !cinematic && f.is_some_and(|s| s.own.hp > 0 && s.own.kit.foot_ticks > 0);
+        if !jockey_view {
+            self.jockey_grip = Default::default();
+        }
         let (w, h) = size;
+        let reduce_motion = settings.accessibility.reduce_motion;
+        let reduce_flashes = settings.accessibility.reduce_flashes;
+        let shake = if reduce_motion { 0. } else { settings.shake };
         let mut dyns = vec![];
         let mut rays = Vec::new();
         let mut shadows = Vec::new();
+        let mut casters = rider_shadow::Casters::default();
         let mut flashes = Vec::new();
+        let mut decals = Vec::new();
+        let mut embers = false;
         let mut birds = vec![];
+        let mut loose_birds = Vec::new();
+        let mut fallen = Vec::new();
+        let mut bodies = Vec::new();
         let mut props = vec![];
         let mut lights = Vec::new();
         let mut riding_view = None;
         let mut first_person_pose = Vec::new();
+        self.target_markers.clear();
         self.strides.retain_visible(clock);
-        self.planted_side = None;
+        self.faceoffs.update(f);
         self.paddock = f.is_none() && !preview;
         self.show_boards = f.is_some();
         let (eye, focus, fov) = if let Some(s) = f {
+            let visible_riders = || s.others.iter().filter(|r| cinematic || r.id != s.id);
             self.wings.retain(|_, wings| wings.visible(s.tick));
+            let jockey_grip = if jockey_view {
+                let stride = self.strides.jockey(s.id, clock, s.own.speed());
+                self.jockey_grip.update(s, stride, clock, shake)
+            } else {
+                glam::Vec2::ZERO
+            };
             let mut eye = graphics(s.own.eye());
             self.reactions
                 .retain(|_, r| r.seen <= s.tick && s.tick - r.seen < 120);
-            if s.own.shot > 0 && s.tick.saturating_sub(s.own.shot) < 6 {
-                let kick = (1. - s.tick.saturating_sub(s.own.shot) as f32 / 6.) * settings.shake;
+            self.jockeys
+                .retain(|_, j| j.seen() <= s.tick && s.tick - j.seen() < 300);
+            // The first-person pose can respond locally while the shot effects use confirmed endpoints.
+            let shot_pose = self.shot_pose.at(s, clock);
+            if let Some((_, age)) = shot_pose.filter(|&(_, age)| age < 6.) {
+                let kick = (1. - age / 6.) * shake;
                 eye += Vec3::new((clock * 65.).sin() * 0.024, 0.045, 0.) * kick;
             }
             let aim = aim.unwrap_or(Input {
@@ -809,12 +1416,15 @@ impl Scene {
             });
             if s.own.hurt_tick > 0 && !cinematic {
                 let age = s.tick.saturating_sub(s.own.hurt_tick) as f32 / 19.;
-                let recoil = (1. - age).clamp(0., 1.).powi(2) * settings.shake;
+                let recoil = (1. - age).clamp(0., 1.).powi(2) * shake;
                 let side = graphics(aim.direction()).cross(Vec3::Y).normalize_or_zero();
                 eye += (side * f32::from(s.own.hurt_side) * 0.18 - Vec3::Y * 0.13) * recoil;
             }
-            if settings.shadows > 0 {
-                if s.own.shot > 0 && s.tick.saturating_sub(s.own.shot) < 8 {
+            if settings.shadows > 0 && !reduce_flashes {
+                if s.own.kit.last_weapon != peck_session::Weapon::Peck
+                    && s.own.shot > 0
+                    && s.tick.saturating_sub(s.own.shot) < 8
+                {
                     lights.push((
                         eye,
                         crate::equipment::weapon_color(s.own.kit.last_weapon),
@@ -830,8 +1440,11 @@ impl Scene {
                         ));
                     }
                 }
-                for r in &s.others {
-                    if r.last_shot > 0 && s.tick.saturating_sub(r.last_shot) < 8 {
+                for r in visible_riders() {
+                    if r.weapon != peck_session::Weapon::Peck
+                        && r.last_shot > 0
+                        && s.tick.saturating_sub(r.last_shot) < 8
+                    {
                         lights.push((
                             graphics(r.position()) + Vec3::Y * 1.7,
                             crate::equipment::weapon_color(r.weapon),
@@ -840,8 +1453,9 @@ impl Scene {
                     }
                 }
             }
-            for other in &s.others {
+            for other in visible_riders() {
                 let reaction = self.reactions.entry(other.id).or_insert(Reaction {
+                    ground_tilt: glam::Quat::IDENTITY,
                     hp: other.hp,
                     side: 1.,
                     mounted: other.mounted,
@@ -863,48 +1477,82 @@ impl Scene {
                 reaction.hp = other.hp;
                 reaction.mounted = other.mounted;
                 reaction.seen = s.tick;
+                if other.motion.shielded() && other.hp > 0 {
+                    // Spawn protection: two faint bands of light sweep up the rider.
+                    let base = graphics(other.position());
+                    let sweep = (s.tick % 48) as f32 / 48.;
+                    for band in [sweep, (sweep + 0.5) % 1.] {
+                        let fade = (std::f32::consts::PI * band).sin() * 0.8;
+                        let rgb = [0.43 * fade, 0.93 * fade, 0.81 * fade];
+                        let y = 0.15 + 2.3 * band;
+                        let ring = |i: u32, lift: f32| {
+                            let a = i as f32 * std::f32::consts::TAU / 16.;
+                            base + Vec3::new(1.05 * a.cos(), y + lift, 1.05 * a.sin())
+                        };
+                        for i in 0..16 {
+                            quad(
+                                &mut dyns,
+                                [
+                                    ring(i, 0.),
+                                    ring(i + 1, 0.),
+                                    ring(i + 1, 0.05),
+                                    ring(i, 0.05),
+                                ],
+                                rgb,
+                                4.,
+                            );
+                        }
+                    }
+                }
                 let hurt = reaction.hit > 0 && s.tick.saturating_sub(reaction.hit) < 20;
                 let buck = reaction.buck > 0 && s.tick.saturating_sub(reaction.buck) < 30;
                 let age = s.tick.saturating_sub(reaction.hit);
-                if reaction.hit > 0 && age < 32 {
-                    impact::contact(&mut dyns, other, age, settings.effects);
-                }
-                let falling = other.hp == 0 && other.hurt_age < 120;
-                if falling {
-                    let pos = impact::landing(self.map, other, true);
-                    let heading = std::f32::consts::PI - f32::from(other.yaw) / 10430.378;
-                    let mut rider = self.gear.jockey(
-                        other.livery,
-                        Vec3::ZERO,
-                        0.,
-                        2,
-                        (age as usize * 12 / 34).min(11),
+                // A finished LAN match can stay recorded past the normal respawn time.
+                let falling = other.hp == 0;
+                let fall = falling.then(|| impact::fall(self.map, s, other));
+                if reaction.hit > 0
+                    && age
+                        < if falling {
+                            impact::KILL_FEATHER_TICKS
+                        } else {
+                            32
+                        }
+                {
+                    impact::contact(
+                        &mut dyns,
+                        &mut rays,
+                        &mut flashes,
+                        other,
+                        age,
+                        settings.effects,
+                        fall.as_ref(),
+                        reduce_flashes,
                     );
-                    rider.model = Mat4::from_translation(pos)
-                        * Mat4::from_rotation_y(heading)
-                        * impact::roll(age, reaction.side, true)
-                        * rider.model;
-                    ground_shadow(
+                }
+                if let Some(fall) = &fall {
+                    let joints = fall.joints(other.hurt_age);
+                    impact::dust(&mut dyns, fall, u32::from(other.hurt_age), settings.effects);
+                    impact::fallen_shadow(
                         &mut shadows,
-                        Some(self.map),
-                        pos,
-                        heading,
-                        1.02,
+                        self.map,
+                        joints[ragdoll::ANKLE[0]].midpoint(joints[ragdoll::ANKLE[1]]),
+                        joints[ragdoll::CROWN],
                         settings.shadows,
                     );
-                    props.push(rider);
+                    // A jockey drawn alive in the last few ticks fades from that pose.
+                    let died = s.tick.saturating_sub(u32::from(other.hurt_age));
+                    let last = self
+                        .jockeys
+                        .get(&other.id)
+                        .and_then(|j| j.last.as_ref())
+                        .filter(|h| h.tick <= died && h.tick + 12 >= died);
+                    fallen.extend(self.gear.ragdoll(
+                        other.livery,
+                        joints,
+                        last.map(|h| (h, u32::from(other.hurt_age))),
+                    ));
                 }
                 if other.hp > 0 && !other.mounted {
-                    let pace = f32::from(other.speed) / 7.;
-                    let (clip, frame) = if buck {
-                        let start = reaction.buck;
-                        (2, (s.tick.saturating_sub(start) as usize * 12 / 30).min(11))
-                    } else if pace < 0.5 {
-                        (3, 0)
-                    } else {
-                        let stride = self.strides.advance(other.id, clock, pace, 0.86);
-                        (1, (stride.phase * 12.) as usize)
-                    };
                     ground_shadow(
                         &mut shadows,
                         Some(self.map),
@@ -913,15 +1561,43 @@ impl Scene {
                         0.92,
                         settings.shadows,
                     );
-                    let mut rider = self.gear.jockey(
+                    let shown = shown_weapon(other.held, other.weapon, other.last_shot, s.tick);
+                    let body = self.gear.jockey_pose(
+                        self.jockeys
+                            .entry(other.id)
+                            .or_insert_with(|| crate::equipment::anim::State::new(other.id)),
                         other.livery,
                         graphics(other.position()),
-                        std::f32::consts::PI - other.yaw as f32 / 10430.378,
-                        clip,
-                        frame,
+                        &crate::equipment::anim::Frame {
+                            tick: s.tick,
+                            clock,
+                            pos: graphics(other.position()),
+                            aim_yaw: std::f32::consts::PI - other.yaw as f32 / 10430.378,
+                            aim_pitch: other.pitch as f32 * std::f32::consts::FRAC_PI_2 / 32768.,
+                            grounded: other.motion.grounded(),
+                            crouched: other.motion.crouched(),
+                            armed: matches!(
+                                shown,
+                                peck_session::Weapon::Egg
+                                    | peck_session::Weapon::Seed
+                                    | peck_session::Weapon::Zap
+                                    | peck_session::Weapon::Sling
+                            ),
+                            hp: other.hp,
+                            hurt_age: other.hurt_age,
+                            hurt_side: other.hurt_side,
+                            buck_age: buck.then(|| s.tick.saturating_sub(reaction.buck)),
+                        },
                     );
-                    rider.model *= impact_pose(reaction, s.tick);
-                    let palm = self.gear.palm(&rider, other.livery, clip, frame);
+                    if let Some(j) = self.jockeys.get(&other.id) {
+                        self.strides.plant(other.id, clock, j.landed());
+                    }
+                    self.target_markers.push(crate::rival_marker::TargetMarker {
+                        target: peck_session::AimTarget::Rider(other.id),
+                        head: body.head,
+                        mount: None,
+                    });
+                    let palm = body.palm;
                     let aim = graphics(
                         Input {
                             yaw: other.yaw,
@@ -930,10 +1606,15 @@ impl Scene {
                         }
                         .direction(),
                     );
-                    let shot =
-                        Shot::recent(other.weapon, unpack(other.end), other.last_shot, s.tick);
+                    let shot = Shot::recent(
+                        other.weapon,
+                        unpack(other.end),
+                        other.last_shot,
+                        s.tick,
+                        f32::from(other.speed) / 7.,
+                    );
                     if let Some((item, muzzle)) = self.gear.held(
-                        shown_weapon(other.held, other.weapon, other.last_shot, s.tick),
+                        shown,
                         palm,
                         aim,
                         0.62,
@@ -947,6 +1628,7 @@ impl Scene {
                                 other.charge,
                                 s.tick,
                                 f32::from(other.speed) / 7.,
+                                peck_session::Balance::at(s.version),
                             );
                         }
                         props.extend(self.gear.mechanical_glove(other.livery, palm, aim));
@@ -955,17 +1637,20 @@ impl Scene {
                             shot.muzzle(&mut rays, muzzle, aim);
                         }
                     }
-                    props.push(rider);
+                    bodies.push(body);
                 }
                 if (other.hp > 0 || falling) && other.mounted {
-                    let ride_pose = self.wings.entry(other.id).or_default().pose(
+                    let wings = self.wings.entry(other.id).or_default();
+                    let ride_pose = wings.pose(
                         other.motion,
                         s.tick,
                         !other.motion.grounded() && self.map.on_surf_bank(other.position()),
                     );
                     birds.push((
                         if falling {
-                            impact::landing(self.map, other, false)
+                            let landing = impact::landing(self.map, other, false);
+                            reaction.ground_tilt = landing.tilt;
+                            landing.pos
                         } else {
                             graphics(other.position())
                         },
@@ -975,16 +1660,18 @@ impl Scene {
                         other.speed as f32 / 7.,
                         other.livery,
                         if falling {
-                            "Brake"
-                        } else if hurt {
-                            "Impact"
-                        } else if other.weapon == peck_session::Weapon::Peck
-                            && other.last_shot > 0
-                            && s.tick.saturating_sub(other.last_shot) < 24
+                            ("Brake", clock)
+                        } else if let Some(reach) =
+                            peck_extension(other.weapon, other.last_shot, s.tick)
                         {
-                            "Strike"
+                            // The model still recoils via impact_pose when two riders trade hits.
+                            ("Strike", STRIKE_CONTACT * reach)
+                        } else if hurt {
+                            ("Impact", age as f32 / 60. * 1.6 + 0.05)
+                        } else if ride_pose == "Flap" {
+                            (ride_pose, wings.stroke_time(s.tick))
                         } else {
-                            ride_pose
+                            (ride_pose, clock)
                         },
                     ));
                 }
@@ -996,14 +1683,30 @@ impl Scene {
                         combat_fx::projectile(&mut dyns, &mut rays, o, eye)
                     }
                     peck_session::ObjectKind::Bird | peck_session::ObjectKind::ReturningBird => {
+                        loose_birds.push((birds.len(), o.id));
                         birds.push((
                             pos,
                             o.yaw as f32 / 10430.378,
                             2.12,
-                            u64::MAX - o.id as u64,
+                            crate::gait::loose_bird_id(o.id),
                             f32::from(o.velocity[0]).hypot(f32::from(o.velocity[2])),
                             o.livery,
-                            "Run",
+                            if let Some(age) = o.spook_age(s.version).filter(|&age| age < 16) {
+                                ("Impact", f32::from(age) / 60. * 1.6 + 0.05)
+                            } else if let Some(age) = impact::startle(s, o) {
+                                // The rider is gone: rear, then beat the wings once.
+                                if age < 14 {
+                                    ("Impact", age as f32 / 60. * 1.6 + 0.05)
+                                } else {
+                                    ("Flap", (age - 14) as f32 / 24.)
+                                }
+                            } else if o.kind == peck_session::ObjectKind::ReturningBird
+                                && o.velocity[1].unsigned_abs() > 12
+                            {
+                                ("Glide", clock)
+                            } else {
+                                ("Run", clock)
+                            },
                         ));
                     }
                     peck_session::ObjectKind::Explosion => {
@@ -1018,61 +1721,22 @@ impl Scene {
                             settings.effects,
                         );
                     }
-                    peck_session::ObjectKind::Scorch if pos.distance_squared(eye) < 24. * 24. => {
-                        // Lay the burn against the actual collision plane. A crossed billboard
-                        // protrudes through the eye when the rider fires beside a wall.
-                        let hit = [
-                            Vec3::X,
-                            Vec3::NEG_X,
-                            Vec3::Y,
-                            Vec3::NEG_Y,
-                            Vec3::Z,
-                            Vec3::NEG_Z,
-                        ]
-                        .into_iter()
-                        .filter_map(|ray| {
-                            let delta = ray * 0.14;
-                            self.map
-                                .trace(graphics(pos), delta, 0., 0.)
-                                .map(|(t, n)| (t, pos + graphics(delta) * t, graphics(n)))
-                        })
-                        .min_by(|a, b| a.0.total_cmp(&b.0));
-                        if let Some((_, surface, normal)) = hit {
-                            let centre = surface + normal * 0.008;
-                            let tangent = normal.any_orthonormal_vector();
-                            let up = normal.cross(tangent);
-                            let edge = |k: u32| {
-                                let a = (k % 10) as f32 * std::f32::consts::TAU / 10.;
-                                let r = 0.043 + 0.010 * (a * 3. + o.id as f32).sin();
-                                tangent * (a.cos() * r) + up * (a.sin() * r * 0.85)
-                            };
-                            for k in 0..10 {
-                                let a = edge(k);
-                                let b = edge(k + 1);
-                                tri(
-                                    &mut dyns,
-                                    centre,
-                                    centre + a * 0.60,
-                                    centre + b * 0.60,
-                                    [0.24, 0.18, 0.12],
-                                    4.,
-                                );
-                                quad(
-                                    &mut dyns,
-                                    [centre + a * 0.60, centre + a, centre + b, centre + b * 0.60],
-                                    [0.38, 0.29, 0.19],
-                                    4.,
-                                );
-                            }
-                        }
-                    }
                     _ => {}
                 }
             }
+            embers = self.fx.scorches(
+                self.map,
+                s,
+                eye,
+                &mut decals,
+                if reduce_flashes { 1. } else { f32::INFINITY },
+            );
             if !s.practice {
                 for (i, (item, p)) in self.map.pads().iter().enumerate() {
                     let pos = graphics(*p);
-                    let progress = 1. - f32::from(s.arena.timers[i]) / item.cooldown() as f32;
+                    let progress = 1.
+                        - f32::from(s.arena.timers[i])
+                            / peck_session::Balance::at(s.version).pad_cooldown(*item) as f32;
                     let lamps = (progress * 6.).floor() as usize;
                     let col = crate::equipment::pit_color(*item);
                     for side in [-0.497_f32, 0.497] {
@@ -1094,19 +1758,27 @@ impl Scene {
                     }
                 }
             }
-            if s.practice {
-                let (x, z, _) = GATES[s.trial.gate as usize];
-                let ground = self
-                    .map
-                    .trace(Vec3::new(x, 25., z), Vec3::NEG_Y * 28., 0., 0.)
-                    .map_or(0., |(t, _)| 25. - t * 28.);
-                let base = graphics(Vec3::new(x, ground + 0.03, z));
+            if s.practice && self.show_course_gates {
+                if let Some(marker) = self.pace_marker {
+                    let at = graphics(marker.at) + Vec3::Y * 1.1;
+                    let forward = graphics(marker.direction);
+                    let side = Vec3::Y.cross(forward);
+                    for offset in [-0.7, 0.] {
+                        let tip = at + forward * offset;
+                        let base = tip - forward * 0.5;
+                        for sign in [-1., 1.] {
+                            beam(
+                                &mut dyns,
+                                base + side * sign * 0.5,
+                                tip,
+                                0.045,
+                                [0.36, 0.86, 0.91],
+                            );
+                        }
+                    }
+                }
                 if let Some((at, _)) = s.trial.waypoint(s.own.pos) {
-                    let surface = self
-                        .map
-                        .trace(at.with_y(22.), Vec3::NEG_Y * 25., 0., 0.)
-                        .map_or(at.y, |(t, _)| 22. - 25. * t);
-                    let base = graphics(at.with_y(surface + 0.08));
+                    let base = graphics(course_surface(self.map, at)) + Vec3::Y * 0.08;
                     let toward = graphics((at - s.own.pos).with_y(0.)).normalize_or_zero();
                     let cross = toward.cross(Vec3::Y);
                     for row in 0..3 {
@@ -1122,22 +1794,24 @@ impl Scene {
                         }
                     }
                 }
-                let col = [0.25, 1., 0.77];
-                for k in 0..32 {
-                    let a = std::f32::consts::TAU * k as f32 / 32.;
-                    let b = a + 0.19635;
-                    let p = |t: f32| base + Vec3::new(t.cos() * 2.7, 0.02, t.sin() * 2.7);
-                    beam(&mut dyns, p(a), p(b), 0.075, col);
-                }
-                for off in [-2.6, 2.6] {
-                    let p = base + Vec3::X * off;
-                    beam(&mut dyns, p, p + Vec3::Y * 2.9, 0.06, col);
-                }
+                dyns.extend_from_slice(&self.training_gates[usize::from(s.trial.gate)]);
             }
             self.boards.update(self.map, s.arena.sign_damage);
+            let fov = settings.fov
+                + if settings.speed_fov && !reduce_motion {
+                    s.own.speed().min(peck_session::MAX_RIDE_SPEED) * 0.43
+                } else {
+                    0.
+                };
             let forward = graphics(aim.direction());
             let side = forward.cross(Vec3::Y).normalize_or_zero();
-            let local_shot = Shot::recent(s.own.kit.last_weapon, s.own.beam, s.own.shot, s.tick);
+            let local_shot = Shot::recent(
+                s.own.kit.last_weapon,
+                s.own.beam,
+                s.own.shot,
+                s.tick,
+                s.own.speed(),
+            );
             let held = shown_weapon(
                 s.own.kit.handheld(),
                 s.own.kit.last_weapon,
@@ -1145,6 +1819,8 @@ impl Scene {
                 s.tick,
             );
             let up = side.cross(forward).normalize_or_zero();
+            let peck = peck_extension(s.own.kit.last_weapon, s.own.shot, s.tick)
+                .filter(|_| s.own.kit.foot_ticks == 0);
             let mut grip_bob = 0.;
             if !cinematic && s.own.hp > 0 && s.own.kit.foot_ticks == 0 {
                 // Keep the mounted view aligned to the sight line. The beak sits
@@ -1159,31 +1835,15 @@ impl Scene {
                     s.own.speed(),
                     2.12 * mount.asset.fit.x_axis.x,
                 );
-                if s.own.grounded && !s.own.crouched && s.own.speed() > 2. {
-                    self.planted_side = Some(usize::from(stride.phase >= 0.5));
-                }
-                let pulse = (stride.phase * std::f32::consts::TAU * 2.).cos();
+                let pulse = if reduce_motion {
+                    0.
+                } else {
+                    (stride.phase * std::f32::consts::TAU * 2.).cos()
+                };
                 let bob = pulse * 0.029 * pace;
                 grip_bob = bob * 0.70;
 
-                let peck_age = s.tick.saturating_sub(s.own.shot);
-                let striking = s.own.shot > 0
-                    && s.own.kit.last_weapon == peck_session::Weapon::Peck
-                    && peck_age < 24;
-                let thrust = if striking {
-                    let t = peck_age as f32 / 24.;
-                    (t * 6.).min(1.) * (1. - t).powi(2)
-                } else {
-                    0.
-                };
-                let offset = eye + forward * (0.23 + pace * 0.07 + 0.30 * thrust)
-                    - up * (1.23 - bob + pace * 0.045 - 0.24 * thrust);
-                let mut rotation = Mat4::from_cols(
-                    (-side).extend(0.),
-                    up.extend(0.),
-                    forward.extend(0.),
-                    offset.extend(1.),
-                );
+                let thrust = peck.unwrap_or_default() * 0.70;
                 let mut local = Default::default();
                 let wings = self.wings.entry(s.id).or_default();
                 let ride_pose = wings.pose(
@@ -1191,13 +1851,13 @@ impl Scene {
                     s.tick,
                     !s.own.grounded && self.map.on_surf_bank(s.own.pos),
                 );
-                let clip = if striking { "Strike" } else { ride_pose };
+                let clip = if peck.is_some() { "Strike" } else { ride_pose };
                 mount.clips.sample(
                     &mount.asset,
                     stride,
                     clip,
-                    if striking {
-                        peck_age as f32 * 0.024
+                    if let Some(reach) = peck {
+                        STRIKE_CONTACT * reach
                     } else if clip == "Flap" {
                         wings.stroke_time(s.tick)
                     } else {
@@ -1205,18 +1865,56 @@ impl Scene {
                     },
                     &mut local,
                 );
+                local.rotate(
+                    mount.neck_base,
+                    glam::Quat::from_rotation_z(self.faceoffs.bend(s.id)),
+                );
+                let swing = peck.map_or(0., |reach| {
+                    peck_swing(aim.yaw, s.own.beam - s.own.eye(), reach)
+                });
+                if peck.is_some() {
+                    local.rotate(mount.neck_base, peck_turn(swing));
+                }
                 let mut nodes = Vec::new();
                 mount.asset.model_space(&local, &mut nodes);
-                if clip == "Brake" {
-                    let rest_y = mount.bit.y + 0.09;
-                    let drop = (rest_y - nodes[mount.eye_node].w_axis.y) * mount.asset.fit.y_axis.y;
-                    rotation.w_axis += (up * (drop - 0.035)).extend(0.);
+                if settings.shadows >= 2 {
+                    // The first-person bird follows the camera pitch. Cast from the
+                    // actual riding position and heading, as in the chase view.
+                    let model = Mat4::from_translation(graphics(s.own.pos))
+                        * Mat4::from_rotation_y(
+                            std::f32::consts::PI - f32::from(s.own.yaw) / 10430.378,
+                        )
+                        * Mat4::from_scale(Vec3::splat(2.12))
+                        * mount.asset.fit;
+                    casters.add(mount, &nodes, model, true);
                 }
+                let brake_lift = if clip == "Brake" {
+                    let rest_y = mount.bit.y + 0.09;
+                    // Keep some of the authored tuck so the long crown stays below the sight line.
+                    0.90 * (rest_y - nodes[mount.eye_node].w_axis.y) * mount.asset.fit.y_axis.y
+                        - 0.035
+                } else {
+                    0.
+                };
+                let camera = Mat4::from_cols(
+                    (-side).extend(0.),
+                    up.extend(0.),
+                    forward.extend(0.),
+                    eye.extend(1.),
+                );
+                let rotation = mount.saddle_view.model(
+                    camera,
+                    fov,
+                    pace * 0.07 + 0.30 * thrust,
+                    bob - pace * 0.045 + 0.11 * thrust + brake_lift,
+                    swing,
+                );
                 riding_view = Some((rotation, livery));
                 mount.asset.palette_from(&nodes, &mut first_person_pose);
                 if let Some(shot) = local_shot {
                     shot.eyes(
                         &mut rays,
+                        &mut flashes,
                         mount
                             .pupils
                             .map(|i| (rotation * mount.asset.fit * nodes[i]).w_axis.truncate()),
@@ -1264,14 +1962,20 @@ impl Scene {
                 }
             }
             if !cinematic && s.own.hp > 0 {
-                let age = s.tick.saturating_sub(s.own.shot) as f32;
-                let kick = if s.own.shot > 0 && age < 13. {
+                let kick = if !reduce_motion
+                    && let Some((_, age)) =
+                        shot_pose.filter(|&(weapon, age)| weapon == held && age < 13.)
+                {
                     (1. - age / 13.).powi(2)
                 } else {
                     0.
                 };
-                let grip = eye + forward * (0.51 - 0.075 * kick) + side * 0.285
-                    - up * (0.245 + grip_bob - 0.020 * kick);
+                // Give the striking bill room, then bring the loaded weapon back with the reins.
+                let tuck = peck.unwrap_or_default();
+                let grip = eye
+                    + forward * (0.51 - 0.075 * kick - 0.04 * tuck)
+                    + side * (0.285 + 0.045 * tuck + jockey_grip.x)
+                    - up * (0.245 + grip_bob - 0.020 * kick + 0.185 * tuck - jockey_grip.y);
                 let direction = (forward + up * 0.075 * kick).normalize();
                 if let Some((item, muzzle)) = self.gear.held(
                     held,
@@ -1299,6 +2003,7 @@ impl Scene {
                             s.own.kit.charge,
                             s.tick,
                             s.own.speed(),
+                            peck_session::Balance::at(s.version),
                         );
                     }
                     props.push(item);
@@ -1307,16 +2012,18 @@ impl Scene {
                     }
                 }
             }
-            let fov = settings.fov
-                + if settings.speed_fov {
-                    s.own.speed().min(peck_session::MAX_RIDE_SPEED) * 0.43
-                } else {
-                    0.
-                };
             if matches!(camera, Camera::Opening) {
                 opening_camera(s)
-            } else if let Camera::RideChase(input, wide) = camera {
-                ride_chase(s, input, wide, fov)
+            } else if matches!(camera, Camera::Fallen) {
+                fallen_camera(s, &mut self.fallen_shot, reduce_motion)
+            } else if matches!(camera, Camera::Finish) {
+                finish_camera(s, w as f32 / h.max(1) as f32)
+            } else if let Camera::Vantage { eye, target, fov } = camera {
+                (eye, target, fov)
+            } else if let Camera::Podium { angle, radius } = camera {
+                podium_camera(s, angle, radius)
+            } else if let Some((eye, target)) = chase {
+                (eye, target, fov)
             } else if matches!(camera, Camera::Chase) {
                 chase_camera(s)
             } else if cinematic {
@@ -1348,9 +2055,9 @@ impl Scene {
                 [0., 6., 18.][usize::from(settings.stride_preview.min(2))],
                 settings.livery,
                 if settings.stride_preview == 0 {
-                    "Paddock"
+                    ("Paddock", clock)
                 } else {
-                    "Run"
+                    ("Run", clock)
                 },
             ));
             let direction = Vec3::new(4.3, 0., 4.).normalize();
@@ -1376,14 +2083,22 @@ impl Scene {
             let offset = 454. * scale / h as f32 * slope * distance;
             (eye, center - lateral * offset, angle)
         };
-        self.matrix = Mat4::perspective_rh(fov.to_radians(), w as f32 / h as f32, 0.055, 950.)
+        self.viewpoint = Viewpoint::from_camera(eye, focus);
+        self.matrix = Mat4::from_translation(Vec3::new(self.view_shift, 0., 0.))
+            * Mat4::perspective_rh(fov.to_radians(), w as f32 / h as f32, 0.055, 950.)
             * Mat4::look_at_rh(eye, focus, Vec3::Y);
         if !self.paddock {
             self.gear
                 .populate(&mut props, f, clock, settings.detail, self.matrix);
         }
-        let mut uniform = [0.0f32; 68];
+        let mut uniform = [0.0f32; 72 + rider_shadow::FLOATS];
+        uniform[68] = clock;
         uniform[..16].copy_from_slice(&self.matrix.to_cols_array());
+        // Combat lights can push lit paint over the bloom threshold from just off screen.
+        let lit = lights
+            .iter()
+            .take(4)
+            .any(|&(pos, _, reach)| combat_fx::light_in_view(self.matrix, pos, reach));
         for (i, (pos, color, reach)) in lights.into_iter().take(4).enumerate() {
             let j = 16 + i * 8;
             uniform[j..j + 4].copy_from_slice(&[pos.x, pos.y, pos.z, reach]);
@@ -1391,44 +2106,64 @@ impl Scene {
         }
         uniform[48..64].copy_from_slice(&track_shadow::sunlight().to_cols_array());
         uniform[67] = f32::from(settings.outlines && !self.paddock);
+        // Detail tier for the crowd, trackside dressing and ground paint.
+        self.tier = if crate::composite::bloom::ultra_low(settings) {
+            0
+        } else if settings.detail == 0 {
+            1
+        } else {
+            2
+        };
+        uniform[71] = f32::from(self.tier);
         uniform[64..67].copy_from_slice(&eye.to_array());
-        q.write_buffer(&self.uniform, 0, bytemuck::cast_slice(&uniform));
-        let mut palettes = vec![];
-        let mut seats = Vec::with_capacity(birds.len());
+        let mut poses = Vec::with_capacity(birds.len());
         let mut local_pose = Default::default();
         let mut node_transforms = Vec::new();
-        for &(pos, yaw, scale, id, speed, livery, clip) in &birds {
+        for &(pos, yaw, scale, id, speed, livery, (clip, action_clock)) in &birds {
             let mut palette = vec![];
             let mount = &self.mounts[mount_index(livery, pos, eye, settings.detail)];
             let asset = &mount.asset;
             let stride = self
                 .strides
                 .advance(id, clock, speed, scale * asset.fit.x_axis.x);
-            let action_clock = if clip == "Flap" {
-                self.wings
-                    .get(&id)
-                    .zip(f)
-                    .map_or(0., |(w, s)| w.stroke_time(s.tick))
-            } else if clip == "Impact" {
-                self.reactions
-                    .get(&id)
-                    .and_then(|r| f.map(|s| s.tick.saturating_sub(r.hit) as f32 / 60. * 1.6 + 0.05))
-                    .unwrap_or(clock)
-            } else if clip == "Strike" {
-                f.and_then(|s| {
-                    s.others
-                        .iter()
-                        .find(|r| r.id == id)
-                        .map(|r| s.tick.saturating_sub(r.last_shot) as f32 * 0.024)
-                })
-                .unwrap_or(clock)
-            } else {
-                clock
-            };
             mount
                 .clips
                 .sample(asset, stride, clip, action_clock, &mut local_pose);
+            local_pose.rotate(
+                mount.neck_base,
+                glam::Quat::from_rotation_z(self.faceoffs.bend(id)),
+            );
+            if clip == "Strike"
+                && let Some(r) = f.and_then(|s| s.others.iter().find(|r| r.id == id))
+            {
+                local_pose.rotate(
+                    mount.neck_base,
+                    peck_turn(peck_swing(
+                        r.yaw,
+                        unpack(r.end) - r.position(),
+                        action_clock / STRIKE_CONTACT,
+                    )),
+                );
+            }
             asset.model_space(&local_pose, &mut node_transforms);
+            let reaction = self.reactions.get(&id).zip(f);
+            let ground_tilt = reaction
+                .filter(|(r, _)| r.hp == 0)
+                .map_or(glam::Quat::IDENTITY, |(r, _)| r.ground_tilt);
+            let model = Mat4::from_rotation_translation(ground_tilt, pos)
+                * Mat4::from_rotation_y(std::f32::consts::PI - yaw)
+                * reaction.map_or(Mat4::IDENTITY, |(r, s)| impact_pose(r, s.tick))
+                * Mat4::from_scale(Vec3::splat(scale))
+                * mount.asset.fit;
+            if settings.shadows >= 2
+                && !self.paddock
+                && casters.has_room()
+                && pos.distance_squared(eye) < 36. * 36.
+            {
+                let mounted =
+                    f.is_some_and(|s| s.others.iter().any(|r| r.id == id && r.mounted && r.hp > 0));
+                casters.add(mount, &node_transforms, model, mounted);
+            }
             if settings.effects > 0
                 && !self.paddock
                 && speed > 6.
@@ -1453,16 +2188,16 @@ impl Scene {
                 }
             }
             asset.palette_from(&node_transforms, &mut palette);
-            seats.push((
-                node_transforms[mount.saddle] * mount.saddle_basis_inverse,
-                mount.pupils.map(|i| node_transforms[i].w_axis.truncate()),
-                if speed > 0.25 {
-                    (stride.phase * 12.) as usize
-                } else {
-                    (clock * 7.) as usize
-                },
-            ));
-            palettes.push(palette);
+            let head = &mount.head_bounds[peck_session::Appearance::unpack(livery).headwear];
+            poses.push(MountPose {
+                crown: head
+                    .posed(asset, &palette)
+                    .map(|p| model.transform_point3(p)),
+                model,
+                palette,
+                saddle: node_transforms[mount.saddle] * mount.saddle_basis_inverse,
+                pupils: mount.pupils.map(|i| node_transforms[i].w_axis.truncate()),
+            });
             ground_shadow(
                 &mut shadows,
                 (!self.paddock).then_some(self.map),
@@ -1472,6 +2207,27 @@ impl Scene {
                 settings.shadows,
             );
         }
+        self.cast_riders = casters.count > 0;
+        uniform[69] = casters.count as f32;
+        // The crowd roars for two seconds after any frag: 1 falling to 0 from the youngest death.
+        uniform[70] = f.map_or(0., |s| {
+            let own = (s.own.hp <= 0).then(|| s.tick.saturating_sub(s.own.hurt_tick));
+            let dead = s
+                .others
+                .iter()
+                .filter(|r| r.hp == 0)
+                .map(|r| u32::from(r.hurt_age));
+            own.into_iter().chain(dead).min().map_or(0., |age| {
+                (1. - age as f32 / (2. * peck_session::HZ as f32)).max(0.)
+            })
+        });
+        let used = if self.cast_riders {
+            uniform[72..].copy_from_slice(&casters.data);
+            uniform.len()
+        } else {
+            72
+        };
+        q.write_buffer(&self.uniform, 0, bytemuck::cast_slice(&uniform[..used]));
         self.footprints
             .retain(|f| (0.0..0.30).contains(&(clock - f.birth)) && !self.paddock);
         for foot in &self.footprints {
@@ -1499,47 +2255,68 @@ impl Scene {
                 );
             }
         }
+        for (index, id) in loose_birds {
+            self.target_markers.push(crate::rival_marker::TargetMarker {
+                target: peck_session::AimTarget::LooseBird(id),
+                head: poses[index].crown,
+                mount: None,
+            });
+        }
         let mut draws: Vec<_> = birds
             .iter()
-            .zip(&palettes)
-            .map(|(&(pos, yaw, h, id, _, livery, _), p)| {
+            .zip(&poses)
+            .map(|(&(pos, _, _, _, _, livery, _), pose)| {
                 let mount = &self.mounts[mount_index(livery, pos, eye, settings.detail)];
-                let m = Mat4::from_translation(pos)
-                    * Mat4::from_rotation_y(std::f32::consts::PI - yaw)
-                    * self
-                        .reactions
-                        .get(&id)
-                        .zip(f)
-                        .map_or(Mat4::IDENTITY, |(r, s)| impact_pose(r, s.tick))
-                    * Mat4::from_scale(Vec3::splat(h))
-                    * mount.asset.fit;
-                let mut d = CharDraw::new(mount.handle, m, p);
+                let mut d = CharDraw::new(mount.handle, pose.model, &pose.palette);
                 d.tints = crate::garage::paint(livery);
                 d.parts = mount.parts(livery);
                 d
             })
             .collect();
-        for (&(pos, yaw, h, id, _, livery, _), (saddle, pupils, frame)) in birds.iter().zip(seats) {
-            let mount = &self.mounts[mount_index(livery, pos, eye, settings.detail)];
+        for (&(_, yaw, _, id, speed, livery, _), pose) in birds.iter().zip(&poses) {
             let remote = f.and_then(|s| s.others.iter().find(|r| r.id == id));
             if remote.is_none() && !self.paddock || remote.is_some_and(|r| r.hp == 0) {
                 continue;
             }
-            let model = Mat4::from_translation(pos)
-                * Mat4::from_rotation_y(std::f32::consts::PI - yaw)
-                * self
-                    .reactions
-                    .get(&id)
-                    .zip(f)
-                    .map_or(Mat4::IDENTITY, |(r, s)| impact_pose(r, s.tick))
-                * Mat4::from_scale(Vec3::splat(h))
-                * mount.asset.fit;
             let tuck = if remote.is_some_and(|r| r.motion.crouched()) {
                 Mat4::from_rotation_x(0.66)
             } else {
                 Mat4::IDENTITY
             };
-            let rider = self.gear.mounted(model * saddle * tuck, livery, frame);
+            let heading = std::f32::consts::PI - yaw;
+            let shown = remote
+                .map(|r| shown_weapon(r.held, r.weapon, r.last_shot, f.map_or(0, |s| s.tick)));
+            let rider = self.gear.seated_pose(
+                self.jockeys
+                    .entry(id)
+                    .or_insert_with(|| crate::equipment::anim::State::new(id)),
+                pose.model * pose.saddle * tuck,
+                livery,
+                &crate::equipment::anim::Seat {
+                    tick: f.map_or(0, |s| s.tick),
+                    clock,
+                    heading,
+                    aim_yaw: remote
+                        .map_or(heading, |r| std::f32::consts::PI - r.yaw as f32 / 10430.378),
+                    aim_pitch: remote.map_or(0., |r| {
+                        r.pitch as f32 * std::f32::consts::FRAC_PI_2 / 32768.
+                    }),
+                    stride: self.strides.phase(id).unwrap_or(0.),
+                    speed,
+                    armed: matches!(
+                        shown,
+                        Some(
+                            peck_session::Weapon::Egg
+                                | peck_session::Weapon::Seed
+                                | peck_session::Weapon::Zap
+                                | peck_session::Weapon::Sling
+                        )
+                    ),
+                    hp: remote.map_or(100, |r| r.hp),
+                    hurt_age: remote.map_or(u8::MAX, |r| r.hurt_age),
+                    hurt_side: remote.map_or(1, |r| r.hurt_side),
+                },
+            );
             if let (Some(remote), Some(s)) = (remote, f) {
                 let aim = graphics(
                     Input {
@@ -1549,12 +2326,26 @@ impl Scene {
                     }
                     .direction(),
                 );
-                let shot =
-                    Shot::recent(remote.weapon, unpack(remote.end), remote.last_shot, s.tick);
+                let shot = Shot::recent(
+                    remote.weapon,
+                    unpack(remote.end),
+                    remote.last_shot,
+                    s.tick,
+                    f32::from(remote.speed) / 7.,
+                );
                 if let Some(shot) = shot {
-                    shot.eyes(&mut rays, pupils.map(|p| model.transform_point3(p)));
+                    shot.eyes(
+                        &mut rays,
+                        &mut flashes,
+                        pose.pupils.map(|p| pose.model.transform_point3(p)),
+                    );
                 }
-                let palm = self.gear.palm(&rider, livery, 0, frame);
+                self.target_markers.push(crate::rival_marker::TargetMarker {
+                    target: peck_session::AimTarget::Rider(remote.id),
+                    head: rider.head,
+                    mount: Some(pose.crown),
+                });
+                let palm = rider.palm;
                 if let Some((item, muzzle)) = self.gear.held(
                     shown_weapon(remote.held, remote.weapon, remote.last_shot, s.tick),
                     palm,
@@ -1570,6 +2361,7 @@ impl Scene {
                             remote.charge,
                             s.tick,
                             f32::from(remote.speed) / 7.,
+                            peck_session::Balance::at(s.version),
                         );
                     }
                     props.extend(self.gear.mechanical_glove(livery, palm, aim));
@@ -1579,7 +2371,7 @@ impl Scene {
                     }
                 }
             }
-            props.push(rider);
+            bodies.push(rider);
         }
         if let Some((mount_frame, livery)) = riding_view {
             let mount = &self.mounts[peck_session::Appearance::unpack(livery).breed];
@@ -1593,7 +2385,19 @@ impl Scene {
             bird.outline = false;
             draws.push(bird);
         }
+        props.extend(bodies.iter().map(|body| self.gear.posed(body)));
+        props.extend(fallen.iter().map(|body| self.gear.fallen(body)));
         draws.extend(props);
+        if !self.paddock {
+            draws.retain(|draw| {
+                self.mounts
+                    .get(draw.asset)
+                    .filter(|mount| mount.handle == draw.asset)
+                    .map(|mount| &mount.bounds)
+                    .or_else(|| self.gear.bounds(draw.asset))
+                    .is_none_or(|bounds| bounds.visible(self.matrix * draw.model, draw.palette))
+            });
+        }
         if !settings.outlines || self.paddock {
             for draw in &mut draws {
                 draw.outline = false;
@@ -1602,12 +2406,7 @@ impl Scene {
         draws.sort_by_key(|draw| (draw.asset, draw.outline, draw.parts));
         self.chars.look.toon = !self.paddock && settings.outlines;
         self.chars.prepare(q, &draws);
-        let mut view = CharView::studio(
-            self.matrix,
-            eye,
-            Vec3::new(-0.43, 0.88, 0.29).normalize(),
-            size,
-        );
+        let mut view = CharView::studio(self.matrix, eye, track_shadow::sun_direction(), size);
         view.amb_sky = [0.63, 0.68, 0.77];
         view.amb_ground = [0.44, 0.36, 0.32];
         if self.paddock {
@@ -1615,37 +2414,102 @@ impl Scene {
             view.sun_color = [1.43, 1.28, 1.12];
             view.amb_sky = [0.48, 0.55, 0.65];
             view.amb_ground = [0.39, 0.32, 0.28];
+        } else {
+            // The character pass expects linear fog colour before gamma encoding.
+            view.fog_color = [0.90_f32, 0.76, 0.60].map(|channel| channel.powf(2.2));
+            view.fog_density = 0.0014;
         }
         view.encode_gamma = true;
         self.chars.set_view(q, 0, &view);
+        // King of the Cake: the cake is sun-lit paint. Its flames, beacon and trail join
+        // the effects after the combat flashes, where the bloom gate below looks for light.
+        let mut cake_light = Vec::new();
+        if let Some(s) = f {
+            let view = cake_mesh::View {
+                eye,
+                units_per_pixel: 2. * (fov.to_radians() * 0.5).tan() / h.max(1) as f32,
+                clock,
+                cap: if reduce_flashes { 1. } else { f32::INFINITY },
+                first_person: !cinematic,
+                reduce_motion,
+            };
+            cake_mesh::draw(s, &view, &mut dyns, &mut shadows, &mut cake_light);
+        }
         self.dyn_count = dyns.len() as u32;
         dyns.append(&mut shadows);
+        // Burns go under the beams. Reduced combat flashes drops flares and keeps every
+        // effect at or below display white, so nothing from combat reaches the bloom chain.
+        let burns = dyns.len();
+        dyns.append(&mut decals);
+        let glows = dyns.len();
+        let cap = if reduce_flashes { 1. } else { f32::INFINITY };
         for ray in rays {
             ray.ribbon(
                 &mut dyns,
                 eye,
                 2. * (fov.to_radians() * 0.5).tan() / h.max(1) as f32,
+                cap,
             );
         }
-        for flash in flashes {
-            flash.draw(&mut dyns, eye);
+        for mut flash in flashes {
+            if reduce_flashes {
+                if flash.flare {
+                    continue;
+                }
+                flash.strength *= 0.32;
+                flash.radius *= 0.72;
+            }
+            flash.draw(&mut dyns, eye, cap);
         }
+        dyns.append(&mut cake_light);
+        // The bloom chain only sees the HDR target, so light outside the view adds nothing:
+        // skip the chain unless a glowing burn, beam, flare, combat light or cake light can reach
+        // the screen.
+        self.fx.emissive = !reduce_flashes
+            && (lit
+                || embers && combat_fx::ember_in_view(self.matrix, &dyns[burns..glows])
+                || combat_fx::in_view(self.matrix, &dyns[glows..]));
         self.fx_end = dyns.len() as u32;
         if !dyns.is_empty() {
             q.write_buffer(&self.dynamic, 0, bytemuck::cast_slice(&dyns));
         }
     }
+    /// Whether the prepared frame holds emissive combat light for the bloom chain.
+    pub fn emissive(&self) -> bool {
+        self.fx.emissive
+    }
     pub fn draw(&self, pass: &mut wgpu::RenderPass<'_>) -> (u32, u64) {
-        pass.set_pipeline(&self.pipe);
+        let variant = usize::from(self.cast_riders);
+        pass.set_pipeline(&self.pipelines[variant]);
         let map = &self.maps[self.map as usize];
-        pass.set_bind_group(0, &map.group, &[]);
+        pass.set_bind_group(0, &map.groups[variant], &[]);
         pass.set_vertex_buffer(0, map.world.slice(..));
         let range = if self.paddock {
-            map.count..map.full_count
+            map.paddock.clone()
+        } else if self.legacy_springs {
+            map.legacy_arena.clone()
         } else {
-            0..map.count
+            map.arena.clone()
         };
-        pass.draw(range, 0..1);
+        if self.paddock || self.tier >= 2 {
+            let early = if self.paddock { 0 } else { map.detail.early };
+            if early > 0 {
+                pass.draw(range.end - early..range.end, 0..1);
+                pass.draw(range.start..range.end - early, 0..1);
+            } else {
+                pass.draw(range, 0..1);
+            }
+        } else {
+            // Low and Ultra low leave out the trackside dressing and finer crowd quads at
+            // the tail of the course.
+            let course = &map.course;
+            let cut = course.end - map.detail.tail[usize::from(self.tier)];
+            for part in [range.start..cut, course.end..range.end] {
+                if !part.is_empty() {
+                    pass.draw(part, 0..1);
+                }
+            }
+        }
         if self.show_boards {
             self.boards.draw(pass);
         }
@@ -1668,6 +2532,111 @@ impl Scene {
 mod opening_tests {
     use super::*;
     #[test]
+    fn one_peck_drives_one_forward_stroke_on_every_mount() {
+        use peck_session::Weapon;
+        assert_eq!(peck_extension(Weapon::Laser, 70, 71), None);
+        assert_eq!(peck_extension(Weapon::Peck, 70, 69), None);
+        assert_eq!(peck_extension(Weapon::Peck, 70, 94), None);
+        for (name, bytes) in BIRDS.into_iter().chain(LODS) {
+            let asset = crate::assets::load_bird(bytes, 64).unwrap();
+            let clips = crate::gait::MountClips::new(&asset).unwrap();
+            let eyes = asset.node_index("anchor_eyes").unwrap();
+            let idle = crate::gait::Strides::default().advance(1, 0., 0., 1.);
+            let mut pose = Default::default();
+            let reach = (70..94)
+                .map(|tick| {
+                    let extension = peck_extension(Weapon::Peck, 70, tick).unwrap();
+                    clips.sample(
+                        &asset,
+                        idle,
+                        "Strike",
+                        STRIKE_CONTACT * extension,
+                        &mut pose,
+                    );
+                    (asset.fit * asset.node_transform(&pose, eyes)).w_axis.z * 2.12
+                })
+                .collect::<Vec<_>>();
+            assert!(reach[3] > reach[0] + 0.24, "{name}");
+            assert!(reach[..=3].windows(2).all(|w| w[1] >= w[0]));
+            assert!(reach[3..].windows(2).all(|w| w[1] <= w[0] + 0.0001));
+            assert!((reach[0] - reach[23]).abs() < 0.0001);
+        }
+    }
+
+    #[test]
+    fn saddle_pecks_reach_toward_either_side_without_turning_after_recovery() {
+        let bearing = 25_f32.to_radians();
+        assert_eq!(peck_swing(0, Vec3::Z, 1.), 0.);
+        assert_eq!(peck_swing(0, Vec3::new(1., 0., -1.), 1.), 0.);
+        for (name, bytes) in BIRDS {
+            let asset = crate::assets::load_bird(bytes, 64).unwrap();
+            let neck = asset.node_index("neck_1").unwrap();
+            let eye = asset.node_index("anchor_eyes").unwrap();
+            let rig = SaddleView::new(
+                asset
+                    .fit
+                    .transform_point3(asset.node_rest_position("anchor_eyes").unwrap()),
+            );
+            let stride = crate::gait::Strides::default().advance(1, 0., 0., 1.);
+            let clips = crate::gait::MountClips::new(&asset).unwrap();
+            for side in [-1., 1.] {
+                let impact = Vec3::new(side * bearing.sin(), 0., bearing.cos());
+                assert_eq!(peck_swing(0, impact, 0.), 0.);
+                let swing = peck_swing(0, impact, 1.);
+                let mut pose = Default::default();
+                clips.sample(&asset, stride, "Strike", STRIKE_CONTACT, &mut pose);
+                pose.rotate(neck, peck_turn(swing));
+                let view = rig.model(Mat4::IDENTITY, SADDLE_FOV, 0.21, 0.077, swing);
+                let point = (view * asset.fit * asset.node_transform(&pose, eye)).w_axis;
+                // The view model's positive x points to the rider's left.
+                let error = (-point.x).atan2(point.z) - side * bearing;
+                assert!(error.abs() < bearing * 0.5, "{name} at {side}: {error}");
+            }
+        }
+    }
+
+    #[test]
+    fn saddle_keeps_every_breeds_eyes_in_frame_across_the_lens_range() {
+        for (name, bytes) in BIRDS {
+            let asset = crate::assets::load_bird(bytes, 64).unwrap();
+            let eyes = asset
+                .fit
+                .transform_point3(asset.node_rest_position("anchor_eyes").unwrap());
+            let saddle = SaddleView::new(eyes);
+            for fov in [55., 78., 105., 123.] {
+                let at = saddle
+                    .model(Mat4::IDENTITY, fov, 0., 0., 0.)
+                    .transform_point3(eyes);
+                let fraction = 0.5 - at.y / (2. * at.z * (fov.to_radians() * 0.5).tan());
+                assert!(
+                    (0.55..0.715).contains(&fraction),
+                    "{name} at {fov}: {fraction}"
+                );
+                assert!((at.z - (0.23 + eyes.z)).abs() < 0.0001);
+            }
+        }
+    }
+
+    #[test]
+    fn chase_camera_releases_from_cover_without_overshoot_or_frame_rate_dependence() {
+        let run = |hz: u32| {
+            let mut arm = ChaseArm::default();
+            assert_eq!(arm.extend(7., 0., 1, true), 7.);
+            assert_eq!(arm.extend(1., 0.1, 1, true), 1.);
+            let mut distance = 1.;
+            for frame in 1..=hz / 10 {
+                let clock = 0.1 + frame as f32 / hz as f32;
+                let next = arm.extend(7., clock, 1, true);
+                assert!(next > distance && next < 7.);
+                distance = next;
+            }
+            assert_eq!(arm.extend(7., 0.21, 2, true), 7.);
+            distance
+        };
+        assert!((run(30) - run(120)).abs() < 0.0001);
+    }
+
+    #[test]
     fn close_and_wide_live_cameras_track_aim_and_stop_at_cover() {
         let mut demo = peck_session::Exhibition::new();
         let mut clipped = 0;
@@ -1682,7 +2651,7 @@ mod opening_tests {
                 };
                 let origin = frame.own.eye();
                 for wide in [false, true] {
-                    let (eye, target, _) = ride_chase(&frame, aim, wide, 82.);
+                    let (eye, target) = ride_chase(&frame, aim, wide);
                     assert!(graphics(target).distance(origin + aim.direction() * 9.) < 0.001);
                     assert!(!frame.arena.map.occluded(origin, graphics(eye)));
                     if wide && graphics(eye).distance(origin) < 4. {
@@ -1693,6 +2662,302 @@ mod opening_tests {
         }
         assert!(clipped > 0);
     }
+
+    #[test]
+    fn chase_yields_to_first_person_until_the_camera_clears_the_rider() {
+        let mut frame = peck_session::Exhibition::new().frame().unwrap();
+        frame.arena.map = ArenaId::Coop;
+        let open = Vec3::new(0., 0.001, -39.);
+        for (wall, yaw, foot_ticks) in [
+            (Vec3::new(33.504, 0.001, -30.526), 29_350, 0),
+            (Vec3::new(-43.014, 0.001, -50.875), 6_150, 40),
+        ] {
+            let aim = Input {
+                yaw,
+                ..Default::default()
+            };
+            frame.own.kit.foot_ticks = foot_ticks;
+            for wide in [false, true] {
+                let mut arm = ChaseArm::default();
+                frame.own.pos = wall;
+                assert!(arm.pose(&frame, aim, wide, 1.).is_none());
+
+                frame.own.pos = open;
+                assert!(arm.pose(&frame, aim, wide, 1.005).is_none());
+                let (eye, target) = arm.pose(&frame, aim, wide, 1.25).unwrap();
+                let pivot = frame.own.eye();
+                assert!(graphics(eye).distance(pivot) > 1.47);
+                assert!(graphics(target).distance(pivot + aim.direction() * 9.) < 0.001);
+                assert!(!frame.arena.map.occluded(pivot, graphics(eye)));
+
+                frame.own.pos = wall;
+                assert!(arm.pose(&frame, aim, wide, 1.26).is_none());
+            }
+        }
+    }
+
+    #[test]
+    fn fallen_view_clears_the_loose_bird_and_holds_when_it_moves() {
+        let mut demo = peck_session::Exhibition::new();
+        demo.step().unwrap();
+        let mut s = demo.frame().unwrap();
+        s.arena.map = ArenaId::Coop;
+        s.own.hp = 0;
+        s.own.pos = Vec3::new(41., 0.001, 55.);
+        s.own.yaw = i16::MIN;
+        s.own.hurt_side = -1;
+        s.own.vel = Vec3::ZERO;
+        s.own.kit.foot_ticks = 527;
+        s.own.hurt_tick = 2712;
+        s.others.clear();
+        s.arena.objects = vec![peck_session::ObjectView {
+            id: 45,
+            kind: peck_session::ObjectKind::Bird,
+            livery: 0,
+            xyz: [5091, 0, 6969],
+            yaw: 11934,
+            velocity: [0; 3],
+            life_left: 0,
+        }];
+        let bird = graphics(unpack(s.arena.objects[0].xyz) + Vec3::Y * 1.20);
+        let mut shot = None;
+        let mut first_eye = None;
+        for age in 0..120 {
+            s.tick = s.own.hurt_tick + age;
+            s.own.dead = 120 - age as u8;
+            let (eye, _, _) = fallen_camera(&s, &mut shot, false);
+            assert!(eye.distance(*first_eye.get_or_insert(eye)) < 0.001);
+            let rider = peck_session::Remote::from_rider(s.id, s.own, s.tick);
+            let fall = impact::fall(s.arena.map, &s, &rider);
+            for point in fallen_points(fall.joints(rider.hurt_age)) {
+                let ray = point - eye;
+                let t = ((bird - eye).dot(ray) / ray.length_squared()).clamp(0., 1.);
+                assert!((eye + ray * t).distance(bird) > 0.70, "blocked at {age}");
+            }
+            if age == 60 {
+                // Move the bird across this camera's opening sightline.
+                let torso = graphics(s.own.pos + Vec3::Y * 0.78);
+                let centre = graphics(eye.lerp(torso, 0.5));
+                s.arena.objects[0].xyz = peck_session::pack(centre - Vec3::Y * 1.20);
+            }
+        }
+        // A new knockout must choose again with the mount now blocking the old angle.
+        s.own.hurt_tick += 300;
+        s.tick = s.own.hurt_tick;
+        s.own.dead = 120;
+        let (eye, _, _) = fallen_camera(&s, &mut shot, false);
+        assert!(eye.distance(first_eye.unwrap()) > 1.);
+    }
+
+    #[test]
+    fn finish_shot_keeps_a_clear_sightline_between_result_panels() {
+        let mut demo = peck_session::Exhibition::new();
+        for _ in 0..180 {
+            demo.step().unwrap();
+            let mut frame = demo.frame().unwrap();
+            for (mounted, crouched, height) in [
+                (false, false, 0.91),
+                (true, false, 1.32),
+                (true, true, 0.77),
+            ] {
+                frame.own.kit.foot_ticks = if mounted { 0 } else { 60 };
+                frame.own.crouched = crouched;
+                let subject = graphics(frame.own.pos + Vec3::Y * height);
+                for aspect in [4. / 3., 16. / 9., 21. / 9.] {
+                    let (eye, target, fov) = finish_camera(&frame, aspect);
+                    assert!(!frame.arena.map.occluded(graphics(eye), graphics(subject)));
+                    let view = Mat4::look_at_rh(eye, target, Vec3::Y);
+                    let lens = Mat4::perspective_rh(fov.to_radians(), aspect, 0.1, 500.);
+                    let clip = lens * view * subject.extend(1.);
+                    let x = 0.5 + clip.x / (2. * clip.w);
+                    assert!(clip.w > 0. && (0.50..0.61).contains(&x), "{x}");
+                }
+            }
+        }
+    }
+    #[test]
+    fn fallen_jockey_stays_visible_from_one_camera_position_through_respawn() {
+        let mut demo = peck_session::Exhibition::new();
+        demo.step().unwrap();
+        let mut s = demo.frame().unwrap();
+        s.own.hp = 0;
+        s.own.kit.foot_ticks = 60;
+        s.own.hurt_tick = 100;
+        s.own.vel = Vec3::ZERO;
+        for (map, pos, yaw, side) in [
+            (ArenaId::Coop, Vec3::new(33.485, 0.001, -30.481), 25573, -1),
+            (
+                ArenaId::RedGorge,
+                Vec3::new(27.710, 0.782, -39.568),
+                -17847,
+                -1,
+            ),
+            (
+                ArenaId::Thornwatch,
+                Vec3::new(-25.481, 0.001, -28.519),
+                14079,
+                1,
+            ),
+        ] {
+            s.arena.map = map;
+            s.own.pos = pos;
+            s.own.yaw = yaw;
+            s.own.hurt_side = side;
+            let mut first_eye = None;
+            let mut shot = None;
+            for age in 0..120 {
+                s.tick = s.own.hurt_tick + age;
+                s.own.dead = 120 - age as u8;
+                let (eye, target, fov) = fallen_camera(&s, &mut shot, false);
+                assert!(eye.distance(*first_eye.get_or_insert(eye)) < 0.001);
+                let vp = Mat4::perspective_rh(fov.to_radians(), 4. / 3., 0.1, 500.)
+                    * Mat4::look_at_rh(eye, target, Vec3::Y);
+                let rider = peck_session::Remote::from_rider(s.id, s.own, s.tick);
+                let fall = impact::fall(map, &s, &rider);
+                for at in fallen_points(fall.joints(rider.hurt_age)) {
+                    let clip = vp * at.extend(1.);
+                    assert!(clip.w > 0. && clip.x.abs() < clip.w && clip.y.abs() < clip.w);
+                    assert!(
+                        !map.occluded(graphics(eye), graphics(at)),
+                        "{map:?} tick {age}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn reduced_camera_motion_holds_the_death_view_still_and_wide_enough_for_the_fall() {
+        let mut demo = peck_session::Exhibition::new();
+        demo.step().unwrap();
+        let mut s = demo.frame().unwrap();
+        s.arena.map = ArenaId::Coop;
+        s.arena.objects.clear();
+        s.others.clear();
+        s.own.hp = 0;
+        s.own.kit.foot_ticks = 40;
+        s.own.pos = Vec3::new(0., 0.001, -39.);
+        s.own.hit_by = Weapon::Egg;
+        s.own.hurt_bearing = 5000;
+        s.own.hurt_tick = 900;
+        s.own.vel = Vec3::ZERO;
+        let (mut calm_shot, mut shot) = (None, None);
+        let mut held = None;
+        let mut last = None;
+        let mut widest_step = 0.0_f32;
+        for age in 0..120 {
+            s.tick = s.own.hurt_tick + age;
+            s.own.dead = 120 - age as u8;
+            let (eye, target, fov) = fallen_camera(&s, &mut calm_shot, true);
+            let (e, t, f) = *held.get_or_insert((eye, target, fov));
+            assert!(eye.distance(e) < 1e-4 && target.distance(t) < 1e-4 && (fov - f).abs() < 1e-3);
+            // The wide lens still holds every joint of the body, at every tick.
+            let rider = peck_session::Remote::from_rider(s.id, s.own, s.tick);
+            let fall = impact::fall(s.arena.map, &s, &rider);
+            let vp = Mat4::perspective_rh(fov.to_radians(), 16. / 9., 0.1, 500.)
+                * Mat4::look_at_rh(eye, target, Vec3::Y);
+            for p in fall.joints(rider.hurt_age) {
+                let clip = vp * p.extend(1.);
+                assert!(
+                    clip.w > 0. && clip.y.abs() < clip.w,
+                    "joint off screen at {age}"
+                );
+            }
+            // The ordinary view follows the body, but smoothly: no tick lurches.
+            let (_, follow, _) = fallen_camera(&s, &mut shot, false);
+            if let Some(previous) = last {
+                widest_step = widest_step.max(follow.distance(previous));
+            }
+            last = Some(follow);
+        }
+        assert!(
+            widest_step < 0.5,
+            "the aim jumped {widest_step} m in one tick"
+        );
+    }
+
+    #[test]
+    fn knockout_camera_keeps_the_jockey_in_profile_through_the_roll_and_landing() {
+        let mut demo = peck_session::Exhibition::new();
+        demo.step().unwrap();
+        let mut s = demo.frame().unwrap();
+        s.arena.map = ArenaId::RedGorge;
+        s.arena.objects.clear();
+        s.others.clear();
+        s.own.hp = 0;
+        s.own.kit.foot_ticks = 25;
+        s.own.hurt_tick = 1;
+        for (pos, yaw, side, velocity) in [
+            (
+                Vec3::new(-23.395, 12.169, 35.340),
+                4218,
+                -1,
+                Vec3::new(-0.75, -2.7, 3.22),
+            ),
+            (
+                Vec3::new(-13.738, 7.773, 18.786),
+                27649,
+                -1,
+                Vec3::new(-5.788, -11.90, -1.767),
+            ),
+            (
+                Vec3::new(-36.947, 1.957, 54.448),
+                -32527,
+                1,
+                Vec3::new(-1.72, -2.7, 3.09),
+            ),
+        ] {
+            s.own.pos = pos;
+            s.own.yaw = yaw;
+            s.own.hurt_side = side;
+            s.own.vel = velocity;
+            let mut shot = None;
+            for age in 0..120 {
+                s.tick = s.own.hurt_tick + age;
+                s.own.dead = 120 - age as u8;
+                let (eye, target, fov) = fallen_camera(&s, &mut shot, false);
+                let vp = Mat4::perspective_rh(fov.to_radians(), 1200. / 720., 0.1, 500.)
+                    * Mat4::look_at_rh(eye, target, Vec3::Y);
+                let rider = peck_session::Remote::from_rider(s.id, s.own, s.tick);
+                let fall = impact::fall(s.arena.map, &s, &rider);
+                let [feet, _, head] = fallen_points(fall.joints(rider.hurt_age));
+                let pixel = |at: Vec3| vp.project_point3(at) * Vec3::new(600., 360., 0.);
+                assert!(pixel(feet).distance(pixel(head)) > 100., "{pos} at {age}");
+            }
+        }
+    }
+
+    #[test]
+    fn finish_shot_keeps_the_feet_and_head_in_frame_near_cover() {
+        let mut demo = peck_session::Exhibition::new();
+        demo.step().unwrap();
+        let mut frame = demo.frame().unwrap();
+        frame.own.kit.foot_ticks = 0;
+        frame.own.crouched = false;
+        for (map, position, yaw) in [
+            (ArenaId::Coop, Vec3::new(-0.918, 0.880, 0.273), -32668),
+            (ArenaId::RedGorge, Vec3::new(3.707, 3.174, 47.217), 4477),
+            (
+                ArenaId::Thornwatch,
+                Vec3::new(-24.581, 2.205, -39.822),
+                5470,
+            ),
+        ] {
+            frame.arena.map = map;
+            frame.own.pos = position;
+            frame.own.yaw = yaw;
+            for aspect in [4. / 3., 16. / 9., 21. / 9.] {
+                let (eye, target, fov) = finish_camera(&frame, aspect);
+                let view = Mat4::look_at_rh(eye, target, Vec3::Y);
+                let lens = Mat4::perspective_rh(fov.to_radians(), aspect, 0.1, 500.);
+                for height in [0.04, 2.4] {
+                    let clip = lens * view * graphics(position + Vec3::Y * height).extend(1.);
+                    assert!(clip.w > 0. && clip.y.abs() < clip.w, "{map:?} {height}");
+                }
+            }
+        }
+    }
+
     #[test]
     fn broadcast_keeps_a_live_rider_visible_in_both_shots() {
         let mut demo = peck_session::Exhibition::new();

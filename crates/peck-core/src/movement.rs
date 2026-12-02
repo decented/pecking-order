@@ -7,6 +7,8 @@ pub const JUMP: u8 = 1;
 pub const SLIDE: u8 = 2;
 pub const FIRE: u8 = 4;
 pub const EGG_JUMP: u8 = 8;
+/// Input slot flag in v35. The low two bits still select equipment.
+pub const ANALOG_MOVEMENT: u8 = 128;
 pub const RADIUS: f32 = 0.48;
 pub const HEIGHT: f32 = 2.1;
 #[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq)]
@@ -22,6 +24,12 @@ pub struct Input {
     pub livery: u64,
 }
 impl Input {
+    pub fn equipment_slot(self) -> u8 {
+        self.slot & !ANALOG_MOVEMENT
+    }
+    pub fn analog_movement(self) -> bool {
+        self.slot & ANALOG_MOVEMENT != 0
+    }
     pub fn yaw_rad(self) -> f32 {
         self.yaw as f32 * std::f32::consts::PI / 32768.
     }
@@ -35,7 +43,11 @@ impl Input {
         )
     }
 }
-/// Stance and wing state share one byte in a rival's snapshot.
+/// Laser and Zap power at a horizontal `speed`: nothing at a walk, full at 20 m/s.
+pub fn laser_power_at(speed: f32) -> f32 {
+    ((speed - 8.) / 12.).clamp(0., 1.)
+}
+/// Stance, wing state and on-foot recovery share one byte in a rival's snapshot.
 #[derive(Debug, Clone, Copy, Default, Serialize, Deserialize)]
 pub struct RideMotion(u8);
 impl RideMotion {
@@ -45,11 +57,30 @@ impl RideMotion {
     pub fn crouched(self) -> bool {
         self.0 & 1 != 0
     }
+    pub fn eye_height(self, mounted: bool) -> f32 {
+        if self.crouched() {
+            0.85
+        } else if mounted {
+            1.8
+        } else {
+            1.25
+        }
+    }
     pub fn grounded(self) -> bool {
         self.0 & 2 != 0
     }
+    pub fn recovering_on_foot(self) -> bool {
+        self.0 & 8 != 0
+    }
     pub fn flapped(self) -> bool {
         self.0 & 4 != 0
+    }
+    /// Spawn protection, set only on riders sent to clients from v39.
+    pub fn shielded(self) -> bool {
+        self.0 & 16 != 0
+    }
+    pub fn with_shield(self) -> Self {
+        Self(self.0 | 16)
     }
 }
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq)]
@@ -85,7 +116,11 @@ pub struct Rider {
 }
 impl Rider {
     pub fn motion(&self) -> RideMotion {
-        RideMotion::new(self.crouched, self.grounded, self.flapped)
+        let mut motion = RideMotion::new(self.crouched, self.grounded, self.flapped);
+        if self.hp > 0 && self.kit.recovering_on_foot() {
+            motion.0 |= 8;
+        }
+        motion
     }
 
     pub fn spawn_for(map: ArenaId, id: u64, life: u32) -> Self {
@@ -233,21 +268,16 @@ impl Rider {
         libm::sqrtf(self.vel.x * self.vel.x + self.vel.z * self.vel.z)
     }
     pub fn laser_power(&self) -> f32 {
-        ((self.speed() - 8.) / 12.).clamp(0., 1.)
+        laser_power_at(self.speed())
     }
     pub fn laser_damage(&self) -> i16 {
         libm::roundf(25. + 10. * self.laser_power()) as i16
     }
+    pub fn belly_sliding(&self) -> bool {
+        self.hp > 0 && self.kit.foot_ticks == 0 && self.grounded && self.crouched && self.slide > 0
+    }
     pub fn eye(&self) -> Vec3 {
-        self.pos
-            + Vec3::Y
-                * if self.crouched {
-                    0.85
-                } else if self.kit.foot_ticks > 0 {
-                    1.25
-                } else {
-                    1.8
-                }
+        self.pos + Vec3::Y * self.motion().eye_height(self.kit.foot_ticks == 0)
     }
 }
 pub const GALLOP_SPEED: f32 = 24.;
@@ -260,10 +290,39 @@ pub fn move_tick(r: &mut Rider, i: Input, practice: bool) {
     move_on(ArenaId::Coop, r, i, practice)
 }
 pub fn move_on(map: ArenaId, r: &mut Rider, i: Input, practice: bool) {
-    move_with_rules(map, r, i, practice, crate::VERSION)
+    move_with_rules(map, r, i, practice, crate::VERSION);
 }
 
-pub(crate) fn move_with_rules(map: ArenaId, r: &mut Rider, i: Input, practice: bool, schema: u8) {
+/// Returns whether the rider jumped from a supporting surface this tick.
+pub(crate) fn move_with_rules(
+    map: ArenaId,
+    r: &mut Rider,
+    i: Input,
+    practice: bool,
+    schema: u8,
+) -> bool {
+    move_capped(map, r, i, practice, schema, None)
+}
+
+/// [`move_with_rules`] with an optional lower horizontal speed `cap`, held
+/// both while the rider moves and after contact (the cake carrier, v40).
+pub(crate) fn move_capped(
+    map: ArenaId,
+    r: &mut Rider,
+    i: Input,
+    practice: bool,
+    schema: u8,
+    cap: Option<f32>,
+) -> bool {
+    let hold = |r: &mut Rider| {
+        if let Some(cap) = cap {
+            let speed = r.speed();
+            if speed > cap {
+                r.vel.x *= cap / speed;
+                r.vel.z *= cap / speed;
+            }
+        }
+    };
     let modern = schema >= 14;
     let limit_speed = if modern { MAX_RIDE_SPEED } else { 30. };
     let taper_range = if modern {
@@ -277,10 +336,16 @@ pub(crate) fn move_with_rules(map: ArenaId, r: &mut Rider, i: Input, practice: b
     let forward = Vec3::new(s, 0., c);
     let right = Vec3::new(c, 0., -s);
     let wish = forward * i.forward as f32 + right * i.side as f32;
-    let wish = if wish.length_squared() > 0. {
-        wish / libm::sqrtf(wish.length_squared())
+    let magnitude = libm::sqrtf(wish.length_squared());
+    let wish = if magnitude > 0. {
+        wish / magnitude
     } else {
         wish
+    };
+    let throttle = if schema >= 35 && i.analog_movement() {
+        (magnitude / 127.).min(1.)
+    } else {
+        1.
     };
     let turn = i.yaw.wrapping_sub(r.yaw);
     let edge = i.buttons & !r.prev;
@@ -313,17 +378,29 @@ pub(crate) fn move_with_rules(map: ArenaId, r: &mut Rider, i: Input, practice: b
         .trace(r.pos, Vec3::NEG_Y * 0.035, RADIUS, height)
         .map(|(_, n)| n);
     r.grounded = support.is_some_and(|n| n.y > 0.68) && r.vel.y <= 0.5;
+    let mut jumped = false;
+    // A jump can carry the feet across a spring edge before the end-of-tick contact test.
+    let spring_takeoff =
+        (schema >= 23 && map == ArenaId::Coop && r.grounded && i.buttons & JUMP != 0)
+            .then_some(r.pos);
     if r.kit.foot_ticks > 0 {
         r.slide = 0;
         if r.grounded {
             r.vel.x *= 0.82;
             r.vel.z *= 0.82;
             if edge & JUMP != 0 {
+                jumped = true;
                 r.vel.y = 5.4;
                 r.grounded = false;
             }
         }
-        accelerate(&mut r.vel, wish, 5., if r.grounded { 75. } else { 8. }, 1.);
+        accelerate(
+            &mut r.vel,
+            wish,
+            5. * throttle,
+            if r.grounded { 75. } else { 8. },
+            1.,
+        );
         if r.grounded && r.speed() > 5. {
             let scale = 5. / r.speed();
             r.vel.x *= scale;
@@ -332,19 +409,20 @@ pub(crate) fn move_with_rules(map: ArenaId, r: &mut Rider, i: Input, practice: b
     } else if r.grounded {
         r.flapped = false;
         if i.buttons & JUMP != 0 {
+            jumped = true;
             r.vel.y = 8.4;
             if i.side != 0 && turn.signum() == (i.side as i16).signum() {
-                r.vel += wish * (1.15 * taper(speed));
+                r.vel += wish * (1.15 * taper(speed) * throttle);
             }
             r.grounded = false;
         } else {
             // Keep braking and sideways grip strong. Forward thrust builds over several footfalls.
             // Side steps and reversing stay controlled. A forward run has room to open up.
-            let drive = if modern && i.forward > 0 {
+            let drive = (if modern && i.forward > 0 {
                 GALLOP_SPEED
             } else {
                 8.
-            };
+            }) * throttle;
             let along = r.vel.dot(wish).clamp(0., drive);
             let drag = if r.slide > 0 { 0.26 } else { 6.8 };
             r.vel.x *= 1. - drag * DT;
@@ -367,13 +445,13 @@ pub(crate) fn move_with_rules(map: ArenaId, r: &mut Rider, i: Input, practice: b
         accelerate(
             &mut r.vel,
             wish,
-            if matching {
+            (if matching {
                 13.
             } else if i.side == 0 {
                 8.
             } else {
                 3.
-            },
+            }) * throttle,
             if matching { 36. } else { 12. },
             taper(speed),
         );
@@ -385,6 +463,7 @@ pub(crate) fn move_with_rules(map: ArenaId, r: &mut Rider, i: Input, practice: b
         r.grounded = false;
     }
     r.vel.y -= 23. * DT;
+    hold(r);
     let speed_before_contact = r.speed();
     let mut remaining = DT;
     for _ in 0..4 {
@@ -426,7 +505,12 @@ pub(crate) fn move_with_rules(map: ArenaId, r: &mut Rider, i: Input, practice: b
         r.vel.x *= limit / horizontal;
         r.vel.z *= limit / horizontal;
     }
+    if schema >= 17 && map == ArenaId::Coop {
+        crate::coop_return::move_rider(r, spring_takeoff, schema);
+    }
+    hold(r);
     r.prev = i.buttons;
+    jumped
 }
 
 fn step_up(map: ArenaId, origin: Vec3, delta: Vec3, height: f32) -> Option<Vec3> {

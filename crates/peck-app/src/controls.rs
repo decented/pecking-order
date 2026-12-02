@@ -1,12 +1,12 @@
 //! The first ten entries retain their positions in older settings files.
 use serde::{Deserialize, Deserializer};
 
-pub const KEYS: [(&str, &str); 16] = [
+pub const KEYS: [(&str, &str); 17] = [
     ("Run forward", "KeyW"),
     ("Run backward", "KeyS"),
     ("Strafe left", "KeyA"),
     ("Strafe right", "KeyD"),
-    ("Jump / flap", "Space"),
+    ("Jump / flap / mount", "Space"),
     ("Belly slide", "ControlLeft"),
     ("Use / mount", "KeyF"),
     ("Peck", "KeyQ"),
@@ -18,7 +18,51 @@ pub const KEYS: [(&str, &str); 16] = [
     ("First pickup", "Digit2"),
     ("Second pickup", "Digit3"),
     ("Show standings", "Tab"),
+    ("Fire / charge", "MouseLeft"),
 ];
+
+pub const PRIMARY_FIRE: usize = 16;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BindingEdit {
+    Listening(usize),
+    Conflict { action: usize, other: usize },
+}
+
+/// A press and release may both arrive before the next simulation tick.
+/// Advance each action independently so chords still land on the same tick.
+#[derive(Default)]
+pub struct RideControls {
+    held: u32,
+    sampled: u32,
+    transitions: [u32; KEYS.len()],
+}
+
+impl RideControls {
+    pub fn held(&self, index: usize) -> bool {
+        self.held & (1 << index) != 0
+    }
+    pub fn set(&mut self, index: usize, pressed: bool) {
+        if self.held(index) != pressed {
+            self.held ^= 1 << index;
+            self.transitions[index] += 1;
+        }
+    }
+    pub fn next_tick(&mut self) -> u32 {
+        for (index, count) in self.transitions.iter_mut().enumerate() {
+            if *count > 0 {
+                self.sampled ^= 1 << index;
+                *count -= 1;
+            }
+        }
+        self.sampled
+    }
+
+    pub fn settle(&mut self) {
+        self.sampled = self.held;
+        self.transitions.fill(0);
+    }
+}
 
 #[derive(Clone, serde::Serialize)]
 #[serde(transparent)]
@@ -45,12 +89,22 @@ pub fn reserved(key: &str) -> bool {
     matches!(key, "Escape" | "F3" | "F5" | "F11")
 }
 impl Bindings {
+    pub fn action(&self, key: &str) -> Option<usize> {
+        self.0
+            .iter()
+            .position(|binding| !binding.is_empty() && binding == key)
+    }
     pub fn raw(&self, i: usize) -> &str {
         &self.0[i]
     }
     pub fn label(&self, i: usize) -> &str {
         match self.raw(i) {
             "" => "Unbound",
+            "MouseLeft" => "Left click",
+            "MouseRight" => "Right click",
+            "MouseMiddle" => "Middle click",
+            "MouseBack" => "Mouse back",
+            "MouseForward" => "Mouse forward",
             "ControlLeft" => "Left Ctrl",
             "ControlRight" => "Right Ctrl",
             "ShiftLeft" => "Left Shift",
@@ -74,11 +128,58 @@ impl Bindings {
             self.0[i] = key;
         }
     }
+    pub fn clear(&mut self, i: usize) {
+        self.0[i].clear();
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn taps_chords_and_represses_survive_until_sampled() {
+        let mut controls = RideControls::default();
+        controls.set(4, true);
+        controls.set(0, true);
+        controls.set(PRIMARY_FIRE, true);
+        controls.set(PRIMARY_FIRE, false);
+        let jump_and_run = (1 << 4) | 1;
+        assert_eq!(controls.next_tick(), jump_and_run | (1 << PRIMARY_FIRE));
+        controls.set(4, false);
+        controls.set(4, true);
+        controls.set(4, true);
+        assert_eq!(controls.next_tick(), 1);
+        assert_eq!(controls.next_tick(), jump_and_run);
+        assert_eq!(controls.next_tick(), jump_and_run);
+    }
+
+    #[test]
+    fn old_profiles_keep_left_click_and_an_assigned_mouse_button_survives_restart() {
+        let old: Vec<_> = KEYS[..16].iter().map(|(_, key)| *key).collect();
+        let mut bindings: Bindings = serde_json::from_value(serde_json::json!(old)).unwrap();
+        assert_eq!(bindings.action("MouseLeft"), Some(PRIMARY_FIRE));
+        bindings.assign(PRIMARY_FIRE, "KeyQ".into());
+        assert_eq!(bindings.action("MouseLeft"), Some(7));
+        bindings.assign(PRIMARY_FIRE, "MouseRight".into());
+        let saved = serde_json::to_string(&bindings).unwrap();
+        let restored: Bindings = serde_json::from_str(&saved).unwrap();
+        assert_eq!(restored.label(PRIMARY_FIRE), "Right click");
+        assert_eq!(restored.action("MouseRight"), Some(PRIMARY_FIRE));
+    }
+
+    #[test]
+    fn clearing_several_actions_preserves_the_other_bindings_on_reload() {
+        let mut bindings = Bindings::default();
+        bindings.clear(7);
+        bindings.clear(9);
+        let saved = serde_json::to_vec(&bindings).unwrap();
+        let restored: Bindings = serde_json::from_slice(&saved).unwrap();
+        assert_eq!(restored.label(7), "Unbound");
+        assert_eq!(restored.label(9), "Unbound");
+        assert_eq!(restored.action(""), None);
+        assert_eq!(restored.action("MouseLeft"), Some(PRIMARY_FIRE));
+    }
+
     #[test]
     fn legacy_choices_win_over_new_defaults_and_swaps_survive_reload() {
         let mut old: Vec<_> = KEYS[..10].iter().map(|(_, k)| *k).collect();

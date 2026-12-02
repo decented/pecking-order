@@ -10,6 +10,64 @@ fn every_training_gate_can_be_ridden_in_one_lap() {
 fn the_egg_launcher_finishes_the_unassisted_course_and_records_all_splits() {
     ride_lap(true);
 }
+
+#[test]
+fn all_range_targets_can_be_hit_from_the_start_and_the_result_replays() -> Result<()> {
+    let dir = std::env::temp_dir().join(format!("peck-firing-range-{}", std::process::id()));
+    let mut runner = Runner::new(&dir, Rules::target_practice(), 17)?;
+    runner.events.push(Action::Join(1));
+    runner.step()?;
+    let player = runner.game.rider(1).unwrap();
+    assert_eq!(player.kit.slots[0].weapon, Weapon::Seed);
+    let targets = 1001..1001 + u64::from(PRACTICE_TARGETS);
+    for id in targets.clone() {
+        let target = runner.game.rider(id).unwrap();
+        assert!(
+            !ArenaId::Coop.occluded(player.eye(), target.eye() - Vec3::Y * 0.45),
+            "obstructed target {id}"
+        );
+    }
+    for _ in 0..240 {
+        let Some(target) = targets
+            .clone()
+            .filter_map(|id| runner.game.rider(id))
+            .find(|r| r.hp > 0)
+        else {
+            break;
+        };
+        let shooter = runner.game.rider(1).unwrap();
+        let delta = target.eye() - Vec3::Y * 0.45 - shooter.eye();
+        let tick = runner.game.tick_no;
+        let input = Input {
+            seq: tick,
+            view: tick,
+            yaw: (delta.x.atan2(delta.z) * 10430.378) as i32 as i16,
+            pitch: (delta.y.atan2(delta.x.hypot(delta.z)) * 20860.75) as i16,
+            buttons: FIRE,
+            ..Input::default()
+        };
+        runner.events.push(Action::Input(
+            1,
+            encode(&Inputs {
+                version: VERSION,
+                received: tick,
+                frames: [input; 4],
+            }),
+        ));
+        runner.step()?;
+    }
+    assert_eq!(runner.game.outcome(), Some(1));
+    assert_eq!(
+        runner.game.rider(1).unwrap().score,
+        i16::from(PRACTICE_TARGETS)
+    );
+    runner.flush()?;
+    assert_eq!(replay(&runner.path)?, runner.game.tick_no);
+    drop(runner);
+    std::fs::remove_dir_all(dir)?;
+    Ok(())
+}
+
 fn ride_lap(use_launcher: bool) {
     let mut game = Game::new(
         Rules {
@@ -18,6 +76,7 @@ fn ride_lap(use_launcher: bool) {
             practice: true,
             bots: 0,
             seats: 1,
+            mode: Mode::FreeForAll,
         },
         1,
     );

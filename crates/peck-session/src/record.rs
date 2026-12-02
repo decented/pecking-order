@@ -34,23 +34,43 @@ impl Action {
     }
 }
 pub fn data_dir() -> PathBuf {
-    if let Some(path) = std::env::var_os("PECK_DATA_DIR") {
-        return path.into();
+    let path_var = |name| {
+        std::env::var_os(name)
+            .filter(|path| !path.is_empty())
+            .map(PathBuf::from)
+    };
+    if let Some(path) = path_var("PECK_DATA_DIR") {
+        return path;
     }
+    let absolute_path_var = |name| path_var(name).filter(|path| path.is_absolute());
     #[cfg(windows)]
-    let base = std::env::var_os("LOCALAPPDATA")
-        .or_else(|| std::env::var_os("APPDATA"))
-        .map(PathBuf::from)
+    let base = absolute_path_var("LOCALAPPDATA")
+        .or_else(|| absolute_path_var("APPDATA"))
         .unwrap_or_else(std::env::temp_dir);
     #[cfg(not(windows))]
-    let base = std::env::var_os("XDG_DATA_HOME")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| {
-            PathBuf::from(std::env::var_os("HOME").unwrap_or_default()).join(".local/share")
-        });
+    let base = absolute_path_var("XDG_DATA_HOME")
+        .or_else(|| absolute_path_var("HOME").map(|home| home.join(".local/share")))
+        .unwrap_or_else(std::env::temp_dir);
     base.join("pecking-order")
 }
-const MAGIC: &[u8; 8] = b"PECKRE14";
+const MAGIC: &[u8; 8] = b"PECKRE40";
+const MAX_FRAME_BYTES: usize = 1024 * 1024;
+
+fn frame_size(bytes: [u8; 4]) -> Result<usize> {
+    let size = u32::from_le_bytes(bytes) as usize;
+    if !(48..=MAX_FRAME_BYTES).contains(&size) {
+        return Err("invalid record length".into());
+    }
+    Ok(size)
+}
+
+fn open_recording(path: &Path) -> Result<File> {
+    // Opening a named pipe can block until another process writes to it.
+    if !fs::metadata(path)?.is_file() {
+        return Err("A replay must be a regular recording file.".into());
+    }
+    Ok(File::open(path)?)
+}
 
 /// Select the newest readable record that contains at least one verified tick.
 pub fn latest_record(folder: &Path) -> Option<PathBuf> {
@@ -70,46 +90,204 @@ pub fn latest_record(folder: &Path) -> Option<PathBuf> {
 pub struct Runner {
     pub game: Game,
     pub events: Vec<Action>,
-    log: BufWriter<File>,
+    log: Option<BufWriter<File>>,
+    optional_recording: bool,
+    recording_error: Option<String>,
     pub path: PathBuf,
 }
 impl Runner {
     pub fn new(dir: &Path, rules: Rules, seed: u64) -> Result<Self> {
+        Self::open(dir, rules, seed, false)
+    }
+    pub fn new_optional(dir: &Path, rules: Rules, seed: u64) -> Result<Self> {
+        Self::open(dir, rules, seed, true)
+    }
+    fn open(dir: &Path, rules: Rules, seed: u64, optional_recording: bool) -> Result<Self> {
+        let game = Game::init(&encode(&rules), seed)?;
         let folder = dir.join("records");
-        fs::create_dir_all(&folder)?;
         let stamp = SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos();
         let path = folder.join(format!("match-{stamp}-{}.peck", std::process::id()));
-        let mut log = BufWriter::new(File::create_new(&path)?);
-        log.write_all(MAGIC)?;
-        bincode::serialize_into(&mut log, &(rules, seed))?;
+        let opened = (|| -> Result<_> {
+            fs::create_dir_all(&folder)?;
+            let mut log = BufWriter::new(File::create_new(&path)?);
+            log.write_all(MAGIC)?;
+            bincode::serialize_into(&mut log, &(rules, seed))?;
+            Ok(log)
+        })();
+        let (log, recording_error) = match opened {
+            Ok(log) => (Some(log), None),
+            Err(error) if optional_recording => (None, Some(error.to_string())),
+            Err(error) => return Err(error),
+        };
         Ok(Self {
-            game: Game::init(&encode(&rules), seed)?,
+            game,
             events: vec![],
             log,
+            optional_recording,
+            recording_error,
             path,
         })
     }
+    pub fn recording_error(&self) -> Option<&str> {
+        self.recording_error.as_deref()
+    }
+
+    fn write_record(
+        &mut self,
+        write: impl FnOnce(&mut BufWriter<File>) -> std::io::Result<()>,
+    ) -> Result<()> {
+        if let Some(log) = &mut self.log
+            && let Err(error) = write(log)
+        {
+            if !self.optional_recording {
+                return Err(error.into());
+            }
+            if let Some(log) = self.log.take() {
+                let _ = log.into_parts();
+            }
+            self.recording_error = Some(error.to_string());
+        }
+        Ok(())
+    }
     pub fn step(&mut self) -> Result<Vec<Command>> {
+        self.step_with_snapshots(|_, _| true)
+    }
+
+    pub(crate) fn step_with_snapshots(
+        &mut self,
+        send_to: impl FnMut(&Game, u64) -> bool,
+    ) -> Result<Vec<Command>> {
         let t = Time::at_tick(self.game.tick_no as u64 + 1, HZ)?;
         let mut out = vec![];
         for action in &self.events {
             out.extend(self.game.on_event(t, action.event())?);
         }
-        out.extend(self.game.tick(t)?);
-        let bytes = encode(&(t.tick, &self.events, self.game.state_hash()?));
-        self.log.write_all(&(bytes.len() as u32).to_le_bytes())?;
-        self.log.write_all(&bytes)?;
-        if t.tick % 60 == 0 {
-            self.log.flush()?;
+        out.extend(self.game.tick_with_snapshots(t, send_to)?);
+        if self.log.is_some() {
+            let bytes = encode(&(t.tick, &self.events, self.game.state_hash()?));
+            self.write_record(|log| {
+                log.write_all(&(bytes.len() as u32).to_le_bytes())?;
+                log.write_all(&bytes)?;
+                if t.tick.is_multiple_of(u64::from(HZ)) {
+                    log.flush()?;
+                }
+                Ok(())
+            })?;
         }
         self.events.clear();
         Ok(out)
     }
     pub fn flush(&mut self) -> Result<()> {
-        self.log.flush()?;
-        Ok(())
+        self.write_record(BufWriter::flush)
     }
 }
+
+#[cfg(test)]
+mod recorder_tests {
+    use super::*;
+
+    #[test]
+    fn desktop_simulation_continues_when_a_recording_cannot_be_created() -> Result<()> {
+        let file = std::env::temp_dir().join(format!("peck-profile-file-{}", std::process::id()));
+        File::create_new(&file)?;
+        assert!(Runner::new(&file, Rules::default(), 42).is_err());
+        let mut runner = Runner::new_optional(&file, Rules::default(), 42)?;
+        assert!(runner.recording_error().is_some());
+        runner.events.push(Action::Join(1));
+        runner.step()?;
+        runner.flush()?;
+        assert!(runner.game.rider(1).is_some());
+        assert_eq!(runner.game.tick_no, 1);
+        fs::remove_file(file)?;
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_full_disk_stops_writing_without_stopping_the_match() -> Result<()> {
+        let dir = std::env::temp_dir().join(format!("peck-record-full-{}", std::process::id()));
+        let mut runner = Runner::new_optional(&dir, Rules::default(), 42)?;
+        runner.events.push(Action::Join(1));
+        runner.step()?;
+        runner.log = Some(BufWriter::new(
+            File::options().write(true).open("/dev/full")?,
+        ));
+        for _ in 1..65 {
+            runner.step()?;
+        }
+        assert_eq!(runner.game.tick_no, 65);
+        assert!(runner.recording_error().is_some());
+        assert!(runner.log.is_none());
+        drop(runner);
+        fs::remove_dir_all(dir)?;
+        Ok(())
+    }
+
+    #[test]
+    fn a_team_frag_recording_carries_its_mode_and_replays() -> Result<()> {
+        let dir = std::env::temp_dir().join(format!("peck-record-teams-{}", std::process::id()));
+        let rules = Rules {
+            map: ArenaId::Thornwatch,
+            bots: 5,
+            mode: Mode::Teams,
+            ..Rules::default()
+        };
+        let mut runner = Runner::new(&dir, rules, 77)?;
+        runner.events.push(Action::Join(1));
+        for _ in 0..900 {
+            runner.step()?;
+        }
+        runner.flush()?;
+        assert_eq!(runner.game.team(1), Some(Team::Mint));
+        let playback = Playback::open(&runner.path)?;
+        assert_eq!(playback.game.rules(), rules);
+        assert_eq!(replay(&runner.path)?, 900);
+        drop(runner);
+        fs::remove_dir_all(dir)?;
+        Ok(())
+    }
+
+    #[test]
+    fn a_cake_recording_carries_its_mode_and_replays() -> Result<()> {
+        let dir = std::env::temp_dir().join(format!("peck-record-cake-{}", std::process::id()));
+        let rules = Rules {
+            map: ArenaId::RedGorge,
+            bots: 7,
+            mode: Mode::Cake,
+            ..Rules::default()
+        };
+        let mut runner = Runner::new(&dir, rules, 91)?;
+        runner.events.push(Action::Join(1));
+        for _ in 0..1800 {
+            runner.step()?;
+        }
+        runner.flush()?;
+        let playback = Playback::open(&runner.path)?;
+        assert_eq!(playback.game.rules(), rules);
+        let mut changes = 0;
+        assert_eq!(
+            replay_with(&runner.path, |game| {
+                changes = game.cake_view().map_or(0, |c| c.changes);
+            })?,
+            1800
+        );
+        assert_eq!(changes, runner.game.cake_view().unwrap().changes);
+        drop(runner);
+        fs::remove_dir_all(dir)?;
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn replay_rejects_special_files_before_reading() {
+        let error = open_recording(Path::new("/dev/null")).unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "A replay must be a regular recording file."
+        );
+    }
+}
+
 pub fn replay(path: &Path) -> Result<u32> {
     replay_with(path, |_| {})
 }
@@ -132,6 +310,66 @@ pub struct PlaybackMark {
     game: Game,
     rider: Option<u64>,
 }
+/// Counts framed ticks without stepping the simulation. The desktop spreads
+/// this work across frames while playback verifies each tick it visits.
+pub struct RecordingLength {
+    file: BufReader<File>,
+    remaining: u64,
+    ticks: u32,
+}
+pub struct RecordingExtent {
+    pub ticks: u32,
+    pub interrupted: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PlaybackStep {
+    Advanced,
+    End,
+    Interrupted,
+}
+
+impl RecordingLength {
+    pub fn open(path: &Path, first: &PlaybackMark) -> Result<Self> {
+        let mut file = open_recording(path)?;
+        let remaining = file
+            .metadata()?
+            .len()
+            .checked_sub(first.offset)
+            .ok_or("truncated recording header")?;
+        file.seek(SeekFrom::Start(first.offset))?;
+        Ok(Self {
+            file: BufReader::new(file),
+            remaining,
+            ticks: 0,
+        })
+    }
+    pub fn poll(&mut self) -> Result<Option<RecordingExtent>> {
+        for _ in 0..512 {
+            if self.remaining < 4 {
+                return Ok(Some(RecordingExtent {
+                    ticks: self.ticks,
+                    interrupted: self.remaining != 0,
+                }));
+            }
+            let mut prefix = [0; 4];
+            self.file.read_exact(&mut prefix)?;
+            let bytes = match frame_size(prefix) {
+                Ok(bytes) if 4 + bytes as u64 <= self.remaining => bytes,
+                _ => {
+                    return Ok(Some(RecordingExtent {
+                        ticks: self.ticks,
+                        interrupted: true,
+                    }));
+                }
+            };
+            self.remaining -= 4 + bytes as u64;
+            self.file.seek_relative(bytes as i64)?;
+            self.ticks = self.ticks.checked_add(1).ok_or("recording too long")?;
+        }
+        Ok(None)
+    }
+}
 impl PlaybackMark {
     pub fn tick(&self) -> u32 {
         self.game.tick_no
@@ -139,16 +377,42 @@ impl PlaybackMark {
 }
 impl Playback {
     pub fn open(path: &Path) -> Result<Self> {
-        let mut file = BufReader::new(File::open(path)?);
+        let mut file = BufReader::new(open_recording(path)?);
         let mut magic = [0; 8];
         file.read_exact(&mut magic)?;
         if &magic != MAGIC
+            && &magic != b"PECKRE39"
+            && &magic != b"PECKRE38"
+            && &magic != b"PECKRE37"
+            && &magic != b"PECKRE36"
+            && &magic != b"PECKRE35"
+            && &magic != b"PECKRE34"
+            && &magic != b"PECKRE33"
+            && &magic != b"PECKRE32"
+            && &magic != b"PECKRE31"
+            && &magic != b"PECKRE30"
+            && &magic != b"PECKRE29"
+            && &magic != b"PECKRE28"
+            && &magic != b"PECKRE27"
+            && &magic != b"PECKRE26"
+            && &magic != b"PECKRE25"
+            && &magic != b"PECKRE24"
             && &magic != b"PECKREC8"
             && &magic != b"PECKREC9"
             && &magic != b"PECKRE10"
             && &magic != b"PECKRE11"
             && &magic != b"PECKRE12"
             && &magic != b"PECKRE13"
+            && &magic != b"PECKRE14"
+            && &magic != b"PECKRE20"
+            && &magic != b"PECKRE23"
+            && &magic != b"PECKRE22"
+            && &magic != b"PECKRE21"
+            && &magic != b"PECKRE19"
+            && &magic != b"PECKRE18"
+            && &magic != b"PECKRE17"
+            && &magic != b"PECKRE16"
+            && &magic != b"PECKRE15"
         {
             return Err(if &magic == b"PECKREC7" {
                 "Version 7 recording: replay using the 0.8.0 package"
@@ -169,7 +433,14 @@ impl Playback {
             }
             .into());
         }
-        let (rules, seed): (Rules, u64) = bincode::deserialize_from(&mut file)?;
+        // v38 added the match mode to the header's rules; v40 added King of the Cake.
+        let (rules, seed): (Rules, u64) =
+            if &magic == MAGIC || &magic == b"PECKRE39" || &magic == b"PECKRE38" {
+                bincode::deserialize_from(&mut file)?
+            } else {
+                let (rules, seed): (LegacyRules, u64) = bincode::deserialize_from(&mut file)?;
+                (rules.into(), seed)
+            };
         let game = Game::from_recorded_rules(
             rules,
             seed,
@@ -180,6 +451,32 @@ impl Playback {
                 b"PECKRE11" => 11,
                 b"PECKRE12" => 12,
                 b"PECKRE13" => 13,
+                b"PECKRE14" => 14,
+                b"PECKRE15" => 15,
+                b"PECKRE16" => 16,
+                b"PECKRE17" => 17,
+                b"PECKRE18" => 18,
+                b"PECKRE19" => 19,
+                b"PECKRE20" => 20,
+                b"PECKRE21" => 21,
+                b"PECKRE22" => 22,
+                b"PECKRE23" => 23,
+                b"PECKRE24" => 24,
+                b"PECKRE25" => 25,
+                b"PECKRE26" => 26,
+                b"PECKRE27" => 27,
+                b"PECKRE28" => 28,
+                b"PECKRE29" => 29,
+                b"PECKRE30" => 30,
+                b"PECKRE31" => 31,
+                b"PECKRE32" => 32,
+                b"PECKRE33" => 33,
+                b"PECKRE34" => 34,
+                b"PECKRE35" => 35,
+                b"PECKRE36" => 36,
+                b"PECKRE37" => 37,
+                b"PECKRE38" => 38,
+                b"PECKRE39" => 39,
                 _ => VERSION,
             },
         )?;
@@ -187,6 +484,21 @@ impl Playback {
             file,
             game,
             rider: None,
+        })
+    }
+    /// A second reader at the same verified tick, with an independent file offset.
+    pub fn fork(&mut self, path: &Path) -> Result<Self> {
+        let mut file = open_recording(path)?;
+        if same_file::Handle::from_file(file.try_clone()?)?
+            != same_file::Handle::from_file(self.file.get_ref().try_clone()?)?
+        {
+            return Err("recording was replaced".into());
+        }
+        file.seek(SeekFrom::Start(self.file.stream_position()?))?;
+        Ok(Self {
+            file: BufReader::new(file),
+            game: self.game.clone(),
+            rider: self.rider,
         })
     }
     pub fn mark(&mut self) -> Result<PlaybackMark> {
@@ -203,20 +515,35 @@ impl Playback {
         Ok(())
     }
     pub fn advance(&mut self) -> Result<bool> {
+        match self.step()? {
+            PlaybackStep::Advanced => Ok(true),
+            PlaybackStep::End => Ok(false),
+            PlaybackStep::Interrupted => Err(std::io::Error::new(
+                ErrorKind::UnexpectedEof,
+                format!("incomplete recording after tick {}", self.game.tick_no),
+            )
+            .into()),
+        }
+    }
+    /// A partial final frame can leave a playable prefix. Complete frames still
+    /// have to decode and pass the same simulation hash check as strict replay.
+    pub fn step(&mut self) -> Result<PlaybackStep> {
         let mut len = [0; 4];
         match self.file.read_exact(&mut len[..1]) {
-            Err(e) if e.kind() == ErrorKind::UnexpectedEof => return Ok(false),
+            Err(e) if e.kind() == ErrorKind::UnexpectedEof => return Ok(PlaybackStep::End),
             r => r?,
         }
-        self.file.read_exact(&mut len[1..])?;
-        let n = u32::from_le_bytes(len) as usize;
-        if n > 1024 * 1024 {
-            return Err("invalid record length".into());
+        match self.file.read_exact(&mut len[1..]) {
+            Err(e) if e.kind() == ErrorKind::UnexpectedEof => return Ok(PlaybackStep::Interrupted),
+            r => r?,
         }
-        let mut buf = vec![0; n];
-        self.file.read_exact(&mut buf)?;
+        let mut buf = vec![0; frame_size(len)?];
+        match self.file.read_exact(&mut buf) {
+            Err(e) if e.kind() == ErrorKind::UnexpectedEof => return Ok(PlaybackStep::Interrupted),
+            r => r?,
+        }
         let (step, events, expected): (u64, Vec<Action>, [u8; 32]) =
-            decode(&buf, 1024 * 1024).ok_or("invalid record")?;
+            decode(&buf, MAX_FRAME_BYTES as u64).ok_or("invalid record")?;
         let time = Time::at_tick(step, HZ)?;
         for action in events {
             if let Action::Join(id) = &action {
@@ -224,11 +551,11 @@ impl Playback {
             }
             self.game.on_event(time, action.event())?;
         }
-        self.game.tick(time)?;
+        self.game.tick_replay(time)?;
         if expected != self.game.state_hash()? {
             return Err(format!("state mismatch at tick {step}").into());
         }
-        Ok(true)
+        Ok(PlaybackStep::Advanced)
     }
 }
 pub struct Exhibition {
