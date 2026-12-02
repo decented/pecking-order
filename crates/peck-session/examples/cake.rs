@@ -1,11 +1,17 @@
 //! Headless King of the Cake matches: eight bots on every arena, three seeds,
-//! Club and Pro. Prints one row per match and checks the balance targets.
+//! Club and Pro. Prints one row per match and checks the balance targets:
+//! at most 20% of matches may end on the clock rather than the cake target.
 //!
 //! A change of hands is a take by a rider other than the previous carrier.
 //! The speed check reads every carrier's horizontal speed at the end of every
 //! tick, after blasts, springs and contacts.
 use peck_session::{authority::*, *};
 fn main() -> Result<()> {
+    // CAKE_FIELD=12 runs a larger field; the default is eight bots.
+    let field: u8 = std::env::var("CAKE_FIELD")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(8);
     let mut rows = Vec::new();
     let mut failures = Vec::new();
     println!(
@@ -29,8 +35,8 @@ fn main() -> Result<()> {
             for seed in [19u64, 142, 318] {
                 let rules = Rules {
                     map,
-                    bots: 8,
-                    seats: 8,
+                    bots: field,
+                    seats: field,
                     difficulty,
                     mode: Mode::Cake,
                     ..Rules::default()
@@ -61,7 +67,8 @@ fn main() -> Result<()> {
                 let winner = g.outcome().ok_or("match did not end")?;
                 let view = g.cake_view().ok_or("no cake")?;
                 let points = view.points(winner);
-                let by_target = g.cake_ticks(winner) >= CAKE_TARGET_TICKS;
+                let target = g.cake_target_ticks();
+                let by_target = g.cake_ticks(winner) >= target;
                 let timed_out = g.tick_no >= MATCH_TICKS;
                 let top =
                     view.held.iter().map(|(_, t)| *t).max().unwrap_or(0) as f32 / g.tick_no as f32;
@@ -74,7 +81,11 @@ fn main() -> Result<()> {
                     map.title(),
                     skill,
                     seed,
-                    if by_target { "90 pts" } else { "clock" },
+                    if by_target {
+                        format!("{} pts", target / HZ)
+                    } else {
+                        "clock".into()
+                    },
                     g.tick_no / HZ / 60,
                     g.tick_no / HZ % 60,
                     winner,
@@ -88,7 +99,7 @@ fn main() -> Result<()> {
                 );
                 if !(by_target || timed_out) {
                     failures.push(format!(
-                        "{map:?} {skill} {seed}: ended without 90 points or the clock"
+                        "{map:?} {skill} {seed}: ended without the target or the clock"
                     ));
                 }
                 if top > 0.7 {
@@ -109,12 +120,20 @@ fn main() -> Result<()> {
     let by_target = rows.iter().filter(|r| r.1).count();
     let length = rows.iter().map(|r| r.2 as f32).sum::<f32>() / n / HZ as f32;
     println!(
-        "\n{} matches: {by_target} won on 90 points, {} on the clock. Mean changes of hands {changes:.1}. Mean length {:.0}:{:02.0}. Speed cap {CAKE_SPEED_CAP:.1} m/s.",
+        "\n{} matches: {by_target} won on the target, {} on the clock. Mean changes of hands {changes:.1}. Mean length {:.0}:{:02.0}. Speed cap {CAKE_SPEED_CAP:.1} m/s.",
         rows.len(),
         rows.len() - by_target,
         (length / 60.).floor(),
         length % 60.
     );
+    // A cake match should end on its target: the clock is the backstop.
+    let clock = rows.len() - by_target;
+    if clock as f32 > 0.2 * n {
+        failures.push(format!(
+            "{clock} of {} matches ended on the clock (> 20%)",
+            rows.len()
+        ));
+    }
     if changes < 8. {
         failures.push(format!("mean changes of hands {changes:.1} < 8"));
     }

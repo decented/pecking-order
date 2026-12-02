@@ -2,14 +2,13 @@
 //! carrier marker (seen through walls), the minimap icon, the cake feed,
 //! standings by cake points and the result card.
 use super::*;
-use peck_session::{CAKE_TARGET_POINTS, CAKE_TARGET_TICKS, CakeEventKind, CakeView, HZ};
+use peck_session::{CakeEventKind, CakeView, HZ};
 
 /// The cake's colour on screen. No team, weapon or pickup uses it.
 pub const CAKE_PINK: Color32 = Color32::from_rgb(255, 104, 178);
 /// Cake feed lines stay up this long.
 const CAKE_FEED_TICKS: u32 = 5 * 60;
 /// One line for the mode selector.
-pub const DESCRIPTION: &str = "Hold the cake to score a point a second. First to 90.";
 
 /// Cake points (whole seconds held) for `id`.
 fn points(cake: &CakeView, id: u64) -> u32 {
@@ -45,7 +44,7 @@ fn race_line(scores: &[ScoreEntry], cake: &CakeView, id: u64) -> (String, bool) 
     };
     let name = race_name(scores, rival.id, usize::from(rival.rider));
     let (mine, best) = (own / HZ, theirs / HZ);
-    let point = mine.max(best) + 10 >= CAKE_TARGET_POINTS;
+    let point = mine.max(best) + 10 >= cake.target_points();
     let line = match mine.cmp(&best) {
         _ if mine == 0 && best == 0 => "Nobody has scored yet".into(),
         std::cmp::Ordering::Greater => format!("You lead {name} by {}", mine - best),
@@ -55,7 +54,7 @@ fn race_line(scores: &[ScoreEntry], cake: &CakeView, id: u64) -> (String, bool) 
     (line, point)
 }
 
-/// The score race in the status panel: your points out of 90, the clock,
+/// The score race in the status panel: your points out of the target, the clock,
 /// who leads, and a hold meter with the leader's mark on it.
 pub(super) fn status(
     p: &Panel<'_>,
@@ -71,7 +70,7 @@ pub(super) fn status(
         31.,
         39.,
         27.,
-        &format!("{} / {CAKE_TARGET_POINTS}", own / HZ),
+        &format!("{} / {}", own / HZ, cake.target_points()),
         if holding { CAKE_PINK } else { PAPER },
         true,
     );
@@ -92,12 +91,12 @@ pub(super) fn status(
         if point { ORANGE } else { PAPER },
         point,
     );
-    // The hold meter: your share of the 90 points, the leader's mark, and
+    // The hold meter: your share of the target, the leader's mark, and
     // while you hold the cake the second filling towards your next point.
     let track = p.rect(32., 98., 246., 7.);
     let painter = p.ui.painter();
     painter.rect_filled(track, 1., Color32::from_gray(84));
-    let fraction = |ticks: u32| (ticks as f32 / CAKE_TARGET_TICKS as f32).clamp(0., 1.);
+    let fraction = |ticks: u32| (ticks as f32 / cake.target.max(1) as f32).clamp(0., 1.);
     let fill = Rect::from_min_size(
         track.min,
         vec2(track.width() * fraction(own), track.height()),
@@ -108,7 +107,7 @@ pub(super) fn status(
         let next = Rect::from_min_size(
             pos2(fill.right(), track.top()),
             vec2(
-                track.width() / CAKE_TARGET_POINTS as f32 * second,
+                track.width() / cake.target_points().max(1) as f32 * second,
                 track.height(),
             ),
         );
@@ -128,8 +127,9 @@ pub(super) fn status(
         p.rect(31., 39., 250., 70.),
         egui::Id::new("cake score"),
         &format!(
-            "{} of {CAKE_TARGET_POINTS} cake points. {line}. {seconds} seconds left.{}",
+            "{} of {} cake points. {line}. {seconds} seconds left.{}",
             own / HZ,
+            cake.target_points(),
             if holding { " You hold the cake." } else { "" }
         ),
     );
@@ -407,11 +407,12 @@ pub(super) fn standings(
     top: f32,
     capacity: usize,
     scores: &[ScoreEntry],
+    kills: &[KillRecord],
     s: &Snapshot,
     title: &str,
 ) -> f32 {
     let Some(cake) = &s.cake else {
-        return standings_board(p, left, top, capacity, scores, s.id, title);
+        return standings_board(p, left, top, capacity, scores, kills, s.id, title);
     };
     let rider = s.id;
     let rows_sorted = ranked(scores, cake);
@@ -483,7 +484,7 @@ fn point_count(points: u32) -> String {
 /// The result card for the frame's match: by cake points in a cake match.
 pub(super) fn result(scores: &[ScoreEntry], s: &Snapshot) -> Option<MatchResult> {
     let Some(cake) = &s.cake else {
-        return match_result(scores, s.id);
+        return match_result(scores, s.id, s.version);
     };
     let own = scores.iter().find(|row| row.id == s.id)?;
     let rows = ranked(scores, cake);
@@ -519,8 +520,8 @@ pub(super) fn result(scores: &[ScoreEntry], s: &Snapshot) -> Option<MatchResult>
     };
     Some(MatchResult {
         headline,
-        reason: if top >= CAKE_TARGET_TICKS {
-            "90 cake points reached"
+        reason: if top >= cake.target {
+            "Cake target reached"
         } else {
             "Time expired"
         },
@@ -571,14 +572,21 @@ mod tests {
     #[test]
     fn the_result_card_ranks_by_cake_points_not_frags() {
         let scores = [row(1, 12), row(2, 3), row(3, 0)];
-        let s = frame(&[(1, 40 * HZ), (2, CAKE_TARGET_TICKS), (3, 0)], Some(2));
+        let s = frame(
+            &[
+                (1, 40 * HZ),
+                (2, peck_session::cake_target_ticks(peck_session::VERSION, 4)),
+                (3, 0),
+            ],
+            Some(2),
+        );
         let card = result(&scores, &s).unwrap();
         assert!(
             card.headline.ends_with("takes the cake"),
             "{}",
             card.headline
         );
-        assert_eq!(card.reason, "90 cake points reached");
+        assert_eq!(card.reason, "Cake target reached");
         assert!(card.placement.starts_with("2nd"), "{}", card.placement);
         assert!(card.placement.contains("40 points"));
         let s = frame(&[(1, 30 * HZ), (2, 30 * HZ), (3, 0)], None);

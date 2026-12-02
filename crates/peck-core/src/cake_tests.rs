@@ -17,7 +17,7 @@ fn cake_rules(map: ArenaId) -> Rules {
 }
 /// A cake match with two idle riders, 1 and 2, parked away from the cake.
 fn duel(map: ArenaId) -> Game {
-    let mut g = Game::new(cake_rules(map), 11);
+    let mut g = Game::new(cake_rules(map), 11).past_opening();
     for id in [1, 2] {
         let seat = g.start_seat(id, false);
         g.seats.insert(id, seat);
@@ -186,7 +186,7 @@ fn the_dropper_waits_a_second_and_a_half_but_anyone_else_may_take_it() {
 }
 
 #[test]
-fn a_loose_cake_resets_to_the_next_spawn_after_eight_seconds() {
+fn a_loose_cake_resets_to_the_next_spawn_after_five_seconds() {
     let mut g = taken(ArenaId::Coop);
     let first = g.cake_state().unwrap().spawn;
     park(&mut g, 1, Vec3::new(10., 0., -42.));
@@ -196,7 +196,8 @@ fn a_loose_cake_resets_to_the_next_spawn_after_eight_seconds() {
     step(&mut g);
     let dropped = g.tick_no;
     park(&mut g, 1, Vec3::new(-30., 0., 80.));
-    while g.tick_no < dropped + CAKE_RESET_TICKS - 1 {
+    assert_eq!(cake_reset_ticks(VERSION), 5 * HZ);
+    while g.tick_no < dropped + cake_reset_ticks(VERSION) - 1 {
         step(&mut g);
         assert!(!cake(&g).on_spawn, "tick {}", g.tick_no);
     }
@@ -299,8 +300,9 @@ fn the_carrier_scores_one_point_per_second_counted_in_ticks() {
     step(&mut g);
     assert!(g.outcome().is_none());
     assert_eq!(g.cake_ticks(2), 0);
-    // The ninetieth second wins.
-    g.seats.get_mut(&1).unwrap().cake.as_mut().unwrap().held = CAKE_TARGET_TICKS - 2;
+    // The target's last second wins: 45 points for this two-rider field.
+    assert_eq!(g.cake_target_ticks(), 45 * HZ);
+    g.seats.get_mut(&1).unwrap().cake.as_mut().unwrap().held = g.cake_target_ticks() - 2;
     step(&mut g);
     assert!(g.outcome().is_none());
     step(&mut g);
@@ -388,4 +390,19 @@ fn a_carrier_who_leaves_drops_the_cake() {
     let view = cake(&g);
     assert_eq!(view.carrier, None);
     assert!(view.pos.with_y(0.).distance(at.with_y(0.)) < 0.5);
+}
+
+#[test]
+fn the_cake_target_shrinks_with_the_field_from_v41_only() {
+    // v40 recordings keep their 90-point target and eight-second reset.
+    for riders in [2, 8, 16] {
+        assert_eq!(cake_target_points(CAKE_VERSION, riders), 90);
+    }
+    assert_eq!(cake_reset_ticks(CAKE_VERSION), 8 * HZ);
+    let points = |n| cake_target_points(CAKE_PACING_VERSION, n);
+    assert_eq!(
+        [1, 2, 4, 5, 6, 8, 10, 12, 16, 128].map(points),
+        [45, 45, 45, 40, 40, 35, 30, 25, 25, 25]
+    );
+    assert_eq!(cake_target_ticks(CAKE_PACING_VERSION, 8), 35 * HZ);
 }
