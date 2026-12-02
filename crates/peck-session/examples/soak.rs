@@ -38,6 +38,7 @@ fn main() -> Result<()> {
             bots: 0,
             difficulty: 1,
             practice: false,
+            mode: Mode::FreeForAll,
         },
         false,
         42,
@@ -61,12 +62,14 @@ fn main() -> Result<()> {
     let mut starts = VecDeque::new();
     let mut ages = vec![];
     let mut worst = 0f32;
+    let mut immediate = 0f32;
     let mut history = VecDeque::<(u32, Vec<(u64, Rider)>)>::new();
     let mut initial = 0;
     let mut frames = 0u64;
     let mut previous = vec![0; seats as usize];
     let interval = Duration::from_secs_f64(1. / 60.);
     let mut next = Instant::now();
+    let join_deadline = next + Duration::from_secs(30);
     let waiter = host.handle.waiter();
     loop {
         host.poll()?;
@@ -78,6 +81,9 @@ fn main() -> Result<()> {
                 if let Some((_, states)) = history.iter().find(|(t, _)| *t == s.tick) {
                     if !states.iter().any(|(id, r)| *id == s.id && r == &s.own) {
                         return Err("authoritative state differs in transit".into());
+                    }
+                    if initial > 0 {
+                        immediate = immediate.max(c.view.immediate_correction());
                     }
                     frames += 1;
                 } else {
@@ -97,7 +103,7 @@ fn main() -> Result<()> {
             initial = t;
             println!("joined {seats} at tick {t}");
         }
-        if initial == 0 && t > 1800 {
+        if initial == 0 && now >= join_deadline {
             return Err("clients did not join".into());
         }
         for (k, c) in clients.iter_mut().enumerate() {
@@ -121,6 +127,10 @@ fn main() -> Result<()> {
                 }
             } else {
                 c.step(i);
+                if initial > 0 {
+                    // A new movement command can bring an easing camera into cover.
+                    immediate = immediate.max(c.view.immediate_correction());
+                }
             }
             c.view.elapse(DT);
             if initial > 0
@@ -211,7 +221,7 @@ fn main() -> Result<()> {
         .unwrap_or_default();
     let stats = shaper.stats();
     println!(
-        "seats={seats} profile={} seconds={seconds} checked_snapshots={frames} sampled_ages={} p99_age_ms={p99:.1} max_correction_m={worst:.2} max_snapshot_bytes={size} max_wire_bytes={wire} death_camera_offset_m={death_offset:.2} link={stats:?}",
+        "seats={seats} profile={} seconds={seconds} checked_snapshots={frames} sampled_ages={} p99_age_ms={p99:.1} max_correction_m={worst:.2} max_immediate_correction_m={immediate:.2} max_snapshot_bytes={size} max_wire_bytes={wire} death_camera_offset_m={death_offset:.2} link={stats:?}",
         a[2],
         ages.len()
     );

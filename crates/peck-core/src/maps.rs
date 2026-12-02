@@ -8,6 +8,18 @@ pub enum ArenaId {
     RedGorge,
     Thornwatch,
 }
+impl std::str::FromStr for ArenaId {
+    type Err = &'static str;
+
+    fn from_str(name: &str) -> Result<Self, Self::Err> {
+        match name {
+            "coop" => Ok(Self::Coop),
+            "red-gorge" => Ok(Self::RedGorge),
+            "thornwatch" => Ok(Self::Thornwatch),
+            _ => Err("Choose coop, red-gorge, or thornwatch."),
+        }
+    }
+}
 impl ArenaId {
     pub const ALL: [Self; 3] = [Self::Coop, Self::RedGorge, Self::Thornwatch];
     pub fn title(self) -> &'static str {

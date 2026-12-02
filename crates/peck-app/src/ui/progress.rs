@@ -1,0 +1,598 @@
+//! Drawing for rider progression: the XP card on the results pages, the
+//! weekly challenges on the main menu and the garage's Progress tab.
+use super::*;
+use crate::progression::{
+    self as xp, MAX_LEVEL, Progress, Report, TITLES, is_prestige, level_progress, title_level,
+    titles_open,
+};
+
+/// Width of the XP card, the same as the standings above it.
+pub(super) const CARD_WIDTH: f32 = 314.;
+/// Height the results standings leave for the XP card and its gap.
+pub(super) const CARD_RESERVE: f32 = 190.;
+const ROW: f32 = 16.;
+const LINE: f32 = 19.;
+/// The bar waits, then fills over this long.
+const DELAY: f32 = 0.35;
+const FILL: f32 = 1.6;
+
+fn right(p: &Panel<'_>, x: f32, y: f32, size: f32, text: &str, color: Color32, display: bool) {
+    p.ui.painter().text(
+        p.xy(x, y),
+        Align2::RIGHT_TOP,
+        text,
+        FontId::new(
+            size * p.scale,
+            if display {
+                FontFamily::Name("Display".into())
+            } else {
+                FontFamily::Proportional
+            },
+        ),
+        color,
+    );
+}
+
+/// How far the bar has filled, 0 to 1.
+fn filled(seconds: f32, reduce_motion: bool) -> f32 {
+    if reduce_motion {
+        return 1.;
+    }
+    let t = ((seconds - DELAY) / FILL).clamp(0., 1.);
+    1. - (1. - t).powi(3)
+}
+
+fn star(p: &Panel<'_>, centre: Pos2, radius: f32, color: Color32) {
+    let points = (0..10)
+        .map(|i| {
+            let angle = std::f32::consts::TAU * i as f32 / 10. - std::f32::consts::FRAC_PI_2;
+            let r = if i % 2 == 0 { radius } else { radius * 0.45 };
+            centre + vec2(angle.cos(), angle.sin()) * r * p.scale
+        })
+        .collect();
+    p.ui.painter()
+        .add(egui::Shape::convex_polygon(points, color, Stroke::NONE));
+}
+
+fn number(n: u32) -> String {
+    let digits = n.to_string();
+    let mut out = String::new();
+    for (i, c) in digits.chars().enumerate() {
+        if i > 0 && (digits.len() - i).is_multiple_of(3) {
+            out.push(',');
+        }
+        out.push(c);
+    }
+    out
+}
+
+fn bar(p: &Panel<'_>, rect: Rect, fraction: f32, track: Color32, fill: Color32) {
+    p.ui.painter().rect_filled(rect, 2., track);
+    let width = rect.width() * fraction.clamp(0., 1.);
+    if width > 0. {
+        p.ui.painter().rect_filled(
+            Rect::from_min_size(rect.min, vec2(width, rect.height())),
+            2.,
+            fill,
+        );
+    }
+}
+
+/// One line under the breakdown: what happened to the rider's progression.
+struct Callout {
+    text: String,
+    note: String,
+    kind: CalloutKind,
+}
+#[derive(Clone, Copy, PartialEq)]
+enum CalloutKind {
+    LevelUp,
+    Title,
+    Done,
+    Progress,
+}
+
+/// The XP gained by a match, an animated level bar and what it unlocked.
+/// `room` is the height available below `top`; the card condenses to fit.
+pub(super) fn xp_card(
+    p: &Panel<'_>,
+    left: f32,
+    top: f32,
+    room: f32,
+    report: &Report,
+    progress: &Progress,
+    seconds: f32,
+    reduce_motion: bool,
+) {
+    let a = filled(seconds, reduce_motion);
+    let gain = report.gain();
+    let shown = report.xp_before + (gain as f32 * a).round() as u32;
+    let (level, into, span) = level_progress(shown);
+    let before = report.level_before();
+    let after = report.level_after();
+    let x = left + 16.;
+    let wide = CARD_WIDTH - 32.;
+    let b = &report.breakdown;
+
+    let mut items: Vec<(String, u32)> = vec![("Match complete".into(), b.complete)];
+    if b.frag_count > 0 {
+        items.push((format!("Frags ×{}", b.frag_count), b.frags));
+    }
+    if b.medal_count > 0 {
+        items.push((format!("Medals ×{}", b.medal_count), b.medals));
+    }
+    if b.placing > 0 {
+        items.push((b.placing_label.to_owned(), b.placing));
+    }
+    if report.challenge_xp > 0 {
+        items.push(("Challenges".into(), report.challenge_xp));
+    }
+    let rows = items.len().div_ceil(2) as f32;
+
+    let mut callouts = Vec::new();
+    if level > before {
+        callouts.push(Callout {
+            text: format!("LEVEL UP  ·  LEVEL {level}"),
+            note: String::new(),
+            kind: CalloutKind::LevelUp,
+        });
+    }
+    for &index in &report.new_titles {
+        if level >= title_level(index) {
+            callouts.push(Callout {
+                text: format!("NEW TITLE  ·  {}", TITLES[index]),
+                note: String::new(),
+                kind: CalloutKind::Title,
+            });
+        }
+    }
+    for note in &report.notes {
+        callouts.push(if note.completed {
+            Callout {
+                text: note.name.to_owned(),
+                note: format!("DONE  +{} XP", note.xp),
+                kind: CalloutKind::Done,
+            }
+        } else {
+            Callout {
+                text: note.name.to_owned(),
+                note: format!("{} / {}  +{}", note.progress, note.goal, note.gained),
+                kind: CalloutKind::Progress,
+            }
+        });
+    }
+    let listing = 100. + rows * ROW + 6.;
+    let capacity = (((room - listing - 8.) / LINE).floor().max(1.)) as usize;
+    let hidden = callouts.len().saturating_sub(capacity);
+    if hidden > 0 {
+        let keep = capacity.saturating_sub(1);
+        callouts.truncate(keep);
+    }
+    let lines = callouts.len() + usize::from(hidden > 0);
+    let height = if lines == 0 {
+        listing + 4.
+    } else {
+        listing + lines as f32 * LINE + 8.
+    };
+    let card = p.rect(left, top, CARD_WIDTH, height);
+    p.ui.painter().rect_filled(card, 2., INK);
+
+    p.text(x, top + 9., 22., "RIDER XP", MINT, true);
+    right(
+        p,
+        left + CARD_WIDTH - 16.,
+        top + 9.,
+        22.,
+        &format!("+{} XP", number(gain)),
+        PAPER,
+        true,
+    );
+    let level_text = format!("LEVEL {level}");
+    p.text(x, top + 36., 20., &level_text, PAPER, true);
+    if is_prestige(level) {
+        let width =
+            p.ui.painter()
+                .layout_no_wrap(
+                    level_text,
+                    FontId::new(20. * p.scale, FontFamily::Name("Display".into())),
+                    PAPER,
+                )
+                .size()
+                .x
+                / p.scale;
+        star(p, p.xy(x + width + 14., top + 48.), 8., ORANGE);
+    }
+    let title = progress.title_name().map_or("No title yet", |name| name);
+    right(
+        p,
+        left + CARD_WIDTH - 16.,
+        top + 40.,
+        15.,
+        title,
+        MINT,
+        false,
+    );
+    let track = p.rect(x, top + 64., wide, 10.);
+    bar(
+        p,
+        track,
+        into as f32 / span as f32,
+        Color32::from_gray(84),
+        MINT,
+    );
+    if level > before && a < 1. {
+        // A fresh level shows its own bar, so the wrap is easy to see.
+        p.ui.painter().rect_stroke(
+            track,
+            2.,
+            Stroke::new(1.5 * p.scale, ORANGE),
+            egui::StrokeKind::Outside,
+        );
+    }
+    let (left_note, right_note) = if level >= MAX_LEVEL {
+        (format!("{} XP", number(shown)), "MAX LEVEL".to_owned())
+    } else {
+        (
+            format!("{} / {} XP", number(into), number(span)),
+            format!("Level {}", level + 1),
+        )
+    };
+    p.text(x, top + 78., 12., &left_note, PAPER, false);
+    right(
+        p,
+        left + CARD_WIDTH - 16.,
+        top + 78.,
+        12.,
+        &right_note,
+        PAPER,
+        false,
+    );
+
+    for (i, (label, value)) in items.iter().enumerate() {
+        let column = (i % 2) as f32;
+        let y = top + 100. + (i / 2) as f32 * ROW;
+        let cx = x + column * 150.;
+        p.text(cx, y, 13., label, PAPER, false);
+        right(p, cx + 134., y, 13., &format!("+{value}"), MINT, false);
+    }
+
+    let mut y = top + listing;
+    for callout in &callouts {
+        let line = p.rect(left + 8., y - 1., CARD_WIDTH - 16., LINE - 2.);
+        let (ink, display) = match callout.kind {
+            CalloutKind::LevelUp => {
+                p.ui.painter().rect_filled(line, 2., ORANGE);
+                (INK, true)
+            }
+            CalloutKind::Title => (ORANGE, true),
+            CalloutKind::Done => (MINT, false),
+            CalloutKind::Progress => (PAPER, false),
+        };
+        let size = if display { 15. } else { 13. };
+        let reserved = if callout.note.is_empty() { 0. } else { 82. };
+        let font = if display {
+            FontId::new(size * p.scale, FontFamily::Name("Display".into()))
+        } else {
+            FontId::proportional(size * p.scale)
+        };
+        let galley = fitted(
+            p.ui.painter(),
+            &callout.text,
+            &font,
+            ink,
+            (wide - reserved) * p.scale,
+        );
+        p.ui.painter().galley(p.xy(x, y), galley, ink);
+        if !callout.note.is_empty() {
+            right(
+                p,
+                left + CARD_WIDTH - 16.,
+                y,
+                12.5,
+                &callout.note,
+                ink,
+                false,
+            );
+        }
+        y += LINE;
+    }
+    if hidden > 0 {
+        p.text(x, y, 12., &format!("+{hidden} more"), PAPER, false);
+    }
+
+    let mut spoken = format!(
+        "Rider XP. Plus {gain} XP. Level {after}. {}.",
+        progress.title_name().unwrap_or("No title yet")
+    );
+    for (label, value) in &items {
+        spoken.push_str(&format!(" {label}, plus {value}."));
+    }
+    if after > before {
+        spoken.push_str(&format!(" Level up, level {after}."));
+    }
+    for &index in &report.new_titles {
+        spoken.push_str(&format!(" New title, {}.", TITLES[index]));
+    }
+    for note in &report.notes {
+        if note.completed {
+            spoken.push_str(&format!(
+                " Challenge complete, {}, plus {} XP.",
+                note.name, note.xp
+            ));
+        } else {
+            spoken.push_str(&format!(
+                " Challenge progress, {}, {} of {}.",
+                note.name, note.progress, note.goal
+            ));
+        }
+    }
+    p.announce(card, egui::Id::new("rider xp card"), &spoken);
+}
+
+/// Level, title and this week's challenges, on the main menu.
+pub(super) fn challenges_panel(p: &Panel<'_>, screen: Rect, settings: &Settings, now: u64) {
+    let progress = &settings.progress;
+    let width = 304.;
+    let left = screen.width() / p.scale - width - 18.;
+    let top = 76.;
+    let level = progress.level();
+    let (_, into, span) = level_progress(progress.xp);
+    let views = progress.challenges(now);
+    let height = 100. + views.len() as f32 * 46.;
+    let panel = p.rect(left, top, width, height);
+    p.ui.painter()
+        .rect_filled(panel, 3., Color32::from_rgba_unmultiplied(23, 34, 39, 232));
+    let x = left + 14.;
+    let level_text = format!("LEVEL {level}");
+    p.text(x, top + 8., 24., &level_text, PAPER, true);
+    if is_prestige(level) {
+        star(p, p.xy(x + 104., top + 22.), 9., ORANGE);
+    }
+    let title = progress.title_name().unwrap_or("No title yet");
+    right(p, left + width - 14., top + 14., 15., title, MINT, false);
+    bar(
+        p,
+        p.rect(x, top + 40., width - 28., 8.),
+        into as f32 / span as f32,
+        Color32::from_gray(84),
+        MINT,
+    );
+    let xp_line = if level >= MAX_LEVEL {
+        format!("{} XP  ·  Prestige", number(progress.xp))
+    } else {
+        format!(
+            "{} / {} XP to level {}",
+            number(into),
+            number(span),
+            level + 1
+        )
+    };
+    p.text(x, top + 52., 12., &xp_line, PAPER, false);
+    p.accessible_label(
+        p.rect(left, top, width, 66.),
+        egui::Id::new("rider level"),
+        &format!(
+            "Rider level {level}, {}. {xp_line}.",
+            progress.title_name().unwrap_or("no title yet")
+        ),
+    );
+    p.text(x, top + 76., 15., "WEEKLY CHALLENGES", MINT, true);
+    right(
+        p,
+        left + width - 14.,
+        top + 79.,
+        12.,
+        &format!("{} d left", xp::days_left(now)),
+        PAPER,
+        false,
+    );
+    for (i, view) in views.iter().enumerate() {
+        let y = top + 100. + i as f32 * 46.;
+        let ink = if view.done { MINT } else { PAPER };
+        let font = FontId::proportional(13.5 * p.scale);
+        let galley = fitted(
+            p.ui.painter(),
+            view.def.name,
+            &font,
+            ink,
+            (width - 28. - 66.) * p.scale,
+        );
+        p.ui.painter().galley(p.xy(x, y), galley, ink);
+        right(
+            p,
+            left + width - 14.,
+            y,
+            12.,
+            &if view.done {
+                "DONE".to_owned()
+            } else {
+                format!("+{} XP", view.def.xp)
+            },
+            if view.done { MINT } else { ORANGE },
+            false,
+        );
+        bar(
+            p,
+            p.rect(x, y + 21., width - 28. - 46., 7.),
+            view.progress as f32 / view.def.goal as f32,
+            Color32::from_gray(84),
+            ink,
+        );
+        right(
+            p,
+            left + width - 14.,
+            y + 17.,
+            12.,
+            &format!("{} / {}", view.progress, view.def.goal),
+            ink,
+            false,
+        );
+        p.accessible_label(
+            p.rect(x, y, width - 28., 32.),
+            egui::Id::new(("weekly challenge", i)),
+            &format!(
+                "Weekly challenge {}, {}, {} of {}, {}",
+                i + 1,
+                view.def.name,
+                view.progress,
+                view.def.goal,
+                if view.done {
+                    "complete".to_owned()
+                } else {
+                    format!("reward {} XP", view.def.xp)
+                }
+            ),
+        );
+    }
+}
+
+/// The garage's Progress tab: the level bar, the ten titles and the one worn.
+pub(super) fn garage_tab(p: &mut Panel<'_>, base: f32, settings: &mut Settings) {
+    let progress = &settings.progress;
+    let level = progress.level();
+    let (_, into, span) = level_progress(progress.xp);
+    p.text(28., base + 141., 22., "Progress", INK, true);
+    let level_text = format!("LEVEL {level}");
+    p.text(28., base + 168., 40., &level_text, INK, true);
+    if is_prestige(level) {
+        star(p, p.xy(190., base + 192.), 13., ORANGE);
+        p.text(210., base + 183., 14., "PRESTIGE", INK, true);
+    }
+    right(
+        p,
+        425.,
+        base + 178.,
+        22.,
+        progress.title_name().unwrap_or("No title yet"),
+        INK,
+        true,
+    );
+    let track = p.rect(28., base + 222., 397., 14.);
+    bar(
+        p,
+        track,
+        into as f32 / span as f32,
+        Color32::from_rgb(221, 209, 182),
+        ORANGE,
+    );
+    p.ui.painter().rect_stroke(
+        track,
+        2.,
+        Stroke::new(p.scale, INK),
+        egui::StrokeKind::Outside,
+    );
+    let note = if level >= MAX_LEVEL {
+        "Top level reached".to_owned()
+    } else {
+        format!(
+            "{} / {} XP to level {}",
+            number(into),
+            number(span),
+            level + 1
+        )
+    };
+    p.text(28., base + 242., 14., &note, INK, false);
+    right(
+        p,
+        425.,
+        base + 242.,
+        14.,
+        &format!("{} XP in all", number(progress.xp)),
+        INK,
+        false,
+    );
+    p.accessible_label(
+        p.rect(28., base + 168., 397., 100.),
+        egui::Id::new("progress summary"),
+        &format!(
+            "Rider level {level}. Title worn: {}. {note}. {} XP in all.",
+            progress.title_name().unwrap_or("none yet"),
+            progress.xp
+        ),
+    );
+    p.text(28., base + 270., 18., "Titles", INK, true);
+    right(
+        p,
+        425.,
+        base + 274.,
+        12.,
+        "Select a title to wear it. Select it again for the highest.",
+        INK,
+        false,
+    );
+    let open = titles_open(level);
+    let worn = progress.worn_title();
+    let chosen = progress.title.map(usize::from);
+    for (i, name) in TITLES.iter().enumerate() {
+        let (column, row) = (i / 5, i % 5);
+        let (x, y) = (28. + column as f32 * 202., base + 298. + row as f32 * 36.);
+        let rect = p.rect(x, y, 195., 33.);
+        let id = egui::Id::new(("title", i));
+        let unlocked = i < open;
+        let on = worn == Some(i);
+        let mut fill = Color32::TRANSPARENT;
+        let mut ink = Color32::from_gray(120);
+        let mut clicked = false;
+        if unlocked {
+            let response = p.ui.interact(rect, id, egui::Sense::click());
+            let label = if on {
+                format!(
+                    "Title {name}, worn{}",
+                    if chosen == Some(i) {
+                        ""
+                    } else {
+                        ", highest unlocked"
+                    }
+                )
+            } else {
+                format!("Wear title {name}")
+            };
+            accessible_button(&response, &label);
+            let lit = response.hovered() || response.has_focus();
+            fill = if on {
+                INK
+            } else if lit {
+                Color32::WHITE
+            } else {
+                Color32::from_rgb(221, 209, 182)
+            };
+            ink = if on { PAPER } else { INK };
+            clicked = response.clicked();
+        } else {
+            p.accessible_label(
+                rect,
+                id,
+                &format!("{name}, locked. Reach level {}.", title_level(i)),
+            );
+            p.ui.painter().rect_stroke(
+                rect,
+                2.,
+                Stroke::new(p.scale, Color32::from_gray(165)),
+                egui::StrokeKind::Inside,
+            );
+        }
+        if fill != Color32::TRANSPARENT {
+            p.ui.painter().rect_filled(rect, 2., fill);
+        }
+        p.text(x + 8., y + 1., 17., name, ink, true);
+        p.text(
+            x + 8.,
+            y + 19.,
+            11.,
+            &if unlocked {
+                if on {
+                    "Worn".to_owned()
+                } else {
+                    format!("Level {}", title_level(i))
+                }
+            } else {
+                format!("Locked  ·  level {}", title_level(i))
+            },
+            ink,
+            false,
+        );
+        if clicked {
+            settings.progress.choose_title(i);
+        }
+    }
+}

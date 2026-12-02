@@ -1,35 +1,90 @@
 #![cfg_attr(target_os = "windows", windows_subsystem = "windows")]
 mod assets;
+mod basic_training;
 mod benchmark;
-mod bloom;
 #[cfg(test)]
 mod combat_capture;
+mod composite;
 mod controls;
 mod cup;
+mod desktop_host;
 mod equipment;
+mod finale;
 mod gait;
+mod gamepad;
 mod garage;
 mod gpu;
+#[cfg(test)]
+mod menu_art;
 mod pickups;
+mod practice_pace;
+mod profile;
+mod progression;
+mod rival_marker;
 mod scene;
 mod sound;
+mod spring_return;
 mod ui;
 mod viewer;
-use peck_session::*;
-use std::{
-    collections::HashSet,
-    net::{Ipv4Addr, SocketAddr},
-    sync::Arc,
-    time::Instant,
+use controls::BindingEdit;
+use desktop_host::DesktopHost;
+use egui_winit::accesskit_winit::{
+    Event as AccessibilityEvent, WindowEvent as AccessibilityWindowEvent,
 };
+use peck_session::*;
+use std::{net::SocketAddr, path::PathBuf, sync::Arc, time::Instant};
 use ui::{Choice, Page, Settings};
 use winit::{
     application::ApplicationHandler,
     event::{DeviceEvent, DeviceId, ElementState, MouseButton, WindowEvent},
-    event_loop::{ActiveEventLoop, ControlFlow, EventLoop},
+    event_loop::{ActiveEventLoop, ControlFlow, EventLoop, EventLoopProxy},
     keyboard::{KeyCode, PhysicalKey},
+    raw_window_handle::{HasWindowHandle, RawWindowHandle},
     window::{CursorGrabMode, Window, WindowId},
 };
+const GRID_TICKS: u16 = 3 * HZ as u16;
+
+fn respawn_yaw(frame: &Snapshot) -> f32 {
+    let rider = &frame.own;
+    let fallback = f32::from(rider.spawn_yaw) / 10430.378;
+    if rider.hp <= 0 || rider.kit.foot_ticks == 0 || frame.version < 19 {
+        return fallback;
+    }
+    let Some(bird) = frame
+        .arena
+        .objects
+        .iter()
+        .find(|o| o.id == frame.arena.own_bird && o.kind.is_bird())
+    else {
+        return fallback;
+    };
+    let at = unpack(bird.xyz);
+    let map = frame.arena.map;
+    let approach = map.return_approach(rider, at);
+    let offset = (approach - rider.pos).with_y(0.);
+    let Some(direction) = offset.try_normalize() else {
+        return fallback;
+    };
+    // A jockey in cover should see the opening rather than a wall at arm's length.
+    if map
+        .trace(rider.eye(), direction * offset.length().min(3.), 0., 0.)
+        .is_some()
+    {
+        return fallback;
+    }
+    direction.x.atan2(direction.z)
+}
+
+fn mouse_binding(button: MouseButton) -> Option<&'static str> {
+    match button {
+        MouseButton::Left => Some("MouseLeft"),
+        MouseButton::Right => Some("MouseRight"),
+        MouseButton::Middle => Some("MouseMiddle"),
+        MouseButton::Back => Some("MouseBack"),
+        MouseButton::Forward => Some("MouseForward"),
+        MouseButton::Other(_) => None,
+    }
+}
 fn parse_invitation(text: &str) -> Result<(SocketAddr, &str)> {
     let mut parts = text.split_whitespace();
     let address = parts
@@ -48,37 +103,78 @@ fn parse_invitation(text: &str) -> Result<(SocketAddr, &str)> {
 }
 
 enum Link {
-    Local(Offline),
+    Local(Box<Offline>),
     Playback(viewer::Viewer),
     Exhibition(Exhibition),
     Lan {
-        host: Option<Box<Host>>,
+        host: Option<Box<DesktopHost>>,
         client: Option<Client>,
     },
     Search(Browse),
 }
+impl Link {
+    fn recording(&self) -> Option<(&std::path::Path, Option<&str>)> {
+        match self {
+            Self::Local(local) => Some((&local.runner.path, local.runner.recording_error())),
+            Self::Lan {
+                host: Some(host), ..
+            } => Some((&host.recording_path, host.recording_error.as_deref())),
+            _ => None,
+        }
+    }
+    fn recorder(&mut self) -> Option<&mut peck_session::Runner> {
+        match self {
+            Self::Local(local) => Some(&mut local.runner),
+            _ => None,
+        }
+    }
+}
 struct GameApp {
     display: Option<gpu::Display>,
+    accessibility_events: Option<EventLoopProxy<AccessibilityEvent>>,
     sound: Option<sound::Sound>,
+    captions: sound::Captions,
     link: Option<Link>,
     page: Page,
     settings: Settings,
     alt_down: bool,
     lost_focus: Option<Instant>,
+    focus_pause: bool,
+    occluded: bool,
+    zero_window_size: bool,
     before_settings: Page,
-    keys: HashSet<String>,
-    binding: Option<usize>,
+    controls: controls::RideControls,
+    gamepad: Option<gamepad::Pad>,
+    pad_controls: controls::RideControls,
+    pad_drive: glam::Vec2,
+    pad_look: glam::Vec2,
+    pad_connected: bool,
+    pad_navigation: Vec<egui::Event>,
+    binding: Option<BindingEdit>,
+    binding_note: Option<&'static str>,
+    guide_return: Page,
+    grid_ticks: u16,
+    pending_scene: Option<Choice>,
     pickup_track: pickups::Track,
-    firing: bool,
     yaw: f32,
     pitch: f32,
     status: String,
+    profile_warning: String,
     address: String,
     host_invite: Option<(String, String)>,
     animation_clock: f32,
+    camera_notice_until: f32,
+    lan_shot: Option<(Weapon, f32)>,
     last: Instant,
+    ui_repaint_at: Option<Instant>,
     accum: f64,
     last_gate: u8,
+    gate_visit: ui::GateVisit,
+    spring_return: spring_return::SpringReturn,
+    circuit_map: ui::CircuitMapView,
+    prior_course_best: ui::CourseBest,
+    previous_range_best: u32,
+    practice_pace: practice_pace::Pace,
     debug: bool,
     mode: Choice,
     initial: Option<Choice>,
@@ -86,22 +182,43 @@ struct GameApp {
     aligned: bool,
     spawn_tick: u32,
     cup_peak: f32,
-    last_score: i16,
-    frag_tick: Option<u32>,
+    cup_rewards: u16,
+    /// Fastest ground speed this match, from the rider's own snapshots.
+    match_peak: f32,
+    /// What the finished match did to the rider's XP.
+    xp_report: Option<progression::Report>,
+    xp_shown: Option<Instant>,
     from_cup: bool,
-    last_record: Option<std::path::PathBuf>,
+    saved_replays: Vec<viewer::SavedReplay>,
+    replay_scan: Option<std::sync::mpsc::Receiver<viewer::SavedReplay>>,
+    replay_path: String,
+    pending_recording: Option<PathBuf>,
+    replay_from_library: bool,
+    finale: finale::Finale,
+    /// `PECK_QA_SPEED=<n>` runs the simulation n times faster, to reach a match ending in a
+    /// capture session. Unset, the game runs at its own pace.
+    qa_speed: f64,
+    /// Runs while a living menu backdrop is on screen.
+    backdrop_clock: f32,
+    /// The Basic training session being ridden, if any.
+    training: Option<basic_training::Training>,
+    /// A heat or skirmish waiting on the training offer.
+    training_offer: Option<Choice>,
+    /// Where training leads when it ends: the heat or skirmish it was offered before.
+    training_after: Option<Choice>,
+    /// The XP a first finish paid, for the completion card.
+    training_award: Option<(u32, u32)>,
 }
 impl GameApp {
     fn new() -> Self {
-        let settings = std::fs::read(data_dir().join("settings.json"))
-            .ok()
-            .and_then(|b| serde_json::from_slice(&b).ok())
-            .unwrap_or_default();
-        let args: Vec<_> = std::env::args().collect();
-        let initial = match args.get(1).map(String::as_str) {
+        let (settings, profile_warning) = profile::load(&data_dir());
+        let args: Vec<_> = std::env::args_os().collect();
+        let initial = match args.get(1).and_then(|arg| arg.to_str()) {
             Some("--practice") => Some(Choice::Practice),
+            Some("--target-practice") => Some(Choice::TargetPractice),
             Some("--skirmish") => Some(Choice::Bots),
             Some("--host") => Some(Choice::Host),
+            Some("--replay") => Some(Choice::OpenRecording),
             Some("--join") => Some(if args.len() >= 3 {
                 Choice::Address
             } else {
@@ -109,28 +226,66 @@ impl GameApp {
             }),
             _ => None,
         };
+        let address = if initial == Some(Choice::Address) {
+            args.iter()
+                .skip(2)
+                .map(|arg| arg.to_string_lossy())
+                .collect::<Vec<_>>()
+                .join(" ")
+        } else {
+            String::new()
+        };
+        let pending_recording = if initial == Some(Choice::OpenRecording) {
+            args.get(2).map(PathBuf::from)
+        } else {
+            None
+        };
         Self {
             display: None,
+            accessibility_events: None,
             sound: None,
+            captions: Default::default(),
             link: None,
             page: Page::Home,
             settings,
             alt_down: false,
             lost_focus: None,
+            focus_pause: false,
+            occluded: false,
+            zero_window_size: false,
             before_settings: Page::Home,
-            keys: HashSet::new(),
+            controls: Default::default(),
+            gamepad: None,
+            pad_controls: Default::default(),
+            pad_drive: glam::Vec2::ZERO,
+            pad_look: glam::Vec2::ZERO,
+            pad_connected: false,
+            pad_navigation: Vec::new(),
             binding: None,
+            binding_note: None,
+            guide_return: Page::Home,
+            grid_ticks: 0,
+            pending_scene: None,
             pickup_track: Default::default(),
-            firing: false,
             yaw: 0.,
             pitch: 0.,
             status: String::new(),
-            address: args.get(2..).unwrap_or_default().join(" "),
+            profile_warning,
+            address,
             host_invite: None,
             animation_clock: 0.,
+            camera_notice_until: 0.,
+            lan_shot: None,
             last: Instant::now(),
+            ui_repaint_at: None,
             accum: 0.,
             last_gate: 0,
+            gate_visit: Default::default(),
+            spring_return: Default::default(),
+            circuit_map: Default::default(),
+            prior_course_best: Default::default(),
+            previous_range_best: 0,
+            practice_pace: Default::default(),
             debug: false,
             mode: Choice::Practice,
             initial,
@@ -138,32 +293,147 @@ impl GameApp {
             aligned: false,
             spawn_tick: 0,
             cup_peak: 0.,
-            last_score: 0,
-            frag_tick: None,
+            cup_rewards: 0,
+            match_peak: 0.,
+            xp_report: None,
+            xp_shown: None,
             from_cup: false,
-            last_record: None,
+            saved_replays: Vec::new(),
+            replay_scan: None,
+            replay_path: String::new(),
+            pending_recording,
+            replay_from_library: false,
+            finale: Default::default(),
+            qa_speed: std::env::var("PECK_QA_SPEED")
+                .ok()
+                .and_then(|text| text.parse().ok())
+                .map_or(1., |speed: f64| speed.clamp(1., 60.)),
+            backdrop_clock: 0.,
+            training: None,
+            training_offer: None,
+            training_after: None,
+            training_award: None,
         }
     }
     fn set_page(&mut self, page: Page) {
+        let changed = self.page != page;
         if self.page == Page::Garage && page != Page::Garage {
             self.settings.inspection = ui::Inspection::Full;
+        }
+        if changed && let Some(d) = &self.display {
+            egui::Popup::close_all(&d.ctx);
+            d.ctx.memory_mut(|memory| {
+                if let Some(id) = memory.focused() {
+                    memory.surrender_focus(id);
+                }
+            });
         }
         self.host_invite = match (&self.link, page) {
             (
                 Some(Link::Lan {
                     host: Some(host), ..
                 }),
-                Page::Pause,
-            ) => host.invitation(),
+                Page::Pause | Page::Waiting,
+            ) => host
+                .address
+                .as_ref()
+                .and_then(|address| address.invitation.clone()),
             _ => None,
         };
         self.binding = None;
+        self.binding_note = None;
         self.page = page;
-        self.keys.clear();
-        self.firing = false;
+        if page != Page::Results {
+            self.finale.clear();
+        }
+        if page == Page::Play {
+            self.focus_pause = false;
+        }
+        self.controls = Default::default();
+        self.clear_pad_controls();
+        self.sync_cursor();
+        if changed {
+            self.request_redraw();
+        }
+    }
+    /// Cut from the last tick of a match to the replay of its deciding frag and the podium,
+    /// or straight to the results when there is nothing to stage.
+    fn begin_finale(&mut self) {
+        let standings: Vec<_> = {
+            let mut rows: Vec<_> = self
+                .view()
+                .map(|v| v.scores.values().copied().collect())
+                .unwrap_or_default();
+            rows.sort_by_key(|row: &ScoreEntry| (std::cmp::Reverse(row.frags), row.id));
+            rows
+        };
+        let mut latest = self.view().and_then(|v| v.latest.clone());
+        if let (Some(Link::Local(o)), Some(frame)) = (&self.link, &mut latest) {
+            frame.cake = o.runner.game.cake_view();
+        }
+        let name = |id: u64, rider: u8| ui::rider_name(&standings, id, rider);
+        self.finale.begin(&finale::End {
+            standings: &standings,
+            latest: latest.as_ref(),
+            own: latest.as_ref().map_or(0, |s| s.id),
+            heat: self.mode == Choice::Heat,
+            reduced: self.settings.accessibility.reduce_motion,
+            name: &name,
+        });
+        self.set_page(Page::Results);
+    }
+    fn riding_input(&self) -> bool {
+        self.page == Page::Play && self.lost_focus.is_none()
+    }
+    fn drawable(&self) -> bool {
+        !self.occluded && !self.zero_window_size
+    }
+    fn request_redraw(&self) {
+        if self.drawable()
+            && let Some(display) = &self.display
+        {
+            display.window.request_redraw();
+        }
+    }
+    /// Medium and above keep the Home and Results backdrops running; Low and below hold a
+    /// still frame to save power. Reduced camera motion also holds it still.
+    fn living_backdrop(&self) -> bool {
+        self.settings.detail >= 1
+            && !self.settings.accessibility.reduce_motion
+            && self.display.as_ref().is_some_and(|d| d.scene.is_some())
+            && self.pending_scene.is_none()
+            && match self.page {
+                Page::Home => true,
+                Page::Results => self.finale.stage() != finale::Stage::Idle,
+                _ => false,
+            }
+    }
+    fn still_menu(&self) -> bool {
+        if self.living_backdrop() || (self.page == Page::Results && self.finale.animating(false)) {
+            return false;
+        }
+        self.pending_scene.is_none()
+            && (matches!(self.page, Page::Home | Page::FieldGuide | Page::Join)
+                || (self.page == Page::ReplayLibrary && self.replay_scan.is_none())
+                || matches!(&self.link, Some(Link::Playback(viewer)) if viewer.resting())
+                || (matches!(self.link, None | Some(Link::Local(_)))
+                    && matches!(
+                        self.page,
+                        Page::Pause
+                            | Page::Settings
+                            | Page::Controls
+                            | Page::Accessibility
+                            | Page::Advanced
+                            | Page::Results
+                            | Page::TargetResults
+                            | Page::TrainingDone
+                            | Page::Lap
+                    )))
+    }
+    fn sync_cursor(&self) {
         if let Some(d) = &self.display {
             let w = &d.window;
-            if page == Page::Play {
+            if self.riding_input() {
                 let _ = w
                     .set_cursor_grab(CursorGrabMode::Locked)
                     .or_else(|_| w.set_cursor_grab(CursorGrabMode::Confined));
@@ -174,29 +444,119 @@ impl GameApp {
             }
         }
     }
-    fn save(&self) -> Result<()> {
-        let dir = data_dir();
-        std::fs::create_dir_all(&dir)?;
-        let tmp = dir.join(format!("settings-{}.tmp", std::process::id()));
-        std::fs::write(&tmp, serde_json::to_vec_pretty(&self.settings)?)?;
-        std::fs::rename(tmp, dir.join("settings.json"))?;
-        Ok(())
+    fn pause_after_focus_loss(&mut self, now: Instant) {
+        if self.page == Page::Play
+            && self
+                .lost_focus
+                .is_some_and(|at| now.saturating_duration_since(at).as_millis() >= 200)
+        {
+            self.set_page(Page::Pause);
+            self.focus_pause = true;
+        }
+    }
+    fn change_focus(&mut self, focused: bool, now: Instant) {
+        let was_focused = self.lost_focus.is_none();
+        if focused {
+            self.pause_after_focus_loss(now);
+            self.lost_focus = None;
+        } else {
+            // Borderless fullscreen can cause a brief focus change.
+            self.lost_focus.get_or_insert(now);
+            self.controls = Default::default();
+            self.clear_pad_controls();
+            self.alt_down = false;
+        }
+        if focused != was_focused && matches!(self.link, Some(Link::Local(_))) {
+            self.accum = 0.;
+            self.last = now;
+        }
+        self.sync_cursor();
+    }
+    fn save(&mut self) {
+        self.profile_warning = match profile::save(&data_dir(), &self.settings) {
+            Ok(()) => String::new(),
+            Err(error) => format!("Couldn’t save your profile. {error}"),
+        };
     }
     fn choose(&mut self, opt: Choice) -> Result<()> {
+        if opt == Choice::RetryHeat {
+            // Ride the latest heat again from the total that preceded it.
+            let id = self.settings.pick();
+            if !self.settings.cup_unlocked(id) || !self.settings.cup_mut(id).retry_last() {
+                return Ok(());
+            }
+            return self.choose(Choice::Heat);
+        }
         self.status.clear();
-        if let Some(sound) = &self.sound {
-            sound.click(self.settings.volume);
+        if !matches!(
+            opt,
+            Choice::ReplayScrub { .. } | Choice::ReplayFrame(_) | Choice::ReconnectAudio
+        ) && let Some(sound) = &self.sound
+        {
+            sound.click(self.settings.effects_volume());
+        }
+        // A first heat or skirmish is met with the Basic training offer, once.
+        if self.training_offer_due(opt) {
+            self.training_offer = Some(opt);
+            self.request_redraw();
+            return Ok(());
+        }
+        if opt == Choice::OpenRecording && self.pending_recording.is_none() {
+            let entry = self.replay_path.trim();
+            let path = entry
+                .strip_prefix('"')
+                .and_then(|s| s.strip_suffix('"'))
+                .unwrap_or(entry);
+            if path.is_empty() {
+                return Err("Enter a path to a .peck recording.".into());
+            }
+            self.pending_recording = Some(PathBuf::from(path));
+        }
+        if matches!(
+            opt,
+            Choice::Opening
+                | Choice::Heat
+                | Choice::BasicTraining
+                | Choice::TrainingBegin
+                | Choice::Practice
+                | Choice::TargetPractice
+                | Choice::Bots
+                | Choice::Host
+                | Choice::Room(_)
+                | Choice::Address
+                | Choice::QuickJoin
+                | Choice::Replay
+                | Choice::WatchRecording(_)
+                | Choice::OpenRecording
+        ) && let Some(display) = &mut self.display
+            && display.scene.is_none()
+        {
+            display.retry_scene();
+            self.pending_scene = Some(opt);
+            return Ok(());
         }
         match opt {
+            Choice::SkipFinale => self.finale.skip(),
+            Choice::CancelSceneLoad => {
+                self.pending_recording = None;
+                if self.pending_scene.take() == Some(Choice::Opening)
+                    && self.page == Page::Home
+                    && !self.settings.seen_opening
+                {
+                    self.settings.seen_opening = true;
+                    self.save();
+                }
+                self.request_redraw();
+            }
             Choice::Opening => {
                 if self.page == Page::Settings {
-                    self.save()?;
+                    self.save();
                 }
                 self.link = Some(Link::Exhibition(Exhibition::new()));
                 self.reset();
                 self.set_page(Page::Intro);
                 if let Some(sound) = &self.sound {
-                    sound.call(0, self.settings.voice);
+                    sound.call(0, self.settings.race_calls_volume());
                 }
             }
             Choice::Fullscreen => {
@@ -206,7 +566,7 @@ impl GameApp {
                         winit::window::Fullscreen::Borderless(display.window.current_monitor())
                     }));
                     self.settings.fullscreen = enabled;
-                    self.save()?;
+                    self.save();
                 }
             }
             Choice::CupCard => {
@@ -215,22 +575,40 @@ impl GameApp {
                 }
                 self.link = None;
                 self.from_cup = false;
+                if self.page != Page::Cup && !self.settings.cup_unlocked(self.settings.pick()) {
+                    self.settings.ladder.pick = 0;
+                }
                 self.set_page(Page::Cup);
             }
+            // Rewritten to `Heat` at the top of `choose`.
+            Choice::RetryHeat => {}
+            Choice::FieldGuide => {
+                self.guide_return = self.page;
+                self.set_page(Page::FieldGuide);
+            }
+            Choice::LeaveFieldGuide => self.set_page(self.guide_return),
             Choice::Heat => {
-                let local = Offline::new(self.settings.cup.rules())?;
-                self.link = Some(Link::Local(local));
+                let id = self.settings.pick();
+                if !self.settings.cup_unlocked(id) {
+                    return Err("Earn bronze in the previous Cup to open this one.".into());
+                }
+                let local = Offline::new(self.settings.cup_at(id).rules(cup::def(id)))?;
+                self.link = Some(Link::Local(Box::new(local)));
                 self.mode = opt;
                 self.cup_peak = 0.;
+                self.cup_rewards = 0;
                 self.reset();
+                self.grid_ticks = GRID_TICKS;
                 self.set_page(Page::Play);
             }
             Choice::SelectSkirmish => self.set_page(Page::SkirmishSelect),
             Choice::SelectHost => self.set_page(Page::HostSelect),
             Choice::Practice | Choice::Bots => {
-                self.from_cup = self.page == Page::Cup || (self.page == Page::Lap && self.from_cup);
+                self.from_cup = self.page == Page::Cup
+                    || (self.page == Page::FieldGuide && self.guide_return == Page::Cup)
+                    || (self.page == Page::Lap && self.from_cup);
                 if opt == Choice::Bots {
-                    self.save()?;
+                    self.save();
                 }
                 let rules = Rules {
                     map: self.settings.map,
@@ -242,21 +620,112 @@ impl GameApp {
                         0
                     },
                     seats: 16,
+                    // Team Frag is an Arena skirmish mode; practice stays solo.
+                    mode: if opt == Choice::Bots {
+                        self.settings.skirmish_mode
+                    } else {
+                        peck_session::Mode::FreeForAll
+                    },
                 };
-                self.link = Some(Link::Local(Offline::new(rules)?));
+                self.link = Some(Link::Local(Box::new(Offline::new(rules)?)));
+                if opt == Choice::Practice {
+                    self.prior_course_best = ui::CourseBest {
+                        ticks: self.settings.best_lap,
+                        splits: self.settings.best_splits,
+                    };
+                }
                 self.mode = opt;
+                self.reset();
+                if opt == Choice::Bots {
+                    self.grid_ticks = GRID_TICKS;
+                }
+                self.set_page(Page::Play);
+            }
+            Choice::BasicTraining | Choice::TrainingBegin => {
+                self.training_after = if opt == Choice::TrainingBegin {
+                    self.settings.training.offered = true;
+                    self.save();
+                    self.training_offer.take()
+                } else if self.page == Page::TrainingDone {
+                    self.training_after
+                } else {
+                    None
+                };
+                self.training_offer = None;
+                self.start_training_match()?;
+                self.training = Some(basic_training::Training::new());
+                self.training_award = None;
+                self.from_cup = false;
+                self.mode = Choice::BasicTraining;
                 self.reset();
                 self.set_page(Page::Play);
             }
+            Choice::TrainingSkip => {
+                self.settings.training.offered = true;
+                self.save();
+                if let Some(pending) = self.training_offer.take() {
+                    self.choose(pending)?;
+                }
+            }
+            Choice::SkipTrainingStep => {
+                let frame = self.view().and_then(|v| v.latest.clone());
+                if let (Some(frame), Some(training)) = (frame, self.training.as_mut())
+                    && training.skip(&frame)
+                {
+                    if training.is_complete() {
+                        self.finish_training();
+                    } else {
+                        self.set_page(Page::Play);
+                    }
+                }
+            }
+            Choice::TrainingContinue => {
+                let after = self.training_after.take();
+                self.training = None;
+                if let Some(runner) = self.link.as_mut().and_then(Link::recorder) {
+                    runner.flush()?;
+                }
+                self.choose(after.unwrap_or(Choice::CupCard))?;
+            }
+            Choice::LeaveTraining => {
+                let after = self.training_after.take();
+                self.training = None;
+                self.choose(match after {
+                    Some(Choice::Heat) => Choice::CupCard,
+                    Some(Choice::Bots) => Choice::SelectSkirmish,
+                    _ => Choice::Home,
+                })?;
+            }
+            Choice::TargetPractice => {
+                self.link = Some(Link::Local(Box::new(Offline::new(
+                    Rules::target_practice(),
+                )?)));
+                self.mode = opt;
+                self.previous_range_best = self.settings.best_range_ticks;
+                self.reset();
+                self.set_page(Page::Play);
+            }
+            Choice::RetryCourse => {
+                self.set_page(Page::Play);
+                self.reset_training_aim();
+                self.controls.set(9, true);
+                self.controls.set(9, false);
+            }
+            Choice::LeaveTargetPractice => {
+                if let Some(runner) = self.link.as_mut().and_then(Link::recorder) {
+                    runner.flush()?;
+                }
+                self.link = None;
+                self.set_page(Page::FieldGuide);
+            }
             Choice::Host => {
-                self.save()?;
-                let host = Host::open(
+                self.save();
+                let host = DesktopHost::open(
                     &data_dir(),
                     Rules {
                         map: self.settings.map,
                         ..Default::default()
                     },
-                    true,
                     134,
                 )?;
                 self.link = Some(Link::Lan {
@@ -266,6 +735,14 @@ impl GameApp {
                 self.mode = opt;
                 self.reset();
                 self.set_page(Page::Waiting);
+            }
+            Choice::StartGrid => {
+                if let Some(Link::Lan {
+                    host: Some(host), ..
+                }) = &mut self.link
+                {
+                    host.start_grid();
+                }
             }
             Choice::Browse | Choice::QuickJoin => {
                 self.set_page(Page::Join);
@@ -299,21 +776,61 @@ impl GameApp {
             }
             Choice::Replay => {
                 self.from_cup = self.mode == Choice::Heat && self.page == Page::Results;
-                let path = if self.page == Page::Results {
-                    let runner = match self.link.as_mut() {
-                        Some(Link::Local(local)) => &mut local.runner,
-                        Some(Link::Lan {
-                            host: Some(host), ..
-                        }) => &mut host.runner,
-                        _ => return Err("This match was recorded by its host".into()),
-                    };
+                if let Some(runner) = self.link.as_mut().and_then(Link::recorder) {
                     runner.flush()?;
-                    runner.path.clone()
+                }
+                let (path, error) = self
+                    .link
+                    .as_ref()
+                    .and_then(Link::recording)
+                    .ok_or("This match was recorded by its host")?;
+                if let Some(error) = error {
+                    return Err(format!("This replay couldn’t be saved. {error}").into());
+                }
+                self.link = Some(Link::Playback(viewer::Viewer::open(path)?));
+                self.replay_from_library = false;
+                self.reset();
+                self.set_page(Page::Replay);
+            }
+            Choice::ReplayLibrary => {
+                if !(self.page == Page::Replay && self.replay_from_library)
+                    && self.replay_scan.is_none()
+                {
+                    let (send, receive) = std::sync::mpsc::sync_channel(16);
+                    let folder = data_dir().join("records");
+                    std::thread::Builder::new()
+                        .name("replay-library".into())
+                        .spawn(move || {
+                            viewer::scan_saved_replays(&folder, |entry| send.send(entry).is_ok());
+                        })?;
+                    self.replay_scan = Some(receive);
+                    self.saved_replays.clear();
+                }
+                self.link = None;
+                self.from_cup = false;
+                self.replay_from_library = false;
+                self.set_page(Page::ReplayLibrary);
+            }
+            Choice::WatchRecording(_) | Choice::OpenRecording => {
+                let external = self.pending_recording.take();
+                let path = if let Choice::WatchRecording(index) = opt {
+                    self.saved_replays
+                        .get(index)
+                        .ok_or("Recording is unavailable")?
+                        .path
+                        .as_path()
                 } else {
-                    latest_record(&data_dir().join("records"))
-                        .ok_or("Play a match to record a race")?
+                    external.as_deref().ok_or("Choose a .peck recording")?
                 };
-                self.link = Some(Link::Playback(viewer::Viewer::open(&path)?));
+                let replay = viewer::Viewer::open(path).map_err(|error| {
+                    format!(
+                        "Couldn’t open {}. {error}",
+                        path.file_name().unwrap_or_default().to_string_lossy()
+                    )
+                })?;
+                self.link = Some(Link::Playback(replay));
+                self.from_cup = false;
+                self.replay_from_library = true;
                 self.reset();
                 self.set_page(Page::Replay);
             }
@@ -325,22 +842,60 @@ impl GameApp {
             }
             Choice::RideCamera => {
                 self.settings.ride_camera = self.settings.ride_camera.next();
-                self.save()?;
+                self.camera_notice_until = self.animation_clock + 1.4;
+                self.save();
             }
-            Choice::ReplayRewind | Choice::ReplaySpeed | Choice::ReplayCamera => {
+            Choice::ReconnectAudio => {
+                drop(self.sound.take());
+                self.sound = sound::Sound::open();
+                self.status = if let Some(sound) = &self.sound {
+                    sound.click(self.settings.effects_volume());
+                    "Audio output reconnected.".into()
+                } else {
+                    "Couldn’t open the default audio output.".into()
+                };
+                self.request_redraw();
+            }
+            Choice::ReplayRewind
+            | Choice::ReplayScrub { .. }
+            | Choice::ReplaySeek(_)
+            | Choice::ReplayFight(_)
+            | Choice::ReplayFrame(_)
+            | Choice::ReplaySpeed
+            | Choice::ReplayCamera => {
                 if let Some(Link::Playback(viewer)) = &mut self.link {
                     match opt {
                         Choice::ReplaySpeed => viewer.half_speed = !viewer.half_speed,
                         Choice::ReplayCamera => viewer.chase = !viewer.chase,
+                        Choice::ReplayFrame(true) => viewer.step_frame(true)?,
                         _ => {
-                            viewer.rewind()?;
+                            match opt {
+                                Choice::ReplayScrub { tick, held } => {
+                                    if !viewer.scrub(tick, held)? {
+                                        return Ok(());
+                                    }
+                                }
+                                Choice::ReplaySeek(target) => viewer.seek(target)?,
+                                Choice::ReplayFight(target) => viewer.seek_fight(target)?,
+                                Choice::ReplayFrame(false) => viewer.step_frame(false)?,
+                                _ => viewer.rewind()?,
+                            }
                             self.pickup_track = Default::default();
-                            if let Some(d) = &mut self.display {
-                                d.scene.clear_motion_history();
+                            // A seek can cross a checkpoint between two audio updates.
+                            if let Some(sound) = &mut self.sound {
+                                sound.rebase();
+                            }
+                            if let Some(scene) =
+                                self.display.as_mut().and_then(|d| d.scene.as_mut())
+                            {
+                                scene.clear_motion_history();
                             }
                         }
                     }
-                    self.accum = 0.;
+                    // Continuous pointer input can arrive faster than the replay ticks.
+                    if !matches!(opt, Choice::ReplayScrub { .. }) {
+                        self.accum = 0.;
+                    }
                 }
             }
             Choice::ReplayNext => {
@@ -349,84 +904,366 @@ impl GameApp {
                 }
             }
             Choice::Bind(i) => {
-                self.binding = Some(i);
+                self.binding = Some(BindingEdit::Listening(i));
+                self.binding_note = None;
+            }
+            Choice::BindMouse(i, button) => self.propose_binding(i, button.to_owned()),
+            Choice::ClearBinding(i) => {
+                self.settings.bindings.clear(i);
+                self.binding = None;
+                self.binding_note = Some("Binding cleared.");
+            }
+            Choice::CancelBinding => {
+                self.binding = None;
+                self.binding_note = None;
+            }
+            Choice::RestoreKeyboardDefaults => {
+                self.settings.bindings = Default::default();
+                self.binding = None;
+                self.binding_note = Some("Default keyboard controls restored.");
+            }
+            Choice::SwapBindings => {
+                if let Some(BindingEdit::Conflict { action, other }) = self.binding.take() {
+                    let key = self.settings.bindings.raw(other).to_owned();
+                    self.settings.bindings.assign(action, key);
+                    self.binding_note = Some("Bindings swapped.");
+                }
+            }
+            Choice::CancelBindingSwap => {
+                self.binding = None;
+                self.binding_note = Some("Swap cancelled.");
             }
             Choice::Garage => {
                 self.before_settings = self.page;
                 self.set_page(Page::Garage);
             }
             Choice::Advanced => self.set_page(Page::Advanced),
+            Choice::Accessibility => self.set_page(Page::Accessibility),
             Choice::Controls => self.set_page(Page::Controls),
             Choice::Settings => {
-                if !matches!(self.page, Page::Advanced | Page::Controls) {
+                if !matches!(
+                    self.page,
+                    Page::Advanced | Page::Accessibility | Page::Controls
+                ) {
                     self.before_settings = self.page;
                 }
                 self.set_page(Page::Settings);
             }
             Choice::Back => {
-                self.save()?;
+                self.save();
                 self.set_page(self.before_settings);
             }
             Choice::Resume => self.set_page(Page::Play),
             Choice::Quit => self.exit = true,
             Choice::Home => {
+                self.training = None;
+                self.training_after = None;
+                self.training_offer = None;
                 if self.page == Page::Intro && !self.settings.seen_opening {
                     self.settings.seen_opening = true;
-                    self.save()?;
+                    self.save();
                 }
-                if let Some(Link::Local(l)) = &mut self.link {
-                    l.runner.flush()?;
+                if let Some(runner) = self.link.as_mut().and_then(Link::recorder) {
+                    runner.flush()?;
                 }
                 self.link = None;
+                self.replay_scan = None;
                 self.from_cup = false;
-                self.last_record = latest_record(&data_dir().join("records"));
+                self.replay_from_library = false;
                 self.set_page(Page::Home);
             }
             Choice::Rematch => {
+                if let Some(runner) = self.link.as_mut().and_then(Link::recorder) {
+                    runner.flush()?;
+                }
                 self.link = None;
                 self.choose(self.mode)?;
             }
         }
+        if matches!(self.page, Page::Replay | Page::Controls) {
+            self.request_redraw();
+        }
         Ok(())
     }
+    /// Whether starting `opt` from the current page should first show the
+    /// Basic training offer: a heat or skirmish started from its own page, on a
+    /// profile that has neither answered the offer nor finished training.
+    fn training_offer_due(&self, opt: Choice) -> bool {
+        matches!(opt, Choice::Heat | Choice::Bots)
+            && matches!(self.page, Page::Cup | Page::SkirmishSelect)
+            && self.settings.training.should_offer()
+            && self.training_offer.is_none()
+    }
+    /// A fresh match for Basic training: one Rookie on The Coop, whatever the skirmish settings say.
+    fn start_training_match(&mut self) -> Result<()> {
+        self.link = Some(Link::Local(Box::new(
+            Offline::new(basic_training::rules())?,
+        )));
+        Ok(())
+    }
+    /// All five steps are done: save it, pay the XP once and show the completion card.
+    fn finish_training(&mut self) {
+        self.training_award = self.settings.complete_training();
+        self.save();
+        if let Some(sound) = &self.sound {
+            sound.call(2, self.settings.race_calls_volume());
+        }
+        self.set_page(Page::TrainingDone);
+    }
     fn reset(&mut self) {
-        if let Some(d) = &mut self.display {
-            d.scene.clear_motion_history();
+        if let Some(scene) = self.display.as_mut().and_then(|d| d.scene.as_mut()) {
+            scene.clear_motion_history();
         }
         self.pickup_track = Default::default();
+        self.finale.recorder.clear();
+        self.finale.clear();
+        self.grid_ticks = 0;
+        self.camera_notice_until = 0.;
+        self.lan_shot = None;
         self.yaw = 0.;
         self.pitch = 0.;
         self.last_gate = 0;
-        self.last_score = 0;
-        self.frag_tick = None;
+        self.gate_visit = Default::default();
+        self.spring_return = Default::default();
+        self.circuit_map = Default::default();
         self.accum = 0.;
         self.aligned = false;
         self.spawn_tick = 0;
+        self.match_peak = 0.;
+        self.xp_report = None;
+        self.xp_shown = None;
     }
-    fn input(&self) -> Input {
-        let bound = |i| self.keys.contains(self.settings.bindings.raw(i));
-        let axis = |a, b| 127 * (i8::from(bound(a)) - i8::from(bound(b)));
-        let buttons = if self.page == Page::Play {
-            (u8::from(bound(4)) * JUMP)
-                | (u8::from(bound(5) || bound(10)) * SLIDE)
-                | (u8::from(self.firing) * FIRE)
-                | (u8::from(bound(11)) * EGG_JUMP)
-                | (u8::from(bound(9)) * 16)
-                | (u8::from(bound(6)) * USE)
-                | (u8::from(bound(7)) * MELEE)
-                | (u8::from(bound(8)) * CYCLE)
-        } else {
-            0
-        };
+    fn aim(&self) -> Input {
         Input {
-            livery: self.settings.livery,
-            slot: (12..15).position(bound).map_or(0, |n| n as u8 + 1),
-            forward: axis(0, 1),
-            side: axis(3, 2),
             yaw: (self.yaw * 10430.378) as i32 as i16,
             pitch: (self.pitch * 20860.75) as i16,
-            buttons,
+            livery: self.settings.livery,
             ..Default::default()
+        }
+    }
+    fn propose_binding(&mut self, action: usize, key: String) {
+        if controls::reserved(&key) || (key == "Enter" && self.alt_down) {
+            self.binding_note = Some("Reserved shortcut. Try another control or press Esc.");
+            return;
+        }
+        if let Some(other) = self.settings.bindings.action(&key).filter(|&i| i != action) {
+            self.binding = Some(BindingEdit::Conflict { action, other });
+            self.binding_note = None;
+        } else {
+            self.settings.bindings.assign(action, key);
+            self.binding = None;
+            self.binding_note = Some("Binding updated.");
+        }
+    }
+    fn go_back(&mut self) -> Result<()> {
+        if self.finale.in_beat() {
+            self.finale.skip();
+            return Ok(());
+        }
+        if self.pending_scene.is_some() {
+            return self.choose(Choice::CancelSceneLoad);
+        }
+        if let Some(d) = &self.display
+            && egui::Popup::is_any_open(&d.ctx)
+        {
+            egui::Popup::close_all(&d.ctx);
+            return Ok(());
+        }
+        if self.training_offer.take().is_some() {
+            // Closing the offer answers nothing: it comes back next time.
+            return Ok(());
+        }
+        let choice = match self.page {
+            Page::Play => {
+                self.set_page(Page::Pause);
+                return Ok(());
+            }
+            Page::TrainingDone => Choice::LeaveTraining,
+            Page::Pause => {
+                self.set_page(Page::Play);
+                return Ok(());
+            }
+            Page::Controls if matches!(self.binding, Some(BindingEdit::Listening(_))) => {
+                Choice::CancelBinding
+            }
+            Page::Controls if matches!(self.binding, Some(BindingEdit::Conflict { .. })) => {
+                Choice::CancelBindingSwap
+            }
+            Page::Advanced | Page::Accessibility | Page::Controls => Choice::Settings,
+            Page::Settings | Page::Garage => Choice::Back,
+            Page::FieldGuide => Choice::LeaveFieldGuide,
+            Page::TargetResults => Choice::LeaveTargetPractice,
+            Page::Replay if self.from_cup => Choice::CupCard,
+            Page::Replay if self.replay_from_library => Choice::ReplayLibrary,
+            Page::Results if self.mode == Choice::Heat => Choice::CupCard,
+            Page::Waiting if matches!(self.link, Some(Link::Lan { host: None, .. })) => {
+                Choice::Browse
+            }
+            Page::Home => return Ok(()),
+            _ => Choice::Home,
+        };
+        self.choose(choice)
+    }
+
+    fn clear_pad_controls(&mut self) {
+        self.pad_controls = Default::default();
+        self.pad_drive = glam::Vec2::ZERO;
+        self.pad_look = glam::Vec2::ZERO;
+        self.pad_navigation.clear();
+    }
+
+    fn update_gamepad(&mut self) -> Result<()> {
+        use gilrs::Button;
+        let Some(gamepad) = &mut self.gamepad else {
+            return Ok(());
+        };
+        let pad = gamepad.poll(self.settings.controller_sticks);
+        self.pad_connected = pad.connected;
+        if pad.changed_device {
+            self.clear_pad_controls();
+            self.settings.controller_active = false;
+        }
+        if self.lost_focus.is_some() {
+            return Ok(());
+        }
+        if pad.drive != glam::Vec2::ZERO
+            || pad.look != glam::Vec2::ZERO
+            || pad.buttons.iter().any(|(_, pressed)| *pressed)
+        {
+            self.settings.controller_active = true;
+        }
+        if self.riding_input() {
+            self.pad_drive = pad.drive;
+            self.pad_look = pad.look;
+        }
+        for (button, pressed) in pad.buttons {
+            if self.riding_input() {
+                if button == Button::Start && pressed {
+                    self.set_page(Page::Pause);
+                } else if button == Button::RightThumb && pressed {
+                    self.choose(Choice::RideCamera)?;
+                } else if let Some(action) = self
+                    .settings
+                    .controller_bindings
+                    .action(button, self.mode == Choice::Practice)
+                {
+                    if action == 9 && pressed {
+                        self.reset_training_aim();
+                    }
+                    self.pad_controls.set(action, pressed);
+                }
+                continue;
+            }
+            if !pressed {
+                continue;
+            }
+            if self.finale.in_beat()
+                && matches!(button, Button::South | Button::East | Button::Start)
+            {
+                self.finale.skip();
+                continue;
+            }
+            if button == Button::East || (button == Button::Start && self.page == Page::Pause) {
+                self.go_back()?;
+                continue;
+            }
+            if button == Button::South
+                && (self.page == Page::Intro || self.pending_scene == Some(Choice::Opening))
+            {
+                self.go_back()?;
+                continue;
+            }
+            if self.page == Page::Replay {
+                let choice = match button {
+                    Button::South => Some(Choice::ReplayToggle),
+                    Button::DPadLeft => Some(Choice::ReplayRewind),
+                    Button::DPadRight => Some(Choice::ReplayNext),
+                    _ => None,
+                };
+                if let Some(choice) = choice {
+                    self.choose(choice)?;
+                    continue;
+                }
+            }
+            let key = match button {
+                Button::South | Button::Start => egui::Key::Enter,
+                Button::DPadDown | Button::DPadUp => egui::Key::Tab,
+                Button::DPadLeft => egui::Key::ArrowLeft,
+                Button::DPadRight => egui::Key::ArrowRight,
+                _ => continue,
+            };
+            for pressed in [true, false] {
+                self.pad_navigation.push(egui::Event::Key {
+                    key,
+                    physical_key: None,
+                    pressed,
+                    repeat: false,
+                    modifiers: egui::Modifiers {
+                        shift: button == Button::DPadUp,
+                        ..Default::default()
+                    },
+                });
+            }
+        }
+        Ok(())
+    }
+
+    fn reset_training_aim(&mut self) {
+        if self.mode == Choice::Practice {
+            let start = Rider::spawn(1, 0);
+            self.yaw = f32::from(start.yaw) / 10430.378;
+            self.pitch = f32::from(start.pitch) / 20860.75;
+            if let Some(scene) = self.display.as_mut().and_then(|d| d.scene.as_mut()) {
+                scene.clear_motion_history();
+            }
+        }
+    }
+
+    fn ride_button(&mut self, binding: &str, pressed: bool) {
+        if let Some(action) = self.settings.bindings.action(binding) {
+            if action == 9 && pressed {
+                self.reset_training_aim();
+            }
+            self.controls.set(action, pressed);
+        }
+    }
+    fn tick_input(&mut self) -> Input {
+        if !self.riding_input() {
+            return self.aim();
+        }
+        let actions = self.controls.next_tick() | self.pad_controls.next_tick();
+        let bound = |i: usize| actions & (1u32 << i) != 0;
+        let axis = |a, b| 127 * (i8::from(bound(a)) - i8::from(bound(b)));
+        let buttons = (u8::from(bound(4)) * JUMP)
+            | (u8::from(bound(5) || bound(10)) * SLIDE)
+            | (u8::from(bound(controls::PRIMARY_FIRE)) * FIRE)
+            | (u8::from(bound(11)) * EGG_JUMP)
+            | (u8::from(bound(9)) * 16)
+            | (u8::from(bound(6)) * USE)
+            | (u8::from(bound(7)) * MELEE)
+            | (u8::from(bound(8)) * CYCLE);
+        let mut forward = axis(0, 1);
+        let mut side = axis(3, 2);
+        let analog = forward == 0 && side == 0 && self.pad_drive != glam::Vec2::ZERO;
+        if analog {
+            forward = (self.pad_drive.y * 127.).round() as i8;
+            side = (self.pad_drive.x * 127.).round() as i8;
+        }
+        // The cake carrier fires only the starter: predict what the authority allows.
+        let carrying = matches!(&self.link, Some(Link::Local(o))
+            if o.runner.game.cake_carrier().is_some()
+                && o.runner.game.cake_carrier() == o.view.latest.as_ref().map(|s| s.id));
+        let choice = if carrying {
+            1
+        } else {
+            (12..15).position(bound).map_or(0, |n| n as u8 + 1)
+        };
+        Input {
+            slot: choice | (u8::from(analog) * ANALOG_MOVEMENT),
+            forward,
+            side,
+            buttons: if carrying { buttons & !CYCLE } else { buttons },
+            ..self.aim()
         }
     }
     fn view(&self) -> Option<&ClientView> {
@@ -438,7 +1275,44 @@ impl GameApp {
             _ => None,
         }
     }
+    fn align_spawn_view(&mut self) {
+        let Some(frame) = self.view().and_then(|v| v.latest.as_ref()) else {
+            return;
+        };
+        let rider = frame.own;
+        if self.aligned && rider.spawn_tick == self.spawn_tick {
+            return;
+        }
+        if !self.aligned && !frame.practice {
+            frame.arena.map.preload_return_routes();
+        }
+        let (yaw, pitch) = if self.aligned {
+            (respawn_yaw(frame), 0.)
+        } else {
+            (
+                f32::from(rider.yaw) / 10430.378,
+                f32::from(rider.pitch) / 20860.75,
+            )
+        };
+        self.yaw = yaw;
+        self.pitch = pitch;
+        self.spawn_tick = rider.spawn_tick;
+        self.aligned = true;
+    }
     fn advance(&mut self, dt: f32) -> Result<()> {
+        if let Some(scan) = &self.replay_scan {
+            use std::sync::mpsc::TryRecvError;
+            for _ in 0..16 {
+                match scan.try_recv() {
+                    Ok(entry) => self.saved_replays.push(entry),
+                    Err(TryRecvError::Disconnected) => {
+                        self.replay_scan = None;
+                        break;
+                    }
+                    Err(TryRecvError::Empty) => break,
+                }
+            }
+        }
         let mut join = None;
         if let Some(Link::Search(b)) = &mut self.link {
             if self.mode == Choice::QuickJoin {
@@ -457,56 +1331,96 @@ impl GameApp {
         if let Some(Link::Lan { host, client }) = &mut self.link {
             if let Some(h) = host {
                 h.poll()?;
-                h.notices.clear();
-                if client.is_none()
-                    && let Some(addr) = h.handle.local_addr()
-                {
-                    let token = h.handle.lan_token();
-                    if std::env::args().nth(1).as_deref() == Some("--host") {
-                        println!("Manual LAN join: port {}, token {}", addr.port(), token);
+                if let Some(address) = &h.address {
+                    if self.page == Page::Waiting && self.host_invite.is_none() {
+                        self.host_invite = address.invitation.clone();
                     }
-                    *client = Some(Client::dial(
-                        &data_dir(),
-                        (Ipv4Addr::LOCALHOST, addr.port()).into(),
-                        &token,
-                    ));
+                    if client.is_none() {
+                        if std::env::args().nth(1).as_deref() == Some("--host") {
+                            println!(
+                                "Manual LAN join: port {}, token {}",
+                                address.socket.port(),
+                                address.token
+                            );
+                        }
+                        *client = Some(Client::dial(&data_dir(), address.socket, &address.token));
+                    }
                 }
             }
             if let Some(c) = client {
+                let old_countdown = c.lobby.as_ref().and_then(|lobby| lobby.countdown);
                 if c.view.finished.is_none()
                     && let Err(error) = c.poll()
                     && c.view.finished.is_none()
                 {
                     return Err(error);
                 }
+                let countdown = c.lobby.as_ref().and_then(|lobby| lobby.countdown);
+                if countdown != old_countdown
+                    && let Some(sound) = &self.sound
+                {
+                    if countdown.is_some() {
+                        sound.grid_signal(self.settings.effects_volume());
+                    } else if c.view.latest.is_some() {
+                        sound.call(0, self.settings.race_calls_volume());
+                    }
+                }
                 self.status = c.status.clone();
                 c.view.elapse(dt);
+                self.finale
+                    .recorder
+                    .observe(c.view.latest.as_ref(), c.view.kills.records());
             }
         }
         if self.page == Page::Waiting && self.view().is_some_and(|v| v.latest.is_some()) {
             self.set_page(Page::Play);
         }
-        if let Some(r) = self.view().and_then(|v| v.latest.as_ref()).map(|s| s.own)
-            && (!self.aligned || r.spawn_tick != self.spawn_tick)
-        {
-            let facing = if self.aligned { r.spawn_yaw } else { r.yaw };
-            self.yaw = f32::from(facing) / 10430.378;
-            self.pitch = if self.aligned {
-                0.
-            } else {
-                f32::from(r.pitch) / 20860.75
-            };
-            self.spawn_tick = r.spawn_tick;
-            self.aligned = true;
-        }
-        let i = self.input();
-        let half_speed = matches!(&self.link, Some(Link::Playback(viewer)) if viewer.half_speed);
-        self.accum += f64::from(dt) * if half_speed { 0.5 } else { 1. };
+        self.align_spawn_view();
+        let (half_speed, seeking) = if let Some(Link::Playback(viewer)) = &mut self.link {
+            let seeking = viewer.seeking();
+            if seeking {
+                // Seeking verifies a batch of ticks. Run at most one batch per frame.
+                viewer.advance()?;
+            }
+            (viewer.half_speed, seeking)
+        } else {
+            (false, false)
+        };
+        self.accum += f64::from(dt) * if half_speed { 0.5 } else { 1. } * self.qa_speed;
         let mut ended = false;
+        let mut finish_heat = false;
+        let mut training_done = false;
+        let mut training_restart = false;
         while self.accum >= 1. / 60. {
             self.accum -= 1. / 60.;
+            let riding = self.riding_input();
+            if riding && self.pad_look != glam::Vec2::ZERO {
+                let sensitivity = self.settings.controller_sensitivity;
+                let pitch_direction = if self.settings.invert_y { -1. } else { 1. };
+                self.yaw = (self.yaw + self.pad_look.x * 2.8 * sensitivity * DT)
+                    .rem_euclid(std::f32::consts::TAU);
+                self.pitch = (self.pitch
+                    + self.pad_look.y * 1.9 * sensitivity * DT * pitch_direction)
+                    .clamp(-1.48, 1.48);
+            }
+            if self.grid_ticks != 0 && matches!(self.link, Some(Link::Local(_))) {
+                if riding {
+                    self.grid_ticks -= 1;
+                    self.controls.settle();
+                    self.pad_controls.settle();
+                    if let Some(sound) = &self.sound {
+                        if self.grid_ticks == 0 {
+                            sound.call(0, self.settings.race_calls_volume());
+                        } else if self.grid_ticks.is_multiple_of(HZ as u16) {
+                            sound.grid_signal(self.settings.effects_volume());
+                        }
+                    }
+                }
+                continue;
+            }
+            let i = self.tick_input();
             match &mut self.link {
-                Some(Link::Playback(play)) => play.advance()?,
+                Some(Link::Playback(play)) if !seeking => play.advance()?,
                 Some(Link::Exhibition(demo)) => {
                     demo.step()?;
                     if demo.game.tick_no >= 312 {
@@ -514,14 +1428,45 @@ impl GameApp {
                         break;
                     }
                 }
-                Some(Link::Local(o)) if self.page == Page::Play => {
+                Some(Link::Local(o)) if riding => {
                     o.step(i)?;
                     o.view.elapse(DT);
+                    if self.mode == Choice::BasicTraining
+                        && let (Some(training), Some(frame)) =
+                            (self.training.as_mut(), o.view.latest.as_ref())
+                    {
+                        if training.observe(frame, o.view.kills.records()).is_some() {
+                            if let Some(sound) = &self.sound {
+                                sound.grid_signal(self.settings.effects_volume());
+                            }
+                            if training.is_complete() {
+                                training_done = true;
+                                break;
+                            }
+                        }
+                        if o.view.finished.is_some() {
+                            // The ten-minute limit: begin a new match and keep the step.
+                            training_restart = true;
+                            break;
+                        }
+                    }
+                    if !matches!(self.mode, Choice::Practice | Choice::TargetPractice)
+                        && let Some(id) = o.view.latest.as_ref().map(|s| s.id)
+                    {
+                        // The in-process authority knows the whole field, where a client's
+                        // snapshot leaves out riders it cannot see.
+                        let field = o.runner.game.broadcast_frame(id);
+                        self.finale
+                            .recorder
+                            .observe(field.as_ref(), o.view.kills.records());
+                    }
                     if self.mode == Choice::Heat {
+                        let id = self.settings.pick();
+                        let def = cup::def(id);
                         if let Some(r) = o.runner.game.rider(1) {
                             self.cup_peak = self.cup_peak.max(r.speed());
                         }
-                        if o.runner.game.tick_no >= cup::HEAT_TICKS
+                        if o.runner.game.tick_no >= def.heat_ticks()
                             || o.view.latest.as_ref().is_some_and(|s| s.outcome.is_some())
                         {
                             let finish = cup::Finish::from_game(&o.runner.game, 1, self.cup_peak)
@@ -530,115 +1475,308 @@ impl GameApp {
                             o.runner.flush()?;
                             self.settings.record_match(won, u32::from(finish.frags));
                             let map = o.view.latest.as_ref().ok_or("Cup frame missing")?.arena.map;
-                            self.settings.cup.finish(map, finish);
-                            self.save()?;
-                            if let Some(sound) = &self.sound {
-                                sound.call(2, self.settings.voice);
+                            let before = self.settings.rewards_earned();
+                            let fresh = self.settings.cup_mut(id).finish(def, map, finish);
+                            self.cup_rewards = self.settings.rewards_earned() & !before;
+                            let cup = self.settings.cup_at(id);
+                            let silver = cup.total() >= def.tier_pace(1, cup.stage());
+                            let scores: Vec<_> = o.runner.game.scores().collect();
+                            if let Some(summary) = progression::MatchSummary::new(
+                                map,
+                                1,
+                                &scores,
+                                o.view.kills.records(),
+                                self.match_peak.max(self.cup_peak),
+                            ) {
+                                let summary = summary.heat(silver, u32::from(fresh));
+                                self.xp_report = Some(
+                                    self.settings.progress.award(&summary, progression::now()),
+                                );
                             }
-                            self.set_page(Page::Results);
+                            self.save();
+                            if let Some(sound) = &self.sound {
+                                sound.call(2, self.settings.race_calls_volume());
+                            }
+                            finish_heat = true;
                             break;
                         }
                     }
-                }
-                Some(Link::Lan { host, client }) => {
-                    if let Some(c) = client
-                        && c.view.finished.is_none()
-                        && self.aligned
-                    {
-                        c.step(i);
+                    if o.view.finished.is_some() {
+                        break;
                     }
-                    if let Some(h) = host {
-                        h.step()?;
+                }
+                Some(Link::Lan {
+                    client: Some(client),
+                    ..
+                }) if self.aligned => {
+                    client.step(i);
+                    if let Some(weapon) = client.view.take_fired_weapon()
+                        && riding
+                        && !self.occluded
+                        && !self.zero_window_size
+                    {
+                        self.lan_shot = Some((weapon, self.animation_clock));
+                        if let (Some(rider), Some(sound)) = (&client.view.predicted, &self.sound) {
+                            sound.fire(weapon, rider.laser_power(), self.settings.effects_volume());
+                        }
                     }
                 }
                 _ => {}
             }
+            // A local step can deliver the first frame of the next life immediately.
+            self.align_spawn_view();
+        }
+        if training_done {
+            self.finish_training();
+        }
+        if training_restart {
+            self.start_training_match()?;
+            self.reset();
         }
         if ended {
             self.choose(Choice::Home)?;
         }
+        if finish_heat {
+            self.begin_finale();
+        }
         if let Some(s) = self.view().and_then(|v| v.latest.as_ref()) {
             let gate = s.trial.gate;
+            let tick = s.tick;
+            // In King of the Cake: this rider's place by held ticks, and a tie.
+            let cake_place = match &self.link {
+                Some(Link::Local(o)) => o.runner.game.cake_view().map(|cake| {
+                    let own = cake.held_by(s.id);
+                    let place = 1 + cake.held.iter().filter(|(_, t)| *t > own).count();
+                    let tied = cake.held.iter().filter(|(_, t)| *t == own).count() > 1;
+                    (place.min(255) as u8, tied)
+                }),
+                _ => None,
+            };
             let done = self.view().and_then(|v| {
                 v.finished?;
-                let score = v.scores.get(&s.id)?.frags;
-                let standing = cup::Standing::in_field(s.id, score, v.scores.values().copied());
-                Some((standing.won(), score.max(0) as u32))
+                let own = v.scores.get(&s.id)?;
+                let score = own.frags;
+                // In Team Frag the match is won by the side, not the rider.
+                let won = if let Some(team) = own.team() {
+                    let (mint, copper) = peck_session::team_totals(v.scores.values().copied());
+                    match team {
+                        peck_session::Team::Mint => mint > copper,
+                        peck_session::Team::Copper => copper > mint,
+                    }
+                } else if cake_place.is_some() {
+                    // King of the Cake is won on cake points, not frags.
+                    cake_place == Some((1, false))
+                } else {
+                    cup::Standing::in_field(s.id, score, v.scores.values().copied()).won()
+                };
+                Some((won, score.max(0) as u32))
             });
             let lap = s.trial.best;
             let splits = s.trial.splits;
-            let score = s.own.score;
-            let tick = s.tick;
-            if score > self.last_score {
-                self.frag_tick = Some(tick);
-            }
-            self.last_score = score;
+            let speed = s.own.speed();
             if let Some(sound) = &self.sound
                 && gate != self.last_gate
+                && (gate > 0 || lap > 0)
             {
-                sound.click(self.settings.volume);
+                sound.click(self.settings.effects_volume());
             }
             self.last_gate = gate;
+            if self.page == Page::Play {
+                self.match_peak = self.match_peak.max(speed);
+            }
             if lap > 0 && (self.settings.best_lap == 0 || lap < self.settings.best_lap) {
                 self.settings.best_lap = lap;
                 self.settings.best_splits = splits;
-                self.save()?;
+                if let Some(runner) = self.link.as_mut().and_then(Link::recorder) {
+                    runner.flush()?;
+                    self.settings.best_lap_recording = runner
+                        .path
+                        .file_name()
+                        .filter(|_| runner.recording_error().is_none())
+                        .map(|name| name.to_string_lossy().into_owned());
+                }
+                self.save();
             }
             if lap > 0 && self.mode == Choice::Practice && self.page == Page::Play {
                 if let Some(sound) = &self.sound {
-                    sound.call(2, self.settings.voice);
+                    sound.call(2, self.settings.race_calls_volume());
                 }
                 self.set_page(Page::Lap);
             }
             if let Some((win, frags)) = done
+                && self.mode != Choice::BasicTraining
                 && matches!(
                     self.page,
-                    Page::Play | Page::Pause | Page::Settings | Page::Advanced | Page::Controls
+                    Page::Play
+                        | Page::Pause
+                        | Page::Settings
+                        | Page::Advanced
+                        | Page::Accessibility
+                        | Page::Controls
                 )
             {
-                self.settings.record_match(win, frags);
-                self.save()?;
-                if let Some(sound) = &self.sound {
-                    sound.call(2, self.settings.voice);
+                if let Some(runner) = self.link.as_mut().and_then(Link::recorder) {
+                    runner.flush()?;
                 }
-                self.set_page(Page::Results);
+                if self.mode == Choice::TargetPractice {
+                    if self.settings.best_range_ticks == 0 || tick < self.settings.best_range_ticks
+                    {
+                        self.settings.best_range_ticks = tick;
+                        self.save();
+                    }
+                } else {
+                    self.settings.record_match(win, frags);
+                    let summary = self.view().and_then(|v| {
+                        let own = v.latest.as_ref()?;
+                        let scores: Vec<_> = v.scores.values().copied().collect();
+                        progression::MatchSummary::new(
+                            own.arena.map,
+                            own.id,
+                            &scores,
+                            v.kills.records(),
+                            self.match_peak,
+                        )
+                        .map(|mut summary| {
+                            if let Some((place, tied)) = cake_place {
+                                summary.place = place;
+                                summary.tied = tied;
+                                summary.won = win;
+                            }
+                            summary
+                        })
+                    });
+                    if self.mode != Choice::Practice
+                        && let Some(summary) = summary
+                    {
+                        self.xp_report =
+                            Some(self.settings.progress.award(&summary, progression::now()));
+                    }
+                    self.save();
+                }
+                if let Some(sound) = &self.sound {
+                    sound.call(2, self.settings.race_calls_volume());
+                }
+                if self.mode == Choice::TargetPractice {
+                    self.set_page(Page::TargetResults);
+                } else {
+                    self.begin_finale();
+                }
             }
         }
         Ok(())
     }
     fn frame(&mut self) {
         let now = Instant::now();
-        if self.page == Page::Play
-            && self
-                .lost_focus
-                .is_some_and(|at| now.duration_since(at).as_millis() >= 200)
-        {
-            self.set_page(Page::Pause);
-        }
+        self.pause_after_focus_loss(now);
         let dt = (now - self.last).as_secs_f32().min(0.25);
         self.last = now;
-        if self.page == Page::Play || !matches!(self.link, Some(Link::Local(_))) {
+        if let Some(display) = &mut self.display {
+            display.apply_window_size(self.settings.output);
+            if let Err(e) = display.load_scene(self.settings.texture) {
+                self.pending_scene = None;
+                self.pending_recording = None;
+                self.status = format!("Couldn’t prepare the arena. {e}");
+            } else if display.scene.is_some()
+                && let Some(choice) = self.pending_scene.take()
+                && let Err(e) = self.choose(choice)
+            {
+                self.status = e.to_string();
+            }
+        }
+        if self.riding_input() || !matches!(self.link, Some(Link::Local(_))) {
             self.animation_clock += dt;
         }
+        if let Err(e) = self.update_gamepad() {
+            self.status = e.to_string();
+        }
+        let living = self.living_backdrop();
+        if living {
+            self.backdrop_clock += dt;
+            if self.page == Page::Results {
+                // Keep the crowd and the idling riders moving behind the results.
+                self.animation_clock += dt;
+            }
+        }
+        self.finale.advance(dt);
         if let Err(e) = self.advance(dt) {
             let guest = matches!(self.link, Some(Link::Lan { host: None, .. }));
+            let library = self.replay_from_library && matches!(self.link, Some(Link::Playback(_)));
             self.link = None;
             if guest {
                 self.mode = Choice::Browse;
                 self.set_page(Page::Join);
                 self.link = Browse::new(&data_dir()).ok().map(Link::Search);
+            } else if library {
+                self.replay_from_library = false;
+                self.set_page(Page::ReplayLibrary);
             } else {
                 self.set_page(Page::Home);
             }
             self.status = e.to_string();
         }
-        let frame = match &self.link {
+        // A new shot starts from a clean motion history, in the frame it begins.
+        if self.finale.take_changed()
+            && let Some(scene) = self.display.as_mut().and_then(|d| d.scene.as_mut())
+        {
+            scene.clear_motion_history();
+        }
+        if !self.drawable() {
+            self.pad_navigation.clear();
+            if let Some(sound) = &mut self.sound {
+                sound.suspend();
+            }
+            self.captions.update(None, Default::default());
+            return;
+        }
+        let mut frame = match &self.link {
             Some(Link::Exhibition(demo)) => demo.frame(),
             Some(Link::Playback(play)) => play.frame(),
+            _ if matches!(
+                self.page,
+                Page::Results | Page::Lap | Page::TargetResults | Page::TrainingDone
+            ) =>
+            {
+                self.view().and_then(|v| v.latest.clone())
+            }
             _ => self.view().and_then(ClientView::frame),
         };
-        let active_audio = matches!(self.page, Page::Play | Page::Intro)
+        if matches!(self.link, Some(Link::Local(_) | Link::Lan { .. }))
+            && let Some(frame) = &mut frame
+            && frame.own.ack == 0
+        {
+            // Show the chosen outfit while the first rider input is in flight.
+            frame.own.livery = self.settings.livery;
+        }
+        // King of the Cake is a local mode: the cake comes from the authority.
+        if let (Some(Link::Local(o)), Some(frame)) = (&self.link, &mut frame) {
+            frame.cake = o.runner.game.cake_view();
+        }
+        let missed_gate = self
+            .gate_visit
+            .missed(frame.as_ref().filter(|_| self.page == Page::Play));
+        let spring_cue = self
+            .spring_return
+            .observe(frame.as_ref().filter(|_| self.page == Page::Play));
+        let companion = frame.as_ref().and_then(|s| {
+            let confirmed = self.view().and_then(|v| v.latest.as_ref()).unwrap_or(s);
+            ui::CompanionGuide::from_frames(s, confirmed)
+        });
+        if let Some(s) = frame
+            .as_ref()
+            .filter(|s| self.page == Page::Play && !s.practice)
+        {
+            self.circuit_map.update(s, companion, dt);
+        }
+        let active_audio = (self.riding_input() && self.grid_ticks == 0
+            || self.page == Page::Intro)
             || matches!(&self.link,Some(Link::Playback(v)) if v.audible());
+        let audio_mode = if !active_audio {
+            sound::AudioMode::Menu
+        } else if matches!(self.link, Some(Link::Lan { .. })) {
+            sound::AudioMode::LanMatch
+        } else {
+            sound::AudioMode::Match
+        };
         let inventory = if active_audio {
             self.view()
                 .and_then(|v| v.latest.as_ref())
@@ -654,9 +1792,20 @@ impl GameApp {
             .map(|v| v.scores.values().copied().collect())
             .unwrap_or_default();
         scores.sort_by_key(|row| (std::cmp::Reverse(row.frags), row.id));
+        let (kills, roster) = match &self.link {
+            Some(Link::Playback(play)) => (play.kill_records(), play.roster()),
+            _ => (
+                self.view()
+                    .map(|v| v.kills.records().to_vec())
+                    .unwrap_or_default(),
+                scores.clone(),
+            ),
+        };
+        scene::note_kills(&kills);
         let started = self.view().and_then(|v| v.started);
-        let info = self
-            .debug
+        let connection_stalled = matches!(self.link, Some(Link::Lan { .. }))
+            && self.view().is_some_and(ClientView::snapshot_delayed);
+        let net_info = (self.debug && matches!(self.link, Some(Link::Lan { .. })))
             .then(|| {
                 self.view().map(|v| {
                     format!(
@@ -671,30 +1820,203 @@ impl GameApp {
                 })
             })
             .flatten();
-        let aim = self.input();
+        let aim = self.aim();
+        let pace_marker = if self.mode == Choice::Practice
+            && self.settings.show_practice_pace
+            && matches!(self.link, Some(Link::Local(_)))
+        {
+            self.practice_pace.load_best(
+                data_dir,
+                self.settings.best_lap_recording.as_deref(),
+                self.settings.best_lap,
+                self.settings.best_splits,
+            );
+            frame.as_ref().filter(|s| s.practice).and_then(|s| {
+                self.practice_pace
+                    .marker(s.tick, s.trial.start)
+                    .filter(|marker| s.own.pos.distance_squared(marker.at) > 9.)
+            })
+        } else {
+            self.practice_pace.stop_loading();
+            None
+        };
+        let target_practice = match &self.link {
+            Some(Link::Local(game)) => game.runner.game.is_target_practice(),
+            Some(Link::Playback(viewer)) => viewer.target_practice(),
+            _ => false,
+        };
+        let range_shots = match &self.link {
+            Some(Link::Local(game)) if target_practice => game.runner.game.shots.iter().sum(),
+            _ => 0,
+        };
+        let training_active = self.mode == Choice::BasicTraining
+            && self.training.is_some()
+            && matches!(self.link, Some(Link::Local(_)));
+        let training_view = ui::training::View {
+            offer: self.training_offer.is_some()
+                && matches!(self.page, Page::Cup | Page::SkirmishSelect),
+            active: training_active,
+            objective: frame
+                .as_ref()
+                .filter(|_| training_active && matches!(self.page, Page::Play | Page::Pause))
+                .and_then(|s| self.training.as_ref()?.objective(s)),
+            after: self.training_after,
+            award: self.training_award,
+        };
+        let recording = self.link.as_ref().and_then(Link::recording);
+        let replay_available =
+            self.page == Page::Results && recording.is_some_and(|(_, error)| error.is_none());
+        let status = if self.status.is_empty() {
+            self.profile_warning.as_str()
+        } else {
+            self.status.as_str()
+        };
+        let status = if recording.is_some_and(|(_, error)| error.is_some()) {
+            if status.is_empty() {
+                "Replay recording is unavailable.".into()
+            } else {
+                std::borrow::Cow::Owned(format!("{status}\nReplay recording is unavailable."))
+            }
+        } else {
+            std::borrow::Cow::Borrowed(status)
+        };
+        let (lobby, lobby_rider) = match &self.link {
+            Some(Link::Lan {
+                client: Some(client),
+                ..
+            }) => (client.lobby.as_ref(), client.id),
+            _ => (None, None),
+        };
         let live_chase = matches!(self.link, Some(Link::Local(_) | Link::Lan { .. }))
             && self.settings.ride_camera != ui::RideCamera::Saddle;
+        let finished = matches!(
+            self.page,
+            Page::Results | Page::Lap | Page::TargetResults | Page::TrainingDone
+        );
+        let fallen = matches!(self.page, Page::Play | Page::Pause | Page::Replay)
+            && frame.as_ref().is_some_and(|s| s.own.dead > 0);
+        let venue = frame
+            .as_ref()
+            .filter(|s| finished && s.own.hp <= 0)
+            .map(|s| s.arena.map)
+            .or_else(|| match &self.link {
+                Some(Link::Playback(v)) if frame.is_none() => Some(v.arena()),
+                _ => None,
+            });
+        let staged = match self.page {
+            Page::Results => self.finale.shot(living),
+            Page::Home if living => self.finale.lounge(
+                self.settings.livery,
+                self.backdrop_clock,
+                self.settings.accessibility.reduce_motion,
+            ),
+            _ => None,
+        };
         let mut chase_frame = None;
-        if live_chase && let Some(s) = &frame {
+        if (live_chase || finished || fallen)
+            && venue.is_none()
+            && staged.is_none()
+            && let Some(s) = &frame
+            && (finished || !s.others.iter().any(|r| r.id == s.id))
+        {
             let mut shot = s.clone();
-            let mut own = s.own;
-            own.yaw = aim.yaw;
-            own.pitch = aim.pitch;
-            shot.others.push(Remote::from_rider(s.id, own, s.tick));
+            if !shot.others.iter().any(|r| r.id == s.id) {
+                let mut own = s.own;
+                if !finished && !fallen {
+                    own.yaw = aim.yaw;
+                    own.pitch = aim.pitch;
+                }
+                shot.others.push(Remote::from_rider(s.id, own, s.tick));
+            }
+            if finished {
+                // Present the podium pose without holding the last attack's flash.
+                shot.own.shot = 0;
+                shot.own.hurt_tick = 0;
+                shot.own.kit.charge = 0;
+                for rider in &mut shot.others {
+                    rider.last_shot = 0;
+                    rider.hurt_age = u8::MAX;
+                    rider.charge = 0;
+                }
+                shot.arena.objects.retain(|object| {
+                    !matches!(
+                        object.kind,
+                        ObjectKind::Egg
+                            | ObjectKind::Seed
+                            | ObjectKind::Zap
+                            | ObjectKind::Explosion
+                    )
+                });
+            }
             chase_frame = Some(shot);
         }
+        let frame_time = (!self.still_menu()).then_some(dt);
         let Some(d) = &mut self.display else { return };
-        let draw_world = self.page != Page::Home;
-        if draw_world {
+        if let Some(scene) = &mut d.scene {
+            scene.show_course_gates = !target_practice;
+            scene.pace_marker = pace_marker;
+            scene.shot_pose =
+                if self.page == Page::Play && matches!(self.link, Some(Link::Lan { .. })) {
+                    scene::ShotPoseSource::Local(self.lan_shot)
+                } else {
+                    scene::ShotPoseSource::Recorded
+                };
+        }
+        let menu_backdrop = matches!(
+            self.page,
+            Page::FieldGuide | Page::ReplayLibrary | Page::Join
+        ) || (self.page == Page::Home && staged.is_none())
+            || (self.link.is_none()
+                && matches!(
+                    self.page,
+                    Page::Settings | Page::Controls | Page::Accessibility
+                ));
+        let draw_world = d.scene.is_some() && !menu_backdrop;
+        let pan = {
+            let size = d.window.inner_size();
+            let points =
+                egui::vec2(size.width as f32, size.height as f32) / d.window.scale_factor() as f32;
+            ui::backdrop_pan(self.page, points)
+        };
+        if let Some(scene) = &mut d.scene {
+            scene.view_shift = staged.as_ref().map_or(0., |shot| shot.shift * pan);
+        }
+        if draw_world && let Some(shot) = &staged {
             d.prepare(
-                chase_frame.as_ref().or(frame.as_ref()),
+                Some(&shot.frame),
+                shot.clock,
+                &self.settings,
+                shot.camera,
+                frame_time,
+            );
+        } else if draw_world {
+            d.prepare(
+                if venue.is_some() {
+                    None
+                } else {
+                    chase_frame.as_ref().or(frame.as_ref())
+                },
                 match &self.link {
-                    Some(Link::Playback(v)) => v.tick() as f32 / 60.,
+                    Some(Link::Playback(v)) => {
+                        frame.as_ref().map_or(v.tick(), |s| s.tick) as f32 / 60.
+                    }
                     _ => self.animation_clock,
                 },
                 &self.settings,
-                if self.page == Page::Cup {
-                    scene::Camera::Preview(self.settings.cup.next_map())
+                if let Some(map) = venue {
+                    scene::Camera::Preview(map)
+                } else if fallen {
+                    scene::Camera::Fallen
+                } else if finished {
+                    scene::Camera::Finish
+                } else if self.page == Page::Cup {
+                    scene::Camera::Preview(
+                        self.settings
+                            .cup_at(self.settings.pick())
+                            .next_map(cup::def(self.settings.pick())),
+                    )
+                } else if let Some(lobby) = lobby {
+                    scene::Camera::Preview(lobby.arena)
                 } else if matches!(self.page, Page::HostSelect | Page::SkirmishSelect) {
                     scene::Camera::Preview(self.settings.map)
                 } else if self.page == Page::Intro {
@@ -706,67 +2028,164 @@ impl GameApp {
                 } else {
                     scene::Camera::Rider((self.page != Page::Replay).then_some(aim))
                 },
-                dt,
+                frame_time,
             );
         }
-        if let Some(sound) = &mut self.sound {
+        if let (Some(sound), Some(scene)) = (&mut self.sound, &d.scene) {
             sound.update(
                 frame.as_ref(),
                 &self.settings,
-                active_audio,
+                audio_mode,
                 collected,
-                d.scene.planted_side,
+                &scene.strides,
+                scene.viewpoint,
+                sound::CrowdFeed {
+                    kills: &kills,
+                    started,
+                    heat_ticks: (self.mode == Choice::Heat)
+                        .then(|| cup::def(self.settings.pick()).heat_ticks()),
+                    scores: &scores,
+                },
             );
         }
-        let raw = d.state.take_egui_input(&d.window);
+        let viewpoint = d
+            .scene
+            .as_ref()
+            .map_or_else(Default::default, |scene| scene.viewpoint);
+        let info = self.debug.then(|| {
+            let renderer = d.render_status();
+            match net_info {
+                Some(network) => format!("{renderer}\n{network}"),
+                None => renderer,
+            }
+        });
+        self.captions.update(
+            frame.as_ref().filter(|s| {
+                self.settings.accessibility.directional_captions
+                    && self.page == Page::Play
+                    && active_audio
+                    && s.own.hp > 0
+            }),
+            viewpoint,
+        );
+        let xp_seconds = {
+            let overlay = self.finale.overlay();
+            if self.page == Page::Results
+                && self.xp_report.is_some()
+                && !overlay.beat
+                && overlay.slide >= 1.
+            {
+                self.xp_shown
+                    .get_or_insert_with(Instant::now)
+                    .elapsed()
+                    .as_secs_f32()
+            } else {
+                0.
+            }
+        };
+        let mut raw = d.state.take_egui_input(&d.window);
+        raw.events.append(&mut self.pad_navigation);
         let mut choice = None;
         let output = d.ctx.run_ui(raw, |u| {
             choice = ui::paint(
                 u,
                 ui::Menu {
                     page: self.page,
+                    pending_scene: self.pending_scene,
+                    world_visible: draw_world,
+                    recommended_graphics: d.recommended_graphics,
+                    audio_available: self.sound.is_some(),
+                    textures_loading: d.textures_loading(),
+                    grid_ticks: self.grid_ticks,
+                    connection_stalled,
                     rooms: match &self.link {
                         Some(Link::Search(search)) => &search.rooms,
                         _ => &[],
                     },
-                    matrix: d.scene.matrix,
+                    matrix: d
+                        .scene
+                        .as_ref()
+                        .map_or(glam::Mat4::IDENTITY, |scene| scene.matrix),
+                    target_markers: d
+                        .scene
+                        .as_ref()
+                        .map_or(&[], |scene| scene.target_markers.as_slice()),
+                    viewpoint,
+                    captions: self.captions.active(),
+                    first_person: d.scene.as_ref().is_none_or(|scene| scene.first_person),
+                    camera_notice_left: self.camera_notice_until - self.animation_clock,
                     aim: aim.direction(),
                     frame: frame.as_ref(),
+                    companion,
+                    circuit_crop: self.circuit_map.crop(),
+                    prior_course_best: self.prior_course_best,
+                    missed_gate,
+                    spring_cue,
                     crest: d.crest.id(),
                     plans: d.plans.each_ref().map(|plan| plan.id()),
-                    poster: d.poster.id(),
+                    menu_art: &d.menu_art,
                     portraits: d.portraits.id(),
-                    status: &self.status,
+                    status: &status,
                     binding: self.binding,
+                    binding_note: self.binding_note,
+                    pad_connected: self.pad_connected,
                     pickup_label: pickup_label.as_deref(),
                     invite: self.host_invite.as_ref(),
-                    guest: matches!(self.link, Some(Link::Lan { host: None, .. })),
+                    lan_role: match &self.link {
+                        Some(Link::Lan { host: Some(_), .. }) => Some(ui::LanRole::Host),
+                        Some(Link::Lan { host: None, .. }) => Some(ui::LanRole::Guest),
+                        _ => None,
+                    },
+                    lobby,
+                    lobby_rider,
                     searching: matches!(self.link, Some(Link::Search(_))),
                     debug: info.clone(),
                     scores: &scores,
+                    kills: &kills,
+                    roster: &roster,
                     started,
-                    frag_tick: self.frag_tick,
                     heat: self.mode == Choice::Heat,
+                    target_practice,
+                    training: training_view,
+                    previous_range_best: self.previous_range_best,
+                    range_shots,
                     from_cup: self.from_cup,
+                    finale: self.finale.overlay(),
+                    cup_rewards: self.cup_rewards,
+                    award: self.xp_report.as_ref(),
+                    xp_seconds,
+                    now: progression::now(),
+                    focus_pause: self.focus_pause,
+                    replay_from_library: self.replay_from_library,
+                    saved_replays: &self.saved_replays,
+                    replay_scan: self.replay_scan.is_some(),
+                    replay_path: &mut self.replay_path,
+                    can_drop_recordings: d.window.window_handle().is_ok_and(|handle| {
+                        matches!(
+                            handle.as_raw(),
+                            RawWindowHandle::Xlib(_)
+                                | RawWindowHandle::Xcb(_)
+                                | RawWindowHandle::Win32(_)
+                                | RawWindowHandle::AppKit(_)
+                        )
+                    }),
                     replay: match &self.link {
                         Some(Link::Playback(v)) => Some(v.controls()),
                         _ => None,
                     },
-                    replay_available: if self.page == Page::Results {
-                        matches!(
-                            self.link,
-                            Some(Link::Local(_) | Link::Lan { host: Some(_), .. })
-                        )
-                    } else {
-                        self.last_record.is_some()
-                    },
-                    scoreboard: self.keys.contains(self.settings.bindings.raw(15)),
+                    replay_available,
+                    scoreboard: self.controls.held(15) || self.pad_controls.held(15),
                     address: &mut self.address,
                     settings: &mut self.settings,
                 },
             );
         });
+        self.ui_repaint_at = output
+            .viewport_output
+            .get(&egui::ViewportId::ROOT)
+            .and_then(|viewport| Instant::now().checked_add(viewport.repaint_delay));
         d.draw(output, draw_world);
+        self.finale.apply_queued_skip();
         if let Some(opt) = choice
             && let Err(e) = self.choose(opt)
         {
@@ -774,31 +2193,47 @@ impl GameApp {
         }
     }
 }
-impl ApplicationHandler for GameApp {
+impl ApplicationHandler<AccessibilityEvent> for GameApp {
     fn resumed(&mut self, ev: &ActiveEventLoop) {
         if self.display.is_some() {
             return;
         }
         let init = (|| -> Result<_> {
-            let w = Arc::new(
-                ev.create_window(
-                    Window::default_attributes()
-                        .with_title("Pecking Order")
-                        .with_fullscreen(
-                            self.settings
-                                .fullscreen
-                                .then_some(winit::window::Fullscreen::Borderless(None)),
-                        )
-                        .with_inner_size(winit::dpi::LogicalSize::new(1200., 720.))
-                        .with_min_inner_size(winit::dpi::LogicalSize::new(660., 440.)),
-                )?,
+            let requested_size = gpu::DEFAULT_WINDOW_SIZE;
+            let inner_size =
+                ev.primary_monitor()
+                    .map_or(winit::dpi::Size::Logical(requested_size), |monitor| {
+                        let physical = requested_size.to_physical(monitor.scale_factor());
+                        winit::dpi::Size::Physical(gpu::fit_window(physical, monitor.size()))
+                    });
+            let attributes = Window::default_attributes()
+                .with_title("Pecking Order")
+                .with_visible(false)
+                .with_fullscreen(
+                    self.settings
+                        .fullscreen
+                        .then_some(winit::window::Fullscreen::Borderless(None)),
+                )
+                .with_inner_size(inner_size)
+                .with_min_inner_size(winit::dpi::LogicalSize::new(660., 440.));
+            #[cfg(target_os = "linux")]
+            let attributes = winit::platform::x11::WindowAttributesExtX11::with_name(
+                attributes,
+                "org.peckingorder.Game",
+                "pecking-order",
             );
+            let w = Arc::new(ev.create_window(attributes)?);
             gpu::Display::new(w, &mut self.settings)
         })();
         match init {
-            Ok(d) => {
+            Ok(mut d) => {
+                if let Some(proxy) = self.accessibility_events.take() {
+                    d.state.init_accesskit(ev, &d.window, proxy);
+                }
+                d.window.set_visible(true);
                 self.display = Some(d);
                 self.sound = sound::Sound::open();
+                self.gamepad = gamepad::Pad::open();
                 self.last = Instant::now();
                 let start = self
                     .initial
@@ -808,160 +2243,259 @@ impl ApplicationHandler for GameApp {
                     } else {
                         Choice::Opening
                     });
-                if let Err(e) = self.choose(start) {
+                let result = if start == Choice::OpenRecording {
+                    self.choose(Choice::ReplayLibrary)
+                        .and_then(|()| self.choose(start))
+                } else {
+                    self.choose(start)
+                };
+                if let Err(e) = result {
                     self.status = e.to_string();
                 }
             }
             Err(e) => {
-                eprintln!("Startup failed: {e}");
                 self.status = e.to_string();
                 ev.exit();
             }
         }
     }
+    fn user_event(&mut self, _: &ActiveEventLoop, event: AccessibilityEvent) {
+        let Some(display) = &mut self.display else {
+            return;
+        };
+        if event.window_id != display.window.id() {
+            return;
+        }
+        match event.window_event {
+            AccessibilityWindowEvent::InitialTreeRequested => display.ctx.enable_accesskit(),
+            AccessibilityWindowEvent::ActionRequested(request) => {
+                display.state.on_accesskit_action_request(request);
+            }
+            AccessibilityWindowEvent::AccessibilityDeactivated => {
+                display.ctx.disable_accesskit();
+                return;
+            }
+        }
+        self.request_redraw();
+    }
     fn window_event(&mut self, ev: &ActiveEventLoop, _: WindowId, e: WindowEvent) {
-        // Capture the physical key before egui can also activate the focused row.
-        if let Some(i) = self.binding
-            && let WindowEvent::KeyboardInput { event, .. } = &e
-            && let PhysicalKey::Code(k) = event.physical_key
-        {
-            if event.state.is_pressed() && !event.repeat {
-                let name = format!("{k:?}");
-                if k == KeyCode::Escape {
-                    self.binding = None;
-                    self.status.clear();
-                } else if controls::reserved(&name) || (k == KeyCode::Enter && self.alt_down) {
-                    self.status = "That shortcut is in use. Choose another key.".into();
-                } else {
-                    self.settings.bindings.assign(i, name);
-                    self.binding = None;
-                    self.status.clear();
+        if matches!(e, WindowEvent::KeyboardInput { ref event, .. } if event.state.is_pressed())
+            || matches!(
+                e,
+                WindowEvent::MouseInput {
+                    state: ElementState::Pressed,
+                    ..
                 }
+            )
+        {
+            self.settings.controller_active = false;
+        }
+        // Capture the binding before egui can also activate the focused row.
+        if let Some(BindingEdit::Listening(i)) = self.binding
+            && let WindowEvent::KeyboardInput { event, .. } = &e
+        {
+            let PhysicalKey::Code(key) = event.physical_key else {
+                return;
+            };
+            if event.state.is_pressed() && !event.repeat {
+                if key == KeyCode::Escape {
+                    if let Err(error) = self.choose(Choice::CancelBinding) {
+                        self.status = error.to_string();
+                    }
+                } else {
+                    self.propose_binding(i, format!("{key:?}"));
+                }
+                self.request_redraw();
             }
             return;
         }
+        if self.page != Page::Play
+            && let WindowEvent::KeyboardInput { event, .. } = &e
+            && event.repeat
+            && matches!(
+                event.physical_key,
+                PhysicalKey::Code(KeyCode::Enter | KeyCode::NumpadEnter)
+            )
+        {
+            return;
+        }
+        if let WindowEvent::KeyboardInput { event, .. } = &e
+            && (event.physical_key == PhysicalKey::Code(KeyCode::F11)
+                || (event.physical_key == PhysicalKey::Code(KeyCode::Enter)
+                    && self.alt_down
+                    && (event.state.is_pressed() || self.page != Page::Play)))
+        {
+            // Keep a fullscreen shortcut from also activating a focused menu button.
+            // Let Enter releases through during a ride so remapped actions can stop.
+            if event.state.is_pressed()
+                && !event.repeat
+                && (self.page != Page::Play || self.riding_input())
+                && let Err(error) = self.choose(Choice::Fullscreen)
+            {
+                self.status = error.to_string();
+            }
+            return;
+        }
+        if let Some(pending) = self.pending_scene
+            && let WindowEvent::KeyboardInput { event, .. } = &e
+            && event.state.is_pressed()
+            && !event.repeat
+            && (event.physical_key == PhysicalKey::Code(KeyCode::Escape)
+                || pending == Choice::Opening
+                    && event.physical_key == PhysicalKey::Code(KeyCode::Space))
+        {
+            if let Err(e) = self.choose(Choice::CancelSceneLoad) {
+                self.status = e.to_string();
+            }
+            return;
+        }
+        let still_menu = self.still_menu();
         if let Some(d) = &mut self.display {
-            let _ = d.state.on_window_event(&d.window, &e);
+            let response = d.state.on_window_event(&d.window, &e);
+            if still_menu && response.repaint && !matches!(e, WindowEvent::RedrawRequested) {
+                d.window.request_redraw();
+            }
         }
         match e {
             WindowEvent::ModifiersChanged(m) => self.alt_down = m.state().alt_key(),
             WindowEvent::CloseRequested => ev.exit(),
+            WindowEvent::DroppedFile(path)
+                if self.page == Page::ReplayLibrary && self.pending_scene.is_none() =>
+            {
+                if path
+                    .extension()
+                    .is_some_and(|ext| ext.eq_ignore_ascii_case("peck"))
+                {
+                    self.pending_recording = Some(path);
+                    if let Err(error) = self.choose(Choice::OpenRecording) {
+                        self.status = error.to_string();
+                    }
+                } else {
+                    self.status = "Drop a .peck recording to watch it.".into();
+                }
+                self.request_redraw();
+            }
             WindowEvent::Resized(s) => {
+                self.zero_window_size = s.width == 0 || s.height == 0;
+                let drawable = self.drawable();
                 if let Some(d) = &mut self.display {
-                    d.resize(s.width, s.height)
+                    d.resize(s.width, s.height);
+                    if drawable {
+                        d.window.request_redraw();
+                    }
                 }
             }
+            WindowEvent::Occluded(occluded) => {
+                self.occluded = occluded;
+                self.request_redraw();
+            }
             WindowEvent::RedrawRequested => {
-                self.frame();
-                if self.exit {
-                    ev.exit();
+                if self.drawable() {
+                    self.frame();
+                    if self.exit {
+                        ev.exit();
+                    }
                 }
             }
             WindowEvent::Focused(focused) => {
-                // Window managers briefly move focus while entering borderless fullscreen.
-                self.lost_focus = (!focused).then(Instant::now);
-                if !focused {
-                    self.keys.clear();
-                    self.firing = false;
-                    self.alt_down = false;
+                self.change_focus(focused, Instant::now());
+            }
+            WindowEvent::MouseInput { button, state, .. } if self.riding_input() => {
+                if let Some(binding) = mouse_binding(button) {
+                    self.ride_button(binding, state.is_pressed());
                 }
             }
-            WindowEvent::MouseInput {
-                button: MouseButton::Left,
-                state,
-                ..
-            } if self.page == Page::Play => self.firing = state.is_pressed(),
             WindowEvent::KeyboardInput { event, .. } => {
+                if self.page == Page::Play && !self.riding_input() {
+                    return;
+                }
                 if let PhysicalKey::Code(k) = event.physical_key {
-                    if event.state == ElementState::Pressed {
-                        if !event.repeat {
-                            if k == KeyCode::F11 || (k == KeyCode::Enter && self.alt_down) {
-                                if let Err(e) = self.choose(Choice::Fullscreen) {
-                                    self.status = e.to_string();
+                    if event.state == ElementState::Pressed && !event.repeat {
+                        if k == KeyCode::F5 && matches!(self.page, Page::Play | Page::Pause) {
+                            if let Err(e) = self.choose(Choice::RideCamera) {
+                                self.status = e.to_string();
+                            }
+                            return;
+                        }
+                        if self.page == Page::Replay
+                            && matches!(
+                                k,
+                                KeyCode::Space
+                                    | KeyCode::ArrowRight
+                                    | KeyCode::ArrowLeft
+                                    | KeyCode::Home
+                                    | KeyCode::End
+                                    | KeyCode::PageDown
+                                    | KeyCode::PageUp
+                                    | KeyCode::Comma
+                                    | KeyCode::Period
+                                    | KeyCode::BracketLeft
+                                    | KeyCode::BracketRight
+                            )
+                        {
+                            let Some(Link::Playback(viewer)) = &self.link else {
+                                return;
+                            };
+                            let transport = viewer.controls();
+                            let command = match k {
+                                KeyCode::Space => Choice::ReplayToggle,
+                                KeyCode::Comma => Choice::ReplayFrame(false),
+                                KeyCode::Period => Choice::ReplayFrame(true),
+                                KeyCode::ArrowLeft | KeyCode::PageUp => Choice::ReplayRewind,
+                                KeyCode::Home => Choice::ReplaySeek(0),
+                                KeyCode::End => {
+                                    let Some(end) = transport.duration else {
+                                        return;
+                                    };
+                                    Choice::ReplaySeek(end)
                                 }
-                                return;
-                            }
-                            if k == KeyCode::F5 && matches!(self.page, Page::Play | Page::Pause) {
-                                if let Err(e) = self.choose(Choice::RideCamera) {
-                                    self.status = e.to_string();
+                                KeyCode::PageDown => {
+                                    Choice::ReplaySeek(transport.tick.saturating_add(300))
                                 }
-                                return;
-                            }
-                            if self.page == Page::Replay
-                                && matches!(
-                                    k,
-                                    KeyCode::Space | KeyCode::ArrowRight | KeyCode::ArrowLeft
-                                )
-                            {
-                                let command = if k == KeyCode::Space {
-                                    Choice::ReplayToggle
-                                } else if k == KeyCode::ArrowLeft {
-                                    Choice::ReplayRewind
-                                } else {
-                                    Choice::ReplayNext
-                                };
-                                if let Err(e) = self.choose(command) {
-                                    self.status = e.to_string();
+                                KeyCode::BracketLeft | KeyCode::BracketRight => {
+                                    let Some(tick) =
+                                        transport.adjacent_fight(k == KeyCode::BracketRight)
+                                    else {
+                                        return;
+                                    };
+                                    Choice::ReplayFight(tick)
                                 }
-                                return;
+                                _ => Choice::ReplayNext,
+                            };
+                            if let Err(e) = self.choose(command) {
+                                self.status = e.to_string();
                             }
-                            if self.page == Page::Intro
-                                && matches!(k, KeyCode::Space | KeyCode::Escape)
-                            {
-                                let _ = self.choose(Choice::Home);
-                                return;
-                            }
+                            return;
+                        }
+                        if self.finale.in_beat()
+                            && matches!(
+                                k,
+                                KeyCode::Space
+                                    | KeyCode::Enter
+                                    | KeyCode::NumpadEnter
+                                    | KeyCode::Escape
+                            )
+                        {
+                            self.finale.queue_skip();
+                            return;
+                        }
+                        if self.page == Page::Intro && matches!(k, KeyCode::Space | KeyCode::Escape)
+                        {
+                            let _ = self.choose(Choice::Home);
+                            return;
+                        }
 
-                            if k == KeyCode::Escape {
-                                if self.page == Page::Garage
-                                    && let Some(d) = &self.display
-                                    && egui::Popup::is_any_open(&d.ctx)
-                                {
-                                    egui::Popup::close_all(&d.ctx);
-                                    return;
-                                }
-                                match self.page {
-                                    Page::Play => self.set_page(Page::Pause),
-                                    Page::Pause => self.set_page(Page::Play),
-                                    Page::Advanced | Page::Controls => {
-                                        let _ = self.choose(Choice::Settings);
-                                    }
-                                    Page::Settings | Page::Garage => {
-                                        if let Err(e) = self.choose(Choice::Back) {
-                                            self.status = e.to_string();
-                                        }
-                                    }
-                                    Page::Replay if self.from_cup => {
-                                        let _ = self.choose(Choice::CupCard);
-                                    }
-                                    Page::Results if self.mode == Choice::Heat => {
-                                        let _ = self.choose(Choice::CupCard);
-                                    }
-                                    Page::Waiting
-                                        if matches!(
-                                            self.link,
-                                            Some(Link::Lan { host: None, .. })
-                                        ) =>
-                                    {
-                                        if let Err(e) = self.choose(Choice::Browse) {
-                                            self.status = e.to_string();
-                                        }
-                                    }
-                                    Page::Home => {}
-                                    _ => {
-                                        let _ = self.choose(Choice::Home);
-                                    }
-                                }
-                            }
-                            if k == KeyCode::F3 {
-                                self.debug = !self.debug;
-                            }
+                        if k == KeyCode::Escape
+                            && let Err(e) = self.go_back()
+                        {
+                            self.status = e.to_string();
                         }
-                        if self.page == Page::Play {
-                            self.keys.insert(format!("{k:?}"));
+                        if k == KeyCode::F3 {
+                            self.debug = !self.debug;
                         }
-                    } else {
-                        self.keys.remove(&format!("{k:?}"));
+                    }
+                    if self.riding_input() && !event.repeat {
+                        self.ride_button(&format!("{k:?}"), event.state.is_pressed());
                     }
                 }
             }
@@ -969,9 +2503,12 @@ impl ApplicationHandler for GameApp {
         }
     }
     fn device_event(&mut self, _: &ActiveEventLoop, _: DeviceId, e: DeviceEvent) {
-        if self.page == Page::Play
+        if self.riding_input()
             && let DeviceEvent::MouseMotion { delta: (x, y) } = e
         {
+            if x.abs() + y.abs() > 0.2 {
+                self.settings.controller_active = false;
+            }
             self.yaw = (self.yaw + x as f32 * 0.0023 * self.settings.sensitivity)
                 .rem_euclid(std::f32::consts::TAU);
             self.pitch = (self.pitch
@@ -984,42 +2521,526 @@ impl ApplicationHandler for GameApp {
     }
     fn about_to_wait(&mut self, ev: &ActiveEventLoop) {
         if let Some(d) = &self.display {
-            let due = self.last
-                + std::time::Duration::from_secs_f64(
-                    1. / f64::from(self.settings.cap.clamp(30, 240)),
-                );
+            let still_menu = self.still_menu();
+            let cap = if d.scene.is_none() {
+                30
+            } else if !still_menu && self.living_backdrop() && !self.finale.animating(false) {
+                // A running backdrop behind a menu does not need the full frame rate.
+                self.settings.cap.clamp(30, 240).min(30)
+            } else if still_menu {
+                if self.pad_connected {
+                    30
+                } else if self.page == Page::Join {
+                    5 // Keep pace with the browser's 200 ms discovery refresh.
+                } else {
+                    2
+                }
+            } else {
+                self.settings.cap.clamp(30, 240)
+            };
+            let interval = std::time::Duration::from_secs_f64(1. / f64::from(cap));
+            let mut due = self.last + interval;
+            if still_menu
+                && self.drawable()
+                && let Some(repaint) = self.ui_repaint_at
+            {
+                let next_frame = self.last + std::time::Duration::from_secs_f64(1. / 60.);
+                due = due.min(repaint.max(next_frame));
+            }
             if Instant::now() >= due {
-                d.window.request_redraw();
-                ev.set_control_flow(ControlFlow::Wait);
+                if self.drawable() {
+                    d.window.request_redraw();
+                    ev.set_control_flow(ControlFlow::Wait);
+                } else {
+                    // LAN input and the match clock continue when there is no surface to paint.
+                    self.frame();
+                    ev.set_control_flow(ControlFlow::WaitUntil(self.last + interval));
+                    if self.exit {
+                        ev.exit();
+                    }
+                }
             } else {
                 ev.set_control_flow(ControlFlow::WaitUntil(due));
             }
         }
     }
+    fn exiting(&mut self, _: &ActiveEventLoop) {
+        if matches!(
+            self.page,
+            Page::Settings | Page::Advanced | Page::Accessibility | Page::Controls | Page::Garage
+        ) {
+            self.save();
+            if !self.profile_warning.is_empty() {
+                eprintln!("{}", self.profile_warning);
+            }
+        }
+        if let Some(runner) = self.link.as_mut().and_then(Link::recorder)
+            && let Err(error) = runner.flush()
+        {
+            eprintln!("Couldn’t finish writing the recording. {error}");
+        }
+    }
 }
 fn main() -> Result<()> {
+    let mut launch = std::env::args_os().skip(1);
+    if launch.next().is_some_and(|arg| arg == "--replay") {
+        if launch.next().is_none() || launch.next().is_some() {
+            return Err("Provide one recording path for --replay. See --help.".into());
+        }
+        return run_desktop();
+    }
     let args: Vec<_> = std::env::args().collect();
+    if matches!(args.get(1).map(String::as_str), Some("-h" | "--help")) {
+        println!(
+            "pecking-order [--practice | --target-practice | --skirmish | --host | --join [ADDRESS:PORT TOKEN]]\n\
+             pecking-order --replay RECORDING.peck\n\
+             pecking-order --benchmark [SECONDS] [--arena coop|red-gorge|thornwatch] [--bots N] [--1080p] [--scale PERCENT] [--recommended] [--high-shadows] [--antialias]\n\
+             pecking-order --asset-check [DIRECTORY]"
+        );
+        return Ok(());
+    }
     if args.get(1).is_some_and(|s| s == "--benchmark") {
+        let mut options = args.iter().skip(2).peekable();
+        let mut seconds = 600;
+        if let Some(value) = options.next_if(|arg| !arg.starts_with("--")) {
+            seconds = value.parse::<u32>()?.clamp(1, 600);
+        }
+        let mut bots = 8;
+        let mut map = ArenaId::default();
+        let mut output = (1280, 720);
+        let mut scale = None;
+        let mut high_shadows = false;
+        let mut antialias = false;
+        let mut recommended = false;
+        while let Some(option) = options.next() {
+            match option.as_str() {
+                "--arena" => map = options.next().ok_or("Missing arena name")?.parse()?,
+                "--scale" => {
+                    let percent = options
+                        .next()
+                        .ok_or("Missing render scale")?
+                        .parse::<u8>()?;
+                    if !(40..=100).contains(&percent) {
+                        return Err("Choose a render scale from 40 to 100 percent.".into());
+                    }
+                    scale = Some(f32::from(percent) / 100.);
+                }
+                "--bots" => {
+                    bots = options
+                        .next()
+                        .ok_or("Missing bot count")?
+                        .parse::<u8>()?
+                        .clamp(1, 16);
+                }
+                "--high-shadows" => high_shadows = true,
+                "--antialias" => antialias = true,
+                "--recommended" => recommended = true,
+                "--1080p" => output = (1920, 1080),
+                _ => return Err(format!("Unknown benchmark option {option}. See --help.").into()),
+            }
+        }
+        let rules = Rules {
+            map,
+            seats: bots,
+            bots,
+            ..Default::default()
+        };
         return benchmark::run(
-            args.get(2)
-                .and_then(|s| s.parse().ok())
-                .unwrap_or(600)
-                .clamp(1, 600),
+            seconds,
+            rules,
+            output,
+            scale,
+            high_shadows,
+            antialias,
+            recommended,
         );
     }
     if args.get(1).is_some_and(|s| s == "--asset-check") {
+        if args.len() > 3 || args.get(2).is_some_and(|path| path.starts_with("--")) {
+            return Err("Provide one output directory for --asset-check. See --help.".into());
+        }
         return assets::check(
             args.get(2)
                 .map(std::path::Path::new)
                 .unwrap_or(std::path::Path::new("reports/art")),
         );
     }
-    let events = EventLoop::new()?;
-    events.set_control_flow(ControlFlow::Poll);
-    let mut app = GameApp::new();
-    events.run_app(&mut app)?;
-    if app.display.is_none() {
-        return Err(app.status.into());
+    match args.get(1).map(String::as_str) {
+        None => {}
+        Some("--practice" | "--target-practice" | "--skirmish" | "--host" | "--join")
+            if args.len() == 2 => {}
+        Some("--join") => {
+            parse_invitation(&args[2..].join(" "))?;
+        }
+        Some(option) => {
+            return Err(format!("Invalid launch arguments for {option}. See --help.").into());
+        }
     }
-    Ok(())
+    run_desktop()
+}
+
+fn run_desktop() -> Result<()> {
+    let result = (|| {
+        let events = EventLoop::<AccessibilityEvent>::with_user_event().build()?;
+        events.set_control_flow(ControlFlow::Poll);
+        let mut app = GameApp::new();
+        app.accessibility_events = Some(events.create_proxy());
+        events.run_app(&mut app)?;
+        if app.display.is_none() {
+            return Err(app.status.into());
+        }
+        Ok(())
+    })();
+    #[cfg(any(windows, target_os = "linux"))]
+    if let Err(error) = &result {
+        show_startup_error(&format!(
+            "The game could not open its window or graphics device. Launch it from a desktop session with an up-to-date graphics driver.\n\n{error}"
+        ));
+    }
+    result
+}
+
+#[cfg(target_os = "linux")]
+fn show_startup_error(error: &str) {
+    use std::io::IsTerminal;
+
+    if std::io::stderr().is_terminal()
+        || ["DISPLAY", "WAYLAND_DISPLAY"]
+            .into_iter()
+            .all(|name| std::env::var_os(name).is_none_or(|value| value.is_empty()))
+    {
+        return;
+    }
+    let _ = std::process::Command::new("zenity")
+        .args([
+            "--error",
+            "--title=Pecking Order could not start",
+            "--width=500",
+            "--no-markup",
+        ])
+        .arg(format!("--text={error}"))
+        .status();
+}
+
+#[cfg(windows)]
+fn show_startup_error(error: &str) {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{MB_ICONERROR, MB_OK, MessageBoxW};
+
+    let caption: Vec<u16> = "Pecking Order could not start\0".encode_utf16().collect();
+    let body: Vec<u16> = error
+        .encode_utf16()
+        .filter(|&unit| unit != 0)
+        .chain([0])
+        .collect();
+    // Both strings remain valid and NUL-terminated until the dialog closes.
+    unsafe {
+        MessageBoxW(
+            std::ptr::null_mut(),
+            body.as_ptr(),
+            caption.as_ptr(),
+            MB_OK | MB_ICONERROR,
+        );
+    }
+}
+
+#[cfg(test)]
+mod binding_edit_tests {
+    use super::*;
+
+    #[test]
+    fn a_binding_conflict_changes_both_controls_only_after_confirmation() {
+        let mut app = GameApp::new();
+        app.settings.bindings = Default::default();
+        app.set_page(Page::Controls);
+        app.choose(Choice::Bind(7)).unwrap();
+        app.propose_binding(7, "F11".into());
+        assert_eq!(app.binding, Some(BindingEdit::Listening(7)));
+        assert!(app.binding_note.unwrap().starts_with("Reserved shortcut"));
+        app.propose_binding(7, "KeyW".into());
+        assert_eq!(
+            app.binding,
+            Some(BindingEdit::Conflict {
+                action: 7,
+                other: 0
+            })
+        );
+        assert_eq!(app.settings.bindings.raw(0), "KeyW");
+        assert_eq!(app.settings.bindings.raw(7), "KeyQ");
+        app.choose(Choice::CancelBindingSwap).unwrap();
+        assert_eq!(app.settings.bindings.raw(0), "KeyW");
+        assert_eq!(app.settings.bindings.raw(7), "KeyQ");
+
+        app.choose(Choice::Bind(7)).unwrap();
+        app.propose_binding(7, "KeyW".into());
+        app.choose(Choice::SwapBindings).unwrap();
+        assert_eq!(app.settings.bindings.raw(0), "KeyQ");
+        assert_eq!(app.settings.bindings.raw(7), "KeyW");
+        assert_eq!(app.binding, None);
+
+        app.choose(Choice::Bind(7)).unwrap();
+        app.propose_binding(7, "KeyK".into());
+        assert_eq!(app.binding, None);
+        assert_eq!(app.settings.bindings.raw(7), "KeyK");
+    }
+}
+
+#[cfg(test)]
+mod training_flow_tests {
+    use super::*;
+
+    fn app() -> GameApp {
+        let mut app = GameApp::new();
+        app.settings = Settings::default();
+        app.training_offer = None;
+        app
+    }
+
+    #[test]
+    fn a_first_heat_or_skirmish_is_offered_training_once() {
+        let mut app = app();
+        for (page, opt) in [
+            (Page::Cup, Choice::Heat),
+            (Page::SkirmishSelect, Choice::Bots),
+        ] {
+            app.set_page(page);
+            assert!(app.training_offer_due(opt));
+        }
+        // Other starts are never held up: the launch flags, practice, LAN.
+        app.set_page(Page::Home);
+        assert!(!app.training_offer_due(Choice::Bots));
+        app.set_page(Page::Cup);
+        for opt in [
+            Choice::Practice,
+            Choice::TargetPractice,
+            Choice::Host,
+            Choice::BasicTraining,
+        ] {
+            assert!(!app.training_offer_due(opt));
+        }
+        // While the offer is open, a second press does not stack another.
+        app.training_offer = Some(Choice::Heat);
+        assert!(!app.training_offer_due(Choice::Heat));
+    }
+
+    #[test]
+    fn the_offer_never_returns_after_a_skip_or_a_finish() {
+        let mut app = app();
+        app.set_page(Page::Cup);
+        app.settings.training.offered = true;
+        assert!(!app.training_offer_due(Choice::Heat));
+        let mut finished = self::app();
+        finished.set_page(Page::Cup);
+        finished.settings.complete_training();
+        finished.settings.training.offered = false;
+        assert!(!finished.training_offer_due(Choice::Heat));
+    }
+
+    #[test]
+    fn asking_for_a_heat_opens_the_offer_and_escape_closes_it_unanswered() -> Result<()> {
+        let mut app = app();
+        app.set_page(Page::Cup);
+        app.choose(Choice::Heat)?;
+        assert!(app.training_offer == Some(Choice::Heat));
+        assert!(app.link.is_none(), "no match starts behind the offer");
+        app.go_back()?;
+        assert!(app.training_offer.is_none());
+        assert!(app.page == Page::Cup);
+        assert!(app.settings.training.should_offer());
+        Ok(())
+    }
+
+    #[test]
+    fn the_session_never_borrows_the_skirmish_settings() {
+        let mut app = app();
+        app.settings.bots = 15;
+        app.settings.difficulty = 2;
+        app.settings.map = peck_session::ArenaId::RedGorge;
+        app.settings.skirmish_mode = peck_session::Mode::Teams;
+        let rules = basic_training::rules();
+        assert_eq!((rules.bots, rules.difficulty), (1, 0));
+        assert_eq!(rules.map, peck_session::ArenaId::Coop);
+        assert_eq!(rules.mode, peck_session::Mode::FreeForAll);
+    }
+}
+
+#[cfg(test)]
+mod focus_tests {
+    use super::*;
+    use std::time::Duration;
+
+    #[test]
+    fn a_gamepad_tap_survives_until_the_tick_and_focus_loss_clears_the_pad() {
+        let mut app = GameApp::new();
+        app.set_page(Page::Play);
+        app.pad_drive = glam::vec2(0.4, 0.7);
+        app.pad_controls.set(4, true);
+        app.pad_controls.set(4, false);
+        app.controls.set(controls::PRIMARY_FIRE, true);
+        let combined = app.tick_input();
+        assert_eq!((combined.side, combined.forward), (51, 89));
+        assert!(combined.analog_movement());
+        assert_eq!(combined.buttons & (JUMP | FIRE), JUMP | FIRE);
+        assert_eq!(app.tick_input().buttons & JUMP, 0);
+
+        app.controls.set(0, true);
+        let keyboard = app.tick_input();
+        assert_eq!((keyboard.side, keyboard.forward), (0, 127));
+        assert!(!keyboard.analog_movement());
+        app.pad_controls.set(6, true);
+        app.change_focus(false, Instant::now());
+        assert_eq!(app.pad_drive, glam::Vec2::ZERO);
+        assert!(!app.pad_controls.held(6));
+        assert_eq!(app.tick_input().buttons, 0);
+    }
+
+    #[test]
+    fn solo_grid_freezes_the_match_and_drops_taps_before_green() -> Result<()> {
+        let directory = std::env::temp_dir().join(format!(
+            "peck-grid-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)?
+                .as_nanos(),
+        ));
+        let mut runner = Runner::new(
+            &directory,
+            Rules {
+                bots: 1,
+                ..Default::default()
+            },
+            42,
+        )?;
+        runner.events.push(Action::Join(1));
+        let mut app = GameApp::new();
+        app.link = Some(Link::Local(Box::new(Offline {
+            runner,
+            view: ClientView::default(),
+        })));
+        app.mode = Choice::Bots;
+        app.grid_ticks = GRID_TICKS;
+        app.set_page(Page::Play);
+        app.controls.set(0, true);
+        app.controls.set(controls::PRIMARY_FIRE, true);
+        app.controls.set(controls::PRIMARY_FIRE, false);
+        app.advance(0.25)?;
+        assert_eq!(app.grid_ticks, GRID_TICKS - 15);
+
+        app.set_page(Page::Pause);
+        app.advance(0.25)?;
+        assert_eq!(app.grid_ticks, GRID_TICKS - 15);
+        assert_eq!(
+            app.link.as_mut().unwrap().recorder().unwrap().game.tick_no,
+            0
+        );
+
+        app.set_page(Page::Play);
+        app.controls.set(0, true);
+        for _ in 0..11 {
+            app.advance(0.25)?;
+        }
+        assert_eq!(app.grid_ticks, 0);
+        assert_eq!(
+            app.link.as_mut().unwrap().recorder().unwrap().game.tick_no,
+            0
+        );
+        let launch = app.tick_input();
+        assert_eq!(launch.forward, 127);
+        assert_eq!(launch.buttons & FIRE, 0);
+        app.link = None;
+        std::fs::remove_dir_all(directory)?;
+        Ok(())
+    }
+
+    #[test]
+    fn focus_loss_neutralizes_input_and_only_opens_pause_after_the_grace_period() {
+        let mut app = GameApp::new();
+        app.set_page(Page::Play);
+        app.yaw = 0.45;
+        app.controls.set(0, true);
+        app.controls.set(controls::PRIMARY_FIRE, true);
+        app.controls.set(12, true);
+        let riding = app.tick_input();
+        assert_eq!(riding.forward, 127);
+        assert_eq!(riding.buttons & FIRE, FIRE);
+        assert_eq!(riding.slot, 1);
+
+        let now = Instant::now();
+        app.change_focus(false, now);
+        assert!(app.page == Page::Play);
+        assert!(!app.riding_input());
+        let inactive = app.tick_input();
+        assert_eq!(inactive.yaw, riding.yaw);
+        assert_eq!(
+            (
+                inactive.forward,
+                inactive.side,
+                inactive.buttons,
+                inactive.slot
+            ),
+            (0, 0, 0, 0)
+        );
+
+        app.change_focus(true, now + Duration::from_millis(90));
+        assert!(app.riding_input());
+        assert_eq!(app.tick_input().forward, 0);
+
+        app.change_focus(false, now + Duration::from_millis(100));
+        app.change_focus(false, now + Duration::from_millis(250));
+        app.change_focus(true, now + Duration::from_millis(300));
+        assert!(app.page == Page::Pause);
+        assert!(app.focus_pause);
+
+        app.set_page(Page::Play);
+        assert!(!app.focus_pause);
+        assert!(app.riding_input());
+    }
+}
+
+#[cfg(test)]
+mod respawn_view_tests {
+    use super::*;
+
+    #[test]
+    fn find_the_owners_mount_without_turning_into_the_gorge_wall() {
+        let mut frame = Game::new(
+            Rules {
+                map: ArenaId::RedGorge,
+                bots: 1,
+                ..Default::default()
+            },
+            7,
+        )
+        .snapshot(1001)
+        .unwrap();
+        frame.own.pos = Vec3::new(-14., 0., -18.);
+        frame.own.spawn_yaw = 0;
+        frame.own.kit.foot_ticks = 1;
+        let bird = ObjectView {
+            id: 9,
+            kind: ObjectKind::ReturningBird,
+            xyz: pack(frame.own.pos - Vec3::X * 5.),
+            velocity: [0; 3],
+            yaw: 0,
+            life_left: 0,
+            livery: 0,
+        };
+        frame.arena.objects.push(bird);
+        frame.arena.own_bird = 10;
+        assert_eq!(respawn_yaw(&frame), 0.);
+        frame.arena.own_bird = bird.id;
+        assert!((respawn_yaw(&frame) + std::f32::consts::FRAC_PI_2).abs() < 0.001);
+        // The wall just east of the rider hides the same bird.
+        frame.arena.objects.last_mut().unwrap().xyz = pack(frame.own.pos + Vec3::X * 5.);
+        let yaw = respawn_yaw(&frame);
+        let view = Vec3::new(yaw.sin(), 0., yaw.cos());
+        assert!(
+            frame
+                .arena
+                .map
+                .trace(frame.own.eye(), view * 3., 0., 0.)
+                .is_none()
+        );
+        frame.arena.objects.last_mut().unwrap().xyz = pack(frame.own.pos);
+        assert_eq!(respawn_yaw(&frame), 0.);
+    }
 }

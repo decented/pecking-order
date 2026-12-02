@@ -24,7 +24,7 @@ fn stride(map: ArenaId, from: Vec3, delta: Vec3) -> Option<Vec3> {
         .then_some(next)
 }
 
-fn bearings(towards: Vec3) -> impl Iterator<Item = Vec3> {
+pub(super) fn bearings(towards: Vec3) -> impl Iterator<Item = Vec3> {
     let side = Vec3::new(towards.z, 0., -towards.x);
     const C: f32 = std::f32::consts::FRAC_1_SQRT_2;
     [
@@ -102,13 +102,25 @@ fn around_cover(map: ArenaId, from: Vec3, goal: Vec3) -> Option<Vec3> {
 }
 
 pub(super) fn chase(map: ArenaId, from: Vec3, jockey: Vec3) -> Option<Vec3> {
-    let next_corner = around_cover(map, from, jockey).unwrap_or(jockey);
+    step_towards(
+        map,
+        from,
+        around_cover(map, from, jockey).unwrap_or(jockey),
+        SPEED,
+    )
+}
+
+pub(super) fn detour(map: ArenaId, from: Vec3, goal: Vec3, speed: f32) -> Option<Vec3> {
+    step_towards(map, from, around_cover(map, from, goal)?, speed)
+}
+
+fn step_towards(map: ArenaId, from: Vec3, next_corner: Vec3, speed: f32) -> Option<Vec3> {
     let difference = (next_corner - from).with_y(0.);
     let heading = difference.try_normalize()?;
     // Probe ahead far enough to choose a shoulder before hitting it.
     for direction in bearings(heading).take(5) {
         if stride(map, from, direction * difference.length().min(0.55)).is_some()
-            && let Some(next) = stride(map, from, direction * (SPEED * DT).min(difference.length()))
+            && let Some(next) = stride(map, from, direction * (speed * DT).min(difference.length()))
         {
             return Some(next);
         }

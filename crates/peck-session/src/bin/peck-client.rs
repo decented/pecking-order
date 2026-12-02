@@ -5,11 +5,16 @@ fn angle(a: f32) -> i16 {
     (a * 10430.378) as i32 as i16
 }
 fn main() -> Result<()> {
-    let args: Vec<_> = std::env::args().collect();
+    let args: Vec<_> = std::env::args().skip(1).collect();
+    let usage = "peck-client [ADDRESS:PORT TOKEN]";
+    if matches!(args.first().map(String::as_str), Some("-h" | "--help")) {
+        println!("{usage}\nRuns a scripted duel. Omit the invite to discover a LAN room.");
+        return Ok(());
+    }
     let dir = data_dir();
-    let mut client = if args.len() == 3 {
-        Client::dial(&dir, args[1].parse()?, &args[2])
-    } else {
+    let mut client = if let [address, token] = args.as_slice() {
+        Client::dial(&dir, address.parse()?, token)
+    } else if args.is_empty() {
         let mut browser = Browse::new(&dir)?;
         let start = Instant::now();
         loop {
@@ -21,6 +26,8 @@ fn main() -> Result<()> {
             }
             std::thread::sleep(Duration::from_millis(10));
         }
+    } else {
+        return Err(usage.into());
     };
     let start = Instant::now();
     let mut engaged = None;
@@ -51,7 +58,7 @@ fn main() -> Result<()> {
             if s.id == 2 && s.own.dead > 0 {
                 saw_death = true;
             }
-            if s.id == 2 && saw_death && s.own.hp == 100 {
+            if s.id == 2 && saw_death && s.own.hp > 0 && s.own.dead == 0 {
                 respawn = true;
             }
             if let Some(remote) = s.others.first() {
@@ -66,7 +73,7 @@ fn main() -> Result<()> {
                 if s.id == 1 && remote.hp == 0 {
                     saw_death = true;
                 }
-                if s.id == 1 && saw_death && remote.hp == 100 {
+                if s.id == 1 && saw_death && remote.hp > 0 {
                     respawn = true;
                 }
                 let aim = remote.position() + Vec3::Y * 1.12 - s.own.eye();

@@ -98,6 +98,8 @@ fn capture_combat_poses() -> Result<()> {
         ("loose-bird-coasting", Weapon::Sling, true, false),
         ("loose-bird-stopped", Weapon::Sling, true, false),
         ("riding-upright", Weapon::Laser, false, false),
+        ("riding-shadow-contact", Weapon::Laser, false, false),
+        ("riding-shadow-sun", Weapon::Laser, false, false),
         ("riding-slide", Weapon::Laser, false, false),
         ("jockey-standing", Weapon::Sling, false, false),
         ("jockey-running", Weapon::Sling, false, false),
@@ -122,6 +124,9 @@ fn capture_combat_poses() -> Result<()> {
         ("gorge-plain", Weapon::Laser, false, false),
         ("outpost-ink", Weapon::Laser, false, false),
         ("outpost-plain", Weapon::Laser, false, false),
+        ("fallen-oval", Weapon::Laser, false, false),
+        ("fallen-surf", Weapon::Laser, false, false),
+        ("finish-near-cover", Weapon::Laser, false, false),
     ] {
         snap.tick += 24;
         snap.own.shot = if local && weapon == Weapon::Laser {
@@ -149,10 +154,10 @@ fn capture_combat_poses() -> Result<()> {
         snap.own.kit.charge = if name == "charge-at-forks" { 48 } else { 0 };
         snap.own.kit.last_weapon = weapon;
         snap.own.kit.foot_ticks = u16::from(weapon == Weapon::Sling);
-        snap.own.kit.selected = u8::from(local && weapon.ammo() > 0);
+        snap.own.kit.selected = u8::from(local && weapon.uses_ammo());
         snap.own.kit.slots[0] = Slot {
             weapon,
-            ammo: weapon.ammo(),
+            ammo: peck_session::Balance::at(snap.version).ammo(weapon),
         };
         snap.own.beam = end;
         let other = &mut snap.others[0];
@@ -393,6 +398,15 @@ fn capture_combat_poses() -> Result<()> {
             snap.tick += 80;
         }
         let mut settings = Settings::default();
+        if name.starts_with("riding-shadow-") {
+            scene.clear_motion_history();
+            snap.tick = 120;
+            snap.own.kit.foot_ticks = 1;
+            snap.own.pos.y += 1.;
+            snap.others[0].yaw = 8192;
+            snap.own.pitch = -6500;
+            settings.shadows = if name.ends_with("-sun") { 2 } else { 1 };
+        }
         if name.ends_with("-ink") || name.ends_with("-plain") {
             let map = if name.starts_with("coop-") {
                 ArenaId::Coop
@@ -408,12 +422,43 @@ fn capture_combat_poses() -> Result<()> {
             snap.others[0].last_shot = 0;
             settings.outlines = name.ends_with("-ink");
         }
+        let mut camera = Camera::Rider(None);
+        if name == "finish-near-cover" {
+            scene.clear_motion_history();
+            snap.arena.map = ArenaId::Thornwatch;
+            snap.own = Rider::spawn_for(snap.arena.map, snap.id, 0);
+            snap.own.pos = Vec3::new(-24.581, 2.205, -39.822);
+            snap.own.yaw = 5470;
+            snap.others[0] = Remote::from_rider(snap.id, snap.own, snap.tick);
+            camera = Camera::Finish;
+        }
+        if name.starts_with("fallen-") {
+            scene.clear_motion_history();
+            snap.arena.map = ArenaId::Coop;
+            let from = Vec3::new(if name == "fallen-oval" { 54. } else { 25.5 }, 20., 4.);
+            let (fraction, _) = snap
+                .arena
+                .map
+                .trace(from, Vec3::NEG_Y * 24., RADIUS, HEIGHT)
+                .unwrap();
+            snap.own.pos = from - Vec3::Y * (24. * fraction - 0.002);
+            snap.own.hp = 0;
+            snap.own.dead = 46;
+            snap.own.hurt_tick = snap.tick - 74;
+            snap.own.hurt_side = 1;
+            snap.own.kit.foot_ticks = 0;
+            snap.own.shot = 0;
+            snap.own.yaw = 0;
+            snap.own.vel = Vec3::ZERO;
+            snap.others[0] = Remote::from_rider(snap.id, snap.own, snap.tick);
+            camera = Camera::Fallen;
+        }
         scene.prepare(
             &queue,
             Some(&snap),
             (1024, 640),
             snap.tick as f32 / 60.,
-            Camera::Rider(None),
+            camera,
             &settings,
         );
         let mut enc = device.create_command_encoder(&Default::default());
@@ -466,6 +511,48 @@ fn capture_combat_poses() -> Result<()> {
                 .unwrap();
         img.save(dir.join(format!("{name}.png")))?;
         staging.unmap();
+    }
+    // Both the saddle and the jockey use their visible gait for step sounds.
+    let mut run = game.snapshot(1001).unwrap();
+    run.own.grounded = true;
+    for on_foot in [false, true] {
+        run.own.kit.foot_ticks = if on_foot { 90 } else { 0 };
+        run.own.vel = Vec3::Z * if on_foot { 5. } else { 14. };
+        let expected = if on_foot { 3..=6 } else { 4..=9 };
+        for camera in [
+            Camera::Rider(None),
+            Camera::RideChase(Input::default(), false),
+            Camera::RideChase(Input::default(), true),
+        ] {
+            run.others.clear();
+            if matches!(camera, Camera::RideChase(..)) {
+                run.others
+                    .push(Remote::from_rider(run.id, run.own, run.tick));
+            }
+            scene.clear_motion_history();
+            let mut contacts = 0;
+            let mut last = None;
+            for tick in 0..60 {
+                run.tick = tick;
+                scene.prepare(
+                    &queue,
+                    Some(&run),
+                    (1024, 640),
+                    tick as f32 / 60.,
+                    camera,
+                    &Settings::default(),
+                );
+                let side = scene.strides.rider_foot(&run).expect("grounded footfall");
+                if last.is_some_and(|prior| prior != side) {
+                    contacts += 1;
+                }
+                last = Some(side);
+            }
+            assert!(
+                expected.contains(&contacts),
+                "{contacts} footfalls in one second"
+            );
+        }
     }
     Ok(())
 }

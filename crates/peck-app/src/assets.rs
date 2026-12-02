@@ -74,7 +74,7 @@ pub fn check(dir: &Path) -> Result<()> {
     let (d, q) = pollster::block_on(adapter.request_device(&Default::default()))?;
     let fmt = wgpu::TextureFormat::Rgba8UnormSrgb;
     crate::scene::Scene::new(&d, &q, fmt, 256)?;
-    crate::bloom::Bloom::new(&d, fmt);
+    crate::composite::Composite::new(&d, fmt);
     let mut renderer = CharacterRenderer::with_capacity(&d, &q, fmt, DEPTH, 1, 2);
     let bird = load_bird(BIRD, 1024)?;
     crate::scene::check_arena()?;

@@ -39,6 +39,218 @@ impl Room {
 }
 
 #[test]
+fn a_dedicated_room_records_ticks_only_while_seats_are_active() -> Result<()> {
+    let dir = std::env::temp_dir().join(format!("peck-idle-host-{}", std::process::id()));
+    let mut room = Room {
+        host: Host::open(&dir, Rules::default(), false, 42)?,
+        clients: Vec::new(),
+    };
+    room.until(|r| r.host.handle.local_addr().is_some())?;
+    for _ in 0..12 {
+        room.host.step()?;
+    }
+    assert_eq!(room.host.runner.game.tick_no, 0);
+
+    room.clients.push(room.dial(&dir));
+    room.until(|r| r.clients[0].view.latest.is_some())?;
+    assert!(room.host.runner.game.rider(1).is_some());
+    room.clients.clear();
+    room.until(|r| r.host.player_count() == 0)?;
+    let end = room.host.runner.game.tick_no;
+    assert!(room.host.runner.game.rider(1).is_none());
+    for _ in 0..12 {
+        room.host.step()?;
+    }
+    assert_eq!(room.host.runner.game.tick_no, end);
+    assert_eq!(replay(&room.host.runner.path)?, end);
+    drop(room);
+    std::fs::remove_dir_all(dir)?;
+    Ok(())
+}
+
+#[test]
+fn a_desktop_room_opens_and_accepts_a_guest_when_recording_storage_is_blocked() -> Result<()> {
+    let path = std::env::temp_dir().join(format!("peck-lan-profile-{}", std::process::id()));
+    std::fs::File::create_new(&path)?;
+    assert!(Host::open(&path, Rules::default(), false, 42).is_err());
+    let mut room = Room {
+        host: Host::open_desktop(&path, Rules::default(), 42)?,
+        clients: Vec::new(),
+    };
+    assert!(room.host.runner.recording_error().is_some());
+    room.until(|r| r.host.handle.local_addr().is_some())?;
+    room.clients.push(room.dial(&path));
+    room.until(|r| r.clients[0].lobby.is_some())?;
+    assert_eq!(room.host.player_count(), 1);
+    assert_eq!(room.host.runner.game.tick_no, 0);
+    drop(room);
+    std::fs::remove_file(path)?;
+    Ok(())
+}
+
+#[test]
+fn a_lan_grid_waits_for_the_host_and_restarts_after_a_guest_leaves() -> Result<()> {
+    let dir = std::env::temp_dir().join(format!("peck-lan-grid-{}", std::process::id()));
+    let rules = Rules {
+        map: ArenaId::Thornwatch,
+        ..Default::default()
+    };
+    let mut room = Room {
+        host: Host::open(&dir, rules, false, 42)?
+            .single_match()
+            .with_grid_lobby(),
+        clients: Vec::new(),
+    };
+    room.until(|r| r.host.handle.local_addr().is_some())?;
+    room.clients.push(room.dial(&dir));
+    room.until(|r| r.clients[0].lobby.is_some())?;
+    room.host.start_grid();
+    assert_eq!(room.host.runner.game.tick_no, 0);
+    room.clients.push(room.dial(&dir));
+    room.until(|r| {
+        r.clients.iter().all(|client| {
+            client.lobby.as_ref().is_some_and(|lobby| {
+                lobby.riders == [1, 2] && lobby.arena == rules.map && lobby.countdown.is_none()
+            })
+        })
+    })?;
+    assert!(
+        room.clients
+            .iter()
+            .all(|client| client.view.latest.is_none())
+    );
+    for _ in 0..500 {
+        room.clients[0].step(Input {
+            forward: 127,
+            ..Default::default()
+        });
+    }
+    room.host.start_grid();
+    room.until(|r| {
+        r.clients.iter().all(|client| {
+            client
+                .lobby
+                .as_ref()
+                .is_some_and(|lobby| lobby.countdown == Some(3))
+        })
+    })?;
+    room.clients.pop().unwrap().handle.shutdown();
+    room.until(|r| {
+        r.clients[0]
+            .lobby
+            .as_ref()
+            .is_some_and(|lobby| lobby.riders == [1] && lobby.countdown.is_none())
+    })?;
+    assert_eq!(room.host.runner.game.tick_no, 0);
+    room.clients.push(room.dial(&dir));
+    room.until(|r| {
+        r.clients[1]
+            .lobby
+            .as_ref()
+            .is_some_and(|lobby| lobby.riders == [1, 3] && lobby.countdown.is_none())
+    })?;
+    room.host.start_grid();
+    room.until(|r| {
+        r.clients
+            .iter()
+            .all(|client| client.view.started == Some(1) && client.view.latest.is_some())
+    })?;
+    assert!(room.clients.iter().all(|client| client.lobby.is_none()));
+    room.until(|r| {
+        r.clients[0].step(Input {
+            forward: 127,
+            ..Default::default()
+        });
+        r.clients[0]
+            .view
+            .latest
+            .as_ref()
+            .is_some_and(|frame| frame.own.ack > 0)
+    })?;
+    room.host.runner.flush()?;
+    assert_eq!(
+        replay(&room.host.runner.path)?,
+        room.host.runner.game.tick_no
+    );
+    drop(room);
+    std::fs::remove_dir_all(dir)?;
+    Ok(())
+}
+
+#[test]
+fn a_client_can_resume_input_after_several_seconds_without_authority_updates() -> Result<()> {
+    let dir = std::env::temp_dir().join(format!("peck-lan-stale-{}", std::process::id()));
+    let mut room = Room {
+        host: Host::open(&dir, Rules::default(), false, 42)?,
+        clients: Vec::new(),
+    };
+    room.until(|r| r.host.handle.local_addr().is_some())?;
+    room.clients.push(room.dial(&dir));
+    room.until(|r| r.clients[0].view.latest.is_some())?;
+    let client = &mut room.clients[0];
+    let last_ack = client.view.latest.as_ref().unwrap().own.ack;
+    // The game continues sampling controls for six seconds without a fresh frame.
+    for _ in 0..6 * HZ {
+        client.step(Input {
+            forward: 127,
+            ..Input::default()
+        });
+    }
+    let bytes = client.view.unacknowledged().unwrap();
+    let sent = decode::<Inputs>(&bytes, 128).unwrap().frames[0].seq;
+    assert!(sent > last_ack && sent - last_ack <= 91);
+    room.until(|r| {
+        let c = &mut r.clients[0];
+        c.step(Input::default());
+        c.view.latest.as_ref().is_some_and(|s| s.own.ack > sent)
+    })?;
+    drop(room);
+    std::fs::remove_dir_all(dir)?;
+    Ok(())
+}
+
+#[test]
+fn desktop_lan_results_keep_both_riders_on_the_final_frame() -> Result<()> {
+    let dir = std::env::temp_dir().join(format!("peck-lan-finish-{}", std::process::id()));
+    let mut room = Room {
+        host: Host::open(&dir, Rules::default(), false, 42)?.single_match(),
+        clients: Vec::new(),
+    };
+    room.until(|r| r.host.handle.local_addr().is_some())?;
+    room.clients = (0..2).map(|_| room.dial(&dir)).collect();
+    room.until(|r| {
+        r.clients
+            .iter()
+            .all(|client| client.view.started.is_some() && client.view.latest.is_some())
+    })?;
+    let final_tick = room.clients[0].view.started.unwrap() + MATCH_TICKS;
+    let path = room.host.runner.path.clone();
+    // Advance to the final tick without waiting ten minutes on loopback.
+    room.host.runner.game.tick_no = final_tick - 1;
+    room.until(|r| {
+        r.clients
+            .iter()
+            .all(|client| client.view.finished.is_some())
+    })?;
+    assert!(!room.host.handle.is_open());
+    let final_size = std::fs::metadata(&path)?.len();
+    for client in &room.clients {
+        let final_frame = client.view.latest.as_ref().unwrap();
+        assert_eq!(final_frame.tick, final_tick);
+        assert_eq!(final_frame.outcome, client.view.finished);
+        assert_eq!(client.view.scores.len(), 2);
+    }
+    room.clients.pop().unwrap().handle.shutdown();
+    room.until(|r| r.host.player_count() == 1)?;
+    assert_eq!(room.host.runner.game.tick_no, final_tick);
+    assert_eq!(std::fs::metadata(path)?.len(), final_size);
+    assert_eq!(room.clients[0].view.scores.len(), 2);
+    drop(room);
+    std::fs::remove_dir_all(dir)?;
+    Ok(())
+}
+
+#[test]
 fn sixteen_connected_riders_fill_the_room_and_a_vacated_seat_reopens() -> Result<()> {
     let dir = std::env::temp_dir().join(format!("peck-capacity-{}", std::process::id()));
     let mut room = Room {
@@ -107,12 +319,9 @@ fn a_lan_pickup_and_egg_jump_reach_both_graphical_clients_views() -> Result<()> 
     room.until(|r| {
         let first = &mut r.clients[0];
         let f = first.view.latest.as_ref().unwrap();
-        collected |= f
-            .own
-            .kit
-            .slots
-            .iter()
-            .any(|item| item.weapon == Weapon::Egg && item.ammo == 6);
+        collected |= f.own.kit.slots.iter().any(|item| {
+            item.weapon == Weapon::Egg && item.ammo == Balance::current().ammo(Weapon::Egg)
+        });
         jumped |= collected && f.own.hp == 80 && f.own.vel.y > 3.;
         let cmd = if collected {
             Input {

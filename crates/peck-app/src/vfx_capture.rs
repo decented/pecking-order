@@ -1,0 +1,634 @@
+//! Offscreen checks of the HDR combat effects through the real post chain.
+//!
+//! * A sunny arena frame without combat matches the old 8-bit path within 2/255 mean.
+//! * A sideways laser shot leaves a halo wider than 6 px at 1280x720.
+//! * Reduced combat flashes keeps the beam out of the bloom chain.
+use super::{HDR, Post};
+use crate::{
+    composite::Composite,
+    scene::{Camera, DEPTH, Scene},
+    ui::Settings,
+};
+use glam::Vec3;
+use peck_session::*;
+
+const W: u32 = 1280;
+const H: u32 = 720;
+
+struct Rig {
+    device: wgpu::Device,
+    queue: wgpu::Queue,
+    depth: wgpu::TextureView,
+    ldr: wgpu::Texture,
+    out: wgpu::Texture,
+    black: wgpu::TextureView,
+    composite: Composite,
+    post: Post,
+    old: Scene,
+    new: Scene,
+}
+
+fn half(bits: u16) -> f32 {
+    let sign = if bits & 0x8000 != 0 { -1. } else { 1. };
+    let exp = i32::from((bits >> 10) & 0x1f);
+    let frac = f32::from(bits & 0x3ff);
+    sign * match exp {
+        0 => frac * 2f32.powi(-24),
+        31 => f32::INFINITY,
+        _ => (1. + frac / 1024.) * 2f32.powi(exp - 15),
+    }
+}
+
+impl Rig {
+    fn new() -> Result<Self> {
+        let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
+        let adapter = pollster::block_on(instance.request_adapter(&Default::default()))?;
+        println!("Adapter {}", adapter.get_info().name);
+        let (device, queue) = pollster::block_on(adapter.request_device(&Default::default()))?;
+        let texture = |format, usage| {
+            device.create_texture(&wgpu::TextureDescriptor {
+                label: None,
+                size: wgpu::Extent3d {
+                    width: W,
+                    height: H,
+                    depth_or_array_layers: 1,
+                },
+                format,
+                usage,
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                view_formats: &[],
+            })
+        };
+        let use_all = wgpu::TextureUsages::RENDER_ATTACHMENT
+            | wgpu::TextureUsages::TEXTURE_BINDING
+            | wgpu::TextureUsages::COPY_SRC;
+        let fmt = wgpu::TextureFormat::Rgba8Unorm;
+        let black = device
+            .create_texture(&wgpu::TextureDescriptor {
+                label: None,
+                size: wgpu::Extent3d {
+                    width: 1,
+                    height: 1,
+                    depth_or_array_layers: 1,
+                },
+                format: HDR,
+                usage: wgpu::TextureUsages::TEXTURE_BINDING,
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                view_formats: &[],
+            })
+            .create_view(&Default::default());
+        Ok(Self {
+            depth: texture(DEPTH, wgpu::TextureUsages::RENDER_ATTACHMENT)
+                .create_view(&Default::default()),
+            ldr: texture(fmt, use_all),
+            out: texture(fmt, use_all),
+            black,
+            composite: Composite::new(&device, fmt),
+            post: Post::new(&device, &queue, fmt),
+            old: Scene::new(&device, &queue, fmt, 256)?,
+            new: Scene::new(&device, &queue, HDR, 256)?,
+            device,
+            queue,
+        })
+    }
+
+    fn world_pass(
+        enc: &mut wgpu::CommandEncoder,
+        view: &wgpu::TextureView,
+        depth: &wgpu::TextureView,
+        scene: &Scene,
+    ) {
+        let mut pass = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
+            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                view,
+                resolve_target: None,
+                depth_slice: None,
+                ops: wgpu::Operations {
+                    load: wgpu::LoadOp::Clear(wgpu::Color {
+                        r: 0.67,
+                        g: 0.79,
+                        b: 0.79,
+                        a: 1.,
+                    }),
+                    store: wgpu::StoreOp::Store,
+                },
+            })],
+            depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                view: depth,
+                depth_ops: Some(wgpu::Operations {
+                    load: wgpu::LoadOp::Clear(1.),
+                    store: wgpu::StoreOp::Discard,
+                }),
+                stencil_ops: None,
+            }),
+            ..Default::default()
+        });
+        scene.draw(&mut pass);
+    }
+
+    fn read(&self, texture: &wgpu::Texture, texel: u32) -> Result<Vec<u8>> {
+        let staging = self.device.create_buffer(&wgpu::BufferDescriptor {
+            label: None,
+            size: u64::from(W * H * texel),
+            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+            mapped_at_creation: false,
+        });
+        let mut enc = self.device.create_command_encoder(&Default::default());
+        enc.copy_texture_to_buffer(
+            texture.as_image_copy(),
+            wgpu::TexelCopyBufferInfo {
+                buffer: &staging,
+                layout: wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(W * texel),
+                    rows_per_image: Some(H),
+                },
+            },
+            texture.size(),
+        );
+        self.queue.submit([enc.finish()]);
+        let (tx, rx) = std::sync::mpsc::channel();
+        staging
+            .slice(..)
+            .map_async(wgpu::MapMode::Read, move |result| {
+                let _ = tx.send(result);
+            });
+        self.device.poll(wgpu::PollType::wait_indefinitely())?;
+        rx.recv()??;
+        let bytes = staging.slice(..).get_mapped_range().to_vec();
+        Ok(bytes)
+    }
+
+    /// The pre-HDR path: an 8-bit world, straight out or through the old composite.
+    fn before(&mut self, snap: &Snapshot, settings: &Settings, camera: Camera) -> Result<Vec<u8>> {
+        let clock = snap.tick as f32 / 60.;
+        self.old
+            .prepare(&self.queue, Some(snap), (W, H), clock, camera, settings);
+        let ldr = self.ldr.create_view(&Default::default());
+        let mut enc = self.device.create_command_encoder(&Default::default());
+        Self::world_pass(&mut enc, &ldr, &self.depth, &self.old);
+        let sheen = settings.effects >= 2 && !settings.accessibility.reduce_flashes;
+        let composite = settings.antialias || sheen;
+        if composite {
+            let input = self.composite.bind(
+                &self.device,
+                &ldr,
+                &self.black,
+                settings.antialias,
+                sheen,
+                false,
+                1.,
+            );
+            let out = self.out.create_view(&Default::default());
+            self.composite.draw(&mut enc, &input, &out, None);
+        }
+        self.queue.submit([enc.finish()]);
+        self.read(if composite { &self.out } else { &self.ldr }, 4)
+    }
+
+    /// The game path: HDR world, bloom chain and tonemapped resolve. `force` runs the
+    /// bloom chain even without emissive light, as on any frame where someone fires.
+    /// Returns the 8-bit frame, the peak HDR channel values and whether bloom ran.
+    fn after_with(
+        &mut self,
+        snap: &Snapshot,
+        settings: &Settings,
+        camera: Camera,
+        force: bool,
+    ) -> Result<(Vec<u8>, Vec<f32>, bool)> {
+        let clock = snap.tick as f32 / 60.;
+        self.new
+            .prepare(&self.queue, Some(snap), (W, H), clock, camera, settings);
+        self.post
+            .configure(&self.device, &self.queue, (W, H), settings);
+        let out = self.out.create_view(&Default::default());
+        let mut enc = self.device.create_command_encoder(&Default::default());
+        Self::world_pass(
+            &mut enc,
+            self.post.target().ok_or("HDR target")?,
+            &self.depth,
+            &self.new,
+        );
+        let bloomed = self.post.resolve(
+            &mut enc,
+            &self.queue,
+            &out,
+            force || self.new.emissive(),
+            None,
+        );
+        self.queue.submit([enc.finish()]);
+        let hdr = self.read(self.post.hdr_texture().ok_or("HDR texture")?, 8)?;
+        let peaks = hdr
+            .chunks_exact(8)
+            .map(|p| {
+                (0..3)
+                    .map(|c| half(u16::from_le_bytes([p[c * 2], p[c * 2 + 1]])))
+                    .fold(0f32, f32::max)
+            })
+            .collect();
+        Ok((self.read(&self.out, 4)?, peaks, bloomed))
+    }
+
+    fn after(&mut self, snap: &Snapshot, settings: &Settings) -> Result<(Vec<u8>, Vec<f32>, bool)> {
+        self.after_with(snap, settings, Camera::Rider(None), false)
+    }
+
+    /// A Low-preset frame rendered at 80% and upscaled: old nearest blit against the
+    /// HDR resolve with the bloom chain forced on.
+    fn scaled(&mut self, snap: &Snapshot, settings: &Settings) -> Result<f64> {
+        let world = (
+            (W as f32 * settings.scale).round() as u32,
+            (H as f32 * settings.scale).round() as u32,
+        );
+        let make = |format, usage| {
+            self.device
+                .create_texture(&wgpu::TextureDescriptor {
+                    label: None,
+                    size: wgpu::Extent3d {
+                        width: world.0,
+                        height: world.1,
+                        depth_or_array_layers: 1,
+                    },
+                    format,
+                    usage,
+                    mip_level_count: 1,
+                    sample_count: 1,
+                    dimension: wgpu::TextureDimension::D2,
+                    view_formats: &[],
+                })
+                .create_view(&Default::default())
+        };
+        let depth = make(DEPTH, wgpu::TextureUsages::RENDER_ATTACHMENT);
+        let ldr = make(
+            wgpu::TextureFormat::Rgba8Unorm,
+            wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
+        );
+        let clock = snap.tick as f32 / 60.;
+        let out = self.out.create_view(&Default::default());
+        let camera = Camera::Rider(None);
+        self.old
+            .prepare(&self.queue, Some(snap), world, clock, camera, settings);
+        let mut enc = self.device.create_command_encoder(&Default::default());
+        Self::world_pass(&mut enc, &ldr, &depth, &self.old);
+        wgpu::util::TextureBlitter::new(&self.device, wgpu::TextureFormat::Rgba8Unorm).copy(
+            &self.device,
+            &mut enc,
+            &ldr,
+            &out,
+        );
+        self.queue.submit([enc.finish()]);
+        let old = self.read(&self.out, 4)?;
+        self.new
+            .prepare(&self.queue, Some(snap), world, clock, camera, settings);
+        self.post
+            .configure(&self.device, &self.queue, world, settings);
+        let mut enc = self.device.create_command_encoder(&Default::default());
+        Self::world_pass(
+            &mut enc,
+            self.post.target().ok_or("HDR target")?,
+            &depth,
+            &self.new,
+        );
+        self.post.resolve(&mut enc, &self.queue, &out, true, None);
+        self.queue.submit([enc.finish()]);
+        Ok(mean_difference(&old, &self.read(&self.out, 4)?))
+    }
+}
+
+fn arena() -> Snapshot {
+    let game = Game::new(
+        Rules {
+            bots: 3,
+            ..Default::default()
+        },
+        42,
+    );
+    let mut snap = game.snapshot(1001).unwrap();
+    snap.others.truncate(1);
+    let pos = Vec3::new(46., 0.16, -56.);
+    snap.own.pos = pos;
+    snap.own.vel = Vec3::ZERO;
+    snap.own.yaw = 0;
+    snap.own.shot = 0;
+    snap.own.kit.last_weapon = Weapon::Laser;
+    let other = &mut snap.others[0];
+    other.xyz = (pos + Vec3::new(0., 0., 6.))
+        .to_array()
+        .map(|c| (c * 128.) as i16);
+    other.speed = 0;
+    other.yaw = -15000;
+    other.pitch = 0;
+    other.hp = 100;
+    other.hurt_age = 255;
+    other.held = Weapon::Laser;
+    other.weapon = Weapon::Laser;
+    other.last_shot = 0;
+    snap.arena.objects.clear();
+    snap.tick = 600;
+    snap
+}
+
+fn mean_difference(a: &[u8], b: &[u8]) -> f64 {
+    let sum: u64 = a
+        .chunks_exact(4)
+        .zip(b.chunks_exact(4))
+        .map(|(p, q)| (0..3).map(|c| u64::from(p[c].abs_diff(q[c]))).sum::<u64>())
+        .sum();
+    sum as f64 / f64::from(W * H * 3)
+}
+
+/// Median over image columns left of the shooter of the tallest run of changed pixels.
+fn beam_height(calm: &[u8], shot: &[u8]) -> (f32, usize) {
+    let changed = |x: u32, y: u32| {
+        let i = ((y * W + x) * 4) as usize;
+        (0..3).any(|c| calm[i + c].abs_diff(shot[i + c]) > 20)
+    };
+    let mut runs = Vec::new();
+    let mut total = 0;
+    for x in 0..(W as f32 * 0.40) as u32 {
+        let (mut best, mut run) = (0, 0);
+        for y in 0..H {
+            if changed(x, y) {
+                run += 1;
+                total += 1;
+                best = best.max(run);
+            } else {
+                run = 0;
+            }
+        }
+        if best > 0 {
+            runs.push(best);
+        }
+    }
+    runs.sort_unstable();
+    (runs.get(runs.len() / 2).copied().unwrap_or(0) as f32, total)
+}
+
+fn save(name: &str, pixels: Vec<u8>) -> Result<()> {
+    if let Ok(dir) = std::env::var("PECK_CAPTURE_DIR") {
+        std::fs::create_dir_all(&dir)?;
+        image::RgbaImage::from_raw(W, H, pixels)
+            .ok_or("frame size")?
+            .save(std::path::Path::new(&dir).join(format!("vfx-after-{name}.png")))?;
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires a GPU"]
+fn hdr_bloom_keeps_calm_frames_and_widens_laser_halos() -> Result<()> {
+    let mut rig = Rig::new()?;
+    let calm = arena();
+
+    // 1. Calm frames: identical to the 8-bit path within 2/255 on Low and on High.
+    let low = Settings::default();
+    let high = Settings {
+        effects: 2,
+        texture: 2,
+        shadows: 2,
+        detail: 2,
+        antialias: true,
+        ..Settings::default()
+    };
+    let mut views = vec![
+        (
+            "Coop saddle Low",
+            calm.clone(),
+            low.clone(),
+            Camera::Rider(None),
+        ),
+        (
+            "Coop saddle High",
+            calm.clone(),
+            high.clone(),
+            Camera::Rider(None),
+        ),
+    ];
+    for map in [ArenaId::Coop, ArenaId::RedGorge, ArenaId::Thornwatch] {
+        let mut overview = calm.clone();
+        overview.arena.map = map;
+        for (tier, settings) in [("Low", &low), ("High", &high)] {
+            views.push((
+                if tier == "Low" {
+                    "overview Low"
+                } else {
+                    "overview High"
+                },
+                overview.clone(),
+                settings.clone(),
+                Camera::Trackside,
+            ));
+        }
+    }
+    for (label, snap, settings, camera) in &views {
+        let old = rig.before(snap, settings, *camera)?;
+        // Force the chain on: a calm frame must not glow when someone fires elsewhere.
+        let (new, peaks, bloomed) = rig.after_with(snap, settings, *camera, true)?;
+        let label = format!("{label} {:?}", snap.arena.map);
+        let mut sorted = peaks.clone();
+        sorted.sort_unstable_by(f32::total_cmp);
+        let diff = mean_difference(&old, &new);
+        println!(
+            "{label}: calm mean |diff| {diff:.3}/255, HDR peak max {:.3}, p99.9 {:.3}, over 1.0: {}, bloom ran: {bloomed}",
+            sorted[sorted.len() - 1],
+            sorted[sorted.len() * 999 / 1000],
+            peaks.iter().filter(|p| **p > 1.).count(),
+        );
+        assert!(diff <= 2., "{label} calm frame drifted {diff:.3}/255");
+        assert!(bloomed);
+        if label.starts_with("Coop saddle Low") {
+            save("calm", new)?;
+        }
+    }
+    let mut scaled = low.clone();
+    crate::ui::GraphicsPreset::Low.apply(&mut scaled);
+    let diff = rig.scaled(&calm, &scaled)?;
+    println!("Low preset at 80% scale: calm mean |diff| {diff:.3}/255 against the nearest blit");
+    assert!(diff <= 2., "scaled calm frame drifted {diff:.3}/255");
+
+    // 2. A rival's sideways laser: halo height across the beam at 1280x720.
+    let (calm_frame, _, _) = rig.after(&calm, &low)?;
+    let mut shot = calm.clone();
+    shot.others[0].last_shot = shot.tick;
+    shot.others[0].end = (shot.others[0].position() + Vec3::new(-7., 1.8, 1.))
+        .to_array()
+        .map(|c| (c * 128.) as i16);
+    let (laser, peaks, bloomed) = rig.after(&shot, &low)?;
+    let (height, pixels) = beam_height(&calm_frame, &laser);
+    let hot = peaks.iter().filter(|p| **p > 1.).count();
+    println!(
+        "Laser: halo {height} px tall (median), {pixels} changed pixels, {hot} HDR pixels, bloom ran: {bloomed}"
+    );
+    assert!(bloomed, "the laser frame must run the bloom chain");
+    assert!(height > 6., "laser halo only {height} px");
+    save("opponent-eye-beams", laser)?;
+
+    // 3. Reduced combat flashes: same beam, no flares and no bloom.
+    let mut calm_settings = low.clone();
+    calm_settings.accessibility.reduce_flashes = true;
+    let (calm_reduced, _, _) = rig.after(&calm, &calm_settings)?;
+    let (reduced, peaks, bloomed) = rig.after(&shot, &calm_settings)?;
+    let (reduced_height, reduced_pixels) = beam_height(&calm_reduced, &reduced);
+    let hot = peaks.iter().filter(|p| **p > 1.).count();
+    println!(
+        "Reduced flashes: halo {reduced_height} px, {reduced_pixels} changed pixels, {hot} HDR pixels, bloom ran: {bloomed}"
+    );
+    assert!(!bloomed);
+    assert!(reduced_pixels < pixels);
+    save("opponent-eye-beams-reduced-flashes", reduced)?;
+
+    // 4. Review captures of the other emissive effects.
+    let mut own = calm.clone();
+    own.own.shot = own.tick;
+    own.own.kit.last_weapon = Weapon::Laser;
+    own.own.beam = own.own.eye() + Vec3::Z * 6.;
+    save("eye-beams", rig.after(&own, &low)?.0)?;
+
+    let mut zap = calm.clone();
+    zap.own.shot = zap.tick;
+    zap.own.kit.last_weapon = Weapon::Zap;
+    zap.own.kit.selected = 1;
+    zap.own.kit.slots[0] = Slot {
+        weapon: Weapon::Zap,
+        ammo: peck_session::Balance::at(zap.version).ammo(Weapon::Zap),
+    };
+    zap.own.beam = zap.own.eye() + Vec3::new(-3.2, -0.6, 20.);
+    save("zap-discharge", rig.after(&zap, &low)?.0)?;
+    zap.own.shot = 0;
+    zap.own.kit.charge = 48;
+    save("charge-at-forks", rig.after(&zap, &low)?.0)?;
+
+    let mut blast = calm.clone();
+    blast.arena.objects.push(ObjectView {
+        velocity: [0; 3],
+        id: 3,
+        kind: ObjectKind::Explosion,
+        life_left: 21,
+        livery: 0,
+        xyz: (blast.own.pos + Vec3::new(-1., 0.45, 4.5))
+            .to_array()
+            .map(|c| (c * 128.) as i16),
+        yaw: 0,
+    });
+    // The eye-beam laser leaves both hands on the reins. Hold the Egg Launcher, as the
+    // pre-HDR capture did, so the review frame shows the held weapon through the HDR path.
+    let reins = rig.after(&blast, &low)?.0;
+    blast.own.kit.last_weapon = Weapon::Egg;
+    blast.own.kit.selected = 1;
+    blast.own.kit.slots[0] = Slot {
+        weapon: Weapon::Egg,
+        ammo: peck_session::Balance::at(blast.version).ammo(Weapon::Egg),
+    };
+    let held = rig.after(&blast, &low)?.0;
+    let diff = mean_difference(&reins, &held);
+    println!("Held Egg Launcher against hands on the reins: mean |diff| {diff:.2}/255");
+    assert!(
+        diff > 1.,
+        "the held Egg Launcher does not draw in the HDR path"
+    );
+    save("blast-front", held)?;
+
+    let mut hit = calm.clone();
+    hit.others[0].hurt_age = 3;
+    hit.others[0].hurt_side = -1;
+    save("hit-reaction", rig.after(&hit, &low)?.0)?;
+
+    // A burn on the stand wall to the left, fresh and then cooled.
+    let eye = calm.own.eye();
+    let wall = (0..40).find_map(|k| {
+        // Sweep from straight ahead out to both sides, looking for a nearby wall.
+        let a = (k / 2) as f32 * 0.05 * if k % 2 == 0 { 1. } else { -1. };
+        let dir = Vec3::new(-a.sin(), -0.02, a.cos()).normalize();
+        let (t, n) = calm.arena.map.trace(eye, dir * 40., 0., 0.)?;
+        (40. * t > 4. && 40. * t < 20. && n.y.abs() < 0.5).then_some((dir, 40. * t))
+    });
+    if let Some((dir, range)) = wall {
+        println!("Scorch test wall at {range:.1} m");
+        let end = eye + dir * range;
+        let mut burn = calm.clone();
+        burn.own.shot = burn.tick;
+        burn.own.beam = end;
+        burn.arena.objects.push(ObjectView {
+            velocity: [0; 3],
+            id: 77,
+            kind: ObjectKind::Scorch,
+            life_left: 255,
+            livery: 0,
+            xyz: (end - dir * 0.04).to_array().map(|c| (c * 128.) as i16),
+            yaw: 0,
+        });
+        save("scorch-fresh", rig.after(&burn, &low)?.0)?;
+        burn.tick += 20;
+        save("scorch-glowing", rig.after(&burn, &low)?.0)?;
+        burn.tick += 300;
+        save("scorch-cooled", rig.after(&burn, &low)?.0)?;
+    }
+    Ok(())
+}
+
+/// Same-view review frames of the Coop stands, its crowd and a rival's laser on each preset.
+#[test]
+#[ignore = "requires a GPU"]
+fn capture_preset_views() -> Result<()> {
+    let Ok(dir) = std::env::var("PECK_CAPTURE_DIR") else {
+        println!("Set PECK_CAPTURE_DIR to save the preset views");
+        return Ok(());
+    };
+    let dir = std::path::PathBuf::from(dir);
+    std::fs::create_dir_all(&dir)?;
+    let mut rig = Rig::new()?;
+    let mut stands = arena();
+    // Stand on the straight below the grandstand and face it, with the rival ahead firing
+    // across the view.
+    let spot = Vec3::new(58., 0., -20.);
+    let (t, _) = stands
+        .arena
+        .map
+        .trace(spot.with_y(25.), Vec3::NEG_Y * 28., 0., 0.)
+        .ok_or("no ground below the stands view")?;
+    stands.own.pos = spot.with_y(25. - 28. * t + 0.16);
+    stands.own.yaw = 13000;
+    let ahead = Input {
+        yaw: stands.own.yaw,
+        ..Default::default()
+    }
+    .direction();
+    let across = Vec3::Y.cross(ahead).normalize();
+    let rival = stands.own.pos + ahead * 7.;
+    let other = &mut stands.others[0];
+    other.xyz = rival.to_array().map(|c| (c * 128.) as i16);
+    other.last_shot = stands.tick;
+    other.end = (rival + across * 8. + Vec3::Y * 1.8)
+        .to_array()
+        .map(|c| (c * 128.) as i16);
+    let mut beam = arena();
+    beam.others[0].last_shot = beam.tick;
+    beam.others[0].end = (beam.others[0].position() + Vec3::new(-7., 1.8, 1.))
+        .to_array()
+        .map(|c| (c * 128.) as i16);
+    for preset in [
+        crate::ui::GraphicsPreset::UltraLow,
+        crate::ui::GraphicsPreset::Low,
+        crate::ui::GraphicsPreset::Medium,
+        crate::ui::GraphicsPreset::High,
+    ] {
+        let mut settings = Settings {
+            output: 1,
+            ..Settings::default()
+        };
+        preset.apply(&mut settings);
+        let tier = preset.label().to_lowercase().replace(' ', "-");
+        for (view, snap) in [("stands", &stands), ("beam", &beam)] {
+            let (frame, _, bloomed) = rig.after(snap, &settings)?;
+            println!("{view} on {}: bloom ran: {bloomed}", preset.label());
+            image::RgbaImage::from_raw(W, H, frame)
+                .ok_or("frame size")?
+                .save(dir.join(format!("perf-{view}-{tier}.png")))?;
+        }
+    }
+    Ok(())
+}

@@ -5,17 +5,42 @@ use std::collections::{BTreeMap, VecDeque};
 
 #[path = "brains.rs"]
 mod brains;
+#[path = "momentum.rs"]
+mod momentum;
 #[path = "predicted_blast.rs"]
 mod predicted_blast;
 pub use predicted_blast::RiderPredictor;
+#[path = "companion.rs"]
+mod companion;
+pub use companion::RETURN_SPEED;
+#[path = "cake.rs"]
+mod cake;
 #[path = "remount.rs"]
 mod remount;
+#[path = "return_route.rs"]
+mod return_route;
+#[path = "rider_contact.rs"]
+mod rider_contact;
 #[path = "weapons.rs"]
 mod weapons;
-pub const VERSION: u8 = 14;
+pub use cake::{
+    CAKE_IMMUNITY_TICKS, CAKE_RESET_TICKS, CAKE_SPEED_CAP, CAKE_TARGET_POINTS, CAKE_TARGET_TICKS,
+    CAKE_TOUCH, CAKE_VERSION, CakeEvent, CakeEventKind, CakeView, cake_spawns,
+};
+pub const VERSION: u8 = 40;
+/// The first rules version with a match mode and teams.
+pub const TEAMS_VERSION: u8 = 38;
+/// The first rules version that respawns a rider in the saddle at full
+/// health, shielded for [`SPAWN_SHIELD_TICKS`], with the v39 weapon balance.
+pub const SADDLE_RESPAWN_VERSION: u8 = 39;
+/// Spawn protection from v39: two seconds, ended early by firing or pecking.
+pub const SPAWN_SHIELD_TICKS: u32 = 2 * HZ;
 pub const WAITING_FOR_RIVAL: u32 = u32::MAX;
 pub const FRAG_LIMIT: i16 = 25;
 pub const MATCH_TICKS: u32 = 60 * 600;
+pub const MAX_REWIND_TICKS: u32 = 15;
+pub const GATE_RADIUS_SQUARED: f32 = 18.;
+pub const PRACTICE_TARGETS: u8 = 3;
 pub const GATES: [(f32, f32, &str); 7] = [
     (-3., -26., "HOP LANE"),
     (-15., -39., "AIR STRAFE"),
@@ -42,6 +67,70 @@ pub fn decode<T: DeserializeOwned>(bytes: &[u8], limit: u64) -> Option<T> {
         .deserialize(bytes)
         .ok()
 }
+/// How frags decide a match.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum Mode {
+    /// Every rider for themselves: first to [`FRAG_LIMIT`].
+    #[default]
+    FreeForAll,
+    /// Team Frag: Mint against Copper, first team to [`team_frag_target`].
+    Teams,
+    /// King of the Cake (v40): every rider for themselves, first to hold the
+    /// cake for [`CAKE_TARGET_POINTS`] seconds.
+    Cake,
+}
+/// A side in a Team Frag match.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum Team {
+    Mint,
+    Copper,
+}
+impl Team {
+    pub const BOTH: [Self; 2] = [Self::Mint, Self::Copper];
+    /// The wire byte: 0 is no team (free-for-all).
+    pub fn byte(team: Option<Self>) -> u8 {
+        match team {
+            None => 0,
+            Some(Self::Mint) => 1,
+            Some(Self::Copper) => 2,
+        }
+    }
+    pub fn from_byte(byte: u8) -> Option<Self> {
+        match byte {
+            1 => Some(Self::Mint),
+            2 => Some(Self::Copper),
+            _ => None,
+        }
+    }
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Mint => "Mint",
+            Self::Copper => "Copper",
+        }
+    }
+    pub fn rival(self) -> Self {
+        match self {
+            Self::Mint => Self::Copper,
+            Self::Copper => Self::Mint,
+        }
+    }
+}
+/// Team frags that win a Team Frag match for a field of `riders`: 50, or
+/// six per rider on the larger team for a small field, never below 20.
+pub fn team_frag_target(riders: usize) -> i16 {
+    let per_team = riders.div_ceil(2) as i16;
+    (6 * per_team).clamp(20, 50)
+}
+/// Team totals from a standings list, as (Mint, Copper).
+pub fn team_totals(scores: impl IntoIterator<Item = ScoreEntry>) -> (i32, i32) {
+    scores
+        .into_iter()
+        .fold((0, 0), |(mint, copper), entry| match entry.team() {
+            Some(Team::Mint) => (mint + i32::from(entry.frags), copper),
+            Some(Team::Copper) => (mint, copper + i32::from(entry.frags)),
+            None => (mint, copper),
+        })
+}
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct Rules {
     pub map: ArenaId,
@@ -49,6 +138,8 @@ pub struct Rules {
     pub practice: bool,
     pub bots: u8,
     pub seats: u8,
+    /// Carried on the wire and in recordings from v38.
+    pub mode: Mode,
 }
 impl Default for Rules {
     fn default() -> Self {
@@ -58,6 +149,59 @@ impl Default for Rules {
             practice: false,
             bots: 0,
             seats: 16,
+            mode: Mode::FreeForAll,
+        }
+    }
+}
+/// The v8–37 rules layout: recording headers before v38 and every checkpoint.
+/// The mode is stored beside it in the checkpoint, so older hashes are unchanged.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct LegacyRules {
+    pub map: ArenaId,
+    pub difficulty: u8,
+    pub practice: bool,
+    pub bots: u8,
+    pub seats: u8,
+}
+impl From<LegacyRules> for Rules {
+    fn from(r: LegacyRules) -> Self {
+        Self {
+            map: r.map,
+            difficulty: r.difficulty,
+            practice: r.practice,
+            bots: r.bots,
+            seats: r.seats,
+            mode: Mode::FreeForAll,
+        }
+    }
+}
+impl From<Rules> for LegacyRules {
+    fn from(r: Rules) -> Self {
+        Self {
+            map: r.map,
+            difficulty: r.difficulty,
+            practice: r.practice,
+            bots: r.bots,
+            seats: r.seats,
+        }
+    }
+}
+mod legacy_rules {
+    use super::*;
+    pub fn serialize<S: serde::Serializer>(rules: &Rules, s: S) -> Result<S::Ok, S::Error> {
+        LegacyRules::from(*rules).serialize(s)
+    }
+    pub fn deserialize<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Rules, D::Error> {
+        LegacyRules::deserialize(d).map(Rules::from)
+    }
+}
+impl Rules {
+    pub fn target_practice() -> Self {
+        Self {
+            practice: true,
+            bots: PRACTICE_TARGETS,
+            seats: PRACTICE_TARGETS + 1,
+            ..Self::default()
         }
     }
 }
@@ -158,32 +302,48 @@ impl Remote {
             end: pack(r.beam),
         }
     }
+    fn hit_body(&self) -> HitBody {
+        HitBody {
+            id: self.id,
+            pos: self.position(),
+            height: hit_height(self.motion.crouched(), self.mounted),
+        }
+    }
     pub fn sight_intersection(self, eye: Vec3, direction: Vec3) -> Option<f32> {
-        ray_capsule(
-            eye,
-            direction,
-            &HitBody {
-                id: self.id,
-                pos: self.position(),
-                height: hit_height(self.motion.crouched(), self.mounted),
-            },
-        )
+        ray_capsule(eye, direction, &self.hit_body())
     }
     pub fn position(self) -> Vec3 {
         unpack(self.xyz)
     }
 }
-fn pack(p: Vec3) -> [i16; 3] {
+pub fn pack(p: Vec3) -> [i16; 3] {
     p.to_array().map(|x| (x * 128.) as i16)
 }
 pub fn unpack(v: [i16; 3]) -> Vec3 {
     Vec3::from_array(v.map(|x| x as f32 / 128.))
+}
+/// Ticks of spawn protection left for a rider under the v39 rules: from a
+/// respawn until [`SPAWN_SHIELD_TICKS`] pass or the rider fires or pecks.
+/// The caller checks the rules version and practice. A rider's first grid
+/// start (spawn tick 0) is not a respawn.
+pub fn spawn_shield_left(r: &Rider, tick: u32) -> u32 {
+    if r.hp <= 0 || r.dead > 0 || r.spawn_tick == 0 || r.shot >= r.spawn_tick {
+        return 0;
+    }
+    (r.spawn_tick + SPAWN_SHIELD_TICKS).saturating_sub(tick)
 }
 #[derive(Clone, Copy, Serialize, Deserialize, Debug)]
 pub struct ScoreEntry {
     pub id: u64,
     pub frags: i16,
     pub rider: u8,
+    /// [`Team::byte`]: 0 in free-for-all.
+    pub team: u8,
+}
+impl ScoreEntry {
+    pub fn team(&self) -> Option<Team> {
+        Team::from_byte(self.team)
+    }
 }
 
 #[derive(Clone, Serialize, Deserialize, Debug)]
@@ -194,6 +354,39 @@ pub struct Standings {
     pub outcome: Option<u64>,
     pub scores: Vec<ScoreEntry>,
 }
+#[derive(Clone, Copy, Default, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FragAward {
+    pub tick: u32,
+    pub points: u8,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CombatMoment {
+    pub frags: u8,
+    pub knocked_out: bool,
+}
+
+// Old recordings still generate presentation events during replay. Only v32
+// and later include the award in the deterministic checkpoint bytes.
+#[derive(Clone, Default, Serialize, Deserialize)]
+struct FragHistory {
+    latest: FragAward,
+    #[serde(skip)]
+    legacy: bool,
+}
+impl FragHistory {
+    fn legacy(&self) -> bool {
+        self.legacy
+    }
+    fn award(&mut self, tick: u32) {
+        if self.latest.tick == tick {
+            self.latest.points = self.latest.points.saturating_add(1);
+        } else {
+            self.latest = FragAward { tick, points: 1 };
+        }
+    }
+}
+
 #[derive(Clone, Serialize, Deserialize, Debug)]
 pub struct Snapshot {
     pub arena: ArenaView,
@@ -201,15 +394,30 @@ pub struct Snapshot {
     pub tick: u32,
     pub id: u64,
     pub own: Rider,
+    pub last_unseat: u32,
+    pub last_frag: FragAward,
+    pub eliminated_by: Option<u64>,
+    pub confirmed_peck: bool,
     pub others: Vec<Remote>,
     pub trial: Trial,
     pub outcome: Option<u64>,
     pub practice: bool,
+    /// Teammates of this rider in Team Frag. Not sent: an in-process frame
+    /// fills it from the game and a client fills it from the standings.
+    #[serde(skip)]
+    pub allies: Vec<u64>,
+    /// The cake in King of the Cake. Not sent: an in-process frame fills it
+    /// from the game. LAN matches don't offer the mode.
+    #[serde(skip)]
+    pub cake: Option<CakeView>,
 }
 impl Snapshot {
     pub fn read(bytes: &[u8]) -> Option<Self> {
         let s: Self = decode(bytes, 1024)?;
         (s.version == VERSION
+            && s.last_unseat <= s.tick
+            && s.last_frag.tick <= s.tick
+            && (s.last_frag.tick == 0) == (s.last_frag.points == 0)
             && s.others.len() <= 32
             && s.own.pos.is_finite()
             && s.own.vel.is_finite()
@@ -233,8 +441,56 @@ struct Seat {
     sent: u32,
     seen: u32,
     trial: Trial,
+    // Replaying v8–24 must reproduce the original seat bytes in the state hash.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    last_unseat: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    last_peck_hit: Option<u32>,
+    // A qualifying takeoff for the current gate lasts until touchdown.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    gate_jump: Option<bool>,
+    #[serde(skip_serializing_if = "FragHistory::legacy")]
+    frags: FragHistory,
+    // Older recordings omit the race number from their checkpoint bytes.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    eliminator: Option<u64>,
+    // From v38: the [`Team::byte`] of this seat, 0 in free-for-all.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    team: Option<u8>,
+    // From v40 in every mode: held cake ticks and a bot's look at the carrier.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    cake: Option<cake::SeatCake>,
 }
 impl Seat {
+    fn trim_input_burst(&mut self, schema: u8) {
+        const LIMIT: usize = 6;
+        if self.pending.len() <= LIMIT {
+            return;
+        }
+        if schema >= 21 {
+            let mut remaining = self.pending.len() - LIMIT;
+            let newest = *self.pending.last_key_value().unwrap().0;
+            let mut previous = (self.last.buttons, self.last.slot);
+            self.pending.retain(|&seq, input| {
+                let action = (input.buttons, input.slot);
+                let changed = action != previous;
+                previous = action;
+                // Keep both edges of a recent tap with the aim at the time
+                // it was pressed. Drop repeated steering samples first.
+                let recent_edge = changed && newest - seq <= 15;
+                if remaining > 0 && seq != newest && !recent_edge {
+                    remaining -= 1;
+                    false
+                } else {
+                    true
+                }
+            });
+        }
+        while self.pending.len() > LIMIT {
+            self.pending.pop_first();
+        }
+    }
+
     fn new(rider: Rider, bot: bool) -> Self {
         Self {
             mind: Default::default(),
@@ -253,6 +509,13 @@ impl Seat {
             sent: 0,
             seen: 0,
             trial: Trial::default(),
+            last_unseat: Some(0),
+            last_peck_hit: Some(0),
+            gate_jump: Some(false),
+            frags: FragHistory::default(),
+            eliminator: Some(0),
+            team: Some(0),
+            cake: Some(Default::default()),
         }
     }
 }
@@ -269,6 +532,7 @@ pub struct Game {
     pub pickups: [u32; 4],
     field: Field,
     schema: u8,
+    #[serde(with = "legacy_rules")]
     rules: Rules,
     seed: u64,
     pub tick_no: u32,
@@ -277,7 +541,53 @@ pub struct Game {
     outcome: Option<u64>,
     started: Option<u32>,
     standings_changed: bool,
+    // From v38 the match mode follows the older checkpoint layout.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    mode: Option<Mode>,
+    // From v40 in every mode: the cake, present only in King of the Cake.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    cake: Option<Option<cake::Cake>>,
+    // Presentation output only: it stays out of the checkpoint and its hash.
+    #[serde(skip)]
+    feed: crate::feed::KillTrail,
+    // Diagnostics only, outside the checkpoint like the feed.
+    #[serde(skip)]
+    team_audit: TeamAudit,
+    // Riders seated since the last tick, who are owed the current feed window.
+    #[serde(skip)]
+    joined: Vec<u64>,
 }
+/// Friendly-fire diagnostics for Team Frag tests and tools. Not hashed.
+#[derive(Clone, Default, Debug)]
+pub struct TeamAudit {
+    /// Hits from a teammate that the no-friendly-fire rule discarded.
+    pub blocked: u32,
+    /// (attacker, victim) of every hit applied on the latest tick.
+    pub hits: Vec<(u64, u64)>,
+    /// Bot shots in a Team Frag match.
+    pub bot_shots: u32,
+    /// Bot shots with a teammate as the perceived target, or with a
+    /// teammate's body in view on the shot line within 20 m and nearer than
+    /// the target: a shot through a teammate.
+    pub bot_shots_at_teammates: u32,
+}
+fn respawn_exposure<'a>(
+    map: ArenaId,
+    eye: Vec3,
+    occupied: impl Iterator<Item = &'a (Vec3, Vec3, u64)>,
+) -> f32 {
+    occupied
+        .map(|(_, threat, _)| {
+            let distance = eye.distance(*threat);
+            if distance >= weapons::DIRECT_RANGE || map.occluded(*threat, eye) {
+                return 0.;
+            }
+            // A nearby clear shot matters more than one across the arena.
+            (1. - distance / weapons::DIRECT_RANGE) * (1. + (60. - distance).max(0.) / 20.)
+        })
+        .sum()
+}
+
 impl Game {
     pub fn new(rules: Rules, seed: u64) -> Self {
         Self::new_for_schema(rules, seed, VERSION)
@@ -295,6 +605,11 @@ impl Game {
         }
         if rules.seats == 0 || rules.bots > rules.seats || rules.seats > 128 {
             return Err(AuthorityError::new(ErrorCode::InvalidConfig, "seat count"));
+        }
+        if rules.mode != Mode::FreeForAll && (schema < TEAMS_VERSION || rules.practice)
+            || rules.mode == Mode::Cake && schema < CAKE_VERSION
+        {
+            return Err(AuthorityError::new(ErrorCode::InvalidConfig, "match mode"));
         }
         Ok(Self::new_for_schema(rules, seed, schema))
     }
@@ -316,6 +631,14 @@ impl Game {
             outcome: None,
             started: (rules.bots >= 2).then_some(0),
             standings_changed: true,
+            mode: (schema >= TEAMS_VERSION).then_some(rules.mode),
+            cake: (schema >= CAKE_VERSION).then(|| {
+                (rules.mode == Mode::Cake && !rules.practice)
+                    .then(|| cake::Cake::new(rules.map, seed))
+            }),
+            feed: Default::default(),
+            team_audit: Default::default(),
+            joined: Vec::new(),
         };
         for n in 0..rules.bots {
             let id = 1001 + n as u64;
@@ -339,45 +662,138 @@ impl Game {
         }
         let mut occupied: Vec<_> = self
             .seats
-            .values()
-            .filter(|seat| seat.r.hp > 0)
-            .map(|seat| (seat.r.pos, seat.r.eye()))
+            .iter()
+            .filter(|(_, seat)| seat.r.hp > 0)
+            .map(|(&id, seat)| (seat.r.pos, seat.r.eye(), id))
             .collect();
         for (&id, seat) in self.seats.iter().filter(|(_, s)| s.r.dead == 1) {
+            let bird = (self.schema >= 27).then(|| {
+                self.field
+                    .objects
+                    .iter()
+                    .find(|bird| bird.owner == id && bird.kind.is_bird())
+                    .map_or(seat.r.pos, |bird| bird.pos)
+            });
             let mut best = None;
+            // In Team Frag only rivals threaten a site, and a site near a
+            // teammate is preferred. Free-for-all keeps every rider a threat.
+            let teams = self.team(id).is_some();
+            let rivals = || {
+                occupied
+                    .iter()
+                    .filter(move |(_, _, other)| !self.allies(id, *other))
+            };
             for offset in 0..16 {
-                let rider = self.grid_start(id, seat.life + 1 + offset);
+                let life = seat.life + 1 + offset;
+                let rider = Rider::grid_start(self.rules.map, id, life);
                 let clearance = occupied
                     .iter()
-                    .map(|(pos, _)| pos.distance_squared(rider.pos))
+                    .map(|(pos, _, _)| pos.distance_squared(rider.pos))
                     .fold(f32::MAX, f32::min);
-                let sight_lines = occupied
-                    .iter()
-                    .filter(|(pos, eye)| {
-                        pos.distance_squared(rider.pos) < 32. * 32.
-                            && !self.rules.map.occluded(*eye, rider.eye())
-                    })
-                    .count();
+                // Metres to the nearest teammate, in 8 m steps; constant in free-for-all.
+                let escort = if teams {
+                    occupied
+                        .iter()
+                        .filter(|(_, _, other)| self.allies(id, *other))
+                        .map(|(pos, _, _)| pos.distance(rider.pos))
+                        .fold(f32::MAX, f32::min)
+                        .min(160.) as u32
+                        / 8
+                } else {
+                    0
+                };
+                let away = self.schema < 19 || rider.pos.distance_squared(seat.r.pos) > 16. * 16.;
+                let safe = away && clearance >= 8. * 8.;
+                let room = clearance.min(32. * 32.) as u32;
+                let (danger, wait) = if let Some(bird) = bird {
+                    let mounted = self.schema >= SADDLE_RESPAWN_VERSION;
+                    let eye = rider.pos + Vec3::Y * rider.motion().eye_height(mounted);
+                    // From v39 the rider arrives mounted, so no bird has to travel.
+                    let travel = if self.schema >= SADDLE_RESPAWN_VERSION {
+                        0.
+                    } else {
+                        bird.distance(rider.pos) / companion::RETURN_SPEED
+                    };
+                    let danger = respawn_exposure(self.rules.map, eye, rivals()) * (1. + travel);
+                    // Among covered sites, allow any return within one second.
+                    ((256. * danger) as u32, ((travel - 1.).max(0.) * 10.) as u32)
+                } else {
+                    let sight_lines = rivals()
+                        .filter(|(pos, eye, _)| {
+                            pos.distance_squared(rider.pos) < 32. * 32.
+                                && !self.rules.map.occluded(*eye, rider.eye())
+                        })
+                        .count();
+                    (sight_lines as u32, 0)
+                };
                 let rank = (
-                    clearance >= 8. * 8.,
-                    std::cmp::Reverse(sight_lines),
-                    clearance.min(32. * 32.) as u32,
+                    safe,
+                    bird.is_some() && away,
+                    std::cmp::Reverse(danger),
+                    std::cmp::Reverse(escort),
+                    std::cmp::Reverse(wait),
+                    room,
                 );
                 if best.as_ref().is_none_or(|(score, _)| rank > *score) {
-                    best = Some((rank, rider));
+                    best = Some((rank, life));
                 }
-                if rank.0 && sight_lines == 0 {
+                if bird.is_none() && safe && danger == 0 && !teams {
                     break;
                 }
             }
-            let (_, rider) = best.expect("each course has sixteen grid starts");
-            occupied.push((rider.pos, rider.eye()));
+            let (_, life) = best.expect("each course has sixteen grid starts");
+            let rider = self.grid_start(id, life);
+            // Up to v38 the rider arrives on foot; from v39 in the saddle.
+            let eye = if bird.is_some() {
+                let mounted = self.schema >= SADDLE_RESPAWN_VERSION;
+                rider.pos + Vec3::Y * rider.motion().eye_height(mounted)
+            } else {
+                rider.eye()
+            };
+            occupied.push((rider.pos, eye, id));
             arrivals.insert(id, rider);
         }
         arrivals
     }
     fn start_seat(&self, id: u64, bot: bool) -> Seat {
         let mut seat = Seat::new(self.grid_start(id, 0), bot);
+        seat.last_unseat = (self.schema >= 25).then_some(0);
+        seat.last_peck_hit = (self.schema >= 30).then_some(0);
+        seat.gate_jump = (self.schema >= 31).then_some(false);
+        seat.frags.legacy = self.schema < 32;
+        seat.eliminator = (self.schema >= 33).then_some(id);
+        seat.team = (self.schema >= TEAMS_VERSION).then(|| Team::byte(self.join_team(bot)));
+        seat.cake = (self.schema >= CAKE_VERSION).then(cake::SeatCake::default);
+        if self.is_target_practice() {
+            seat.r.pos = Vec3::new(-3., 0.004, -39.);
+            seat.r.vel = Vec3::ZERO;
+            seat.r.yaw = 0;
+            if bot {
+                let index = (id - 1001) as usize;
+                let (x, z) = [(-3., -24.), (-9., -25.), (3., -20.)][index];
+                seat.r.pos = Vec3::new(x, 0.004, z);
+                seat.r.yaw = i16::MIN;
+                seat.r.hp = 25;
+                seat.r.livery = Appearance {
+                    breed: index,
+                    rider: index,
+                    ..Appearance::default()
+                }
+                .pack();
+            } else {
+                seat.r.kit.slots = [
+                    Slot {
+                        weapon: Weapon::Seed,
+                        ammo: Balance::at(self.schema).ammo(Weapon::Seed),
+                    },
+                    Slot {
+                        weapon: Weapon::Egg,
+                        ammo: Balance::at(self.schema).ammo(Weapon::Egg),
+                    },
+                ];
+            }
+            return seat;
+        }
         if self.rules.map == ArenaId::Coop
             && self.rules.bots > 0
             && !self.rules.practice
@@ -430,49 +846,185 @@ impl Game {
             id,
             frags: seat.r.score,
             rider: crate::Appearance::unpack(seat.r.livery).rider as u8,
+            team: seat.team.unwrap_or(0),
         })
+    }
+    /// The rules as configured, including the match mode.
+    pub fn rules(&self) -> Rules {
+        Rules {
+            mode: self.mode(),
+            ..self.rules
+        }
+    }
+    pub fn team_audit(&self) -> &TeamAudit {
+        &self.team_audit
+    }
+    pub fn mode(&self) -> Mode {
+        self.mode.unwrap_or_default()
+    }
+    /// The side of a seated rider in a Team Frag match.
+    pub fn team(&self, id: u64) -> Option<Team> {
+        self.seats
+            .get(&id)
+            .and_then(|seat| Team::from_byte(seat.team.unwrap_or(0)))
+    }
+    /// Two different riders on the same side. Always false in free-for-all.
+    pub fn allies(&self, a: u64, b: u64) -> bool {
+        a != b && self.team(a).is_some() && self.team(a) == self.team(b)
+    }
+    /// Team frags so far, as (Mint, Copper). Zero in free-for-all.
+    pub fn team_scores(&self) -> (i32, i32) {
+        team_totals(self.scores())
+    }
+    /// The team frags that end this match, if it is a Team Frag match.
+    pub fn team_target(&self) -> Option<i16> {
+        (self.mode() == Mode::Teams).then(|| team_frag_target(self.seats.len()))
+    }
+    /// Team for a new seat: the smaller side. Ties put bots on Copper and
+    /// people on Mint, so the skirmish player rides for Mint.
+    fn join_team(&self, bot: bool) -> Option<Team> {
+        if self.mode() != Mode::Teams {
+            return None;
+        }
+        let count = |team| {
+            self.seats
+                .values()
+                .filter(|seat| seat.team == Some(Team::byte(Some(team))))
+                .count()
+        };
+        let (mint, copper) = (count(Team::Mint), count(Team::Copper));
+        Some(if mint < copper {
+            Team::Mint
+        } else if copper < mint || bot {
+            Team::Copper
+        } else {
+            Team::Mint
+        })
+    }
+    pub fn arena(&self) -> ArenaId {
+        self.rules.map
+    }
+    pub fn is_practice(&self) -> bool {
+        self.rules.practice
+    }
+    pub fn is_target_practice(&self) -> bool {
+        // The three targets and their one guest fit the existing recorded Rules layout.
+        self.schema >= 35
+            && self.rules.practice
+            && self.rules.bots == PRACTICE_TARGETS
+            && self.rules.seats == PRACTICE_TARGETS + 1
+    }
+    pub fn bot_count(&self) -> u8 {
+        self.rules.bots
     }
     pub fn rider(&self, id: u64) -> Option<Rider> {
         self.seats.get(&id).map(|s| s.r)
+    }
+    /// Outcomes produced on this tick, without constructing view snapshots.
+    pub fn combat_moments(&self) -> impl Iterator<Item = (u64, CombatMoment)> + '_ {
+        self.seats.iter().filter_map(|(&id, seat)| {
+            let award = seat.frags.latest;
+            let frags = if award.tick == self.tick_no {
+                award.points
+            } else {
+                0
+            };
+            let knocked_out = seat.r.dead > 0 && seat.r.hurt_tick == self.tick_no;
+            (frags > 0 || knocked_out).then_some((id, CombatMoment { frags, knocked_out }))
+        })
+    }
+    /// The most recent frags and unseats, oldest first, at most [`KILL_WINDOW`].
+    pub fn kill_records(&self) -> impl Iterator<Item = &KillRecord> + '_ {
+        self.feed.recent()
     }
     pub fn last_received_snapshot(&self, id: u64) -> Option<u32> {
         self.seats
             .get(&id)
             .and_then(|s| (s.seen != 0).then_some(s.seen))
     }
-    pub fn snapshot(&self, id: u64) -> Option<Snapshot> {
-        let s = self.seats.get(&id)?;
-        let mut others = vec![];
-        for (&key, b) in &self.seats {
-            if key == id || self.rules.map.occluded(s.r.eye(), b.r.eye()) {
-                continue;
-            }
-            others.push(Remote::from_rider(key, b.r, self.tick_no));
-        }
-        others.sort_by(|a, b| {
-            a.position()
-                .distance_squared(s.r.pos)
-                .total_cmp(&b.position().distance_squared(s.r.pos))
-        });
-        others.truncate(23);
-        let mut snapshot = Snapshot {
-            arena: self.field.view(self.rules.map, self.tick_no, s.r.pos),
-            version: VERSION,
+    fn snapshot_with_arena(&self, id: u64, s: &Seat, arena: ArenaView) -> Snapshot {
+        Snapshot {
+            arena,
+            version: self.schema,
             tick: self.tick_no,
             id,
             own: s.r,
-            others,
+            last_unseat: s.last_unseat.unwrap_or(0),
+            last_frag: s.frags.latest,
+            eliminated_by: s
+                .eliminator
+                .filter(|_| s.r.dead > 0 && s.r.attacker_rider.is_some()),
+            confirmed_peck: s.r.shot != 0
+                && s.r.shot == s.r.confirmed_hit
+                && s.last_peck_hit == Some(s.r.shot),
+            others: Vec::new(),
             trial: s.trial,
             outcome: self.outcome,
             practice: self.rules.practice,
-        };
-        while bincode::serialized_size(&snapshot).unwrap() > 1023 {
-            if snapshot.arena.objects.len() > 4 || snapshot.others.is_empty() {
-                snapshot.arena.objects.pop();
-            } else {
-                snapshot.others.pop();
+            allies: self
+                .seats
+                .keys()
+                .copied()
+                .filter(|&other| self.allies(id, other))
+                .collect(),
+            cake: self.cake_view(),
+        }
+    }
+    pub fn snapshot(&self, id: u64) -> Option<Snapshot> {
+        const MAX_BYTES: u64 = 1023;
+        const MAX_RIDERS: usize = 23;
+        let s = self.seats.get(&id)?;
+        let eye = s.r.eye();
+        let mut nearby = Vec::with_capacity(self.seats.len().saturating_sub(1));
+        for (&key, seat) in &self.seats {
+            if key != id {
+                // Rank by the position the recipient will actually receive.
+                let distance = unpack(pack(seat.r.pos)).distance_squared(s.r.pos);
+                nearby.push((distance, key, &seat.r));
             }
         }
+        nearby.sort_unstable_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)));
+        let arena = self
+            .field
+            .view(self.rules.map, self.tick_no, s.r.pos, id, self.schema);
+        let mut snapshot = self.snapshot_with_arena(id, s, arena);
+        let base_bytes = bincode::serialized_size(&snapshot).unwrap();
+        let rider_bytes =
+            bincode::serialized_size(&Remote::from_rider(id, s.r, self.tick_no)).unwrap();
+        let limit = if nearby.len() > MAX_RIDERS {
+            let optional_objects: u64 = snapshot
+                .arena
+                .objects
+                .iter()
+                .skip(4)
+                .map(|object| bincode::serialized_size(object).unwrap())
+                .sum();
+            let rider_budget = MAX_BYTES.saturating_sub(base_bytes - optional_objects);
+            // One extra rider is enough to trigger the existing trimming order
+            // when the closest visible riders alone exceed the packet budget.
+            (rider_budget / rider_bytes + 1).min(MAX_RIDERS as u64) as usize
+        } else {
+            MAX_RIDERS
+        };
+        snapshot.others = nearby
+            .into_iter()
+            .filter(|(_, _, rider)| !self.rules.map.occluded(eye, rider.eye()))
+            .take(limit)
+            .map(|(_, key, rider)| self.remote(key, rider))
+            .collect();
+        let mut bytes = base_bytes + snapshot.others.len() as u64 * rider_bytes;
+        // Both lists have fixed-width length prefixes on the wire. Removing
+        // an entry reduces the serialized size by the size of that entry.
+        while bytes > MAX_BYTES {
+            let removed = if snapshot.arena.objects.len() > 4 || snapshot.others.is_empty() {
+                bincode::serialized_size(&snapshot.arena.objects.pop()?).unwrap()
+            } else {
+                snapshot.others.pop()?;
+                rider_bytes
+            };
+            bytes -= removed;
+        }
+        debug_assert_eq!(bytes, bincode::serialized_size(&snapshot).unwrap());
         // Fill spare bytes with nearby flying grain after riders, eggs and pickups have their places.
         if self
             .field
@@ -480,7 +1032,7 @@ impl Game {
             .iter()
             .any(|o| o.kind == ObjectKind::Seed)
         {
-            let remaining = 1023 - bincode::serialized_size(&snapshot).unwrap();
+            let remaining = MAX_BYTES - bytes;
             let mut pellets: Vec<_> = self
                 .field
                 .objects
@@ -495,14 +1047,15 @@ impl Game {
                     .total_cmp(&b.pos.distance_squared(s.r.pos))
             });
             if let Some(first) = pellets.first() {
-                let bytes = bincode::serialized_size(&first.view(self.tick_no)).unwrap();
+                let bytes =
+                    bincode::serialized_size(&first.view(self.tick_no, self.schema)).unwrap();
                 let slots = (remaining / bytes).min(10) as usize;
                 snapshot.arena.objects.extend(
                     pellets
                         .into_iter()
-                        .filter(|o| !self.rules.map.occluded(s.r.eye(), o.pos))
+                        .filter(|o| !self.rules.map.occluded(eye, o.pos))
                         .take(slots)
-                        .map(|o| o.view(self.tick_no)),
+                        .map(|o| o.view(self.tick_no, self.schema)),
                 );
             }
         }
@@ -510,25 +1063,135 @@ impl Game {
     }
     /// An in-process camera can follow the full field without the network packet budget.
     pub fn broadcast_frame(&self, subject: u64) -> Option<Snapshot> {
-        let mut frame = self.snapshot(subject)?;
+        let seat = self.seats.get(&subject)?;
+        let arena = self
+            .field
+            .broadcast_view(self.rules.map, self.tick_no, subject, self.schema);
+        let mut frame = self.snapshot_with_arena(subject, seat, arena);
         frame.others = self
             .seats
             .iter()
-            .map(|(&id, seat)| Remote::from_rider(id, seat.r, self.tick_no))
-            .collect();
-        frame.arena.objects = self
-            .field
-            .objects
-            .iter()
-            .map(|o| o.view(self.tick_no))
+            .map(|(&id, seat)| self.remote(id, &seat.r))
             .collect();
         Some(frame)
     }
     pub fn outcome(&self) -> Option<u64> {
         self.outcome
     }
+    /// Whether `r` has spawn protection under these rules (v39 and later).
+    pub(crate) fn shielded(&self, r: &Rider) -> bool {
+        self.schema >= SADDLE_RESPAWN_VERSION
+            && !self.rules.practice
+            && spawn_shield_left(r, self.tick_no) > 0
+    }
+    /// Whether seat `id` has spawn protection. A shielded rider neither takes
+    /// nor stops a shot: lines, eggs and seeds pass through as if it were absent.
+    pub(crate) fn shielded_id(&self, id: u64) -> bool {
+        self.seats.get(&id).is_some_and(|s| self.shielded(&s.r))
+    }
+    /// Another rider as sent to clients. From v39 a spare motion bit marks
+    /// spawn protection, so the wire size is unchanged.
+    fn remote(&self, id: u64, r: &Rider) -> Remote {
+        let mut remote = Remote::from_rider(id, *r, self.tick_no);
+        if self.shielded(r) {
+            remote.motion = remote.motion.with_shield();
+        }
+        remote
+    }
+    /// Rebuild a recorded tick without producing packets for each rider.
+    pub fn tick_replay(&mut self, time: Time) -> Result<(), AuthorityError> {
+        self.tick_with_output(time, |_| Ok(()))
+    }
+    /// Build packets only for riders that are due an update on this tick.
+    pub fn tick_with_snapshots(
+        &mut self,
+        time: Time,
+        mut send_to: impl FnMut(&Self, u64) -> bool,
+    ) -> Result<Vec<Command>, AuthorityError> {
+        self.tick_with_output(time, |game| {
+            let mut out = Vec::new();
+            // Ahead of the standings, so the deciding frag arrives before the outcome.
+            if game.feed.added_on(game.tick_no) {
+                out.push(Command::Send {
+                    target: Target::Broadcast,
+                    delivery: Delivery::Reliable,
+                    bytes: KillFeed::new(game.feed.recent().copied()).to_bytes(),
+                });
+            } else if game.feed.recent().next().is_some() {
+                // A rider who joins mid-match gets the current window at once.
+                for &id in &game.joined {
+                    out.push(Command::Send {
+                        target: Target::Player(PlayerId(id)),
+                        delivery: Delivery::Reliable,
+                        bytes: KillFeed::new(game.feed.recent().copied()).to_bytes(),
+                    });
+                }
+            }
+            if game.standings_changed {
+                let scores: Vec<_> = game.scores().collect();
+                // A short final page marks the complete result, including fields of exactly 80.
+                let terminator = (game.outcome.is_some()
+                    && !scores.is_empty()
+                    && scores.len().is_multiple_of(80))
+                .then_some(&[][..]);
+                for (page, chunk) in scores.chunks(80).chain(terminator).enumerate() {
+                    let update = Standings {
+                        version: VERSION,
+                        first: page == 0,
+                        started: game.started.unwrap_or(WAITING_FOR_RIVAL),
+                        outcome: game.outcome,
+                        scores: chunk.to_vec(),
+                    };
+                    out.push(Command::Send {
+                        target: Target::Broadcast,
+                        delivery: Delivery::Reliable,
+                        bytes: encode(&update),
+                    });
+                }
+            }
+            for (&id, s) in &game.seats {
+                if !s.bot && send_to(game, id) {
+                    let bytes = encode(&game.snapshot(id).unwrap());
+                    if bytes.len() > 1024 {
+                        return Err(AuthorityError::fault("snapshot budget"));
+                    }
+                    out.push(Command::Send {
+                        target: Target::Player(PlayerId(id)),
+                        delivery: Delivery::Lossy,
+                        bytes,
+                    });
+                }
+            }
+            Ok(out)
+        })
+    }
+    fn tick_with_output<T>(
+        &mut self,
+        time: Time,
+        output: impl FnOnce(&Self) -> Result<T, AuthorityError>,
+    ) -> Result<T, AuthorityError> {
+        if time != Time::at_tick(self.tick_no as u64 + 1, HZ)? {
+            return Err(AuthorityError::fault("simulation tick"));
+        }
+        self.tick_no += 1;
+        self.advance();
+        let output = output(self);
+        self.standings_changed = false;
+        self.joined.clear();
+        let output = output?;
+        // Input acknowledgement bounds stay the same across live play and replay.
+        for s in self.seats.values_mut() {
+            if !s.bot {
+                s.sent = self.tick_no;
+            }
+        }
+        Ok(output)
+    }
     fn advance(&mut self) {
         let tick = self.tick_no;
+        self.team_audit.hits.clear();
+        let target_practice = self.is_target_practice();
+        let range_start = target_practice.then(|| self.start_seat(1, false).r);
         if self.started.is_none() && self.seats.len() >= 2 {
             self.started = Some(tick);
             self.standings_changed = true;
@@ -536,11 +1199,27 @@ impl Game {
         if self.outcome.is_some() {
             return;
         }
+        self.perceive_cake();
         let brains: Vec<_> = self
             .seats
             .iter()
             .filter(|(_, s)| s.bot)
-            .map(|(&id, s)| (id, self.think(id, s)))
+            .map(|(&id, s)| {
+                let (input, mind) = if target_practice {
+                    (
+                        Input {
+                            seq: tick,
+                            yaw: s.r.yaw,
+                            livery: s.r.livery,
+                            ..Input::default()
+                        },
+                        s.mind,
+                    )
+                } else {
+                    self.think(id, s)
+                };
+                (id, (input, mind))
+            })
             .collect();
         for (id, (input, mind)) in brains {
             let s = self.seats.get_mut(&id).unwrap();
@@ -549,13 +1228,10 @@ impl Game {
             s.seen = tick;
         }
         let mut arrivals = self.respawn_sites();
-        let mut shots = Vec::new();
+        let mut triggers = Vec::new();
+        let carrier = self.cake_carrier();
         for (&id, s) in &mut self.seats {
-            // A delayed burst must not leave a permanent queue of stale steering.
-            // Keep the most recent six ticks, taking at most one step this tick.
-            while s.pending.len() > 6 {
-                s.pending.pop_first();
-            }
+            s.trim_input_burst(self.schema);
             if !s.bot
                 && tick >= s.due
                 && !s.pending.is_empty()
@@ -564,17 +1240,36 @@ impl Game {
                 s.last = input;
             }
             if s.r.dead > 0 {
+                if target_practice && s.bot {
+                    continue;
+                }
+                if let Some(jump) = &mut s.gate_jump {
+                    *jump = false;
+                }
                 s.r.dead -= 1;
                 if s.r.dead == 0 {
                     s.life += 1;
                     let score = s.r.score;
-                    s.r = arrivals
-                        .remove(&id)
+                    let death_pos = s.r.pos;
+                    s.r = range_start
+                        .or_else(|| arrivals.remove(&id))
                         .unwrap_or_else(|| Rider::grid_start(self.rules.map, id, s.life));
                     s.r.spawn_tick = tick;
                     s.r.spawn_yaw = s.r.yaw;
                     s.r.score = score;
                     s.r.livery = s.last.livery;
+                    if self.schema >= SADDLE_RESPAWN_VERSION && !self.rules.practice {
+                        // Back in the saddle at full health with a rolling
+                        // start. The previous life's ostrich leaves the field.
+                        self.field
+                            .objects
+                            .retain(|o| !o.kind.is_bird() || o.owner != id);
+                    } else if self.schema >= 19 && !self.rules.practice {
+                        s.r.kit.foot_ticks = 1;
+                        s.r.hp = 1;
+                        s.r.vel = Vec3::ZERO;
+                        companion::recall(&mut self.field, id, death_pos, s.r.livery);
+                    }
                     if self.schema >= 11 {
                         s.mount_target = 0;
                     }
@@ -592,21 +1287,32 @@ impl Game {
                 }
                 .pack();
             }
-            if self.rules.practice && i.buttons & 16 != 0 && s.r.prev & 16 == 0 {
+            if self.rules.practice && !target_practice && i.buttons & 16 != 0 && s.r.prev & 16 == 0
+            {
+                if let Some(jump) = &mut s.gate_jump {
+                    *jump = false;
+                }
                 let best = s.trial.best;
                 s.r = Rider::spawn(1, 0);
+                if self.schema >= 19 {
+                    self.field
+                        .objects
+                        .retain(|o| !o.kind.is_bird() || o.owner != id);
+                }
                 s.trial = Trial {
                     best,
                     ..Trial::default()
                 };
             }
             let previous = s.r;
-            move_with_rules(
+            let cap = (carrier == Some(id)).then_some(CAKE_SPEED_CAP);
+            let jumped = move_capped(
                 self.rules.map,
                 &mut s.r,
                 i,
                 self.rules.practice,
                 self.schema,
+                cap,
             );
             if previous.livery != s.r.livery
                 && crate::Appearance::unpack(previous.livery).rider
@@ -614,7 +1320,7 @@ impl Game {
             {
                 self.standings_changed = true;
             }
-            if self.rules.practice {
+            if self.rules.practice && !target_practice {
                 if s.trial.start == 0 && (i.forward != 0 || i.side != 0 || i.buttons & JUMP != 0) {
                     s.trial.start = tick;
                 }
@@ -622,36 +1328,45 @@ impl Game {
                 let (x, z, _) = GATES[s.trial.gate as usize];
                 let turn = i.yaw.wrapping_sub(previous.yaw);
                 let carving = i.side != 0 && turn.signum() == (i.side as i16).signum();
+                if let Some(active) = &mut s.gate_jump {
+                    if s.r.grounded {
+                        *active = false;
+                    } else if jumped {
+                        *active = s.trial.gate == 0 || (s.trial.gate == 3 && carving);
+                    }
+                }
                 let demonstrates = match s.trial.gate {
-                    0 => i.buttons & JUMP != 0 && !s.r.grounded,
+                    0 => s
+                        .gate_jump
+                        .unwrap_or(i.buttons & JUMP != 0 && !s.r.grounded),
                     1 => carving && !s.r.grounded,
                     2 => i.side != 0 && self.rules.map.on_surf_bank(s.r.pos),
-                    3 => carving && i.buttons & JUMP != 0 && s.r.vel.y > 0.,
+                    3 => s.gate_jump.unwrap_or(carving && i.buttons & JUMP != 0) && s.r.vel.y > 0.,
                     4 => s.r.flapped && s.r.pos.y > 3.,
                     5 => s.r.hp < previous.hp && i.buttons & EGG_JUMP != 0,
                     _ => s.r.slide > 0 && s.r.crouched,
                 };
                 if s.trial.start != 0
                     && demonstrates
-                    && (s.r.pos - Vec3::new(x, s.r.pos.y, z)).length_squared() < 18.
+                    && (s.r.pos - Vec3::new(x, s.r.pos.y, z)).length_squared() < GATE_RADIUS_SQUARED
                 {
+                    if let Some(active) = &mut s.gate_jump {
+                        *active = false;
+                    }
                     s.trial.pass(tick);
                     if s.trial.gate == 5 {
-                        s.r.kit.collect(
+                        s.r.kit.collect_at(
                             Slot {
                                 weapon: Weapon::Egg,
                                 ammo: 6,
                             },
                             true,
+                            Balance::at(self.schema),
                         );
                     }
                 }
             }
-            if let Some(shot) =
-                weapons::trigger(id, &mut s.r, i, i.buttons & !previous.prev, tick, s.seen)
-            {
-                shots.push(shot);
-            }
+            triggers.push((id, i, i.buttons & !previous.prev));
         }
         let bodies: Vec<_> = self
             .seats
@@ -660,17 +1375,124 @@ impl Game {
             .map(|(&id, s)| weapons::hit_body(id, s.r))
             .collect();
         self.history.push_back((tick, bodies));
-        if self.history.len() > 16 {
+        if self.history.len() > MAX_REWIND_TICKS as usize + 1 {
             self.history.pop_front();
+        }
+        let mut jumps = Vec::new();
+        let mut shots = Vec::new();
+        for (id, input, edge) in triggers {
+            if edge & JUMP != 0 && self.seats[&id].r.kit.foot_ticks > 0 {
+                jumps.push(id);
+            }
+            let (input, edge) = self.restrain_carrier(id, input, edge);
+            let seat = self.seats.get_mut(&id).unwrap();
+            let view = input
+                .view
+                .min(seat.seen)
+                .clamp(tick.saturating_sub(MAX_REWIND_TICKS), tick);
+            let close = if weapons::prepare_attack(&mut seat.r, input, edge, self.schema) {
+                let eye = seat.r.eye();
+                let bodies = &self
+                    .history
+                    .iter()
+                    .rev()
+                    .find(|(t, _)| *t <= view)
+                    .unwrap_or(&self.history[0])
+                    .1;
+                weapons::peck_line(
+                    self.rules.map,
+                    &self.field.sign_damage,
+                    eye,
+                    input.direction(),
+                    bodies
+                        .iter()
+                        .filter(|b| {
+                            b.id != id
+                                && !self.allies(id, b.id)
+                                && self.seats.get(&b.id).is_some_and(|v| {
+                                    v.r.hp > 0 && v.r.spawn_tick <= view && !self.shielded(&v.r)
+                                })
+                        })
+                        .cloned(),
+                )
+            } else {
+                None
+            };
+            let seat = self.seats.get_mut(&id).unwrap();
+            let bot = seat.bot;
+            let opponent = seat.mind.opponent();
+            let target = seat.mind.target();
+            if let Some(shot) =
+                weapons::trigger(id, &mut seat.r, input, tick, seat.seen, close, self.schema)
+            {
+                if bot && self.team(id).is_some() {
+                    self.team_audit.bot_shots += 1;
+                    if self.allies(id, opponent)
+                        || self.ally_in_line(id, shot.eye, shot.dir, target, 20., 0.)
+                    {
+                        self.team_audit.bot_shots_at_teammates += 1;
+                    }
+                }
+                shots.push(shot);
+            }
         }
         for shot in shots {
             self.shoot(shot);
         }
+        if (18..22).contains(&self.schema) {
+            rider_contact::resolve(self.rules.map, &mut self.seats, &mut []);
+        }
         self.advance_field();
         if !self.rules.practice {
-            self.interact();
+            self.interact(&jumps);
         }
-        if !self.rules.practice
+        if self.schema >= 22 {
+            // A remount places the rider at the saddle and changes their body size.
+            rider_contact::resolve(self.rules.map, &mut self.seats, &mut self.field.objects);
+        }
+        self.advance_cake();
+        if target_practice
+            && self
+                .seats
+                .values()
+                .filter(|seat| seat.bot)
+                .all(|seat| seat.r.hp == 0)
+        {
+            self.outcome = self
+                .seats
+                .iter()
+                .find_map(|(&id, seat)| (!seat.bot).then_some(id));
+            self.standings_changed = self.outcome.is_some();
+        }
+        if let Some(target) = self.team_target() {
+            let (mint, copper) = self.team_scores();
+            if !self.rules.practice
+                && (self.started.is_some_and(|t| tick - t >= MATCH_TICKS)
+                    || mint.max(copper) >= i32::from(target))
+            {
+                // The outcome names the top rider on the winning side, or the
+                // top rider overall in a draw. Clients read the result from
+                // the team totals in the standings.
+                let winner = match mint.cmp(&copper) {
+                    std::cmp::Ordering::Greater => Some(Team::Mint),
+                    std::cmp::Ordering::Less => Some(Team::Copper),
+                    std::cmp::Ordering::Equal => None,
+                };
+                self.standings_changed = true;
+                self.outcome = self
+                    .seats
+                    .iter()
+                    .filter(|(id, _)| winner.is_none() || self.team(**id) == winner)
+                    .max_by_key(|(id, s)| (s.r.score, std::cmp::Reverse(**id)))
+                    .map(|(&id, _)| id);
+            }
+        } else if self.cake_state().is_some() {
+            // King of the Cake: frags never end the match.
+            if let Some(winner) = self.cake_outcome() {
+                self.standings_changed = true;
+                self.outcome = Some(winner);
+            }
+        } else if !self.rules.practice
             && (self.started.is_some_and(|t| tick - t >= MATCH_TICKS)
                 || self.seats.values().any(|s| s.r.score >= FRAG_LIMIT))
         {
@@ -683,7 +1505,121 @@ impl Game {
         }
     }
 }
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AimTarget {
+    Rider(u64),
+    LooseBird(u32),
+}
+
+pub struct PrimarySight {
+    pub weapon: Weapon,
+    pub direction: Vec3,
+    pub point: Vec3,
+    pub target: Option<AimTarget>,
+}
+
+impl Snapshot {
+    /// Spawn protection left for this rider as a fraction of the full two
+    /// seconds, from v39. `None` when unprotected.
+    pub fn spawn_shield(&self) -> Option<f32> {
+        let left = spawn_shield_left(&self.own, self.tick);
+        (self.version >= SADDLE_RESPAWN_VERSION && !self.practice && left > 0)
+            .then(|| left as f32 / SPAWN_SHIELD_TICKS as f32)
+    }
+    fn assisted_peck(&self, aim: Vec3) -> Option<Vec3> {
+        if self.version < 18
+            || self.own.hp <= 0
+            || self.own.kit.foot_ticks != 0
+            || self.own.kit.handheld() != Weapon::Laser
+        {
+            return None;
+        }
+        self.arena
+            .close_peck(self.own.eye(), aim, &self.others, self.id, &self.allies)
+    }
+
+    pub fn primary_pecks(&self, aim: Vec3) -> bool {
+        self.assisted_peck(aim).is_some()
+    }
+
+    /// Test the finite camera-to-marker segment against the visible combatants.
+    pub fn actor_blocks_view(&self, camera: Vec3, marker: Vec3) -> bool {
+        let delta = marker - camera;
+        let Some(direction) = delta.try_normalize() else {
+            return false;
+        };
+        let distance = delta.length();
+        self.others.iter().any(|r| {
+            r.id != self.id
+                && r.hp > 0
+                && r.sight_intersection(camera, direction)
+                    .is_some_and(|hit| hit < distance)
+        }) || companion::intersect(
+            self.arena
+                .objects
+                .iter()
+                .filter(|o| o.kind.is_bird())
+                .map(|o| (o.id, unpack(o.xyz))),
+            camera,
+            direction,
+            distance,
+            0.,
+        )
+        .is_some()
+    }
+
+    /// Sightline from this rendered frame. Launched projectiles can drift in flight.
+    pub fn primary_sight(&self, aim: Vec3) -> PrimarySight {
+        let (weapon, line) = self
+            .assisted_peck(aim)
+            .map_or((self.own.kit.handheld(), aim), |line| (Weapon::Peck, line));
+        let hit = weapons::fire_line(
+            self.arena.map,
+            &self.arena.sign_damage,
+            self.own.eye(),
+            line,
+            weapon,
+            // A rider with spawn protection does not stop the shot (v39).
+            self.others
+                .iter()
+                .filter(|r| r.id != self.id && r.hp > 0 && !r.motion.shielded())
+                .map(Remote::hit_body),
+            self.arena
+                .objects
+                .iter()
+                .filter(|o| self.version >= 19 && o.kind.is_bird())
+                .map(|o| (o.id, unpack(o.xyz))),
+        );
+        PrimarySight {
+            weapon,
+            direction: line,
+            point: hit.end,
+            target: hit.target,
+        }
+    }
+}
 impl ArenaView {
+    fn close_peck(
+        &self,
+        eye: Vec3,
+        aim: Vec3,
+        others: &[Remote],
+        own_id: u64,
+        allies: &[u64],
+    ) -> Option<Vec3> {
+        weapons::peck_line(
+            self.map,
+            &self.sign_damage,
+            eye,
+            aim,
+            others
+                .iter()
+                .filter(|o| {
+                    o.hp > 0 && o.id != own_id && !allies.contains(&o.id) && !o.motion.shielded()
+                })
+                .map(Remote::hit_body),
+        )
+    }
     pub fn sight_limit(&self, eye: Vec3, direction: Vec3, range: f32) -> f32 {
         let wall = self
             .map
@@ -751,6 +1687,7 @@ impl Authority for Game {
                 if !self.seats.contains_key(&p.id.0) {
                     let seat = self.start_seat(p.id.0, false);
                     self.seats.insert(p.id.0, seat);
+                    self.joined.push(p.id.0);
                 }
             }
             Event::Joined(p) => {
@@ -761,6 +1698,11 @@ impl Authority for Game {
             }
             Event::Left { player, .. } => {
                 self.seats.remove(&player.0);
+                if self.schema >= 19 {
+                    self.field
+                        .objects
+                        .retain(|o| !o.kind.is_bird() || o.owner != player.0);
+                }
                 self.standings_changed = true;
                 if self.seats.is_empty() {
                     self.started = None;
@@ -782,7 +1724,7 @@ impl Authority for Game {
                     for i in msg.frames {
                         if i.seq > s.last.seq
                             && i.seq <= s.last.seq.saturating_add(180)
-                            && i.slot <= 3
+                            && (i.slot <= 3 || self.schema >= 35 && i.equipment_slot() <= 3)
                         {
                             s.pending.insert(i.seq, i);
                         }
@@ -797,53 +1739,7 @@ impl Authority for Game {
         Ok(Vec::new())
     }
     fn tick(&mut self, time: Time) -> Result<Vec<Command>, AuthorityError> {
-        if time != Time::at_tick(self.tick_no as u64 + 1, HZ)? {
-            return Err(AuthorityError::fault("simulation tick"));
-        }
-        self.tick_no += 1;
-        self.advance();
-        let mut out = Vec::new();
-        if self.standings_changed {
-            let scores: Vec<_> = self.scores().collect();
-            // A short final page marks the complete result, including fields of exactly 80.
-            let terminator =
-                (self.outcome.is_some() && !scores.is_empty() && scores.len().is_multiple_of(80))
-                    .then_some(&[][..]);
-            for (page, chunk) in scores.chunks(80).chain(terminator).enumerate() {
-                let update = Standings {
-                    version: VERSION,
-                    first: page == 0,
-                    started: self.started.unwrap_or(WAITING_FOR_RIVAL),
-                    outcome: self.outcome,
-                    scores: chunk.to_vec(),
-                };
-                out.push(Command::Send {
-                    target: Target::Broadcast,
-                    delivery: Delivery::Reliable,
-                    bytes: encode(&update),
-                });
-            }
-            self.standings_changed = false;
-        }
-        for (&id, s) in &self.seats {
-            if !s.bot {
-                let bytes = encode(&self.snapshot(id).unwrap());
-                if bytes.len() > 1024 {
-                    return Err(AuthorityError::fault("snapshot budget"));
-                }
-                out.push(Command::Send {
-                    target: Target::Player(PlayerId(id)),
-                    delivery: Delivery::Lossy,
-                    bytes,
-                });
-            }
-        }
-        for s in self.seats.values_mut() {
-            if !s.bot {
-                s.sent = self.tick_no;
-            }
-        }
-        Ok(out)
+        self.tick_with_snapshots(time, |_, _| true)
     }
     fn checkpoint(&self) -> Result<Vec<u8>, AuthorityError> {
         let b = encode(self);
@@ -858,6 +1754,8 @@ impl Authority for Game {
     fn restore(config: &[u8], bytes: &[u8]) -> Result<Self, AuthorityError> {
         let game: Self = decode(bytes, MAX_CHECKPOINT_BYTES as u64)
             .ok_or_else(|| AuthorityError::new(ErrorCode::InvalidCheckpoint, "checkpoint"))?;
+        let mut game = game;
+        game.rules.mode = game.mode();
         if game.schema != VERSION || encode(&game.rules) != config {
             return Err(AuthorityError::new(
                 ErrorCode::InvalidCheckpoint,
@@ -869,5 +1767,11 @@ impl Authority for Game {
 }
 
 #[cfg(test)]
+#[path = "cake_tests.rs"]
+mod cake_tests;
+#[cfg(test)]
 #[path = "combat_tests.rs"]
 mod combat_tests;
+#[cfg(test)]
+#[path = "team_tests.rs"]
+mod team_tests;

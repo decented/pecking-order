@@ -33,6 +33,7 @@ Name=Pecking Order
 Comment=Ride a Nostrich into three arenas in solo or LAN matches
 Exec=/usr/games/pecking-order
 Icon=pecking-order
+StartupWMClass=org.peckingorder.Game
 Terminal=false
 Categories=Game;ActionGame;
 ENTRY
@@ -42,7 +43,7 @@ Package: pecking-order
 Version: $version
 Architecture: amd64
 Maintainer: Pecking Order Project <maintainers@localhost>
-Depends: libc6 (>= 2.39), libgcc-s1, libasound2t64 | libasound2, libxkbcommon0, libvulkan1 | libegl1, libwayland-client0, libx11-6, libx11-xcb1, libxcursor1, libxi6, libxkbcommon-x11-0
+Depends: libc6 (>= 2.39), libgcc-s1, libasound2t64 | libasound2, libudev1, libxkbcommon0, libvulkan1 | libegl1, libwayland-client0, libx11-6, libx11-xcb1, libxcursor1, libxi6, libxkbcommon-x11-0
 Section: games
 Priority: optional
 Description: Mounted momentum arena shooter

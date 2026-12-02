@@ -13,6 +13,29 @@ fn duel() -> Game {
     game
 }
 #[test]
+fn a_pickup_marker_is_hidden_only_by_an_actor_between_it_and_the_camera() {
+    let mut game = duel();
+    put(&mut game, 1, Vec3::ZERO);
+    put(&mut game, 2, Vec3::Z * 3.);
+    let camera = Vec3::Y;
+    let pad = camera + Vec3::Z * 12.;
+    let snapshot = game.snapshot(1).unwrap();
+    assert!(snapshot.actor_blocks_view(camera, pad));
+    assert!(!snapshot.actor_blocks_view(camera, camera + Vec3::Z));
+    assert!(!snapshot.actor_blocks_view(camera + Vec3::X * 5., pad));
+    game.seats.get_mut(&2).unwrap().r.hp = 0;
+    assert!(!game.snapshot(1).unwrap().actor_blocks_view(camera, pad));
+    game.field.add(weapons::object(
+        ObjectKind::Bird,
+        1,
+        Vec3::Z * 4.,
+        Vec3::ZERO,
+        0,
+    ));
+    assert!(game.snapshot(1).unwrap().actor_blocks_view(camera, pad));
+}
+
+#[test]
 fn a_joining_rider_keeps_the_spawn_heading_until_input_arrives() {
     let mut game = duel();
     for _ in 0..4 {
@@ -127,15 +150,188 @@ fn a_delayed_burst_does_not_leave_a_permanent_input_backlog() {
     assert_eq!(game.rider(1).unwrap().ack, 30);
 }
 
+#[test]
+fn a_burst_keeps_a_tap_and_release_at_their_original_aim() {
+    let mut game = duel();
+    let seat = game.seats.get_mut(&1).unwrap();
+    for seq in 1..=10 {
+        seat.pending.insert(
+            seq,
+            Input {
+                seq,
+                buttons: if seq == 1 { FIRE | JUMP } else { 0 },
+                yaw: if seq == 1 { 8000 } else { 12000 },
+                ..Default::default()
+            },
+        );
+    }
+    step(&mut game);
+    let rider = game.rider(1).unwrap();
+    assert_eq!((rider.shot, rider.yaw, rider.ack), (game.tick_no, 8000, 1));
+    assert!(rider.vel.y > 0.);
+    step(&mut game);
+    assert_eq!(game.rider(1).unwrap().prev, 0);
+    for _ in 0..4 {
+        step(&mut game);
+    }
+    assert_eq!(game.rider(1).unwrap().ack, 10);
+}
+
 fn put(game: &mut Game, id: u64, pos: Vec3) {
     let seat = game.seats.get_mut(&id).unwrap();
     seat.r.pos = pos;
     seat.r.vel = Vec3::ZERO;
     seat.last = Input::default();
 }
+
+#[test]
+fn a_loose_ostrich_stops_a_jockey_and_can_be_mounted_from_contact() {
+    let mut g = duel();
+    let at = Vec3::new(0., 0.001, -32.);
+    put(&mut g, 1, at - Vec3::Z * 3.);
+    put(&mut g, 2, at + Vec3::X * 12.);
+    let seat = g.seats.get_mut(&1).unwrap();
+    seat.r.kit.foot_ticks = 60;
+    seat.r.hp = 1;
+    seat.last.forward = 127;
+    g.field
+        .add(weapons::object(ObjectKind::Bird, 1, at, Vec3::ZERO, 0));
+    for _ in 0..90 {
+        step(&mut g);
+        let s = g.snapshot(1).unwrap();
+        let bird = s
+            .arena
+            .objects
+            .iter()
+            .find(|b| b.id == s.arena.own_bird)
+            .unwrap();
+        assert!(unpack(bird.xyz).z - s.own.pos.z >= 1.33);
+    }
+    assert!((at.z - g.rider(1).unwrap().pos.z - 1.34).abs() < 0.01);
+    g.seats.get_mut(&1).unwrap().last.buttons = JUMP;
+    step(&mut g);
+    let r = g.rider(1).unwrap();
+    assert_eq!((r.kit.foot_ticks, r.hp), (0, 100));
+}
+
+#[test]
+fn a_nearby_rivals_loose_mount_stays_visible_in_a_busy_snapshot() {
+    let mut g = duel();
+    let at = Vec3::new(0., 0.001, -32.);
+    put(&mut g, 1, at);
+    for _ in 0..24 {
+        g.field.add(weapons::object(
+            ObjectKind::Egg,
+            2,
+            at + Vec3::Z * 5.,
+            Vec3::ZERO,
+            0,
+        ));
+    }
+    g.field.add(weapons::object(
+        ObjectKind::Bird,
+        2,
+        at + Vec3::Z,
+        Vec3::ZERO,
+        0,
+    ));
+    let mut s = g.snapshot(1).unwrap();
+    assert!(s.arena.objects.iter().any(|o| o.kind.is_bird()));
+    assert!(encode(&s).len() <= 1023);
+    s.separate_view_contacts();
+    assert!((at.z + 1. - s.own.pos.z - 1.72).abs() < 0.01);
+}
+
+#[test]
+fn a_returning_bird_passes_a_rival_without_carrying_them_to_the_new_spawn() {
+    let mut g = duel();
+    let start = Vec3::new(0., 0.001, -46.);
+    let rival = start + Vec3::Z * 8.;
+    let goal = start + Vec3::Z * 20.;
+    put(&mut g, 1, goal);
+    put(&mut g, 2, rival);
+    g.seats.get_mut(&1).unwrap().r.kit.foot_ticks = 60;
+    g.field.add(weapons::object(
+        ObjectKind::ReturningBird,
+        1,
+        start,
+        Vec3::ZERO,
+        0,
+    ));
+    for _ in 0..100 {
+        step(&mut g);
+    }
+    let bird = g.field.objects.iter().find(|b| b.kind.is_bird()).unwrap();
+    let travel = (g.rider(2).unwrap().pos - rival).with_y(0.).length();
+    println!("Rival displacement during the 20 m recall: {travel:.2} m");
+    assert!(travel < 3., "stationary rival carried {travel:.2} m");
+    assert!(g.rules.map.can_mount(&g.rider(1).unwrap(), bird.pos));
+}
+
+#[test]
+fn a_rider_and_a_loose_bird_can_separate_along_perpendicular_walls() {
+    let mut g = duel();
+    let map = ArenaId::Thornwatch;
+    let rider_start = Vec3::new(-27.138, 0.001, -28.519);
+    let bird_start = Vec3::new(-26.531, 0.001, -27.138);
+    put(&mut g, 1, rider_start);
+    g.field.add(weapons::object(
+        ObjectKind::Bird,
+        2,
+        bird_start,
+        Vec3::ZERO,
+        0,
+    ));
+    rider_contact::resolve(map, &mut g.seats, &mut g.field.objects);
+    let rider = g.rider(1).unwrap();
+    let bird = &g.field.objects[0];
+    assert!((rider.pos - bird.pos).with_y(0.).length() > 1.71);
+    assert!(rider.pos.z >= rider_start.z - 0.003);
+    assert!(bird.pos.x <= bird_start.x + 0.003);
+}
+
+#[test]
+fn two_loose_mounts_separate_and_each_accepts_its_own_jockey() {
+    let mut g = duel();
+    let origin = Vec3::new(0., 0.001, -32.);
+    for (id, side) in [(1, -1.), (2, 1.)] {
+        let x = Vec3::X * side;
+        put(&mut g, id, origin + x * 2.5);
+        g.seats.get_mut(&id).unwrap().r.kit.foot_ticks = 60;
+        g.field.add(weapons::object(
+            ObjectKind::Bird,
+            id,
+            origin + x * 0.5,
+            -x,
+            0,
+        ));
+    }
+    step(&mut g);
+    let mut poses = [Vec3::ZERO; 2];
+    for (i, id) in [1, 2].into_iter().enumerate() {
+        let s = g.snapshot(id).unwrap();
+        let bird = s
+            .arena
+            .objects
+            .iter()
+            .find(|o| o.id == s.arena.own_bird)
+            .unwrap();
+        poses[i] = unpack(bird.xyz);
+        g.seats.get_mut(&id).unwrap().last.buttons = JUMP;
+    }
+    assert!(poses[0].distance(poses[1]) > 1.70);
+    step(&mut g);
+    for (i, id) in [1, 2].into_iter().enumerate() {
+        let r = g.rider(id).unwrap();
+        assert_eq!(r.kit.foot_ticks, 0);
+        assert!(r.pos.distance(poses[i]) < 0.02);
+    }
+}
 #[test]
 fn egg_pickup_can_attack_and_launch_its_rider() {
+    // The v38 pad timer, ammo and splash; v39 has its own test below.
     let mut game = duel();
+    game.schema = 38;
     let pad = PADS[0].1;
     put(&mut game, 1, pad);
     put(&mut game, 2, pad + Vec3::Z * 6.);
@@ -196,11 +392,15 @@ fn egg_jump_predicts_the_authoritative_impulse_across_an_acknowledgement() {
     assert!(rider.vel.y > 8.);
     assert_eq!(rider.hp, 100);
     assert_eq!(game.rider(1).unwrap().hp, 80);
-    assert_eq!(rider.kit.slots[0].ammo, 5);
+    assert_eq!(
+        rider.kit.slots[0].ammo,
+        Balance::current().ammo(Weapon::Egg) - 1
+    );
 }
 #[test]
-fn a_fast_peck_bucks_a_survivor_and_a_different_jockey_can_steal_the_bird() {
+fn recording_v18_a_fast_peck_bucks_a_survivor_and_a_different_jockey_can_steal_the_bird() {
     let mut g = duel();
+    g.schema = 18;
     put(&mut g, 1, Vec3::new(0., 0.004, -30.));
     put(&mut g, 2, Vec3::new(0., 0.004, -28.));
     let s = g.seats.get_mut(&1).unwrap();
@@ -295,7 +495,9 @@ fn a_fast_peck_bucks_a_survivor_and_a_different_jockey_can_steal_the_bird() {
 }
 #[test]
 fn seed_zap_healing_and_slot_swaps_obey_their_limits() {
+    // The v38 limits; v39 has its own test below.
     let mut g = duel();
+    g.schema = 38;
     let p = PADS[2].1;
     put(&mut g, 1, p);
     put(&mut g, 2, p + Vec3::Z * 1.15);
@@ -326,12 +528,13 @@ fn seed_zap_healing_and_slot_swaps_obey_their_limits() {
     assert_eq!(g.rider(2).unwrap().hp, 35);
     assert_eq!(g.snapshot(1).unwrap().arena.timers[5], 900);
     let mut r = Rider::spawn(1, 0);
-    r.kit.collect(
+    r.kit.collect_at(
         Slot {
             weapon: Weapon::Zap,
             ammo: 3,
         },
         false,
+        Balance::at(38),
     );
     r.vel = Vec3::Z * 20.;
     let input = Input {
@@ -339,11 +542,133 @@ fn seed_zap_healing_and_slot_swaps_obey_their_limits() {
         ..Default::default()
     };
     for n in 1..36 {
-        assert!(super::weapons::trigger(1, &mut r, input, 0, n, 0).is_none());
+        assert!(super::weapons::trigger(1, &mut r, input, n, 0, None, 38).is_none());
     }
-    let shot = super::weapons::trigger(1, &mut r, input, 0, 36, 0).unwrap();
+    let shot = super::weapons::trigger(1, &mut r, input, 36, 0, None, 38).unwrap();
     assert_eq!(shot.damage, 100);
     assert_eq!(r.recharge, 90);
+}
+
+#[test]
+fn the_drop_owner_sees_the_same_reclaim_delay_the_authority_applies() {
+    let mut game = duel();
+    let at = Vec3::new(-31., 0., 72.);
+    put(&mut game, 1, at);
+    put(&mut game, 2, at + Vec3::Z * 6.);
+    let mut drop = weapons::object(ObjectKind::EggDrop, 1, at, Vec3::ZERO, 20 * HZ);
+    drop.ammo = 2;
+    game.field.add(drop);
+    game.schema = 33;
+    assert_eq!(game.snapshot(1).unwrap().arena.objects[0].yaw, 0);
+    game.schema = VERSION;
+
+    for (tick, delay) in [(0, HZ + 1), (HZ, 1), (HZ + 1, 0)] {
+        game.tick_no = tick;
+        let view = |rider| game.snapshot(rider).unwrap().arena.objects[0];
+        assert_eq!(u32::from(view(1).reclaim_delay(VERSION)), delay);
+        assert_eq!(view(2).reclaim_delay(VERSION), 0);
+        game.interact(&[]);
+        let slot = game.rider(1).unwrap().kit.slots[0];
+        if delay > 0 {
+            assert_eq!(slot.weapon, Weapon::Laser);
+            assert_eq!(game.field.objects.len(), 1);
+        } else {
+            assert_eq!((slot.weapon, slot.ammo), (Weapon::Egg, 2));
+            assert!(game.field.objects.is_empty());
+        }
+    }
+}
+
+#[test]
+fn overlapping_drops_choose_the_closest_weapon_the_rider_can_collect() {
+    let at = Vec3::new(-31., 0., 72.);
+    for (legacy, expected) in [(false, Weapon::Zap), (true, Weapon::Laser)] {
+        let mut game = duel();
+        if legacy {
+            game.schema = 33;
+        }
+        put(&mut game, 1, at);
+        put(&mut game, 2, at + Vec3::Z * 6.);
+        let kit = &mut game.seats.get_mut(&1).unwrap().r.kit;
+        kit.slots[0] = Slot {
+            weapon: Weapon::Egg,
+            ammo: Balance::current().ammo(Weapon::Egg),
+        };
+        for (kind, owner, distance) in [
+            (ObjectKind::EggDrop, 2, 0.15),
+            (ObjectKind::ZapDrop, 1, 0.25),
+            (ObjectKind::SeedDrop, 2, 1.20),
+            (ObjectKind::ZapDrop, 2, 0.80),
+        ] {
+            let mut drop = weapons::object(
+                kind,
+                owner,
+                at + Vec3::X * distance,
+                Vec3::ZERO,
+                game.tick_no + 20 * HZ,
+            );
+            drop.ammo = 2;
+            game.field.add(drop);
+        }
+        game.interact(&[]);
+        let slot = game.rider(1).unwrap().kit.slots[1];
+        assert_eq!(
+            slot.weapon, expected,
+            "recording rules version {}",
+            game.schema
+        );
+        let remaining: Vec<_> = game.field.objects.iter().map(|item| item.id).collect();
+        assert_eq!(
+            remaining,
+            if legacy {
+                vec![1, 2, 3, 4]
+            } else {
+                vec![1, 2, 3]
+            }
+        );
+        if !legacy {
+            assert_eq!(slot.ammo, 2);
+        }
+    }
+}
+
+#[test]
+fn holding_use_on_approach_swaps_once_until_released() {
+    for schema in [14, VERSION] {
+        let mut game = duel();
+        game.schema = schema;
+        let rider = game.seats.get_mut(&1).unwrap();
+        for weapon in [Weapon::Seed, Weapon::Zap] {
+            rider.r.kit.collect(
+                Slot {
+                    weapon,
+                    ammo: Balance::current().ammo(weapon),
+                },
+                false,
+            );
+        }
+        let pad = PADS[0].1;
+        rider.r.pos = pad + Vec3::Z * 4.;
+        rider.last.buttons = USE;
+        step(&mut game);
+        game.seats.get_mut(&1).unwrap().r.pos = pad;
+        step(&mut game);
+        if schema == 14 {
+            assert_eq!(game.rider(1).unwrap().kit.handheld(), Weapon::Zap);
+            continue;
+        }
+        assert_eq!(game.rider(1).unwrap().kit.handheld(), Weapon::Egg);
+        // The swapped-out Zap becomes eligible for recollection after one second.
+        for _ in 0..75 {
+            step(&mut game);
+        }
+        assert_eq!(game.rider(1).unwrap().kit.handheld(), Weapon::Egg);
+        game.seats.get_mut(&1).unwrap().last.buttons = 0;
+        step(&mut game);
+        game.seats.get_mut(&1).unwrap().last.buttons = USE;
+        step(&mut game);
+        assert_eq!(game.rider(1).unwrap().kit.handheld(), Weapon::Zap);
+    }
 }
 
 #[test]
@@ -363,6 +688,7 @@ fn hit_confirmation_only_follows_damage_and_equipped_gear_replicates_before_firi
     step(&mut game);
     assert_eq!(game.rider(1).unwrap().confirmed_hit, game.tick_no);
     assert_eq!(game.rider(2).unwrap().hurt_tick, game.tick_no);
+    assert_eq!(game.snapshot(1).unwrap().last_unseat, 0);
     let target = game.seats.get_mut(&2).unwrap();
     target.r.kit.collect(
         Slot {
@@ -418,6 +744,44 @@ fn every_grid_start_has_room_for_a_rolling_rider() {
             );
         }
     }
+}
+
+#[test]
+fn foot_respawn_uses_cover_from_a_rival_across_the_gorge() {
+    let map = ArenaId::RedGorge;
+    let shot = |schema| {
+        let mut game = Game::from_recorded_rules(
+            Rules {
+                map,
+                ..Default::default()
+            },
+            19,
+            schema,
+        )
+        .unwrap();
+        let mut down = Seat::new(game.grid_start(1, 0), false);
+        down.r.hp = 0;
+        down.r.dead = 1;
+        let threat = game.grid_start(2, 14);
+        game.seats.insert(1, down);
+        game.seats.insert(2, Seat::new(threat, false));
+        step(&mut game);
+        let fresh = game.rider(1).unwrap();
+        if schema >= SADDLE_RESPAWN_VERSION {
+            assert_eq!((fresh.hp, fresh.kit.foot_ticks), (100, 0));
+        } else {
+            assert_eq!(fresh.hp, 1);
+            assert!(fresh.kit.foot_ticks > 0);
+        }
+        (
+            fresh.pos.distance(threat.pos),
+            map.occluded(threat.eye(), fresh.eye()),
+        )
+    };
+    let (range, covered) = shot(26);
+    assert!((60. ..65.).contains(&range) && !covered);
+    assert!(shot(38).1);
+    assert!(shot(VERSION).1);
 }
 
 #[test]
@@ -487,8 +851,9 @@ fn visible_shotgun_grain_follows_the_simulated_spread_within_the_packet_budget()
 }
 
 #[test]
-fn the_pit_abutment_blocks_a_mount_and_the_nearest_clear_saddle_wins() {
+fn recording_v18_the_pit_abutment_blocks_a_mount_and_the_nearest_clear_saddle_wins() {
     let mut game = duel();
+    game.schema = 18;
     let jockey = Vec3::new(-20.6, 0.02, -59.5);
     put(&mut game, 1, jockey);
     let seat = game.seats.get_mut(&1).unwrap();
@@ -510,7 +875,7 @@ fn the_pit_abutment_blocks_a_mount_and_the_nearest_clear_saddle_wins() {
     };
     game.field.add(bird.clone());
     for _ in 0..40 {
-        game.interact();
+        game.interact(&[]);
     }
     assert_eq!(game.rider(1).unwrap().kit.mounting, 0);
     for (distance, livery) in [(1.5, 1), (0.75, 2)] {
@@ -521,7 +886,7 @@ fn the_pit_abutment_blocks_a_mount_and_the_nearest_clear_saddle_wins() {
         });
     }
     for _ in 0..30 {
-        game.interact();
+        game.interact(&[]);
     }
     assert_eq!(game.rider(1).unwrap().livery, 2);
     assert_eq!(
@@ -535,7 +900,7 @@ fn the_pit_abutment_blocks_a_mount_and_the_nearest_clear_saddle_wins() {
 }
 
 #[test]
-fn replacement_finds_a_grounded_run_up_and_keeps_race_speed_on_an_incline() {
+fn recording_v18_replacement_finds_a_grounded_run_up_and_keeps_race_speed_on_an_incline() {
     let map = ArenaId::Coop;
     let floor = |x, z| {
         let above = Vec3::new(x, 20., z);
@@ -548,6 +913,7 @@ fn replacement_finds_a_grounded_run_up_and_keeps_race_speed_on_an_incline() {
         ("lower pit", Vec3::new(-18., 0.004, -59.), 16384i16),
     ] {
         let mut game = duel();
+        game.schema = 18;
         put(&mut game, 1, pos);
         let seat = game.seats.get_mut(&1).unwrap();
         seat.r.kit.foot_ticks = 479;
@@ -615,4 +981,963 @@ fn an_approaching_bird_runs_around_the_pit_abutment() {
         }
     }
     panic!("bird remained at {bird:?}");
+}
+
+#[test]
+fn living_riders_block_head_on_and_slide_past_at_a_glance() {
+    let mut game = duel();
+    let at = Vec3::new(0., 0.004, -18.);
+    put(&mut game, 1, at - Vec3::Z * 2.);
+    put(&mut game, 2, at + Vec3::Z * 2.);
+    for (id, yaw, sign) in [(1, 0, 1.), (2, i16::MIN, -1.)] {
+        let seat = game.seats.get_mut(&id).unwrap();
+        seat.last = Input {
+            view: 1,
+            forward: 1,
+            yaw,
+            ..Default::default()
+        };
+        seat.r.vel = Vec3::Z * sign * 32.;
+    }
+    let mut old = game.clone();
+    old.schema = 17;
+    for _ in 0..65 {
+        step(&mut game);
+        step(&mut old);
+        let a = game.rider(1).unwrap();
+        let b = game.rider(2).unwrap();
+        assert!(a.pos.z < b.pos.z && a.pos.distance(b.pos) > 1.70);
+    }
+    assert!(old.rider(1).unwrap().pos.z > old.rider(2).unwrap().pos.z);
+    put(&mut game, 1, at - Vec3::new(0.64, 0., 1.0));
+    put(&mut game, 2, at + Vec3::new(0.64, 0., 1.0));
+    game.seats.get_mut(&1).unwrap().r.vel = Vec3::Z * 16.;
+    game.seats.get_mut(&2).unwrap().r.vel = Vec3::NEG_Z * 16.;
+    for _ in 0..26 {
+        step(&mut game);
+    }
+    let a = game.rider(1).unwrap();
+    let b = game.rider(2).unwrap();
+    assert!(a.pos.z > b.pos.z && a.pos.x < -0.85 && b.pos.x > 0.85);
+    let mut over = duel();
+    put(&mut over, 1, at + Vec3::Y * 3.);
+    put(&mut over, 2, at + Vec3::X * 0.1);
+    step(&mut over);
+    assert!(over.rider(1).unwrap().pos.x.abs() < 0.001);
+}
+
+#[test]
+fn sights_follow_the_first_shootable_actor_and_ignore_temporary_birds() {
+    let origin = Vec3::new(0., 0.006, -32.);
+    for (schema, bird_z, kind, blocked) in [
+        (VERSION, 4., ObjectKind::Bird, true),
+        (VERSION, 4., ObjectKind::ReturningBird, true),
+        (VERSION, 12., ObjectKind::Bird, false),
+        (18, 4., ObjectKind::Bird, false),
+    ] {
+        let mut game = duel();
+        game.schema = schema;
+        put(&mut game, 1, origin);
+        put(&mut game, 2, origin + Vec3::Z * 9.);
+        step(&mut game);
+        game.field.add(weapons::object(
+            kind,
+            2,
+            origin + Vec3::Z * bird_z,
+            Vec3::ZERO,
+            0,
+        ));
+        let s = game.snapshot(1).unwrap();
+        let sight = s.primary_sight(Vec3::Z);
+        let expected = if blocked {
+            AimTarget::LooseBird(game.field.serial)
+        } else {
+            AimTarget::Rider(2)
+        };
+        assert_eq!(sight.target, Some(expected));
+        game.shoot(weapons::Shot {
+            id: 1,
+            eye: s.own.eye(),
+            dir: Vec3::Z,
+            velocity: Vec3::ZERO,
+            weapon: Weapon::Laser,
+            damage: 25,
+            view: game.tick_no,
+        });
+        assert!(sight.point.distance(game.rider(1).unwrap().beam) < 0.015);
+        assert_eq!(game.rider(2).unwrap().hp, if blocked { 100 } else { 75 });
+    }
+}
+
+#[test]
+fn primary_fire_pecks_a_close_visible_rival_and_preserves_other_weapons() {
+    let at = Vec3::new(0., 0.004, -18.);
+    for (offset, expected) in [
+        (Vec3::new(0., 0., 2.4), Weapon::Peck),
+        (Vec3::new(0.68, 0., 1.8), Weapon::Peck),
+        (Vec3::new(0., 0., 5.), Weapon::Laser),
+        (Vec3::new(0., 0., -1.8), Weapon::Laser),
+        (Vec3::new(1.8, 0., 0.08), Weapon::Laser),
+        (Vec3::new(0., 4., 1.3), Weapon::Laser),
+    ] {
+        let mut game = duel();
+        put(&mut game, 1, at);
+        put(&mut game, 2, at + offset);
+        let mut preview = game.snapshot(1).unwrap();
+        let sight = preview.primary_sight(Vec3::Z);
+        assert_eq!(sight.weapon, expected);
+        assert_eq!(preview.primary_pecks(Vec3::Z), expected == Weapon::Peck);
+        preview.version = 17;
+        assert!(!preview.primary_pecks(Vec3::Z));
+        let shooter = game.seats.get_mut(&1).unwrap();
+        shooter.last = Input {
+            buttons: FIRE,
+            view: 1,
+            ..Default::default()
+        };
+        step(&mut game);
+        let shooter = game.rider(1).unwrap();
+        assert_eq!(shooter.kit.last_weapon, expected, "offset {offset}");
+        if expected == Weapon::Peck {
+            assert_eq!(sight.target, Some(AimTarget::Rider(2)));
+            assert!(shooter.beam.distance(sight.point) < 0.02);
+            assert_eq!(game.rider(2).unwrap().hp, 75);
+            assert_eq!(shooter.heat, 0.);
+        }
+    }
+    // The thin enamel stanchion by the start line blocks a peck.
+    let mut covered = duel();
+    put(&mut covered, 1, Vec3::new(8.7, 1.11, -33.55));
+    put(&mut covered, 2, Vec3::new(8.7, 1.11, -31.23));
+    covered.seats.get_mut(&1).unwrap().last.buttons = FIRE;
+    step(&mut covered);
+    assert_eq!(covered.rider(1).unwrap().kit.last_weapon, Weapon::Laser);
+    assert_eq!(covered.rider(2).unwrap().hp, 100);
+    for weapon in [Weapon::Egg, Weapon::Seed, Weapon::Sling] {
+        let mut game = duel();
+        put(&mut game, 1, at);
+        put(&mut game, 2, at + Vec3::Z * 2.);
+        let s = game.seats.get_mut(&1).unwrap();
+        if weapon == Weapon::Sling {
+            s.r.kit.foot_ticks = 10;
+        } else {
+            s.r.kit.collect(Slot { weapon, ammo: 3 }, true);
+        }
+        s.last.buttons = FIRE;
+        step(&mut game);
+        assert_eq!(game.rider(1).unwrap().kit.last_weapon, weapon);
+    }
+}
+
+#[test]
+fn dedicated_peck_follows_the_close_target_even_when_carrying_a_launcher() {
+    let at = Vec3::new(0., 0.004, -18.);
+    for schema in [27, VERSION] {
+        for carrying_egg in [false, true] {
+            let mut game = duel();
+            game.schema = schema;
+            put(&mut game, 1, at);
+            put(&mut game, 2, at + Vec3::new(0.8, 0., 1.8));
+            let seat = game.seats.get_mut(&1).unwrap();
+            if carrying_egg {
+                seat.r.kit.collect(
+                    Slot {
+                        weapon: Weapon::Egg,
+                        ammo: 3,
+                    },
+                    true,
+                );
+            }
+            seat.last.buttons = MELEE;
+            step(&mut game);
+            let shooter = game.rider(1).unwrap();
+            assert_eq!(shooter.kit.last_weapon, Weapon::Peck);
+            assert_eq!(
+                game.rider(2).unwrap().hp,
+                if schema == 27 { 100 } else { 75 }
+            );
+            let frame = game.snapshot(1).unwrap();
+            assert_eq!(frame.confirmed_peck, schema == VERSION);
+            if schema == VERSION {
+                assert!(Snapshot::read(&encode(&frame)).unwrap().confirmed_peck);
+                let restored =
+                    Game::restore(&encode(&game.rules), &game.checkpoint().unwrap()).unwrap();
+                assert!(restored.snapshot(1).unwrap().confirmed_peck);
+            }
+            if carrying_egg {
+                assert_eq!(shooter.kit.handheld(), Weapon::Egg);
+                assert_eq!(shooter.kit.slots[0].ammo, 3);
+            }
+        }
+    }
+}
+
+#[test]
+fn one_blast_credits_both_dismounted_jockeys_at_the_impact_tick() {
+    let mut g = duel();
+    let at = Vec3::new(0., 0.004, -24.);
+    g.seats.insert(3, g.start_seat(3, false));
+    put(&mut g, 1, at - Vec3::Z * 10.);
+    for (id, side) in [(2, -1.), (3, 1.)] {
+        put(&mut g, id, at + Vec3::X * side);
+        let rider = &mut g.seats.get_mut(&id).unwrap().r;
+        rider.kit.foot_ticks = 60;
+        rider.hp = 1;
+    }
+    g.field.add(weapons::object(
+        ObjectKind::Egg,
+        1,
+        at + Vec3::Y,
+        Vec3::ZERO,
+        1,
+    ));
+    step(&mut g);
+    let award = FragAward {
+        tick: g.tick_no,
+        points: 2,
+    };
+    let wire = encode(&g.snapshot(1).unwrap());
+    assert_eq!(Snapshot::read(&wire).unwrap().last_frag, award);
+    assert_eq!(g.rider(1).unwrap().score, 2);
+    for target in [2, 3] {
+        let victim = Snapshot::read(&encode(&g.snapshot(target).unwrap())).unwrap();
+        assert_eq!(victim.last_frag, FragAward::default());
+        assert_eq!(victim.eliminated_by, Some(1));
+    }
+    let mut restored = Game::restore(&encode(&g.rules), &g.checkpoint().unwrap()).unwrap();
+    for _ in 0..80 {
+        step(&mut restored);
+    }
+    assert_eq!(restored.snapshot(1).unwrap().last_frag, award);
+    assert_eq!(restored.snapshot(2).unwrap().eliminated_by, Some(1));
+    for _ in 0..42 {
+        step(&mut restored);
+    }
+    assert_eq!(restored.snapshot(2).unwrap().eliminated_by, None);
+}
+
+#[test]
+fn an_egg_landing_during_a_missed_peck_keeps_its_own_hit_feedback() {
+    let mut game = duel();
+    let at = Vec3::new(0., 0.004, -24.);
+    put(&mut game, 1, at - Vec3::Z * 10.);
+    put(&mut game, 2, at);
+    game.field.add(weapons::object(
+        ObjectKind::Egg,
+        1,
+        at + Vec3::Y,
+        Vec3::ZERO,
+        1,
+    ));
+    game.seats.get_mut(&1).unwrap().last.buttons = MELEE;
+    step(&mut game);
+    let snapshot = game.snapshot(1).unwrap();
+    assert_eq!(snapshot.own.kit.last_weapon, Weapon::Peck);
+    assert_eq!(snapshot.own.shot, game.tick_no);
+    assert_eq!(snapshot.own.confirmed_hit, game.tick_no);
+    assert_eq!(game.rider(2).unwrap().hit_by, Weapon::Egg);
+    assert!(!snapshot.confirmed_peck);
+}
+
+#[test]
+fn a_rider_pinned_against_the_coop_rail_stays_in_bounds_and_blocks_the_chaser() {
+    let mut game = duel();
+    put(&mut game, 1, Vec3::new(62.8, 0.004, 22.));
+    put(&mut game, 2, Vec3::new(67.13, 0.004, 22.));
+    let s = game.seats.get_mut(&1).unwrap();
+    s.last = Input {
+        forward: 1,
+        yaw: 16384,
+        ..Default::default()
+    };
+    s.r.vel = Vec3::X * 25.;
+    for _ in 0..120 {
+        step(&mut game);
+        let a = game.rider(1).unwrap();
+        let b = game.rider(2).unwrap();
+        assert!(
+            b.pos.x <= 67.15 && b.pos.x - a.pos.x >= 1.715,
+            "{} {}",
+            a.pos,
+            b.pos
+        );
+    }
+    let a = game.rider(1).unwrap();
+    let seat = game.seats.get_mut(&2).unwrap();
+    seat.r.dead = 120;
+    seat.r.hp = 0;
+    for _ in 0..65 {
+        step(&mut game);
+    }
+    assert!(game.rider(1).unwrap().pos.x > a.pos.x + 1.);
+}
+
+#[test]
+fn a_remount_tap_waits_up_to_six_ticks_for_its_own_reachable_bird() {
+    let origin = Vec3::new(0., 0.006, -32.);
+    for (schema, arrival, should_mount) in
+        [(23, 3, false), (24, 0, true), (24, 6, true), (24, 7, false)]
+    {
+        let mut game = duel();
+        game.schema = schema;
+        put(&mut game, 1, origin);
+        let jockey = &mut game.seats.get_mut(&1).unwrap().r;
+        jockey.hp = 1;
+        jockey.kit.foot_ticks = 30;
+        for (owner, distance) in [(1, 10.), (2, 1.8)] {
+            game.field.add(weapons::object(
+                ObjectKind::Bird,
+                owner,
+                origin + Vec3::X * distance,
+                Vec3::ZERO,
+                0,
+            ));
+        }
+        for tick in 0..=arrival {
+            assert!(game.rider(1).unwrap().kit.foot_ticks > 0);
+            if tick == arrival {
+                let pos = game.rider(1).unwrap().pos + Vec3::Z * 1.8;
+                game.field
+                    .objects
+                    .iter_mut()
+                    .find(|b| b.owner == 1 && b.kind.is_bird())
+                    .unwrap()
+                    .pos = pos;
+            }
+            game.seats.get_mut(&1).unwrap().last.buttons = if tick == 0 { JUMP } else { 0 };
+            step(&mut game);
+        }
+        assert_eq!(
+            game.rider(1).unwrap().kit.foot_ticks == 0,
+            should_mount,
+            "v{schema} arrival {arrival}"
+        );
+        assert!(
+            game.field
+                .objects
+                .iter()
+                .any(|b| b.owner == 2 && b.kind.is_bird())
+        );
+    }
+}
+
+#[test]
+fn a_shot_looses_the_mount_and_only_the_next_hit_on_the_jockey_scores() {
+    let mut g = duel();
+    g.seats.insert(3, g.start_seat(3, false));
+    put(&mut g, 1, Vec3::new(0., 0.006, -32.));
+    put(&mut g, 2, Vec3::new(0., 0.006, -24.));
+    g.seats.get_mut(&2).unwrap().r.hp = 25;
+    g.seats.get_mut(&1).unwrap().last.buttons = FIRE;
+    step(&mut g);
+    g.seats.get_mut(&1).unwrap().last.buttons = 0;
+    let ejected = g.rider(2).unwrap();
+    let unseat_tick = g.tick_no;
+    let packet = encode(&g.snapshot(1).unwrap());
+    assert_eq!(Snapshot::read(&packet).unwrap().last_unseat, unseat_tick);
+    for observer in [2, 3] {
+        assert_eq!(g.snapshot(observer).unwrap().last_unseat, 0);
+    }
+    let restored = Game::restore(&encode(&g.rules), &g.checkpoint().unwrap()).unwrap();
+    assert_eq!(restored.snapshot(1).unwrap().last_unseat, unseat_tick);
+    assert!(ejected.kit.foot_ticks > 0 && ejected.vel.y > 4. && ejected.hp == 1);
+    assert_eq!(g.rider(1).unwrap().score, 0);
+    let bird_id = g.snapshot(2).unwrap().arena.own_bird;
+    assert_ne!(bird_id, 0);
+    for _ in 0..60 {
+        let wire = encode(&g.snapshot(1).unwrap());
+        let decoded = Snapshot::read(&wire).unwrap();
+        let remote = decoded.others.iter().find(|other| other.id == 2).unwrap();
+        assert_eq!(
+            remote.motion.recovering_on_foot(),
+            g.rider(2).unwrap().kit.recovering_on_foot(),
+        );
+        step(&mut g);
+    }
+    let bird = |g: &Game| {
+        g.field
+            .objects
+            .iter()
+            .find(|o| o.id == bird_id)
+            .unwrap()
+            .pos
+    };
+    let before = bird(&g);
+    let eye = g.rider(1).unwrap().eye();
+    let shoot = |g: &mut Game, at: Vec3| {
+        g.shoot(weapons::Shot {
+            id: 1,
+            eye,
+            dir: (at - eye).normalize(),
+            velocity: Vec3::ZERO,
+            weapon: Weapon::Laser,
+            damage: 25,
+            view: g.tick_no,
+        });
+    };
+    shoot(&mut g, before + Vec3::Y);
+    assert_eq!(g.snapshot(1).unwrap().last_unseat, unseat_tick);
+    for _ in 0..90 {
+        step(&mut g);
+    }
+    let ran = bird(&g).distance(before);
+    assert!((4.5..12.).contains(&ran), "flee distance {ran}");
+    assert_eq!(g.rider(2).unwrap().hp, 1);
+    assert_eq!(g.rider(1).unwrap().score, 0);
+    let target = g.rider(2).unwrap().pos + Vec3::Y;
+    shoot(&mut g, target);
+    assert_eq!(g.rider(2).unwrap().dead, 120);
+    assert_eq!(g.snapshot(1).unwrap().last_unseat, unseat_tick);
+    assert_eq!(g.rider(1).unwrap().score, 1);
+    // Up to v38 the respawn is on foot and the ostrich runs to it. From v39
+    // the respawn is mounted (see the saddle respawn tests).
+    g.schema = 38;
+    for _ in 0..120 {
+        step(&mut g);
+    }
+    let spawn = g.rider(2).unwrap().pos;
+    assert!(spawn.distance(target) > 15.);
+    assert_eq!(g.snapshot(2).unwrap().arena.own_bird, bird_id);
+    let mut top = 0.0_f32;
+    for _ in 0..420 {
+        let prior = bird(&g);
+        step(&mut g);
+        top = top.max(bird(&g).distance(prior) / DT);
+        if g.field
+            .objects
+            .iter()
+            .any(|o| o.id == bird_id && o.kind == ObjectKind::Bird)
+        {
+            break;
+        }
+    }
+    assert!(top > MAX_RIDE_SPEED);
+    assert!(g.rules.map.can_mount(&g.rider(2).unwrap(), bird(&g)));
+    for _ in 0..30 {
+        step(&mut g);
+    }
+    assert!(g.rider(2).unwrap().kit.foot_ticks > 0);
+    g.seats.get_mut(&2).unwrap().last.buttons = JUMP;
+    step(&mut g);
+    let seated = g.rider(2).unwrap();
+    assert_eq!((seated.kit.foot_ticks, seated.hp), (0, 100));
+    assert_eq!(g.snapshot(2).unwrap().arena.own_bird, 0);
+}
+
+#[test]
+fn a_shot_at_a_loose_bird_beside_a_rail_starts_a_chase() {
+    for map in ArenaId::ALL {
+        for (x, z, heading) in [
+            (67.1, 0., Vec3::X),
+            (-67.1, 0., Vec3::NEG_X),
+            (67.1, 108.1, (Vec3::X + Vec3::Z).normalize()),
+        ] {
+            let mut game = duel();
+            game.rules.map = map;
+            step(&mut game);
+            let start = Vec3::new(x, 0.006, z);
+            game.field
+                .add(weapons::object(ObjectKind::Bird, 2, start, Vec3::ZERO, 0));
+            game.shoot(weapons::Shot {
+                id: 1,
+                eye: start + Vec3::Y - heading * 2.,
+                dir: heading,
+                velocity: Vec3::ZERO,
+                weapon: Weapon::Laser,
+                damage: 25,
+                view: game.tick_no,
+            });
+            assert!(game.field.objects.last().unwrap().ammo > 0);
+            for _ in 0..34 {
+                step(&mut game);
+            }
+            let end = game.field.objects.last().unwrap().pos;
+            let ran = (end - start).with_y(0.).length();
+            assert!(ran > 4.5, "{map:?} from {start:?} ran {ran:.3} m");
+            assert!(end.x.abs() < 68. && end.z.abs() < 109.);
+        }
+    }
+}
+
+#[test]
+fn a_recalled_ostrich_reaches_every_arena_spawn_from_across_the_map() {
+    let mut failures = vec![];
+    for map in ArenaId::ALL {
+        for goal in 1..=16 {
+            for start in (1..=16).filter(|&s| s != goal) {
+                let r = Rider::spawn_for(map, goal, 0);
+                let from = Rider::spawn_for(map, start, 0).pos;
+                let mut bird =
+                    weapons::object(ObjectKind::ReturningBird, goal, from, Vec3::ZERO, 0);
+                for _ in 0..420 {
+                    let before = bird.pos;
+                    companion::advance(map, &mut bird, Some(r));
+                    assert!(bird.pos.distance(before) < 1.8);
+                    assert!(
+                        map.trace(before + Vec3::Y * 0.025, bird.pos - before, RADIUS, HEIGHT)
+                            .is_none(),
+                        "sweep {map:?} {start}->{goal}: {before} to {}",
+                        bird.pos
+                    );
+                    if bird.kind == ObjectKind::Bird {
+                        break;
+                    }
+                }
+                if !map.can_mount(&r, bird.pos) {
+                    failures.push((map, start, goal, bird.pos, r.pos));
+                }
+            }
+        }
+    }
+    assert!(
+        failures.is_empty(),
+        "{} unreachable routes: {:?}",
+        failures.len(),
+        &failures[..failures.len().min(8)]
+    );
+}
+
+#[test]
+fn a_loose_bird_survives_shotgun_grain_and_explosions() {
+    for kind in [ObjectKind::Seed, ObjectKind::Egg] {
+        let mut g = duel();
+        let p = Vec3::new(0., 0.006, -25.);
+        put(&mut g, 1, p - Vec3::Z * 10.);
+        put(&mut g, 2, p + Vec3::X * 8.);
+        g.seats.get_mut(&2).unwrap().r.kit.foot_ticks = 70;
+        g.field
+            .add(weapons::object(ObjectKind::Bird, 2, p, Vec3::ZERO, 0));
+        let bird_id = g.field.serial;
+        g.field.add(weapons::object(
+            kind,
+            1,
+            p + Vec3::Y - Vec3::Z * 2.,
+            Vec3::Z * 40.,
+            100,
+        ));
+        for _ in 0..60 {
+            step(&mut g);
+        }
+        let bird = g.field.objects.iter().find(|o| o.id == bird_id).unwrap();
+        assert!(
+            bird.pos.distance(p) > 4.,
+            "{kind:?} did not startle the bird"
+        );
+        assert_eq!(g.rider(2).unwrap().hp, 100);
+        assert_eq!(g.rider(1).unwrap().score, 0);
+    }
+}
+
+#[test]
+fn short_gate_jumps_count_the_takeoff_until_landing() {
+    let rules = Rules {
+        practice: true,
+        ..Rules::default()
+    };
+    for (gate, strafe, yaw_delta, buttons, airborne_start, run_up, should_pass) in [
+        (0, 0, 0, JUMP, false, 1., true),
+        (0, 0, 0, 0, false, 1., false),
+        (0, 0, 0, EGG_JUMP, false, 1., false),
+        (0, 0, 0, JUMP, true, 1., false),
+        (0, 0, 0, JUMP, false, 13., false),
+        (3, 1, 120, JUMP, false, 1., true),
+        (3, -1, -120, JUMP, false, 1., true),
+        (3, 1, -120, JUMP, false, 1., false),
+        (3, 0, 0, JUMP, false, 1., false),
+    ] {
+        let mut game = Game::new(rules, 73);
+        let mut seat = game.start_seat(1, false);
+        let (x, z, _) = GATES[gate as usize];
+        seat.r.pos = Vec3::new(
+            x,
+            if airborne_start { 2. } else { 0.001 },
+            z - GATE_RADIUS_SQUARED.sqrt() - run_up,
+        );
+        seat.r.vel = Vec3::Z * 12.;
+        seat.trial.gate = gate;
+        seat.last = Input {
+            forward: 1,
+            side: strafe,
+            yaw: yaw_delta,
+            buttons,
+            ..Input::default()
+        };
+        game.seats.insert(1, seat);
+        step(&mut game);
+        let seat = game.seats.get_mut(&1).unwrap();
+        seat.last.buttons = 0;
+        seat.last.side = 0;
+        let mut entered = false;
+        for _ in 0..160 {
+            step(&mut game);
+            let r = game.rider(1).unwrap();
+            entered |= r.pos.with_y(0.).distance_squared(Vec3::new(x, 0., z)) < GATE_RADIUS_SQUARED;
+        }
+        assert!(entered);
+        assert_eq!(
+            game.snapshot(1).unwrap().trial.gate > gate,
+            should_pass,
+            "gate {gate}, side {strafe}, turn {yaw_delta}, buttons {buttons}, airborne {airborne_start}, run-up {run_up}"
+        );
+    }
+}
+
+/// A game under `schema` with two riders, rider 1 knocked out and due to
+/// respawn on the next tick, and its loose ostrich left on the field.
+fn knocked_out(schema: u8) -> Game {
+    let mut g = Game::from_recorded_rules(Rules::default(), 19, schema).unwrap();
+    for id in [1, 2] {
+        g.seats.insert(id, Seat::new(g.grid_start(id, 0), false));
+    }
+    put(&mut g, 2, Vec3::new(0., 0.006, -24.));
+    let down = g.seats.get_mut(&1).unwrap();
+    down.r.hp = 0;
+    down.r.dead = 1;
+    down.r.kit.foot_ticks = 40;
+    let mut bird = weapons::object(ObjectKind::Bird, 1, Vec3::new(30., 0., 30.), Vec3::ZERO, 0);
+    bird.livery = 7;
+    g.field.add(bird);
+    g
+}
+
+#[test]
+fn a_respawn_is_mounted_at_full_health_from_v39_and_on_foot_before() {
+    for schema in [38, VERSION] {
+        let mut g = knocked_out(schema);
+        step(&mut g);
+        let r = g.rider(1).unwrap();
+        let birds: Vec<_> = g
+            .field
+            .objects
+            .iter()
+            .filter(|o| o.owner == 1 && o.kind.is_bird())
+            .map(|o| o.kind)
+            .collect();
+        assert_eq!(r.dead, 0, "v{schema}");
+        assert_eq!(r.spawn_tick, g.tick_no);
+        if schema >= SADDLE_RESPAWN_VERSION {
+            assert_eq!((r.hp, r.kit.foot_ticks), (100, 0));
+            assert!((r.speed() - 8.).abs() < 0.01, "rolling start");
+            assert!(birds.is_empty(), "the old ostrich leaves the field");
+            assert_eq!(g.snapshot(1).unwrap().arena.own_bird, 0);
+        } else {
+            assert_eq!(r.hp, 1);
+            assert!(r.kit.foot_ticks > 0);
+            assert_eq!(birds, [ObjectKind::ReturningBird]);
+        }
+    }
+}
+
+#[test]
+fn spawn_protection_blocks_hits_until_two_seconds_pass_or_the_rider_fires() {
+    let laser = |g: &mut Game| {
+        let target = g.rider(1).unwrap().pos + Vec3::Y;
+        let eye = g.rider(2).unwrap().eye();
+        g.shoot(weapons::Shot {
+            id: 2,
+            eye,
+            dir: (target - eye).normalize(),
+            velocity: Vec3::ZERO,
+            weapon: Weapon::Laser,
+            damage: 25,
+            view: g.tick_no,
+        });
+    };
+    // v38 has no protection: the jockey on foot falls to the first hit.
+    let mut old = knocked_out(38);
+    step(&mut old);
+    for _ in 0..18 {
+        step(&mut old);
+    }
+    // Keep the returning ostrich out of the line of fire.
+    old.field.objects.retain(|o| !o.kind.is_bird());
+    put(&mut old, 1, Vec3::new(0., 0.006, -32.));
+    // Lag compensation reads the rewind history, so record the new spot.
+    step(&mut old);
+    assert_eq!(old.rider(1).unwrap().hp, 1);
+    assert!(old.snapshot(1).unwrap().spawn_shield().is_none());
+    laser(&mut old);
+    assert_eq!(old.rider(1).unwrap().dead, 120);
+
+    for fire in [false, true] {
+        let mut g = knocked_out(VERSION);
+        step(&mut g);
+        let spawned = g.tick_no;
+        put(&mut g, 1, Vec3::new(0., 0.006, -32.));
+        assert_eq!(g.snapshot(1).unwrap().spawn_shield(), Some(1.));
+        let seen = g.snapshot(2).unwrap();
+        let remote = seen.others.iter().find(|o| o.id == 1).unwrap();
+        assert!(remote.motion.shielded());
+        let shooter = g.rider(2).unwrap();
+        laser(&mut g);
+        let r = g.rider(1).unwrap();
+        assert_eq!((r.hp, r.hurt_tick), (100, 0), "fire {fire}");
+        // A blocked hit confirms nothing for the shooter and records nothing.
+        assert_eq!(g.rider(2).unwrap().confirmed_hit, shooter.confirmed_hit);
+        assert!(g.team_audit().hits.is_empty());
+        assert_eq!(g.kill_records().count(), 0);
+        if fire {
+            // Aimed in this life, so the respawn does not discard the press.
+            let seat = g.seats.get_mut(&1).unwrap();
+            seat.last.view = g.tick_no;
+            seat.last.buttons = FIRE;
+            step(&mut g);
+            g.seats.get_mut(&1).unwrap().last.buttons = 0;
+            assert!(g.tick_no - spawned < SPAWN_SHIELD_TICKS);
+        } else {
+            while g.tick_no < spawned + SPAWN_SHIELD_TICKS - 1 {
+                step(&mut g);
+                put(&mut g, 1, Vec3::new(0., 0.006, -32.));
+            }
+            assert!(g.snapshot(1).unwrap().spawn_shield().is_some());
+            laser(&mut g);
+            assert_eq!(g.rider(1).unwrap().hp, 100, "still shielded");
+            step(&mut g);
+            put(&mut g, 1, Vec3::new(0., 0.006, -32.));
+        }
+        assert!(
+            g.snapshot(1).unwrap().spawn_shield().is_none(),
+            "fire {fire}"
+        );
+        let seen = g.snapshot(2).unwrap();
+        assert!(!seen.others.iter().any(|o| o.id == 1 && o.motion.shielded()));
+        laser(&mut g);
+        assert!(g.rider(1).unwrap().hp < 100, "fire {fire}");
+    }
+}
+
+#[test]
+fn bots_respawn_mounted_and_do_not_wait_for_a_missing_bird_from_v39() {
+    for schema in [38, VERSION] {
+        let rules = Rules {
+            bots: 1,
+            seats: 2,
+            ..Rules::default()
+        };
+        let mut g = Game::from_recorded_rules(rules, 19, schema).unwrap();
+        step(&mut g);
+        let bot = 1001;
+        let seat = g.seats.get_mut(&bot).unwrap();
+        seat.r.hp = 0;
+        seat.r.dead = 1;
+        seat.r.kit.foot_ticks = 40;
+        let mut bird = weapons::object(
+            ObjectKind::Bird,
+            bot,
+            Vec3::new(30., 0., 30.),
+            Vec3::ZERO,
+            0,
+        );
+        bird.livery = 7;
+        g.field.add(bird);
+        step(&mut g);
+        let mut on_foot = 0;
+        for _ in 0..600 {
+            step(&mut g);
+            let r = g.rider(bot).unwrap();
+            if r.kit.foot_ticks > 0 {
+                on_foot += 1;
+            }
+            if schema >= SADDLE_RESPAWN_VERSION {
+                assert!(
+                    !g.field
+                        .objects
+                        .iter()
+                        .any(|o| o.owner == bot && o.kind.is_bird()),
+                    "no bird to fetch at tick {}",
+                    g.tick_no
+                );
+                // Mounted, so the brain neither presses use for a saddle nor heads for a bird.
+                assert_eq!(g.seats[&bot].last.buttons & USE, 0);
+            }
+        }
+        if schema >= SADDLE_RESPAWN_VERSION {
+            assert_eq!(on_foot, 0);
+        } else {
+            assert!(on_foot > 0, "v38 respawns on foot and waits for the bird");
+        }
+    }
+}
+
+#[test]
+fn v39_pickups_carry_more_return_sooner_and_eggs_reach_further() {
+    for (schema, egg, seed, zap, pad, zap_pad, charge) in
+        [(38, 6, 8, 3, 20, 45, 60), (VERSION, 10, 12, 4, 8, 12, 36)]
+    {
+        assert_eq!(Balance::at(schema).ammo(Weapon::Egg), egg);
+        assert_eq!(Balance::at(schema).ammo(Weapon::Seed), seed);
+        assert_eq!(Balance::at(schema).ammo(Weapon::Zap), zap);
+        assert_eq!(Balance::at(schema).pad_cooldown(Item::Egg), pad * HZ);
+        assert_eq!(Balance::at(schema).pad_cooldown(Item::Seed), pad * HZ);
+        assert_eq!(Balance::at(schema).pad_cooldown(Item::Zap), zap_pad * HZ);
+        assert_eq!(Balance::at(schema).pad_cooldown(Item::Health), 15 * HZ);
+        assert_eq!(Balance::at(schema).charge_ticks(0.), charge);
+        let mut g = duel();
+        g.schema = schema;
+        put(&mut g, 1, PADS[0].1);
+        step(&mut g);
+        let r = g.rider(1).unwrap();
+        assert_eq!(r.kit.slots[0].ammo, egg, "v{schema}");
+        assert_eq!(g.field.pads[0], g.tick_no + pad * HZ);
+        // An egg bursting three metres from a rival: splash only from v39.
+        let rival = Vec3::new(0., 0.006, -24.);
+        put(&mut g, 2, rival);
+        let egg = weapons::object(
+            ObjectKind::Egg,
+            1,
+            rival + Vec3::new(3., 1., 0.),
+            Vec3::ZERO,
+            0,
+        );
+        g.explode(&egg, None);
+        let hurt = g.rider(2).unwrap().hp < 100;
+        assert_eq!(hurt, schema >= SADDLE_RESPAWN_VERSION, "v{schema}");
+    }
+    // A rider hopping over a pad collects from v39.
+    let pad = PADS[2].1;
+    for (offset, old, new) in [
+        (Vec3::Y * 1.5, true, true),
+        (Vec3::Y * 3., false, true),
+        (Vec3::new(2., 0.5, 0.), false, true),
+        (Vec3::Y * 4., false, false),
+        (Vec3::X * 2.5, false, false),
+    ] {
+        assert_eq!(Balance::at(38).on_pad(pad + offset, pad), old, "{offset}");
+        assert_eq!(
+            Balance::current().on_pad(pad + offset, pad),
+            new,
+            "{offset}"
+        );
+    }
+}
+
+#[test]
+fn from_v39_a_direct_egg_unseats_and_a_frag_drops_every_loaded_slot() {
+    for schema in [38, VERSION] {
+        let v39 = schema >= SADDLE_RESPAWN_VERSION;
+        let mut g = duel();
+        g.schema = schema;
+        let rival = Vec3::new(0., 0.006, -24.);
+        put(&mut g, 2, rival);
+        // A slow direct hit on a full-health mounted rider.
+        let egg = weapons::object(ObjectKind::Egg, 1, rival + Vec3::Y, Vec3::ZERO, 0);
+        g.explode(&egg, Some(2));
+        let r = g.rider(2).unwrap();
+        assert_eq!(r.kit.foot_ticks > 0, v39, "v{schema}");
+        assert_eq!(r.hp, if v39 { 1 } else { 20 }, "v{schema}");
+        // A frag with both slots loaded.
+        let seat = g.seats.get_mut(&2).unwrap();
+        seat.r.hp = 1;
+        seat.r.kit.foot_ticks = 40;
+        seat.r.kit.slots = [
+            Slot {
+                weapon: Weapon::Egg,
+                ammo: 3,
+            },
+            Slot {
+                weapon: Weapon::Seed,
+                ammo: 5,
+            },
+        ];
+        seat.r.kit.selected = 1;
+        g.field.objects.clear();
+        g.damage(1, 2, 25, false, Weapon::Laser, rival, false);
+        assert_eq!(g.rider(2).unwrap().dead, 120);
+        let drops = g
+            .field
+            .objects
+            .iter()
+            .filter(|o| o.kind.dropped_weapon().is_some())
+            .count();
+        assert_eq!(drops, if v39 { 2 } else { 1 }, "v{schema}");
+    }
+}
+
+/// Rider 1 freshly respawned under `schema` at the middle of a line from
+/// rider 2 (the shooter) to rider 3, eight metres on each side.
+fn shield_in_the_middle(schema: u8) -> Game {
+    let mut g = knocked_out(schema);
+    g.seats.insert(3, Seat::new(g.grid_start(3, 0), false));
+    step(&mut g);
+    for _ in 0..2 {
+        put(&mut g, 1, Vec3::new(0., 0.006, -32.));
+        put(&mut g, 2, Vec3::new(0., 0.006, -24.));
+        put(&mut g, 3, Vec3::new(0., 0.006, -40.));
+        // Lag compensation reads the rewind history, so record the spots.
+        step(&mut g);
+    }
+    put(&mut g, 1, Vec3::new(0., 0.006, -32.));
+    g
+}
+
+#[test]
+fn a_shot_passes_through_a_shielded_rider_to_the_rival_behind() {
+    for weapon in [Weapon::Laser, Weapon::Zap] {
+        for shielded in [true, false] {
+            let mut g = shield_in_the_middle(VERSION);
+            if !shielded {
+                // Firing ends the protection; the rider is then an ordinary body.
+                g.seats.get_mut(&1).unwrap().r.shot = g.tick_no;
+            }
+            assert_eq!(g.shielded_id(1), shielded);
+            let eye = g.rider(2).unwrap().eye();
+            let target = g.rider(3).unwrap().pos + Vec3::Y;
+            g.shoot(weapons::Shot {
+                id: 2,
+                eye,
+                dir: (target - eye).normalize(),
+                velocity: Vec3::ZERO,
+                weapon,
+                damage: 25,
+                view: g.tick_no,
+            });
+            let (middle, behind) = (g.rider(1).unwrap().hp, g.rider(3).unwrap().hp);
+            if shielded {
+                assert_eq!((middle, behind), (100, 75), "{weapon:?}");
+            } else {
+                assert_eq!((middle, behind), (75, 100), "{weapon:?}");
+            }
+        }
+    }
+}
+
+#[test]
+fn an_egg_flies_through_a_shielded_rider_without_bursting() {
+    let mut g = shield_in_the_middle(VERSION);
+    assert!(g.shielded_id(1));
+    let mut egg = weapons::object(
+        ObjectKind::Egg,
+        2,
+        Vec3::new(0., 1.006, -30.5),
+        Vec3::new(0., 0., -36.),
+        g.tick_no + 180,
+    );
+    egg.launch = Vec3::ZERO;
+    g.field.add(egg);
+    let bursts = |g: &Game| {
+        g.field
+            .objects
+            .iter()
+            .filter(|o| o.kind == ObjectKind::Explosion)
+            .count()
+    };
+    // 0.6 m a tick: clear through the shielded body after five ticks.
+    for _ in 0..5 {
+        step(&mut g);
+        put(&mut g, 1, Vec3::new(0., 0.006, -32.));
+        put(&mut g, 3, Vec3::new(0., 0.006, -40.));
+    }
+    let flying = g.field.objects.iter().find(|o| o.kind == ObjectKind::Egg);
+    assert!(flying.is_some_and(|o| o.pos.z < -33.), "past the shield");
+    assert_eq!(bursts(&g), 0);
+    while g.field.objects.iter().any(|o| o.kind == ObjectKind::Egg) {
+        step(&mut g);
+        put(&mut g, 1, Vec3::new(0., 0.006, -32.));
+        put(&mut g, 3, Vec3::new(0., 0.006, -40.));
+    }
+    assert_eq!(bursts(&g), 1);
+    assert_eq!(g.rider(1).unwrap().hp, 100);
+    // A direct egg on the rival behind: from v39 it always unseats.
+    let behind = g.rider(3).unwrap();
+    assert_eq!((behind.hp, behind.kit.foot_ticks > 0), (1, true));
 }

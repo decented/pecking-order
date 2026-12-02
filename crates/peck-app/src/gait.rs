@@ -5,6 +5,76 @@ use std::collections::BTreeMap;
 
 const AUTHORED_STANCE: f32 = 0.34;
 
+pub fn loose_bird_id(object: u32) -> u64 {
+    u64::MAX - u64::from(object)
+}
+
+/// Two mounts meeting bill to bill keep to the side they chose on approach.
+#[derive(Default)]
+pub struct Faceoffs(Vec<([u64; 2], f32)>);
+
+impl Faceoffs {
+    pub fn update(&mut self, frame: Option<&peck_session::Snapshot>) {
+        use peck_session::{Remote, Vec3};
+        let mut next = Vec::new();
+        if let Some(s) = frame {
+            let own = Remote::from_rider(s.id, s.own, s.tick);
+            let riders = s
+                .others
+                .iter()
+                .copied()
+                .filter(|r| r.id != s.id)
+                .chain(std::iter::once(own))
+                .filter(|r| r.mounted && r.hp > 0);
+            for (i, a) in riders.clone().enumerate() {
+                for b in riders.clone().skip(i + 1) {
+                    let delta = b.position() - a.position();
+                    if delta.length_squared() >= 2.7 * 2.7 {
+                        continue;
+                    }
+                    let heading = |r: Remote| {
+                        let (x, z) = (f32::from(r.yaw) / 10430.378).sin_cos();
+                        Vec3::new(x, 0., z)
+                    };
+                    let (a_dir, b_dir) = (heading(a), heading(b));
+                    if a_dir.dot(delta) <= 0. || b_dir.dot(-delta) <= 0. {
+                        continue;
+                    }
+                    let axis = (a_dir - b_dir).normalize_or_zero();
+                    let offset = delta.dot(Vec3::Y.cross(axis));
+                    let weight = ((2.7 - delta.dot(axis)) / 0.9).clamp(0., 1.)
+                        * ((0.75 - offset.abs()) / 0.40).clamp(0., 1.)
+                        * ((0.65 - delta.y.abs()) / 0.4).clamp(0., 1.)
+                        * ((-a_dir.dot(b_dir) - 0.5) / 0.4).clamp(0., 1.);
+                    if weight <= 0.
+                        || s.arena
+                            .map
+                            .occluded(a.position() + Vec3::Y, b.position() + Vec3::Y)
+                    {
+                        continue;
+                    }
+                    let pair = [a.id.min(b.id), a.id.max(b.id)];
+                    let side = self.0.iter().find(|(ids, _)| *ids == pair).map_or_else(
+                        || if offset > 0.03 { -1. } else { 1. },
+                        |(_, angle)| angle.signum(),
+                    );
+                    next.push((pair, side * 0.24 * weight * weight * (3. - 2. * weight)));
+                }
+            }
+        }
+        self.0 = next;
+    }
+
+    pub fn bend(&self, id: u64) -> f32 {
+        self.0
+            .iter()
+            .filter(|(ids, _)| ids.contains(&id))
+            .map(|(_, angle)| *angle)
+            .max_by(|a, b| a.abs().total_cmp(&b.abs()))
+            .unwrap_or(0.)
+    }
+}
+
 #[derive(Clone, Copy)]
 pub struct Stride {
     pub phase: f32,
@@ -43,6 +113,32 @@ impl Stride {
 #[derive(Default)]
 pub struct Strides(BTreeMap<u64, (f32, f32)>);
 impl Strides {
+    /// The rendered stride can come from the saddle bird or the chase model.
+    pub fn planted_side(&self, id: u64) -> Option<usize> {
+        self.0.get(&id).map(|(_, phase)| usize::from(*phase >= 0.5))
+    }
+    pub fn rider_foot(&self, s: &peck_session::Snapshot) -> Option<usize> {
+        let moving = if s.own.kit.foot_ticks > 0 {
+            s.own.speed() > 1.
+        } else {
+            !s.own.crouched && s.own.speed() > 2.
+        };
+        (s.own.hp > 0 && s.own.grounded && moving)
+            .then(|| self.planted_side(s.id))
+            .flatten()
+    }
+    pub fn jockey(&mut self, id: u64, clock: f32, speed: f32) -> Stride {
+        self.advance(id, clock, speed, 0.86)
+    }
+    /// A jockey on foot has put `side` down, so footfall sounds can tell a left step from a right.
+    pub fn plant(&mut self, id: u64, clock: f32, side: usize) {
+        self.0
+            .insert(id, (clock, if side == 0 { 0.25 } else { 0.75 }));
+    }
+    /// Where in its stride this rider's mount is, 0..1 per full cycle.
+    pub fn phase(&self, id: u64) -> Option<f32> {
+        self.0.get(&id).map(|(_, phase)| *phase)
+    }
     pub fn retain_visible(&mut self, clock: f32) {
         self.0
             .retain(|_, (seen, _)| (0.0..1.).contains(&(clock - *seen)));
@@ -56,6 +152,70 @@ impl Strides {
         }
         *state = (clock, stride.phase);
         stride
+    }
+}
+
+#[derive(Default)]
+pub struct GroundImpact(f32);
+
+impl GroundImpact {
+    pub fn observe(&mut self, rider: &peck_session::Rider) -> f32 {
+        if !rider.grounded {
+            self.0 = self.0.max(-rider.vel.y);
+            return 0.;
+        }
+        let descent = std::mem::take(&mut self.0);
+        if descent >= 3.8 {
+            (descent / 14.).clamp(0.28, 1.)
+        } else {
+            0.
+        }
+    }
+}
+
+#[derive(Default)]
+pub struct JockeyGrip {
+    subject: Option<(u64, u32)>,
+    clock: f32,
+    offset: glam::Vec2,
+    landing: GroundImpact,
+    brace: f32,
+}
+
+impl JockeyGrip {
+    /// The grip moves in camera space while the eye and firing direction stay fixed.
+    pub fn update(
+        &mut self,
+        s: &peck_session::Snapshot,
+        stride: Stride,
+        clock: f32,
+        shake: f32,
+    ) -> glam::Vec2 {
+        let subject = Some((s.id, s.own.spawn_tick));
+        let elapsed = clock - self.clock;
+        let dt = if self.subject == subject && (0.0..0.25).contains(&elapsed) {
+            elapsed
+        } else {
+            *self = Self::default();
+            0.
+        };
+        self.subject = subject;
+        self.clock = clock;
+
+        let phase = stride.phase * std::f32::consts::TAU;
+        let pace = if s.own.grounded {
+            (s.own.speed() / 5.).clamp(0., 1.)
+        } else {
+            0.
+        };
+        let rise = (s.own.vel.y * 0.005).clamp(-0.036, 0.036);
+        let target = glam::vec2(
+            phase.sin() * 0.025 * pace,
+            -(2. * phase).cos() * 0.036 * pace - rise,
+        );
+        self.offset = self.offset.lerp(target, 1. - (-26. * dt).exp());
+        self.brace = (self.brace * (-15. * dt).exp()).max(self.landing.observe(&s.own));
+        (self.offset - glam::Vec2::Y * (0.047 * self.brace)) * (4. * shake).clamp(0., 1.6)
     }
 }
 
@@ -187,6 +347,36 @@ impl MountClips {
 mod tests {
     use super::*;
     use glam::Vec3;
+    #[test]
+    fn facing_mounts_keep_their_passing_side_through_contact() {
+        use peck_session::{Game, Remote, Rider, Rules};
+        let mut s = Game::new(
+            Rules {
+                bots: 2,
+                ..Default::default()
+            },
+            1,
+        )
+        .snapshot(1001)
+        .unwrap();
+        s.own.pos = Vec3::new(0., 0., -16.);
+        s.own.yaw = 0;
+        let mut rival = Rider::spawn(2, 0);
+        rival.pos = s.own.pos + Vec3::Z * 1.72;
+        rival.yaw = i16::MIN;
+        let mut faceoffs = Faceoffs::default();
+        for x in [0., 0.05, -0.04] {
+            rival.pos.x = x;
+            s.others = vec![Remote::from_rider(2, rival, s.tick)];
+            faceoffs.update(Some(&s));
+            assert!(faceoffs.bend(s.id) > 0.20);
+            assert_eq!(faceoffs.bend(s.id), faceoffs.bend(2));
+        }
+        rival.yaw = 0;
+        s.others[0] = Remote::from_rider(2, rival, s.tick);
+        faceoffs.update(Some(&s));
+        assert_eq!(faceoffs.bend(s.id), 0.);
+    }
     // Blender's long toe ends here relative to its rest knuckle (glTF Y up, +Z forward).
     fn toe_tip(asset: &CharacterAsset, local: &Pose, side: &str) -> Vec3 {
         let node = asset.node_index(side).unwrap();
@@ -288,6 +478,43 @@ mod tests {
         assert_eq!(wing.pose(beat, 30, false), "Flap");
         assert_eq!(wing.pose(beat, 170, false), "Glide");
     }
+    #[test]
+    fn a_jockey_grip_moves_with_the_gait_and_settles_after_landing() {
+        let mut frame = peck_session::Game::new(
+            peck_session::Rules {
+                bots: 1,
+                ..Default::default()
+            },
+            2,
+        )
+        .snapshot(1001)
+        .unwrap();
+        frame.own.kit.foot_ticks = 90;
+        frame.own.grounded = true;
+        frame.own.vel = glam::Vec3::Z * 5.;
+        let mut grip = JockeyGrip::default();
+        let mut stride = Stride::new(5., 0.86);
+        grip.update(&frame, stride, 0., 0.25);
+        stride.phase = 0.25;
+        assert!(grip.update(&frame, stride, 0.05, 0.25).x > 0.012);
+
+        frame.own.grounded = false;
+        frame.own.vel = -glam::Vec3::Y * 12.;
+        let falling = grip.update(&frame, stride, 0.10, 0.25);
+        assert!(falling.y > 0.);
+        frame.own.grounded = true;
+        frame.own.vel = glam::Vec3::ZERO;
+        let landed = grip.update(&frame, stride, 0.12, 0.25);
+        assert!(falling.y - landed.y > 0.042);
+        assert_eq!(grip.update(&frame, stride, 0.14, 0.), glam::Vec2::ZERO);
+        for step in 8..56 {
+            grip.update(&frame, stride, step as f32 / 60. + 0.03, 0.25);
+        }
+        assert!(grip.update(&frame, stride, 1., 0.25).length() < 0.001);
+        frame.own.spawn_tick += 1;
+        assert_eq!(grip.update(&frame, stride, 1.016, 0.25), glam::Vec2::ZERO);
+    }
+
     #[test]
     fn accelerating_late_in_a_match_preserves_phase() {
         let mut g = Strides::default();

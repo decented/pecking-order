@@ -1,6 +1,116 @@
 //! Desktop controls around a hash-verified match recording.
-use peck_session::{Playback, PlaybackMark, Result, Snapshot};
-use std::path::Path;
+use peck_session::{
+    CombatMoment, Playback, PlaybackMark, PlaybackStep, RecordingLength, Result, Snapshot,
+};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    path::{Path, PathBuf},
+    sync::{Arc, Mutex, Weak},
+    thread,
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
+};
+
+pub struct SavedReplay {
+    pub path: PathBuf,
+    pub arena: peck_session::ArenaId,
+    pub kind: ReplayKind,
+    pub duration: Option<u32>,
+    pub interrupted: bool,
+    modified: SystemTime,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum ReplayKind {
+    Practice,
+    TargetPractice,
+    Solo,
+    Lan,
+}
+
+impl ReplayKind {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Practice => "Movement course",
+            Self::TargetPractice => "Firing range",
+            Self::Solo => "Solo match",
+            Self::Lan => "LAN match",
+        }
+    }
+}
+
+impl SavedReplay {
+    pub fn age(&self, now: SystemTime) -> String {
+        if self.modified == UNIX_EPOCH {
+            return String::new();
+        }
+        match now
+            .duration_since(self.modified)
+            .unwrap_or_default()
+            .as_secs()
+        {
+            0..=59 => "Just now".into(),
+            seconds @ 60..=3599 => format!("{} min ago", seconds / 60),
+            seconds @ 3600..=86399 => format!("{} h ago", seconds / 3600),
+            seconds => format!("{} d ago", seconds / 86400),
+        }
+    }
+}
+
+pub fn scan_saved_replays(folder: &Path, mut publish: impl FnMut(SavedReplay) -> bool) {
+    let mut files: Vec<_> = std::fs::read_dir(folder)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter_map(|entry| {
+            let path = entry.path();
+            if path.extension().is_none_or(|ext| ext != "peck") {
+                return None;
+            }
+            let modified = entry
+                .metadata()
+                .and_then(|meta| meta.modified())
+                .unwrap_or(UNIX_EPOCH);
+            Some((modified, path))
+        })
+        .collect();
+    files.sort_unstable_by(|a, b| b.cmp(a));
+    for (modified, path) in files {
+        let Ok(mut track) = Playback::open(&path) else {
+            continue;
+        };
+        if !track.advance().unwrap_or(false) {
+            continue;
+        }
+        let kind = if track.game.is_target_practice() {
+            ReplayKind::TargetPractice
+        } else if track.game.is_practice() {
+            ReplayKind::Practice
+        } else if track.game.bot_count() != 0 {
+            ReplayKind::Solo
+        } else {
+            ReplayKind::Lan
+        };
+        let extent = track.mark().and_then(|mark| {
+            let mut scan = RecordingLength::open(&path, &mark)?;
+            loop {
+                if let Some(mut extent) = scan.poll()? {
+                    extent.ticks = extent.ticks.saturating_add(mark.tick());
+                    break Ok(extent);
+                }
+            }
+        });
+        if !publish(SavedReplay {
+            path,
+            arena: track.game.arena(),
+            kind,
+            duration: extent.as_ref().ok().map(|extent| extent.ticks),
+            interrupted: extent.is_err() || extent.is_ok_and(|extent| extent.interrupted),
+            modified,
+        }) {
+            break;
+        }
+    }
+}
 
 #[derive(Copy, Clone, PartialEq, Eq)]
 pub enum Transport {
@@ -9,19 +119,134 @@ pub enum Transport {
     Finished,
 }
 
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct RiderNumber {
+    pub index: usize,
+    pub count: usize,
+    pub shared_character: bool,
+}
+
 pub struct Controls {
     pub state: Transport,
     pub tick: u32,
-    pub can_switch: bool,
+    pub duration: Option<u32>,
+    pub interrupted: bool,
+    pub verified_through: u32,
+    pub next_match_finish: Option<u32>,
+    pub rider_number: Option<RiderNumber>,
     pub half_speed: bool,
     pub chase: bool,
     pub seeking: bool,
+    pub scrubbing: bool,
+    pub fights: Vec<(u32, CombatMoment)>,
 }
-pub struct Viewer {
+
+impl Controls {
+    pub fn adjacent_fight(&self, forward: bool) -> Option<u32> {
+        if forward {
+            self.fights.iter().find(|(tick, _)| *tick > self.tick)
+        } else {
+            self.fights.iter().rev().find(|(tick, _)| *tick < self.tick)
+        }
+        .map(|(tick, _)| *tick)
+    }
+}
+const CHECKPOINT_INTERVAL: u32 = 60;
+struct Checkpoints {
     marks: Vec<PlaybackMark>,
     spacing: u32,
+    verified_through: u32,
+    finishes: BTreeSet<u32>,
+    fights: BTreeMap<u64, BTreeMap<u32, CombatMoment>>,
+    /// Every frag and unseat seen so far, by sequence number.
+    kills: peck_session::KillLog,
+}
+
+impl Checkpoints {
+    fn new(first: PlaybackMark) -> Self {
+        Self {
+            verified_through: first.tick(),
+            marks: vec![first],
+            spacing: CHECKPOINT_INTERVAL,
+            finishes: BTreeSet::new(),
+            fights: BTreeMap::new(),
+            kills: Default::default(),
+        }
+    }
+    fn record(&mut self, track: &mut Playback) -> Result<()> {
+        let tick = track.game.tick_no;
+        if tick.is_multiple_of(self.spacing) && tick > self.marks.last().unwrap().tick() {
+            self.marks.push(track.mark()?);
+            if self.marks.len() >= 128 {
+                self.spacing = self.spacing.saturating_mul(2);
+                self.marks
+                    .retain(|mark| mark.tick().is_multiple_of(self.spacing));
+            }
+        }
+        Ok(())
+    }
+
+    fn preceding(&self, target: u32) -> &PlaybackMark {
+        let end = self.marks.partition_point(|mark| mark.tick() <= target);
+        &self.marks[end - 1] // The initial mark at tick zero is always retained.
+    }
+
+    fn advance(track: &mut Playback, index: &Mutex<Self>) -> Result<PlaybackStep> {
+        let was_playing = track.game.outcome().is_none();
+        let step = track.step()?;
+        let advanced = step == PlaybackStep::Advanced;
+        let tick = track.game.tick_no;
+        let finish = advanced && was_playing && track.game.outcome().is_some();
+        let mut fights = track.game.combat_moments().peekable();
+        let has_fight = advanced && fights.peek().is_some();
+        let new_kill = advanced
+            && track
+                .game
+                .kill_records()
+                .last()
+                .is_some_and(|r| r.tick == tick);
+        if !advanced || finish || has_fight || new_kill || tick.is_multiple_of(CHECKPOINT_INTERVAL)
+        {
+            let mut index = index.lock().unwrap();
+            index.verified_through = index.verified_through.max(tick);
+            if finish {
+                index.finishes.insert(tick);
+            }
+            if advanced {
+                for (id, event) in fights {
+                    index.fights.entry(id).or_default().insert(tick, event);
+                }
+                // Both readers insert by sequence number, so either may get there first.
+                index.kills.merge(track.game.kill_records().copied());
+                index.record(track)?;
+            }
+        }
+        Ok(step)
+    }
+
+    fn build(mut track: Playback, index: Weak<Mutex<Self>>) -> Result<()> {
+        loop {
+            // Closing the viewer releases its index and stops verification after this batch.
+            let Some(batch) = index.upgrade() else {
+                return Ok(());
+            };
+            for _ in 0..CHECKPOINT_INTERVAL {
+                if Self::advance(&mut track, &batch)? != PlaybackStep::Advanced {
+                    return Ok(());
+                }
+            }
+        }
+    }
+}
+
+pub struct Viewer {
+    checkpoints: Arc<Mutex<Checkpoints>>,
+    length_scan: Option<RecordingLength>,
+    duration: Option<u32>,
+    interrupted: bool,
     seek_to: Option<u32>,
-    held_frame: Option<Snapshot>,
+    scrubbing: bool,
+    held_frame: Option<(Snapshot, RiderNumber)>,
     pub half_speed: bool,
     pub chase: bool,
     track: Playback,
@@ -31,12 +256,26 @@ pub struct Viewer {
 impl Viewer {
     pub fn open(path: &Path) -> Result<Self> {
         let mut track = Playback::open(path)?;
-        let marks = vec![track.mark()?];
+        let first = track.mark()?;
+        let length_scan = Some(RecordingLength::open(path, &first)?);
+        let checkpoints = Arc::new(Mutex::new(Checkpoints::new(first)));
+        if let Ok(reader) = track.fork(path) {
+            let index = Arc::downgrade(&checkpoints);
+            // Playback also records checkpoints if read-ahead is unavailable.
+            let _ = thread::Builder::new()
+                .name("replay-index".into())
+                .spawn(move || {
+                    let _ = Checkpoints::build(reader, index);
+                });
+        }
         Ok(Self {
             track,
-            marks,
-            spacing: 60,
+            length_scan,
+            duration: None,
+            interrupted: false,
+            checkpoints,
             seek_to: None,
+            scrubbing: false,
             held_frame: None,
             half_speed: false,
             chase: false,
@@ -47,77 +286,199 @@ impl Viewer {
     pub fn tick(&self) -> u32 {
         self.track.game.tick_no
     }
+    pub fn arena(&self) -> peck_session::ArenaId {
+        self.track.game.arena()
+    }
+    pub fn target_practice(&self) -> bool {
+        self.track.game.is_target_practice()
+    }
+    pub fn seeking(&self) -> bool {
+        self.seek_to.is_some()
+    }
+    pub fn resting(&self) -> bool {
+        self.transport != Transport::Playing && !self.seeking() && self.length_scan.is_none()
+    }
     pub fn advance(&mut self) -> Result<()> {
+        if let Some(scan) = &mut self.length_scan {
+            match scan.poll() {
+                Ok(None) => {}
+                Ok(Some(extent)) => {
+                    self.duration = Some(extent.ticks);
+                    self.interrupted = extent.interrupted;
+                    if let Some(tick) = &mut self.seek_to {
+                        *tick = (*tick).min(extent.ticks);
+                    }
+                    self.length_scan = None;
+                }
+                Err(_) => self.length_scan = None,
+            }
+        }
         if let Some(target) = self.seek_to {
-            // Long recordings thin their checkpoints. Keep the desktop responsive during a seek.
+            let deadline = Instant::now() + Duration::from_millis(5);
+            self.restore_nearest(target)?;
             for _ in 0..32 {
                 if self.tick() >= target {
-                    self.seek_to = None;
-                    self.held_frame = None;
                     break;
                 }
-                if !self.track.advance()? {
-                    return Err("Recording ended while rewinding".into());
+                if !self.step()? {
+                    self.transport = Transport::Finished;
+                    break;
+                }
+                if Instant::now() >= deadline {
+                    break;
                 }
             }
-        } else if self.transport == Transport::Playing {
-            if !self.track.advance()? {
-                self.transport = Transport::Finished;
-            } else if self.tick().is_multiple_of(self.spacing)
-                && self
-                    .marks
-                    .last()
-                    .is_none_or(|mark| self.tick() > mark.tick())
-            {
-                self.marks.push(self.track.mark()?);
-                if self.marks.len() >= 128 {
-                    self.spacing = self.spacing.saturating_mul(2);
-                    self.marks
-                        .retain(|mark| mark.tick().is_multiple_of(self.spacing));
-                }
+            if self.tick() >= target {
+                self.seek_to = None;
             }
+            if self.seek_to.is_none() {
+                self.held_frame = None;
+            }
+        } else if !self.scrubbing && self.transport == Transport::Playing && !self.step()? {
+            self.transport = Transport::Finished;
         }
         Ok(())
     }
+    fn step(&mut self) -> Result<bool> {
+        let last_verified = self.tick();
+        let step = match Checkpoints::advance(&mut self.track, &self.checkpoints) {
+            Ok(step) => step,
+            Err(_) if last_verified > 0 => {
+                // A failed hash check may have already changed the simulation.
+                // Resume from a verified checkpoint and rebuild only the saved prefix.
+                self.interrupted = true;
+                self.duration = Some(last_verified);
+                self.length_scan = None;
+                let mut index = self.checkpoints.lock().unwrap();
+                index.verified_through = index.verified_through.max(last_verified);
+                self.track.restore(index.preceding(last_verified))?;
+                self.seek_to = (self.track.game.tick_no < last_verified).then_some(last_verified);
+                return Ok(false);
+            }
+            Err(error) => return Err(error),
+        };
+        if step != PlaybackStep::Advanced {
+            self.interrupted |= step == PlaybackStep::Interrupted;
+            self.duration = Some(self.tick());
+            self.length_scan = None;
+            self.seek_to = None;
+            return Ok(false);
+        }
+        if let Some(duration) = &mut self.duration {
+            *duration = (*duration).max(self.track.game.tick_no);
+        }
+        Ok(true)
+    }
     pub fn rewind(&mut self) -> Result<()> {
-        let target = self
-            .seek_to
-            .unwrap_or_else(|| self.tick())
-            .saturating_sub(300);
-        let held = self.frame();
-        let mark = self
-            .marks
-            .iter()
-            .rev()
-            .find(|mark| mark.tick() <= target)
-            .expect("initial playback mark");
-        self.track.restore(mark)?;
-        self.seek_to = (mark.tick() < target).then_some(target);
+        self.seek(
+            self.seek_to
+                .unwrap_or_else(|| self.tick())
+                .saturating_sub(300),
+        )
+    }
+    pub fn scrub(&mut self, tick: u32, held: bool) -> Result<bool> {
+        let moved = self.seek_to.unwrap_or_else(|| self.tick()) != tick;
+        if moved {
+            self.seek(tick)?;
+        }
+        self.scrubbing = held;
+        Ok(moved)
+    }
+    pub fn seek(&mut self, tick: u32) -> Result<()> {
+        self.scrubbing = false;
+        let target = tick.min(self.duration.unwrap_or(u32::MAX));
+        let held = self.frame().zip(self.rider_number());
+        self.restore_nearest(target)?;
+        self.seek_to = (self.tick() < target).then_some(target);
         self.held_frame = held.filter(|_| self.seek_to.is_some());
-        if self.transport == Transport::Finished {
+        if self.transport == Transport::Finished && self.duration != Some(target) {
             self.transport = Transport::Playing;
         }
         Ok(())
     }
+    pub fn seek_fight(&mut self, tick: u32) -> Result<()> {
+        self.transport = Transport::Paused;
+        self.seek(tick)
+    }
+    fn restore_nearest(&mut self, target: u32) -> Result<()> {
+        let index = self.checkpoints.lock().unwrap();
+        let mark = index.preceding(target);
+        if self.tick() > target || mark.tick() > self.tick() {
+            self.track.restore(mark)?;
+        }
+        Ok(())
+    }
     pub fn audible(&self) -> bool {
-        self.transport == Transport::Playing && self.seek_to.is_none()
+        !self.scrubbing && self.transport == Transport::Playing && self.seek_to.is_none()
+    }
+    /// Step from the requested playhead even if a previous seek is still catching up.
+    pub fn step_frame(&mut self, forward: bool) -> Result<()> {
+        self.scrubbing = false;
+        let tick = self.seek_to.unwrap_or_else(|| self.tick());
+        self.transport = Transport::Paused;
+        if forward && self.seek_to.is_none() {
+            if self.duration == Some(tick) || !self.step()? {
+                self.transport = Transport::Finished;
+            }
+        } else {
+            self.seek(if forward {
+                tick.saturating_add(1)
+            } else {
+                tick.saturating_sub(1)
+            })?;
+        }
+        Ok(())
     }
     pub fn controls(&self) -> Controls {
+        let frame_tick = self
+            .held_frame
+            .as_ref()
+            .map_or_else(|| self.tick(), |(s, _)| s.tick);
+        let index = self.checkpoints.lock().unwrap();
+        let rider = self
+            .held_frame
+            .as_ref()
+            .map(|(s, _)| s.id)
+            .or_else(|| self.current());
         Controls {
             state: self.transport,
             tick: self.seek_to.unwrap_or_else(|| self.tick()),
-            can_switch: self.has_other_riders(),
+            duration: self.duration,
+            interrupted: self.interrupted,
+            verified_through: index.verified_through,
+            next_match_finish: index.finishes.range(frame_tick..).next().copied(),
+            rider_number: self.rider_number(),
             half_speed: self.half_speed,
             chase: self.chase,
             seeking: self.seek_to.is_some(),
+            scrubbing: self.scrubbing,
+            fights: rider
+                .and_then(|id| index.fights.get(&id))
+                .map(|fights| fights.iter().map(|(&tick, &event)| (tick, event)).collect())
+                .unwrap_or_default(),
         }
     }
+    /// Frags and unseats up to the displayed frame, for the feed and medals.
+    pub fn kill_records(&self) -> Vec<peck_session::KillRecord> {
+        let tick = self
+            .held_frame
+            .as_ref()
+            .map_or_else(|| self.tick(), |(s, _)| s.tick);
+        let mut log = self.checkpoints.lock().unwrap().kills.clone();
+        log.merge(self.track.game.kill_records().copied());
+        log.until(tick).to_vec()
+    }
+    /// Every seat in the recording, for naming riders in the feed.
+    pub fn roster(&self) -> Vec<peck_session::ScoreEntry> {
+        self.track.game.scores().collect()
+    }
     pub fn toggle(&mut self) -> Result<()> {
+        self.scrubbing = false;
         self.transport = match self.transport {
             Transport::Playing => Transport::Paused,
             Transport::Paused => Transport::Playing,
             Transport::Finished => {
-                self.track.restore(&self.marks[0])?;
+                self.restore_nearest(0)?;
                 self.seek_to = None;
                 self.held_frame = None;
                 Transport::Playing
@@ -141,7 +502,7 @@ impl Viewer {
         }
     }
     pub fn frame(&self) -> Option<Snapshot> {
-        if let Some(frame) = &self.held_frame {
+        if let Some((frame, _)) = &self.held_frame {
             return Some(frame.clone());
         }
         if self.chase {
@@ -150,8 +511,26 @@ impl Viewer {
             self.track.game.snapshot(self.current()?)
         }
     }
-    pub fn has_other_riders(&self) -> bool {
-        self.track.game.scores().nth(1).is_some()
+    fn rider_number(&self) -> Option<RiderNumber> {
+        if let Some((_, number)) = &self.held_frame {
+            return Some(*number);
+        }
+        let current = self.current()?;
+        let mut seats = self.track.game.scores();
+        let number = seats.position(|r| r.id == current)? + 1;
+        let count = number + seats.count();
+        let character =
+            peck_session::Appearance::unpack(self.track.game.rider(current)?.livery).rider;
+        let shared_character = self
+            .track
+            .game
+            .scores()
+            .any(|r| r.id != current && usize::from(r.rider) == character);
+        Some(RiderNumber {
+            index: number,
+            count,
+            shared_character,
+        })
     }
 }
 
@@ -159,6 +538,284 @@ impl Viewer {
 mod tests {
     use super::*;
     use peck_session::{Action, Rules, Runner};
+
+    #[test]
+    fn replay_library_sorts_verified_records_by_save_time() -> Result<()> {
+        use std::{
+            fs::{self, File, FileTimes},
+            io::Write,
+            time::Duration,
+        };
+        let dir = std::env::temp_dir().join(format!("peck-library-{}", std::process::id()));
+        let folder = dir.join("records");
+        for (name, arena, practice, bots, seconds) in [
+            ("zzz-older.peck", peck_session::ArenaId::Coop, true, 0, 120),
+            (
+                "aaa-newer.peck",
+                peck_session::ArenaId::Thornwatch,
+                false,
+                3,
+                180,
+            ),
+            (
+                "bbb-lan.peck",
+                peck_session::ArenaId::RedGorge,
+                false,
+                0,
+                160,
+            ),
+        ] {
+            let mut runner = Runner::new(
+                &dir,
+                Rules {
+                    map: arena,
+                    practice,
+                    bots,
+                    ..Default::default()
+                },
+                7,
+            )?;
+            runner.events.push(Action::Join(1));
+            for _ in 0..seconds {
+                runner.step()?;
+            }
+            runner.flush()?;
+            let recorded = runner.path.clone();
+            drop(runner);
+            let path = folder.join(name);
+            fs::rename(recorded, &path)?;
+            if bots != 0 {
+                File::options()
+                    .append(true)
+                    .open(&path)?
+                    .write_all(&[0, 0])?;
+            }
+            File::options().write(true).open(path)?.set_times(
+                FileTimes::new().set_modified(UNIX_EPOCH + Duration::from_secs(seconds)),
+            )?;
+        }
+        fs::write(folder.join("broken.peck"), b"not a recording")?;
+        let mut list = Vec::new();
+        scan_saved_replays(&folder, |entry| {
+            list.push(entry);
+            true
+        });
+        assert_eq!(list.len(), 3);
+        assert_eq!(list[0].path.file_name().unwrap(), "aaa-newer.peck");
+        assert_eq!(list[0].arena, peck_session::ArenaId::Thornwatch);
+        assert_eq!(list[0].kind, ReplayKind::Solo);
+        assert_eq!(list[0].duration, Some(180));
+        assert!(list[0].interrupted);
+        assert_eq!(list[1].kind, ReplayKind::Lan);
+        assert_eq!(list[2].kind, ReplayKind::Practice);
+        assert!(!list[2].interrupted);
+        assert_eq!(
+            list[2].age(UNIX_EPOCH + Duration::from_secs(240)),
+            "2 min ago"
+        );
+        fs::remove_dir_all(dir)?;
+        Ok(())
+    }
+
+    #[test]
+    fn verified_fight_index_follows_the_selected_rider_and_seeks_exactly() -> Result<()> {
+        let dir = std::env::temp_dir().join(format!("peck-fights-{}", std::process::id()));
+        let mut runner = Runner::new(
+            &dir,
+            Rules {
+                bots: 8,
+                ..Default::default()
+            },
+            19,
+        )?;
+        let mut previous = BTreeMap::new();
+        let mut expected = BTreeMap::<u64, BTreeMap<u32, CombatMoment>>::new();
+        for tick in 1..=800 {
+            runner.step()?;
+            for entry in runner.game.scores() {
+                let rider = runner.game.rider(entry.id).unwrap();
+                let (last_score, was_dead) = previous
+                    .insert(entry.id, (entry.frags, rider.dead > 0))
+                    .unwrap_or_default();
+                let frags = (entry.frags - last_score).max(0) as u8;
+                let knocked_out = rider.dead > 0 && !was_dead;
+                if frags > 0 || knocked_out {
+                    expected
+                        .entry(entry.id)
+                        .or_default()
+                        .insert(tick, CombatMoment { frags, knocked_out });
+                }
+            }
+        }
+        runner.flush()?;
+        let mut reader = Playback::open(&runner.path)?;
+        let index = Arc::new(Mutex::new(Checkpoints::new(reader.mark()?)));
+        Checkpoints::build(reader, Arc::downgrade(&index))?;
+        assert!(
+            expected
+                .values()
+                .flatten()
+                .any(|(_, result)| result.frags > 0)
+        );
+        assert!(
+            expected
+                .values()
+                .flatten()
+                .any(|(_, result)| result.knocked_out)
+        );
+        assert_eq!(index.lock().unwrap().fights, expected);
+
+        let mut viewer = Viewer::open(&runner.path)?;
+        viewer.checkpoints = index;
+        let (&id, events) = expected
+            .iter()
+            .find(|(_, events)| events.len() >= 2)
+            .unwrap();
+        viewer.followed = Some(id);
+        viewer.advance()?;
+        let first = *events.first_key_value().unwrap().0;
+        let second = *events.keys().nth(1).unwrap();
+        assert_eq!(viewer.controls().adjacent_fight(true), Some(first));
+        viewer.seek_fight(first)?;
+        while viewer.controls().seeking {
+            viewer.advance()?;
+        }
+        assert_eq!(viewer.tick(), first);
+        assert!(viewer.transport == Transport::Paused);
+        assert_eq!(viewer.controls().adjacent_fight(false), None);
+        assert_eq!(viewer.controls().adjacent_fight(true), Some(second));
+        viewer.next_rider();
+        let next = viewer.current().unwrap();
+        assert_ne!(next, id);
+        let next_events: Vec<_> = expected
+            .get(&next)
+            .into_iter()
+            .flatten()
+            .map(|(&tick, &result)| (tick, result))
+            .collect();
+        assert_eq!(viewer.controls().fights, next_events);
+        drop(viewer);
+        drop(runner);
+        std::fs::remove_dir_all(dir)?;
+        Ok(())
+    }
+
+    #[test]
+    fn interrupted_replays_keep_a_seekable_verified_prefix() -> Result<()> {
+        let dir = std::env::temp_dir().join(format!("peck-interrupted-{}", std::process::id()));
+        let mut runner = Runner::new(&dir, Rules::default(), 72)?;
+        runner.events.push(Action::Join(1));
+        for _ in 0..92 {
+            runner.step()?;
+        }
+        runner.flush()?;
+        let prefix = std::fs::read(&runner.path)?;
+        runner.step()?;
+        runner.flush()?;
+        let complete = std::fs::read(&runner.path)?;
+        drop(runner);
+
+        let mut bad_length = complete.clone();
+        bad_length[prefix.len()..prefix.len() + 4].fill(0);
+        let mut bad_hash = complete.clone();
+        *bad_hash.last_mut().unwrap() ^= 1;
+        for (label, bytes, strict_error) in [
+            (
+                "prefix",
+                &complete[..prefix.len() + 2],
+                "incomplete recording after tick 92",
+            ),
+            (
+                "payload",
+                &complete[..complete.len() - 1],
+                "incomplete recording after tick 92",
+            ),
+            ("length", &bad_length, "invalid record length"),
+            ("hash", &bad_hash, "state mismatch at tick 93"),
+        ] {
+            let path = dir.join(format!("{label}.peck"));
+            std::fs::write(&path, bytes)?;
+            let mut viewer = Viewer::open(&path)?;
+            viewer.seek(u32::MAX)?;
+            for _ in 0..10 {
+                viewer.advance()?;
+            }
+            let controls = viewer.controls();
+            assert_eq!(controls.duration, Some(92));
+            assert_eq!(controls.verified_through, 92);
+            assert!(controls.interrupted && !controls.seeking);
+            assert!(controls.state == Transport::Finished);
+            assert_eq!(viewer.frame().unwrap().tick, 92);
+            viewer.toggle()?;
+            viewer.advance()?;
+            assert_eq!(viewer.frame().unwrap().tick, 1);
+            assert!(
+                peck_session::replay(&path)
+                    .unwrap_err()
+                    .to_string()
+                    .contains(strict_error)
+            );
+        }
+        std::fs::remove_dir_all(dir)?;
+        Ok(())
+    }
+
+    #[test]
+    fn read_ahead_indexes_only_verified_ticks_within_the_checkpoint_limit() -> Result<()> {
+        use peck_session::authority::Authority;
+        use std::{
+            fs::OpenOptions,
+            io::{Read, Seek, SeekFrom, Write},
+        };
+
+        let dir = std::env::temp_dir().join(format!("peck-index-{}", std::process::id()));
+        let mut runner = Runner::new(&dir, Rules::default(), 51)?;
+        runner.events.push(Action::Join(1));
+        let mut damaged_byte = 0;
+        let mut expected = [0; 32];
+        for tick in 1..=7800 {
+            runner.step()?;
+            if tick == 7643 {
+                expected = runner.game.state_hash()?;
+            }
+            if tick == 7739 {
+                runner.flush()?;
+                damaged_byte = runner.path.metadata()?.len() - 1;
+            }
+        }
+        runner.flush()?;
+        let mut damaged = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&runner.path)?;
+        damaged.seek(SeekFrom::Start(damaged_byte))?;
+        let mut byte = [0];
+        damaged.read_exact(&mut byte)?;
+        damaged.seek(SeekFrom::Start(damaged_byte))?;
+        damaged.write_all(&[byte[0] ^ 1])?;
+        drop(damaged);
+
+        let mut track = Playback::open(&runner.path)?;
+        let index = Arc::new(Mutex::new(Checkpoints::new(track.mark()?)));
+        let reader = track.fork(&runner.path)?;
+        track.advance()?;
+        let error = Checkpoints::build(reader, Arc::downgrade(&index)).unwrap_err();
+        assert!(error.to_string().contains("state mismatch at tick 7739"));
+        assert_eq!(track.game.tick_no, 1);
+        let index = index.lock().unwrap();
+        assert!(index.verified_through < 7739);
+        assert!(index.marks.len() < 128 && index.spacing == 120);
+        assert_eq!(index.preceding(7800).tick(), 7680);
+        let mark = index.preceding(7643);
+        track.restore(mark)?;
+        while track.game.tick_no < 7643 {
+            assert!(track.advance()?);
+        }
+        assert_eq!(track.game.state_hash()?, expected);
+        drop(track);
+        std::fs::remove_file(&runner.path)?;
+        Ok(())
+    }
 
     #[test]
     fn rewind_restores_the_exact_paused_tick_and_full_chase_field() -> Result<()> {
@@ -182,10 +839,38 @@ mod tests {
         }
         runner.flush()?;
         let mut viewer = Viewer::open(&runner.path)?;
-        for _ in 0..637 {
+        viewer.advance()?;
+        viewer.advance()?;
+        assert_eq!(viewer.controls().duration, Some(637));
+        viewer.scrub(337, true)?;
+        while viewer.controls().seeking {
             viewer.advance()?;
         }
+        for _ in 0..8 {
+            viewer.advance()?;
+        }
+        assert_eq!(viewer.frame().unwrap().tick, 337);
+        assert_eq!(viewer.track.game.state_hash()?, expected);
+        assert!(!viewer.audible());
+        viewer.scrub(337, false)?;
+        assert!(viewer.audible());
+        viewer.advance()?;
+        assert_eq!(viewer.tick(), 338);
         viewer.toggle()?;
+        viewer.seek(520)?;
+        viewer.advance()?;
+        assert!(viewer.controls().seeking);
+        viewer.seek(337)?;
+        while viewer.controls().seeking {
+            viewer.advance()?;
+        }
+        assert_eq!(viewer.track.game.state_hash()?, expected);
+        assert!(viewer.transport == Transport::Paused);
+        viewer.seek(u32::MAX)?;
+        while viewer.controls().seeking {
+            viewer.advance()?;
+        }
+        assert_eq!(viewer.tick(), 637);
         viewer.chase = true;
         viewer.rewind()?;
         while viewer.controls().seeking {
@@ -197,6 +882,14 @@ mod tests {
         let shot = viewer.frame().unwrap();
         assert_eq!(shot.others.len(), 6);
         assert!(shot.others.iter().any(|r| r.id == shot.id));
+        viewer.step_frame(true)?;
+        assert_eq!(viewer.tick(), 338);
+        viewer.step_frame(false)?;
+        while viewer.controls().seeking {
+            viewer.advance()?;
+        }
+        assert_eq!(viewer.track.game.state_hash()?, expected);
+        assert!(viewer.transport == Transport::Paused);
         viewer.rewind()?;
         viewer.rewind()?;
         assert_eq!(viewer.tick(), 0);
@@ -217,15 +910,39 @@ mod tests {
         let mut viewer = Viewer::open(&runner.path)?;
         viewer.advance()?;
         assert_eq!(viewer.frame().unwrap().id, 14);
+        assert_eq!(
+            viewer.rider_number(),
+            Some(RiderNumber {
+                index: 1,
+                count: 2,
+                shared_character: true
+            })
+        );
         viewer.toggle()?;
         viewer.next_rider();
         viewer.advance()?;
         assert_eq!((viewer.tick(), viewer.frame().unwrap().id), (1, 27));
+        assert_eq!(
+            viewer.rider_number(),
+            Some(RiderNumber {
+                index: 2,
+                count: 2,
+                shared_character: true
+            })
+        );
         viewer.next_rider();
         assert_eq!(viewer.frame().unwrap().id, 14);
         viewer.toggle()?;
         viewer.advance()?;
         assert_eq!(viewer.frame().unwrap().id, 27);
+        assert_eq!(
+            viewer.rider_number(),
+            Some(RiderNumber {
+                index: 1,
+                count: 1,
+                shared_character: false
+            })
+        );
         viewer.advance()?;
         assert!(viewer.transport == Transport::Finished);
         let _newer = Runner::new(&dir, Rules::default(), 66)?;

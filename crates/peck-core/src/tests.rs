@@ -1,4 +1,37 @@
 use super::*;
+
+#[test]
+fn selecting_snapshot_recipients_preserves_the_match_state_and_packet_bytes() {
+    use crate::authority::{Authority, Command, Delivery, Event, Player, PlayerId, Target, Time};
+
+    let mut full = Game::new(Rules::default(), 42);
+    let time = Time::at_tick(1, HZ).unwrap();
+    for id in 1..=3 {
+        full.on_event(
+            time,
+            Event::Joined(Player {
+                id: PlayerId(id),
+                identity: None,
+                metadata: Vec::new(),
+            }),
+        )
+        .unwrap();
+    }
+    let mut limited = full.clone();
+    let mut expected = full.tick(time).unwrap();
+    expected.retain(|command| {
+        !matches!(command, Command::Send {
+            target: Target::Player(id),
+            delivery: Delivery::Lossy,
+            ..
+        } if *id != PlayerId(2))
+    });
+    let sent = limited.tick_with_snapshots(time, |_, id| id == 2).unwrap();
+    assert_eq!(sent.len(), 2);
+    assert_eq!(sent, expected);
+    assert_eq!(limited.state_hash().unwrap(), full.state_hash().unwrap());
+}
+
 fn rider(pos: Vec3, vel: Vec3) -> Rider {
     let mut r = Rider::spawn(1, 0);
     r.pos = pos;
@@ -250,6 +283,41 @@ fn mounted_drive_builds_over_several_footfalls_and_brakes_on_release() {
         move_tick(&mut r, Input::default(), false);
     }
     assert!(r.speed() < 2.5);
+}
+
+#[test]
+fn stick_pressure_changes_speed_while_digital_inputs_keep_full_drive() {
+    let start = rider(Vec3::new(54., 2.52, -41.), Vec3::ZERO);
+    let run = |input, schema| {
+        let mut rider = start;
+        for _ in 0..100 {
+            move_with_rules(ArenaId::Coop, &mut rider, input, false, schema);
+        }
+        rider
+    };
+    let keyboard = Input {
+        forward: 1,
+        ..Default::default()
+    };
+    let stick = Input {
+        forward: 24,
+        slot: ANALOG_MOVEMENT | 2,
+        ..Default::default()
+    };
+    assert_eq!(stick.equipment_slot(), 2);
+    let current = run(keyboard, VERSION);
+    let low = run(stick, VERSION);
+    let previous = run(keyboard, 34);
+    assert_eq!(current, previous);
+    assert!((3.5..5.).contains(&low.speed()) && current.speed() > low.speed() + 1.);
+    let full = run(
+        Input {
+            forward: 127,
+            ..stick
+        },
+        VERSION,
+    );
+    assert_eq!(full, current);
 }
 
 #[test]

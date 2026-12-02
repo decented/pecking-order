@@ -5,6 +5,7 @@ mod prediction;
 pub use prediction::*;
 mod net;
 pub use net::*;
+mod snapshot_wire;
 pub struct Offline {
     pub runner: Runner,
     pub view: ClientView,
@@ -14,7 +15,7 @@ impl Offline {
         let seed = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)?
             .as_nanos() as u64;
-        let mut runner = Runner::new(&data_dir(), rules, seed)?;
+        let mut runner = Runner::new_optional(&data_dir(), rules, seed)?;
         runner.events.push(Action::Join(1));
         let mut s = Self {
             runner,
