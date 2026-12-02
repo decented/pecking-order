@@ -1052,7 +1052,7 @@ fn hay_stack(v: &mut Vec<Vertex>, f: &Face, salt: u32) {
                 (start + 1.4 - 0.015).min(f.w - 0.015),
             );
             if b - a > 0.2 {
-                let col = STRAW[mix32(salt + r * 31 + k * 7) as usize % 4];
+                let col = STRAW[mix32(salt.wrapping_add(r * 31 + k * 7)) as usize % 4];
                 f.rect(v, a, v0, b, v1, 0.026, col, 19.);
                 for tie in [0.28, 0.72] {
                     let t = start + 1.4 * tie;
@@ -1110,7 +1110,7 @@ fn crate_stack(v: &mut Vec<Vertex>, f: &Face, salt: u32) {
         let planks = (f.w / 0.62).round().max(2.);
         let pw = f.w / planks;
         for k in 0..planks as u32 {
-            let col = PLY[mix32(salt * 13 + r * 5 + k) as usize % 4];
+            let col = PLY[mix32(salt.wrapping_mul(13).wrapping_add(r * 5 + k)) as usize % 4];
             f.rect(
                 v,
                 k as f32 * pw + 0.012,

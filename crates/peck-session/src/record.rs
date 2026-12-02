@@ -53,7 +53,9 @@ pub fn data_dir() -> PathBuf {
         .unwrap_or_else(std::env::temp_dir);
     base.join("pecking-order")
 }
-const MAGIC: &[u8; 8] = b"PECKRE40";
+/// From v43 the header names the rules version. Versions 40 to 42 all wrote
+/// `PECKRE40`; only v40 was released with it, so that header replays as v40.
+const MAGIC: &[u8; 8] = b"PECKRE43";
 const MAX_FRAME_BYTES: usize = 1024 * 1024;
 
 fn frame_size(bytes: [u8; 4]) -> Result<usize> {
@@ -381,6 +383,7 @@ impl Playback {
         let mut magic = [0; 8];
         file.read_exact(&mut magic)?;
         if &magic != MAGIC
+            && &magic != b"PECKRE40"
             && &magic != b"PECKRE39"
             && &magic != b"PECKRE38"
             && &magic != b"PECKRE37"
@@ -434,13 +437,16 @@ impl Playback {
             .into());
         }
         // v38 added the match mode to the header's rules; v40 added King of the Cake.
-        let (rules, seed): (Rules, u64) =
-            if &magic == MAGIC || &magic == b"PECKRE39" || &magic == b"PECKRE38" {
-                bincode::deserialize_from(&mut file)?
-            } else {
-                let (rules, seed): (LegacyRules, u64) = bincode::deserialize_from(&mut file)?;
-                (rules.into(), seed)
-            };
+        let (rules, seed): (Rules, u64) = if &magic == MAGIC
+            || &magic == b"PECKRE40"
+            || &magic == b"PECKRE39"
+            || &magic == b"PECKRE38"
+        {
+            bincode::deserialize_from(&mut file)?
+        } else {
+            let (rules, seed): (LegacyRules, u64) = bincode::deserialize_from(&mut file)?;
+            (rules.into(), seed)
+        };
         let game = Game::from_recorded_rules(
             rules,
             seed,
@@ -477,6 +483,7 @@ impl Playback {
                 b"PECKRE37" => 37,
                 b"PECKRE38" => 38,
                 b"PECKRE39" => 39,
+                b"PECKRE40" => 40,
                 _ => VERSION,
             },
         )?;

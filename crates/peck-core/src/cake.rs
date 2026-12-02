@@ -2,10 +2,11 @@
 //!
 //! One cake waits at a spawn point. A rider takes it by touching it, mounted
 //! or on foot, and scores one point for every second held, counted in ticks.
-//! The first to [`CAKE_TARGET_POINTS`] wins; otherwise the ten-minute limit
+//! The first to [`cake_target_points`] wins (90 in v40, scaled by field
+//! size from v41); otherwise the ten-minute limit
 //! decides. Unseating or fragging the carrier drops the cake where they fell.
 //! A loose cake can be taken by anyone except the rider who dropped it, for
-//! [`CAKE_IMMUNITY_TICKS`]. Left alone for [`CAKE_RESET_TICKS`] it returns to
+//! [`CAKE_IMMUNITY_TICKS`]. Left alone for [`cake_reset_ticks`] it returns to
 //! the next spawn point.
 //!
 //! Balance. The carrier is the target of the whole field, so the cake must be
@@ -29,12 +30,41 @@ use super::*;
 
 /// The first rules version with King of the Cake.
 pub const CAKE_VERSION: u8 = 40;
-/// Points that win a cake match. One point per second held.
+/// The first rules version whose cake target follows the field size and
+/// whose loose cake resets sooner (v41). Before it, 90 points and 8 s.
+pub const CAKE_PACING_VERSION: u8 = 41;
+/// Points that won a v40 cake match. One point per second held.
 pub const CAKE_TARGET_POINTS: u32 = 90;
-/// Held ticks that win a cake match.
+/// Held ticks that won a v40 cake match.
 pub const CAKE_TARGET_TICKS: u32 = CAKE_TARGET_POINTS * HZ;
-/// A loose cake returns to the next spawn point after eight seconds.
+/// A loose v40 cake returned to the next spawn point after eight seconds.
 pub const CAKE_RESET_TICKS: u32 = 8 * HZ;
+
+/// Points that win a cake match of rules `version` for a field of `riders`.
+///
+/// From v41 a crowded field contests the cake more, so every hold is
+/// shorter: 45 points for up to four riders, 5 fewer for every two more,
+/// never below 25. At 90 points only 4 of 18 eight-bot matches reached the
+/// target before the ten-minute clock.
+pub fn cake_target_points(version: u8, riders: usize) -> u32 {
+    if version < CAKE_PACING_VERSION {
+        return CAKE_TARGET_POINTS;
+    }
+    let extra = riders.saturating_sub(4).div_ceil(2) as u32;
+    45u32.saturating_sub(5 * extra).max(25)
+}
+/// Held ticks that win, as [`cake_target_points`].
+pub fn cake_target_ticks(version: u8, riders: usize) -> u32 {
+    cake_target_points(version, riders) * HZ
+}
+/// Ticks a loose cake waits before it resets: 8 s before v41, then 5 s.
+pub fn cake_reset_ticks(version: u8) -> u32 {
+    if version < CAKE_PACING_VERSION {
+        CAKE_RESET_TICKS
+    } else {
+        5 * HZ
+    }
+}
 /// The rider who dropped the cake can't take it back for 1.5 seconds.
 pub const CAKE_IMMUNITY_TICKS: u32 = 90;
 /// The carrier's top horizontal speed: 85% of [`MAX_RIDE_SPEED`].
@@ -125,8 +155,16 @@ pub struct CakeView {
     pub held: Vec<(u64, u32)>,
     pub changes: u32,
     pub events: Vec<CakeEvent>,
+    /// Held ticks that win this match.
+    pub target: u32,
+    /// Ticks a loose cake waits before it resets.
+    pub reset_ticks: u32,
 }
 impl CakeView {
+    /// Points that win this match.
+    pub fn target_points(&self) -> u32 {
+        self.target / HZ
+    }
     /// Held ticks for `id`.
     pub fn held_by(&self, id: u64) -> u32 {
         self.held
@@ -243,7 +281,7 @@ impl Game {
             carrier: (cake.carrier != 0).then_some(cake.carrier),
             on_spawn: cake.on_spawn,
             reset_in: if loose {
-                (cake.dropped_at + CAKE_RESET_TICKS).saturating_sub(tick)
+                (cake.dropped_at + self.cake_reset_ticks()).saturating_sub(tick)
             } else {
                 0
             },
@@ -261,7 +299,16 @@ impl Game {
                 .collect(),
             changes: cake.changes,
             events: cake.events.iter().copied().collect(),
+            target: self.cake_target_ticks(),
+            reset_ticks: self.cake_reset_ticks(),
         })
+    }
+    /// Held ticks that win this cake match, for the riders seated now.
+    pub fn cake_target_ticks(&self) -> u32 {
+        cake_target_ticks(self.schema, self.seats.len())
+    }
+    fn cake_reset_ticks(&self) -> u32 {
+        cake_reset_ticks(self.schema)
     }
     /// Whether rider `id` may take a loose cake now.
     pub(super) fn may_take_cake(&self, id: u64, r: &Rider) -> bool {
@@ -409,7 +456,8 @@ impl Game {
                 }
             }
         }
-        if cake.carrier == 0 && !cake.on_spawn && tick >= cake.dropped_at + CAKE_RESET_TICKS {
+        if cake.carrier == 0 && !cake.on_spawn && tick >= cake.dropped_at + self.cake_reset_ticks()
+        {
             self.reset_cake(&mut cake, tick);
         }
         if cake.carrier == 0 {
@@ -493,7 +541,7 @@ impl Game {
         let timed_out = self
             .started
             .is_some_and(|t| self.tick_no - t >= MATCH_TICKS);
-        (timed_out || self.cake_ticks(leader) >= CAKE_TARGET_TICKS).then_some(leader)
+        (timed_out || self.cake_ticks(leader) >= self.cake_target_ticks()).then_some(leader)
     }
 }
 

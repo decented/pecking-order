@@ -24,10 +24,16 @@ mod rider_contact;
 #[path = "weapons.rs"]
 mod weapons;
 pub use cake::{
-    CAKE_IMMUNITY_TICKS, CAKE_RESET_TICKS, CAKE_SPEED_CAP, CAKE_TARGET_POINTS, CAKE_TARGET_TICKS,
-    CAKE_TOUCH, CAKE_VERSION, CakeEvent, CakeEventKind, CakeView, cake_spawns,
+    CAKE_IMMUNITY_TICKS, CAKE_PACING_VERSION, CAKE_RESET_TICKS, CAKE_SPEED_CAP, CAKE_TARGET_POINTS,
+    CAKE_TARGET_TICKS, CAKE_TOUCH, CAKE_VERSION, CakeEvent, CakeEventKind, CakeView,
+    cake_reset_ticks, cake_spawns, cake_target_points, cake_target_ticks,
 };
-pub const VERSION: u8 = 40;
+pub const VERSION: u8 = 43;
+/// The first rules version with a fair opening: everyone starts shielded for
+/// [`SPAWN_SHIELD_TICKS`], grid slots face around the arena rather than at its
+/// centre, The Coop's grid bots start on the far straight, and Team Frag teams
+/// start on opposite halves.
+pub const OPENING_VERSION: u8 = 43;
 /// The first rules version with a match mode and teams.
 pub const TEAMS_VERSION: u8 = 38;
 /// The first rules version that respawns a rider in the saddle at full
@@ -36,7 +42,30 @@ pub const SADDLE_RESPAWN_VERSION: u8 = 39;
 /// Spawn protection from v39: two seconds, ended early by firing or pecking.
 pub const SPAWN_SHIELD_TICKS: u32 = 2 * HZ;
 pub const WAITING_FOR_RIVAL: u32 = u32::MAX;
+/// Frags that won a free-for-all before v42, whatever the field.
 pub const FRAG_LIMIT: i16 = 25;
+/// The first rules version whose free-for-all target follows the field size.
+pub const FRAG_TARGET_VERSION: u8 = 42;
+/// Frags that win a free-for-all of rules `version` for `riders` riders.
+///
+/// From v42 a small field plays to a lower target: 7 for a duel, 10 for
+/// three, then about 3 more per rider, reaching 25 at eight. At 25 for every
+/// field, 17 of 18 headless matches with two to four riders ran the full ten
+/// minutes.
+pub fn frag_target(version: u8, riders: usize) -> i16 {
+    if version < FRAG_TARGET_VERSION {
+        return FRAG_LIMIT;
+    }
+    match riders {
+        0..=2 => 7,
+        3 => 10,
+        4 => 13,
+        5 => 17,
+        6 => 20,
+        7 => 23,
+        _ => FRAG_LIMIT,
+    }
+}
 pub const MATCH_TICKS: u32 = 60 * 600;
 pub const MAX_REWIND_TICKS: u32 = 15;
 pub const GATE_RADIUS_SQUARED: f32 = 18.;
@@ -331,6 +360,22 @@ pub fn spawn_shield_left(r: &Rider, tick: u32) -> u32 {
         return 0;
     }
     (r.spawn_tick + SPAWN_SHIELD_TICKS).saturating_sub(tick)
+}
+/// Protection left for a rider under rules `schema`: a v39 respawn shield, or
+/// from v43 the opening shield every rider has from green until two seconds
+/// pass or they fire or peck.
+pub fn shield_left(r: &Rider, tick: u32, schema: u8) -> u32 {
+    let respawn = spawn_shield_left(r, tick);
+    if respawn > 0
+        || schema < OPENING_VERSION
+        || r.spawn_tick != 0
+        || r.hp <= 0
+        || r.dead > 0
+        || r.shot != 0
+    {
+        return respawn;
+    }
+    SPAWN_SHIELD_TICKS.saturating_sub(tick)
 }
 #[derive(Clone, Copy, Serialize, Deserialize, Debug)]
 pub struct ScoreEntry {
@@ -755,6 +800,12 @@ impl Game {
         }
         arrivals
     }
+    /// For tests of a fight in progress: start the clock after the v43 opening shield.
+    #[cfg(test)]
+    pub(crate) fn past_opening(mut self) -> Self {
+        self.tick_no = self.tick_no.max(SPAWN_SHIELD_TICKS);
+        self
+    }
     fn start_seat(&self, id: u64, bot: bool) -> Seat {
         let mut seat = Seat::new(self.grid_start(id, 0), bot);
         seat.last_unseat = (self.schema >= 25).then_some(0);
@@ -794,19 +845,28 @@ impl Game {
             }
             return seat;
         }
-        if self.rules.map == ArenaId::Coop
+        let opening = self.schema >= OPENING_VERSION;
+        let team_sides = opening && self.rules.mode == Mode::Teams;
+        let coop_grid = self.rules.map == ArenaId::Coop
             && self.rules.bots > 0
             && !self.rules.practice
-            && (!bot || (1001..=1003).contains(&id))
-        {
+            && !team_sides
+            && (!bot || (1001..=1003).contains(&id));
+        if coop_grid {
             // The skirmish grid points down the home straight into the paddock.
             seat.r.pos = Vec3::new(46., 0.16, -64.);
+            let mut direction = Vec3::new(0.415, 0., 0.91).normalize();
             if bot {
                 let (x, z) = [(47., -50.), (55., -45.), (48., -36.)][(id - 1001) as usize];
                 seat.r.pos.x = x;
                 seat.r.pos.z = z;
+                if opening && self.rules.bots > 1 {
+                    // From v43 the grid bots start on the far straight, the same way round.
+                    // A lone bot (a duel, or Basic training's Rookie) stays on the grid.
+                    seat.r.pos = Vec3::new(-x, 0.16, -z);
+                    direction = -direction;
+                }
             }
-            let direction = Vec3::new(0.415, 0., 0.91).normalize();
             seat.r.yaw = (libm::atan2f(direction.x, direction.z) * 10430.378) as i16;
             seat.r.vel = direction * 8.;
             if let Some((t, _)) =
@@ -837,6 +897,32 @@ impl Game {
                     seat.r = candidate;
                 }
             }
+            seat.last.yaw = seat.r.yaw;
+        }
+        if opening && !self.rules.practice && !coop_grid {
+            if let Some(team) = seat.team.and_then(Team::from_byte) {
+                // Mint opens on the south half and Copper on the north, in the
+                // slot farthest from everyone already seated.
+                let side = if team == Team::Mint { -1. } else { 1. };
+                let mut best = f32::MIN;
+                for i in 0..16 {
+                    let candidate = self.grid_start(id, i);
+                    if candidate.pos.z * side <= 0. {
+                        continue;
+                    }
+                    let room = self
+                        .seats
+                        .values()
+                        .filter(|s| s.r.hp > 0)
+                        .map(|s| s.r.pos.distance_squared(candidate.pos))
+                        .fold(f32::MAX, f32::min);
+                    if room > best {
+                        best = room;
+                        seat.r = candidate;
+                    }
+                }
+            }
+            seat.r.face_around(self.rules.map);
             seat.last.yaw = seat.r.yaw;
         }
         seat
@@ -913,6 +999,10 @@ impl Game {
             && self.rules.practice
             && self.rules.bots == PRACTICE_TARGETS
             && self.rules.seats == PRACTICE_TARGETS + 1
+    }
+    /// Frags that win this free-for-all, for the riders seated now.
+    pub fn frag_target(&self) -> i16 {
+        frag_target(self.schema, self.seats.len())
     }
     pub fn bot_count(&self) -> u8 {
         self.rules.bots
@@ -1082,7 +1172,7 @@ impl Game {
     pub(crate) fn shielded(&self, r: &Rider) -> bool {
         self.schema >= SADDLE_RESPAWN_VERSION
             && !self.rules.practice
-            && spawn_shield_left(r, self.tick_no) > 0
+            && shield_left(r, self.tick_no, self.schema) > 0
     }
     /// Whether seat `id` has spawn protection. A shielded rider neither takes
     /// nor stops a shot: lines, eggs and seeds pass through as if it were absent.
@@ -1494,7 +1584,7 @@ impl Game {
             }
         } else if !self.rules.practice
             && (self.started.is_some_and(|t| tick - t >= MATCH_TICKS)
-                || self.seats.values().any(|s| s.r.score >= FRAG_LIMIT))
+                || self.seats.values().any(|s| s.r.score >= self.frag_target()))
         {
             self.standings_changed = true;
             self.outcome = self
@@ -1522,7 +1612,7 @@ impl Snapshot {
     /// Spawn protection left for this rider as a fraction of the full two
     /// seconds, from v39. `None` when unprotected.
     pub fn spawn_shield(&self) -> Option<f32> {
-        let left = spawn_shield_left(&self.own, self.tick);
+        let left = shield_left(&self.own, self.tick, self.version);
         (self.version >= SADDLE_RESPAWN_VERSION && !self.practice && left > 0)
             .then(|| left as f32 / SPAWN_SHIELD_TICKS as f32)
     }

@@ -83,7 +83,7 @@ fn the_mode_needs_v38_and_survives_a_checkpoint() {
 
 #[test]
 fn a_teammate_cannot_hurt_unseat_or_frag() {
-    let mut g = Game::new(teams(ArenaId::Coop, 4, 1), 7);
+    let mut g = Game::new(teams(ArenaId::Coop, 4, 1), 7).past_opening();
     step(&mut g);
     let ids: Vec<u64> = g.seats.keys().copied().collect();
     let shooter = ids[0];
@@ -188,7 +188,8 @@ fn bot_team_matches_finish_without_friendly_fire() {
 fn line_up(rival_at: f32, mate_at: f32) -> (Input, Game, u64, u64) {
     let mut g = Game::new(teams(ArenaId::Coop, 3, 1), 7);
     step(&mut g);
-    g.tick_no = 31;
+    // After the v43 opening shield.
+    g.tick_no = 31 + SPAWN_SHIELD_TICKS;
     let bot = 1001;
     let mate = *g.seats.keys().find(|&&id| g.allies(bot, id)).unwrap();
     let rival = *g
@@ -276,5 +277,115 @@ fn a_teammates_shot_or_egg_never_startles_a_teammates_ostrich() {
         ));
         g.advance_field();
         assert_eq!(ammo(&g) > 0, spooked, "egg, teammates {mates}");
+    }
+}
+
+#[test]
+fn the_free_for_all_target_follows_the_field_from_v42_only() {
+    for riders in [2, 4, 8, 16] {
+        assert_eq!(frag_target(FRAG_TARGET_VERSION - 1, riders), FRAG_LIMIT);
+    }
+    assert_eq!(
+        [2, 3, 4, 5, 6, 7, 8, 16].map(|n| frag_target(FRAG_TARGET_VERSION, n)),
+        [7, 10, 13, 17, 20, 23, 25, 25]
+    );
+    // A duel ends on its seventh frag in v42; a v41 recording plays on to 25.
+    for (schema, ends) in [
+        (FRAG_TARGET_VERSION, true),
+        (FRAG_TARGET_VERSION - 1, false),
+    ] {
+        let rules = Rules {
+            bots: 2,
+            seats: 2,
+            ..Rules::default()
+        };
+        let mut g = Game::from_recorded_rules(rules, 7, schema).unwrap();
+        g.tick(Time::at_tick(1, HZ).unwrap()).unwrap();
+        let id = *g.seats.keys().next().unwrap();
+        g.seats.get_mut(&id).unwrap().r.score = 7;
+        g.tick(Time::at_tick(2, HZ).unwrap()).unwrap();
+        assert_eq!(g.outcome().is_some(), ends, "v{schema}");
+    }
+}
+
+#[test]
+fn from_v43_every_rider_opens_shielded_until_two_seconds_or_their_first_shot() {
+    for schema in [42, OPENING_VERSION] {
+        let rules = Rules {
+            bots: 3,
+            ..Rules::default()
+        };
+        let mut g = Game::from_recorded_rules(rules, 9, schema).unwrap();
+        step(&mut g);
+        let opened = schema >= OPENING_VERSION;
+        for id in 1001..=1003 {
+            assert_eq!(g.shielded_id(id), opened, "v{schema} {id}");
+        }
+        if opened {
+            g.seats.get_mut(&1001).unwrap().r.shot = g.tick_no;
+            assert!(!g.shielded_id(1001), "firing ends the opening shield");
+            g.tick_no = SPAWN_SHIELD_TICKS;
+            assert!(!g.shielded_id(1002), "the shield lasts two seconds");
+        }
+    }
+}
+
+#[test]
+fn from_v43_team_frag_opens_on_opposite_halves_heading_around_the_arena() {
+    for map in [ArenaId::RedGorge, ArenaId::Thornwatch] {
+        let g = Game::new(teams(map, 8, 1), 3);
+        for (&id, seat) in &g.seats {
+            let mint = g.team(id) == Some(Team::Mint);
+            assert!(
+                if mint {
+                    seat.r.pos.z < 0.
+                } else {
+                    seat.r.pos.z > 0.
+                },
+                "{map:?} {id} at {}",
+                seat.r.pos
+            );
+        }
+        let legacy = Game::from_recorded_rules(teams(map, 8, 1), 3, 42).unwrap();
+        assert!(
+            legacy
+                .seats
+                .iter()
+                .any(|(&id, s)| (legacy.team(id) == Some(Team::Mint)) != (s.r.pos.z < 0.)),
+            "v42 keeps the mixed slots"
+        );
+    }
+    // In a free-for-all nobody opens heading at the middle of the arena.
+    let g = Game::new(
+        Rules {
+            map: ArenaId::RedGorge,
+            bots: 8,
+            ..Rules::default()
+        },
+        3,
+    );
+    for seat in g.seats.values() {
+        let inward = -seat.r.pos.with_y(0.).normalize();
+        assert!(seat.r.vel.normalize().dot(inward) < 0.9, "{}", seat.r.pos);
+    }
+}
+
+#[test]
+fn from_v43_the_coop_grid_bots_start_on_the_far_straight() {
+    let rules = Rules {
+        bots: 7,
+        ..Rules::default()
+    };
+    for (schema, far) in [(42, false), (OPENING_VERSION, true)] {
+        let g = Game::from_recorded_rules(rules, 5, schema).unwrap();
+        for id in 1001..=1003 {
+            let r = g.seats[&id].r;
+            assert_eq!(
+                r.pos.x < 0. && r.pos.z > 0.,
+                far,
+                "v{schema} {id} {}",
+                r.pos
+            );
+        }
     }
 }

@@ -151,6 +151,42 @@ impl Rider {
         }
         r
     }
+    /// The v43 opening heading: square to the line from the arena's centre and the
+    /// same way round as everyone else, like The Coop's grid, turned in eighths
+    /// until there's a 12 m runway, at the usual eight-metre-per-second roll.
+    pub(crate) fn face_around(&mut self, map: ArenaId) {
+        let radial = self.pos.with_y(0.);
+        let Some(around) = Vec3::new(-radial.z, 0., radial.x).try_normalize() else {
+            return;
+        };
+        let radius = 12.;
+        let runway = |direction: Vec3| {
+            map.trace(
+                self.pos + Vec3::Y * 0.015,
+                direction * radius,
+                RADIUS,
+                HEIGHT,
+            )
+            .map_or(radius, |(t, _)| radius * t)
+        };
+        let angle = libm::atan2f(around.x, around.z);
+        let mut best = (runway(around), angle);
+        if best.0 < radius {
+            for step in [1, -1, 2, -2, 3, -3, 4, -4, 5, -5, 6, -6, 7, -7, 8] {
+                let heading = angle + step as f32 * std::f32::consts::FRAC_PI_8;
+                let clear = runway(Vec3::new(libm::sinf(heading), 0., libm::cosf(heading)));
+                if clear > best.0 {
+                    best = (clear, heading);
+                    if clear >= radius {
+                        break;
+                    }
+                }
+            }
+        }
+        let heading = best.1;
+        self.vel = Vec3::new(libm::sinf(heading), 0., libm::cosf(heading)) * 8.;
+        self.yaw = (heading * 10430.378) as i32 as i16;
+    }
     pub(crate) fn grid_start(map: ArenaId, id: u64, life: u32) -> Self {
         let mut r = Self::spawn(id, life);
         if map == ArenaId::Coop {

@@ -659,7 +659,8 @@ impl Effects {
             if range > DECAL_RANGE || mark.length == 0. {
                 continue;
             }
-            let fade = 1. - ((range - 46.) / (DECAL_RANGE - 46.)).clamp(0., 1.);
+            let fade =
+                (1. - ((range - 46.) / (DECAL_RANGE - 46.)).clamp(0., 1.)) * near_fade(range);
             let age = s.tick.saturating_sub(mark.born) as f32 / 60.;
             let ember = (-age / 1.15).exp() * (1. - ((age - 3.) / 2.).clamp(0., 1.));
             glowing |= ember * fade > 0.03;
@@ -733,8 +734,12 @@ impl Mark {
                     .map(|(t, n)| (t * delta.length(), pos + graphics(delta) * t, graphics(n)))
             })
             .min_by(|a, b| a.0.total_cmp(&b.0));
-        // Cache a miss as an empty mark so it is not traced again every frame.
-        let Some((surface, normal)) = hit.and_then(|(_, at, n)| Some((at, n.try_normalize()?)))
+        // Cache a miss as an empty mark so it is not traced again every frame. The
+        // perimeter net is a collision plane with nothing solid drawn on it, so a
+        // burn there would hang in mid-air: the beam's sparks are enough.
+        let Some((surface, normal)) = hit
+            .and_then(|(_, at, n)| Some((at, n.try_normalize()?)))
+            .filter(|(at, n)| !on_perimeter_net(*at, *n))
         else {
             return Self {
                 id,
@@ -761,6 +766,22 @@ impl Mark {
             born,
         }
     }
+}
+
+/// Burns closer than 1.5 m vanish and reach full strength by 4 m, so a mark on close
+/// cover never sits over the reticle as a glowing smear.
+fn near_fade(range: f32) -> f32 {
+    let t = ((range - 1.5) / 2.5).clamp(0., 1.);
+    t * t * (3. - 2. * t)
+}
+
+/// Whether a struck point lies on the arena's outer net: a vertical
+/// boundary plane at the edge of the playfield.
+fn on_perimeter_net(at: Vec3, normal: Vec3) -> bool {
+    const EDGE: f32 = 0.25;
+    normal.y.abs() < 0.3
+        && (at.x.abs() >= peck_session::arena::HALF_WIDTH - EDGE
+            || at.z.abs() >= peck_session::arena::HALF_LENGTH - EDGE)
 }
 
 /// Whether any of `points` may fall in the view: false only when all of them lie outside one
@@ -864,5 +885,45 @@ mod tests {
             "a burn from the shot just fired glows"
         );
         assert_eq!(out.len(), 12);
+    }
+}
+
+#[cfg(test)]
+mod perimeter_tests {
+    use super::*;
+
+    #[test]
+    fn the_outer_net_is_the_playfield_edge_and_takes_no_burn() {
+        use peck_session::arena::{HALF_LENGTH, HALF_WIDTH};
+        for map in ArenaId::ALL {
+            // A level shot outward along each axis from inside stops at the net.
+            for (from, delta) in [
+                (Vec3::new(HALF_WIDTH - 6., 6., 0.), Vec3::X * 20.),
+                (Vec3::new(-HALF_WIDTH + 6., 6., 0.), Vec3::NEG_X * 20.),
+                (Vec3::new(0., 6., HALF_LENGTH - 6.), Vec3::Z * 20.),
+                (Vec3::new(0., 6., -HALF_LENGTH + 6.), Vec3::NEG_Z * 20.),
+            ] {
+                if let Some((t, n)) = map.trace(from, delta, 0., 0.) {
+                    let at = from + delta * t;
+                    let edge = at.x.abs() >= HALF_WIDTH - 0.3 || at.z.abs() >= HALF_LENGTH - 0.3;
+                    if edge {
+                        assert!(on_perimeter_net(graphics(at), graphics(n)), "{map:?} {at}");
+                    }
+                }
+            }
+        }
+        // Floors and inner walls keep their burns.
+        assert!(!on_perimeter_net(Vec3::new(10., 0., 5.), Vec3::Y));
+        assert!(!on_perimeter_net(Vec3::new(30., 2., 5.), Vec3::X));
+        assert!(!on_perimeter_net(Vec3::new(HALF_WIDTH, 0., 0.), Vec3::Y));
+    }
+
+    #[test]
+    fn burns_on_close_cover_clear_the_reticle() {
+        assert_eq!(near_fade(0.5), 0.);
+        assert_eq!(near_fade(1.5), 0.);
+        assert!(near_fade(2.5) < 0.4);
+        assert_eq!(near_fade(4.), 1.);
+        assert_eq!(near_fade(30.), 1.);
     }
 }
