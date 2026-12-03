@@ -2,8 +2,9 @@
 # Cross-build the standalone 64-bit Windows game with its icon and version information.
 set -euo pipefail
 cd "$(dirname "$0")/.."
-if [[ -z ${PECK_RIDER_PACK:-} && -d assets-local ]]; then
-    export PECK_RIDER_PACK="$(realpath assets-local)"
+# The 600B council characters come from the characters submodule (git submodule update --init).
+if [[ -z ${PECK_RIDER_PACK:-} && -f characters/roster.json ]]; then
+    export PECK_RIDER_PACK="$(realpath characters)"
 fi
 version=$(cargo metadata --locked --no-deps --format-version 1 | python3 -c 'import json,sys;print(next(p["version"] for p in json.load(sys.stdin)["packages"] if p["name"]=="pecking-order"))')
 mkdir -p target
@@ -46,13 +47,16 @@ BEGIN
 END
 101 RCDATA "$PWD/assets/fonts/OFL.txt"
 RC
-if [[ -d "${PECK_RIDER_PACK:-assets-local}" ]]; then
-    pack=$(realpath "${PECK_RIDER_PACK:-assets-local}")
+if [[ -d "${PECK_RIDER_PACK:-characters}" ]]; then
+    pack=$(realpath "${PECK_RIDER_PACK:-characters}")
     cat >> "$stage/game.rc" <<RC
 102 RCDATA "$pack/credits/lead.json"
 103 RCDATA "$pack/credits/second.json"
 104 RCDATA "$pack/roster.json"
 RC
+    if [[ -f "$pack/LICENSE" ]]; then
+        echo "105 RCDATA \"$pack/LICENSE\"" >> "$stage/game.rc"
+    fi
 fi
 x86_64-w64-mingw32-windres --preprocessor=x86_64-w64-mingw32-gcc --preprocessor-arg=-E --preprocessor-arg=-xc -i "$stage/game.rc" -O coff -o "$stage/game.o"
 cargo rustc --locked --release -j 3 --target x86_64-pc-windows-gnu -p pecking-order --bin pecking-order -- -C "link-arg=$stage/game.o"
