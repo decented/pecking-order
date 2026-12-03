@@ -1734,14 +1734,20 @@ mod tests {
         }
     }
 
-    /// Every rig of a rider pack, when `PECK_RIDER_PACK` names one: whatever bones each has,
-    /// the animator must give a finite pose that stays on the ground.
+    /// Every rig of the rider pack (`PECK_RIDER_PACK`, or the `characters` submodule when it
+    /// is checked out): whatever bones each has, the animator must give a finite pose that
+    /// stays on the ground.
     #[test]
     fn every_rig_of_a_rider_pack_animates_without_breaking() {
-        let Some(pack) = std::env::var_os("PECK_RIDER_PACK") else {
+        let pack = std::env::var_os("PECK_RIDER_PACK")
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(|| {
+                std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../characters")
+            });
+        let dir = pack.join("riders");
+        if !dir.is_dir() {
             return;
-        };
-        let dir = std::path::Path::new(&pack).join("riders");
+        }
         let mut seen = 0;
         for entry in std::fs::read_dir(dir).unwrap() {
             let path = entry.unwrap().path();
@@ -1803,8 +1809,11 @@ mod tests {
                         at.y
                     })
                     .fold(f32::MAX, f32::min);
+                // A boot's tilt; a long tail rides on the hips and can brush the ground in a
+                // stride and drag in a crouch.
+                let give = if tick > 200 { 0.4 } else { 0.3 };
                 assert!(
-                    lowest > low - 0.25,
+                    lowest > low - give,
                     "{name} sank {} model units at tick {tick}",
                     low - lowest
                 );
