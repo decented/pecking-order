@@ -564,6 +564,7 @@ mod tests {
             practice: false,
             allies: Vec::new(),
             cake: None,
+            twists: Default::default(),
         };
         view.receive(&encode(&snapshot));
 

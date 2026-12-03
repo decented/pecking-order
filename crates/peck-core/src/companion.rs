@@ -4,7 +4,11 @@ use super::*;
 pub const RETURN_SPEED: f32 = 72.;
 const FLEE_SPEED: f32 = 12.;
 
-pub(super) fn eject(field: &mut Field, id: u64, r: &mut Rider, bird_id: &mut u32) {
+/// Throw a rider off their bird. With `fling` (nobody dies), the bird pulls up
+/// where it happened and the rider flies on ahead, further the faster they
+/// were riding: about 3 m from a standstill, 7 m from a trot, 18 m from a
+/// gallop and 28 m at 36 m/s, before the rider lands and stops.
+pub(super) fn eject(field: &mut Field, id: u64, r: &mut Rider, bird_id: &mut u32, fling: bool) {
     let forward = Input {
         yaw: r.yaw,
         ..Default::default()
@@ -15,7 +19,11 @@ pub(super) fn eject(field: &mut Field, id: u64, r: &mut Rider, bird_id: &mut u32
         ObjectKind::Bird,
         id,
         r.pos,
-        r.vel + forward * 4. - side * 2.,
+        if fling {
+            r.vel.with_y(0.) * 0.3
+        } else {
+            r.vel + forward * 4. - side * 2.
+        },
         0,
     );
     bird.yaw = r.yaw;
@@ -34,7 +42,14 @@ pub(super) fn eject(field: &mut Field, id: u64, r: &mut Rider, bird_id: &mut u32
     r.slide = 0;
     r.crouched = false;
     r.grounded = false;
-    r.vel = r.vel.with_y(0.) * 0.40 + side * 4. + Vec3::Y * 6.5;
+    r.vel = if fling {
+        let flat = r.vel.with_y(0.);
+        let speed = flat.length();
+        let along = flat.try_normalize().unwrap_or(forward);
+        along * (6. + 0.7 * speed) + side * 2. + Vec3::Y * (6. + 0.12 * speed)
+    } else {
+        r.vel.with_y(0.) * 0.40 + side * 4. + Vec3::Y * 6.5
+    };
     r.pos.y += 0.30;
 }
 

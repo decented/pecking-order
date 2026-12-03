@@ -39,6 +39,7 @@ pub fn rules() -> Rules {
         bots: 1,
         seats: 16,
         mode: Mode::FreeForAll,
+        twists: Default::default(),
     }
 }
 
