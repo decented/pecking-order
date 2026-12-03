@@ -1793,6 +1793,26 @@ pub fn paint(ui: &mut Ui, m: Menu<'_>) -> Option<Choice> {
                 }
             }
         }
+        // A rival's honk or whistle (v45): a word above them while it lasts.
+        for rival in s.others.iter().filter(|o| o.motion.honking()) {
+            let at = peck_session::unpack(rival.xyz)
+                + glam::Vec3::Y * if rival.mounted { 3.1 } else { 2.3 };
+            if let Some(point) = project(at)
+                && screen.shrink(12. * scale).contains(point)
+                && !s.arena.map.occluded(m.viewpoint.position, at)
+            {
+                let word = if rival.mounted { "HONK!" } else { "WHEEP!" };
+                let painter = p.ui.painter();
+                let text = painter.layout_no_wrap(
+                    word.into(),
+                    FontId::new(17. * scale, FontFamily::Name("Display".into())),
+                    PAPER,
+                );
+                let plate = Rect::from_center_size(point, text.size() + vec2(10., 4.) * scale);
+                painter.rect_filled(plate, 3., ORANGE);
+                painter.galley(plate.center() - text.size() * 0.5, text, INK);
+            }
+        }
         let w = screen.width() / scale;
         let h = screen.height() / scale;
         // King of the Cake: the cake or its carrier, marked through walls.
@@ -2087,6 +2107,16 @@ pub fn paint(ui: &mut Ui, m: Menu<'_>) -> Option<Choice> {
                 );
             }
         }
+        // From v45 under Nobody dies: a rival's loose bird is in honking range.
+        let shoo = (s.twists.nobody_dies()
+            && s.version >= peck_session::MISCHIEF_VERSION
+            && s.own.kit.foot_ticks == 0
+            && s.arena.objects.iter().any(|o| {
+                o.kind == peck_session::ObjectKind::Bird
+                    && o.id != s.arena.own_bird
+                    && peck_session::unpack(o.xyz).distance(s.own.pos) < peck_session::HONK_RANGE
+            }))
+        .then(|| format!("Loose bird nearby · {} to honk it away", m.settings.key(9)));
         let rider_notice = if m.connection_stalled {
             Some(("Waiting for host updates", ORANGE))
         } else if knocked_off(s) && s.twists.nobody_dies() {
@@ -2098,6 +2128,8 @@ pub fn paint(ui: &mut Ui, m: Menu<'_>) -> Option<Choice> {
             Some(("Opening shield · Held until you fire", MINT))
         } else if s.spawn_shield().is_some() {
             Some(("Back in the saddle · Shielded until you fire", MINT))
+        } else if let Some(shoo) = &shoo {
+            Some((shoo.as_str(), MINT))
         } else {
             m.spring_cue.map(|cue| match cue {
                 crate::spring_return::SpringCue::Airborne => {
@@ -2431,7 +2463,9 @@ pub fn paint(ui: &mut Ui, m: Menu<'_>) -> Option<Choice> {
                                     )
                                 };
                             }
-                            let state = if bird.spooked {
+                            let state = if bird.coming {
+                                "Coming"
+                            } else if bird.spooked {
                                 "Spooked"
                             } else if bird.returning {
                                 "Returning"
@@ -2450,12 +2484,16 @@ pub fn paint(ui: &mut Ui, m: Menu<'_>) -> Option<Choice> {
                         }
                     },
                 );
-                remount = panel(&p, 20., h - 178., 265., 82.);
-                p.text(30., h - 174., 19., &title, PAPER, true);
+                // From v45 under Nobody dies, a line for the whistle and dive.
+                let mischief =
+                    s.twists.nobody_dies() && s.version >= peck_session::MISCHIEF_VERSION;
+                let lift = if mischief { 22. } else { 0. };
+                remount = panel(&p, 20., h - 178. - lift, 265., 82. + lift);
+                p.text(30., h - 174. - lift, 19., &title, PAPER, true);
                 let prompt = remount_prompt(m.settings, close, recovering);
                 p.text(
                     30.,
-                    h - 149.,
+                    h - 149. - lift,
                     19.,
                     &prompt,
                     if close && !recovering { MINT } else { PAPER },
@@ -2477,7 +2515,15 @@ pub fn paint(ui: &mut Ui, m: Menu<'_>) -> Option<Choice> {
                 } else {
                     ("On foot  ·  One hit left".to_owned(), ORANGE)
                 };
-                p.text(30., h - 124., 15., &status, tint, false);
+                p.text(30., h - 124. - lift, 15., &status, tint, false);
+                if mischief {
+                    let hint = format!(
+                        "{}  ·  Whistle      {}  ·  Dive",
+                        m.settings.key(9),
+                        m.settings.key(5)
+                    );
+                    p.text(30., h - 124., 15., &hint, PAPER, false);
+                }
             } else if kit.foot_ticks > 0 && s.own.hp > 0 {
                 let nearest = s
                     .arena
@@ -6313,6 +6359,8 @@ pub struct CompanionGuide {
     in_reach: bool,
     returning: bool,
     spooked: bool,
+    /// Running toward the rider: whistled over (v45).
+    coming: bool,
 }
 
 impl CompanionGuide {
@@ -6349,6 +6397,10 @@ impl CompanionGuide {
                 .map
                 .can_mount(&s.own, peck_session::unpack(current.xyz)),
             spooked: current.spook_age(confirmed.version).is_some(),
+            coming: current.spook_age(confirmed.version).is_some()
+                && glam::Vec3::from(current.velocity.map(f32::from))
+                    .dot(s.own.pos - peck_session::unpack(current.xyz))
+                    > 0.,
             returning: bird.kind == peck_session::ObjectKind::ReturningBird,
         })
     }
@@ -8526,16 +8578,36 @@ fn arena_menu(p: &mut Panel<'_>, screen: Rect, base: f32, m: Menu<'_>) -> Option
 
 /// The experimental "Nobody dies" rules, shared by the skirmish and LAN host
 /// pages: one chip that turns them on and off.
+/// Two lit chips: Nobody dies, and Any saddle, which needs it and so turns
+/// it on.
 fn twist_switch(p: &mut Panel<'_>, bounds: [f32; 4], settings: &mut Settings) {
     use peck_session::Twists;
+    let [x, y, width, height] = bounds;
+    let first = (width - 6.) * 0.52;
     let on = settings.twists.nobody_dies();
-    let label = if on {
-        "Nobody dies  ·  ON"
-    } else {
-        "Nobody dies  ·  off"
-    };
-    if chip(p, bounds, label, on) {
-        settings.twists = settings.twists.with(Twists::NOBODY_DIES, !on);
+    if chip(p, [x, y, first, height], "Nobody dies", on) {
+        settings.twists = if on {
+            settings
+                .twists
+                .with(Twists::NOBODY_DIES | Twists::ANY_SADDLE, false)
+        } else {
+            settings.twists.with(Twists::NOBODY_DIES, true)
+        };
+    }
+    let saddle = settings.twists.any_saddle();
+    if chip(
+        p,
+        [x + first + 6., y, width - first - 6., height],
+        "Any saddle",
+        saddle,
+    ) {
+        settings.twists = if saddle {
+            settings.twists.with(Twists::ANY_SADDLE, false)
+        } else {
+            settings
+                .twists
+                .with(Twists::NOBODY_DIES | Twists::ANY_SADDLE, true)
+        };
     }
 }
 
@@ -9525,6 +9597,7 @@ mod race_hud_tests {
             in_reach: false,
             returning: false,
             spooked: false,
+            coming: false,
         };
         let ledge = Vec3::new(8., -9., 0.5);
         assert_eq!(bird.height_relation(ledge), Some("below"));
@@ -9713,6 +9786,7 @@ mod race_hud_tests {
             in_reach: false,
             returning: false,
             spooked: false,
+            coming: false,
         };
         let mut view = CircuitMapView::default();
         view.update(&frame, Some(bird), 1. / 60.);

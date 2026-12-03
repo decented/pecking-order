@@ -491,10 +491,8 @@ impl Game {
         self.seats.get_mut(&id).unwrap().r.beam = end;
         if let Some(AimTarget::LooseBird(bird_id)) = hit.target {
             // Team Frag: a teammate's shot never startles a teammate's ostrich.
-            if !self.teammates_bird(id, bird_id)
-                && let Some(bird) = self.field.objects.iter_mut().find(|o| o.id == bird_id)
-            {
-                companion::spook(bird, dir, (self.schema >= 26).then_some(self.rules.map));
+            if !self.teammates_bird(id, bird_id) {
+                self.scare(bird_id, dir);
             }
         } else if let Some(AimTarget::Rider(target)) = hit.target {
             let Some(r) = self.rider(target) else { return };
@@ -792,20 +790,15 @@ impl Game {
         self.field.objects.extend(retained);
         for (id, direction, owner) in scares {
             // Team Frag: a teammate's egg never startles a teammate's ostrich.
-            if !self.teammates_bird(owner, id)
-                && let Some(bird) = self.field.objects.iter_mut().find(|o| o.id == id)
-            {
-                companion::spook(
-                    bird,
-                    direction,
-                    (self.schema >= 26).then_some(self.rules.map),
-                );
+            if !self.teammates_bird(owner, id) {
+                self.scare(id, direction);
             }
         }
     }
     pub(super) fn interact(&mut self, jumps: &[u64]) {
         let tick = self.tick_no;
         let nobody_dies = self.twists.is_some_and(Twists::nobody_dies);
+        let any_saddle = self.mischief_on() && self.twists.is_some_and(Twists::any_saddle);
         for (&id, s) in &mut self.seats {
             let r = &mut s.r;
             if r.hp <= 0 {
@@ -885,9 +878,28 @@ impl Game {
             }
             r.kit.foot_ticks = r.kit.foot_ticks.saturating_add(1);
             if self.schema >= 19 {
-                let bird = self.field.objects.iter().position(|o| {
-                    o.owner == id && o.kind.is_bird() && self.rules.map.can_mount(r, o.pos)
-                });
+                let bird = if any_saddle {
+                    // Any saddle: the nearest loose bird in reach, or your own
+                    // when it is sprinting back to you.
+                    self.field
+                        .objects
+                        .iter()
+                        .enumerate()
+                        .filter(|(_, o)| {
+                            (o.owner == id && o.kind.is_bird() || o.kind == ObjectKind::Bird)
+                                && self.rules.map.can_mount(r, o.pos)
+                        })
+                        .min_by(|a, b| {
+                            a.1.pos
+                                .distance_squared(r.pos)
+                                .total_cmp(&b.1.pos.distance_squared(r.pos))
+                        })
+                        .map(|(index, _)| index)
+                } else {
+                    self.field.objects.iter().position(|o| {
+                        o.owner == id && o.kind.is_bird() && self.rules.map.can_mount(r, o.pos)
+                    })
+                };
                 let jump = jumps.binary_search(&id).is_ok();
                 // A tap just before contact can finish once the saddle is reachable.
                 // Only a fresh on-foot jump starts the six-tick window.
@@ -905,6 +917,24 @@ impl Game {
                     (use_key || jump || pending_jump) && !r.kit.recovering_on_foot() && landed
                 }) {
                     let bird = self.field.objects.remove(index);
+                    if bird.owner != id {
+                        // You ride the bird you grabbed, in its colours. The bird
+                        // you left behind passes to the rider you took it from,
+                        // so every rider on foot still has exactly one.
+                        for left in self
+                            .field
+                            .objects
+                            .iter_mut()
+                            .filter(|o| o.owner == id && o.kind.is_bird())
+                        {
+                            left.owner = bird.owner;
+                        }
+                        r.livery = Appearance {
+                            rider: Appearance::unpack(r.livery).rider,
+                            ..Appearance::unpack(bird.livery)
+                        }
+                        .pack();
+                    }
                     r.pos = bird.pos;
                     r.vel = bird.vel.clamp_length_max(MAX_RIDE_SPEED);
                     r.hp = 100;
@@ -914,6 +944,24 @@ impl Game {
                     if nobody_dies {
                         // Back in the saddle with the two-second shield.
                         r.spawn_tick = tick;
+                    }
+                } else if nobody_dies
+                    && self.schema >= MISCHIEF_VERSION
+                    && r.kit.foot_ticks >= RUN_BACK_CAP_TICKS + STRANDED_TICKS
+                {
+                    // The cap is a promise: a bird that can't find a way back
+                    // (a fence, a pocket) arrives beside its rider anyway.
+                    if let Some(bird) = self
+                        .field
+                        .objects
+                        .iter_mut()
+                        .find(|o| o.owner == id && o.kind.is_bird())
+                    {
+                        bird.kind = ObjectKind::Bird;
+                        bird.pos = r.pos;
+                        bird.vel = Vec3::ZERO;
+                        bird.launch = Vec3::ZERO;
+                        bird.ammo = 0;
                     }
                 } else if nobody_dies
                     && r.kit.foot_ticks >= RUN_BACK_CAP_TICKS
