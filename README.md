@@ -2,7 +2,35 @@
 
 Choose a 136 × 218 m arena in **Arena skirmish** or **Host LAN match**. The Coop is a converted bird-racing stadium with a half-kilometre banked oval, two pit sheds and linked high viaducts. Red Gorge runs through a dry wash beneath sandstone arches. Thornwatch has acacia groves, drive-through hangars and elevated routes to a relay tower. Click a course or use Up and Down to preview it, then press Enter from the arena list or use the named launch button. A fast bird deals more laser damage, cools more quickly and charges the Zap Cannon sooner.
 
-Install the amd64 Debian package with `sudo apt install ./dist/pecking-order_0.9.40_amd64.deb` on a compatible Linux system and open **Pecking Order** from Games. On 64-bit Windows, run the standalone `Pecking-Order-0.9.40-Windows-x64.exe`. It saves settings and recordings under `%LOCALAPPDATA%\pecking-order`. For a source build, clone with `git clone --recurse-submodules https://github.com/decented/pecking-order.git` (or run `git submodule update --init` in an existing checkout) and run `cargo run --locked --release -p pecking-order`. The opening, main menu, pause menu and Settings have a fullscreen button. Press **F11** or **Alt+Enter** at any time. The game remembers your choice. Esc pauses solo play. In LAN matches it opens a menu while the match clock and riders continue. During a ride press **F5**, or use **Camera** in the pause menu, to cycle through the saddle, close chase and wide chase. The first launch plays a short trackside opening. Skip it with Space or Esc. Returning players go directly to the menu and can replay the opening from Settings. In the menus, the arrow keys move between buttons and Enter chooses one. The first Down starts from the highlighted button.
+## Download and play
+
+You don't need to build anything on Linux or Windows. Download the latest release from **[Releases](https://github.com/decented/pecking-order/releases/latest)**:
+
+| System | Download | How to install |
+|---|---|---|
+| Linux (Debian, Ubuntu, Mint; 64-bit) | `pecking-order_0.9.40_amd64.deb` | Open it in your software installer, or run `sudo apt install ./pecking-order_0.9.40_amd64.deb`. Then open **Pecking Order** from Games in the menu. |
+| Windows 10 and 11 (64-bit) | `Pecking-Order-0.9.40-Windows-x64-Setup.exe` | Run it. It installs for your account without administrator rights, adds **Pecking Order** to the Start menu and can add a desktop shortcut. Uninstall it from Settings → Apps. |
+| Windows, no install | `Pecking-Order-0.9.40-Windows-x64.zip` | Unzip it and run the `.exe`. |
+
+Windows may warn about an unrecognised app because the game isn't code-signed: choose **More info** → **Run anyway**. Windows saves settings and recordings under `%LOCALAPPDATA%\pecking-order`.
+
+There is no macOS release. On a Mac, build from source (below); it is untested on macOS.
+
+## Build from source
+
+Clone with the characters submodule and run the game with Rust:
+
+```
+git clone --recurse-submodules https://github.com/decented/pecking-order.git
+cd pecking-order
+cargo run --locked --release -p pecking-order
+```
+
+In an existing checkout, run `git submodule update --init` first. `tools/package.sh` builds the `.deb` and `tools/package-windows.sh` the Windows downloads.
+
+## Menus and cameras
+
+The opening, main menu, pause menu and Settings have a fullscreen button. Press **F11** or **Alt+Enter** at any time. The game remembers your choice. Esc pauses solo play. In LAN matches it opens a menu while the match clock and riders continue. During a ride press **F5**, or use **Camera** in the pause menu, to cycle through the saddle, close chase and wide chase. The first launch plays a short trackside opening. Skip it with Space or Esc. Returning players go directly to the menu and can replay the opening from Settings. In the menus, the arrow keys move between buttons and Enter chooses one. The first Down starts from the highlighted button.
 
 ## Play
 
