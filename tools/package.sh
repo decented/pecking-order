@@ -1,8 +1,9 @@
 #!/bin/bash
 set -eu
 cd "$(dirname "$0")/.."
-if [[ -z ${PECK_RIDER_PACK:-} && -d assets-local ]]; then
-    export PECK_RIDER_PACK="$(realpath assets-local)"
+# The 600B council characters come from the characters submodule (git submodule update --init).
+if [[ -z ${PECK_RIDER_PACK:-} && -f characters/roster.json ]]; then
+    export PECK_RIDER_PACK="$(realpath characters)"
 fi
 version=$(cargo metadata --locked --no-deps --format-version 1 | python3 -c 'import json,sys;print(next(p["version"] for p in json.load(sys.stdin)["packages"] if p["name"]=="pecking-order"))')
 profile=${1:-release}
@@ -21,9 +22,12 @@ strip "$stage/usr/games/"*
 install -Dm644 assets/source/crest.svg "$stage/usr/share/icons/hicolor/scalable/apps/pecking-order.svg"
 install -Dm644 assets/fonts/OFL.txt "$stage/usr/share/doc/pecking-order/Barlow-LICENSE.txt"
 install -Dm644 README.md "$stage/usr/share/doc/pecking-order/README.md"
-if [[ -d "${PECK_RIDER_PACK:-assets-local}" ]]; then
-    pack="${PECK_RIDER_PACK:-assets-local}"
+if [[ -d "${PECK_RIDER_PACK:-characters}" ]]; then
+    pack="${PECK_RIDER_PACK:-characters}"
     install -m644 "$pack/roster.json" "$pack"/credits/*.json "$stage/usr/share/doc/pecking-order/"
+    if [[ -f "$pack/LICENSE" ]]; then
+        install -m644 "$pack/LICENSE" "$stage/usr/share/doc/pecking-order/600B-Character-LICENSE.txt"
+    fi
 fi
 mkdir -p "$stage/DEBIAN" "$stage/usr/share/applications" dist
 cat > "$stage/usr/share/applications/org.peckingorder.Game.desktop" <<'ENTRY'

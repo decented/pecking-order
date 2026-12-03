@@ -14,7 +14,18 @@ fn rider_assets() {
     let out = PathBuf::from(env::var_os("OUT_DIR").unwrap());
     let root = PathBuf::from(env::var_os("CARGO_MANIFEST_DIR").unwrap()).join("../..");
     println!("cargo:rerun-if-env-changed=PECK_RIDER_PACK");
-    let pack = env::var_os("PECK_RIDER_PACK").map(PathBuf::from);
+    // The 600B council characters come from the `characters` submodule when it is checked out,
+    // or from any pack that PECK_RIDER_PACK names. Without either, the build uses the club riders.
+    let characters = root.join("characters");
+    println!("cargo:rerun-if-changed={}", characters.join("roster.json").display());
+    let pack = env::var_os("PECK_RIDER_PACK")
+        .map(PathBuf::from)
+        .or_else(|| characters.join("roster.json").is_file().then_some(characters));
+    if pack.is_some() {
+        println!(
+            "cargo:rustc-env=PECK_COUNCIL_CREDIT=600B council characters · join.600.wtf · 600B Character Licence"
+        );
+    }
     let club = root.join("assets/club-rider");
     let members: Vec<serde_json::Value> = if let Some(pack) = &pack {
         let path = pack.join("roster.json");
