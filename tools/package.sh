@@ -19,7 +19,17 @@ install -Dm755 "target/$directory/pecking-order" "$stage/usr/games/pecking-order
 install -Dm755 "target/$directory/peck-host" "$stage/usr/games/peck-host"
 install -Dm755 "target/$directory/peck-client" "$stage/usr/games/peck-client"
 strip "$stage/usr/games/"*
-install -Dm644 assets/source/crest.svg "$stage/usr/share/icons/hicolor/scalable/apps/pecking-order.svg"
+# Menus expect a square icon: centre the wide crest on a square canvas, as SVG and as PNGs.
+icons="$stage/usr/share/icons/hicolor"
+mkdir -p "$icons/scalable/apps"
+sed -e 's|width="384" height="256" viewBox="0 0 192 128"|width="256" height="256" viewBox="-4 -36 200 200"|' \
+    assets/source/crest.svg > "$icons/scalable/apps/pecking-order.svg"
+grep -q 'viewBox="-4 -36 200 200"' "$icons/scalable/apps/pecking-order.svg" || { echo "crest.svg size changed: update the icon canvas" >&2; exit 1; }
+for size in 16 24 32 48 64 128 256; do
+    mkdir -p "$icons/${size}x${size}/apps"
+    convert -background none -density 384 "$icons/scalable/apps/pecking-order.svg" \
+        -resize "${size}x${size}" "PNG32:$icons/${size}x${size}/apps/pecking-order.png"
+done
 install -Dm644 assets/fonts/OFL.txt "$stage/usr/share/doc/pecking-order/Barlow-LICENSE.txt"
 install -Dm644 README.md "$stage/usr/share/doc/pecking-order/README.md"
 if [[ -d "${PECK_RIDER_PACK:-characters}" ]]; then
@@ -42,6 +52,20 @@ Terminal=false
 Categories=Game;ActionGame;
 ENTRY
 desktop-file-validate "$stage/usr/share/applications/org.peckingorder.Game.desktop"
+# Refresh the icon cache and the application menu so the entry shows its icon at once.
+for hook in postinst postrm; do
+    cat > "$stage/DEBIAN/$hook" <<'HOOK'
+#!/bin/sh
+set -e
+if command -v gtk-update-icon-cache >/dev/null 2>&1; then
+    gtk-update-icon-cache -q -t -f /usr/share/icons/hicolor || true
+fi
+if command -v update-desktop-database >/dev/null 2>&1; then
+    update-desktop-database -q /usr/share/applications || true
+fi
+HOOK
+    chmod 755 "$stage/DEBIAN/$hook"
+done
 cat > "$stage/DEBIAN/control" <<CONTROL
 Package: pecking-order
 Version: $version
