@@ -975,6 +975,36 @@ impl ReturnCall {
     }
 }
 
+/// Honks and whistles (v45): one call as each rider starts one.
+#[derive(Default)]
+struct Honks {
+    honking: Vec<u64>,
+    own: bool,
+}
+
+impl Honks {
+    fn observe(&mut self, s: &Snapshot) -> Vec<(Vec3, bool)> {
+        let mut heard = Vec::new();
+        if s.honked && !self.own {
+            heard.push((s.own.eye(), true));
+        }
+        self.own = s.honked;
+        let now: Vec<u64> = s
+            .others
+            .iter()
+            .filter(|o| o.motion.honking())
+            .map(|o| o.id)
+            .collect();
+        for o in s.others.iter().filter(|o| o.motion.honking()) {
+            if !self.honking.contains(&o.id) {
+                heard.push((peck_session::unpack(o.xyz) + Vec3::Y * 1.8, false));
+            }
+        }
+        self.honking = now;
+        heard
+    }
+}
+
 #[derive(Default)]
 struct AirSounds {
     flapped: bool,
@@ -1086,6 +1116,7 @@ pub struct Sound {
     flap: Clip,
     bird_call: Clip,
     return_call: ReturnCall,
+    honks: Honks,
     landing: Clip,
     boot: Clip,
     spring: Clip,
@@ -1159,6 +1190,7 @@ impl Sound {
             flap: clip!("wingbeat"),
             bird_call: clip!("return-call"),
             return_call: ReturnCall::default(),
+            honks: Honks::default(),
             landing: clip!("track-landing"),
             boot: clip!("jockey-step"),
             spring: clip!("return-spring"),
@@ -1453,6 +1485,17 @@ impl Sound {
         if let Some(source) = self.return_call.observe(s) {
             let (levels, cutoff) = arena_stereo(s.arena.map, view, source, 0.035);
             self.in_world(&self.bird_call, levels, cutoff, effects * 0.90, 1.);
+        }
+        for (source, own) in self.honks.observe(s) {
+            // The bird's call, pitched up into a honk; a whistle on foot is
+            // higher still.
+            let pitch = if own && s.own.kit.foot_ticks > 0 {
+                1.9
+            } else {
+                1.45
+            };
+            let (levels, cutoff) = arena_stereo(s.arena.map, view, source, 0.035);
+            self.in_world(&self.bird_call, levels, cutoff, effects * 0.85, pitch);
         }
         let slide_level = if s.own.belly_sliding() {
             effects * (speed / 21.).clamp(0.12, 0.83)

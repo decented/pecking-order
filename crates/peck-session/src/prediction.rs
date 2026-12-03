@@ -565,6 +565,7 @@ mod tests {
             allies: Vec::new(),
             cake: None,
             twists: Default::default(),
+            honked: false,
         };
         view.receive(&encode(&snapshot));
 
