@@ -14,11 +14,11 @@ You don't need to build anything on Linux or Windows. Download the latest releas
 
 Windows may warn about an unrecognised app because the game isn't code-signed: choose **More info** → **Run anyway**. Windows saves settings and recordings under `%LOCALAPPDATA%\pecking-order`.
 
-There is no macOS release. On a Mac, build from source (below); it is untested on macOS.
+On Apple Silicon Macs, build from source using the steps below. The macOS build has been smoke-tested on macOS 14.6.1.
 
 ## Build from source
 
-Clone with the characters submodule and run the game with Rust:
+Clone with the characters submodule and run the game with Rust 1.95 or newer:
 
 ```
 git clone --recurse-submodules https://github.com/decented/pecking-order.git
@@ -27,6 +27,8 @@ cargo run --locked --release -p pecking-order
 ```
 
 In an existing checkout, run `git submodule update --init` first. `tools/package.sh` builds the `.deb` and `tools/package-windows.sh` the Windows downloads.
+
+On Apple Silicon, install the Xcode command-line tools and ImageMagick, then run `tools/package-macos.sh` to create a ZIP with a Finder-launchable app in `dist/`. The default `-local.zip` is for local testing. For a release ZIP, set `PECK_MAC_SIGN_IDENTITY` to the project's Developer ID Application identity and `PECK_MAC_NOTARY_PROFILE` to its saved `notarytool` keychain profile. The script signs the app, waits for notarisation and staples the ticket before writing the release ZIP.
 
 ## Menus and cameras
 
