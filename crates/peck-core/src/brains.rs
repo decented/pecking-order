@@ -538,13 +538,18 @@ impl Game {
             };
         }
         let mut clear_to_mount = false;
+        let mischief = self.mischief_on();
+        let any_saddle = mischief && self.twists.is_some_and(Twists::any_saddle);
         if r.kit.foot_ticks > 0
             && let Some(b) = self
                 .field
                 .objects
                 .iter()
                 .filter(|o| {
-                    if self.schema >= 19 {
+                    if any_saddle {
+                        // Any saddle: the nearest loose bird will do.
+                        o.kind.is_bird() && o.owner == id || o.kind == ObjectKind::Bird
+                    } else if self.schema >= 19 {
                         o.kind.is_bird() && o.owner == id
                     } else {
                         o.kind == ObjectKind::Bird
@@ -926,6 +931,38 @@ impl Game {
         } else {
             0
         };
+        if mischief && !dazed {
+            // Tap honk on alternate ticks: the rules allow one per cooldown.
+            let tap = t.is_multiple_of(2);
+            let own = self
+                .field
+                .objects
+                .iter()
+                .find(|o| o.owner == id && o.kind == ObjectKind::Bird);
+            if r.kit.foot_ticks > 0 {
+                let gap = own.map_or(0., |o| horizontal(o.pos - r.pos).length());
+                // Whistle a distant bird over, dive for a near one.
+                if gap > 8. && tap {
+                    buttons |= HONK;
+                }
+                let target = horizontal(goal - r.pos).length();
+                if r.grounded && (3. ..6.).contains(&target) {
+                    buttons |= SLIDE;
+                }
+            } else if tap
+                && skill > 0
+                && !carrying_cake
+                && self.field.objects.iter().any(|o| {
+                    o.kind == ObjectKind::Bird
+                        && o.ammo == 0
+                        && !self.allies(id, o.owner)
+                        && o.pos.distance_squared(r.pos) < 12. * 12.
+                })
+            {
+                // Shoo a rival's loose bird: it costs nothing but a button.
+                buttons |= HONK;
+            }
+        }
         // The older hop-and-slide habit: hop above a walk, with a brief release
         // every 83 ticks.
         let mut hop = return_deck.is_none()

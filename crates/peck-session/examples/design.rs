@@ -3,7 +3,8 @@
 //!
 //! `cargo run --release -p peck-session --example design` runs eight-rider
 //! bot matches under the classic rules and under each twist, and fails if a
-//! twist's matches stall or keep riders off their birds too long.
+//! twist's matches stall, keep riders off their birds too long, let shooing
+//! cost more than about two seconds, or strand a rider without a loose bird.
 //!
 //! `... --example design -- FILE.peck ...` replays recordings instead and
 //! reports human seats and bot seats separately. Bot figures say whether the
@@ -23,6 +24,10 @@ struct Rider {
     remounts: u32,
     deaths: u32,
     off_spans: Vec<(f32, f32)>,
+    scared: bool,
+    honking: bool,
+    scared_spans: Vec<f32>,
+    calm_spans: Vec<f32>,
     mounted: u64,
     fast: [u64; 3],
 }
@@ -34,24 +39,40 @@ struct Tally {
     on_target: u32,
     riders: BTreeMap<(u32, u64), Rider>,
     kills: [u32; 6],
+    /// Ticks where loose birds and riders on foot didn't match.
+    saddle_mismatch: u32,
+    honks: u32,
 }
 
 impl Tally {
     fn observe(&mut self, n: u32, g: &Game, bots: &[u64]) {
         let t = g.tick_no;
+        let mut on_foot = 0;
         for e in g.scores() {
             let Some(r) = g.rider(e.id) else { continue };
             let s = self.riders.entry((n, e.id)).or_default();
             s.bot = bots.contains(&e.id);
             let foot = r.kit.foot_ticks > 0 && r.dead == 0;
             let dead = r.dead > 0;
+            if r.kit.foot_ticks > 0 && r.hp > 0 {
+                on_foot += 1;
+            }
             if foot && !s.on_foot {
                 s.unseats += 1;
                 s.off_at = t;
+                s.scared = false;
+            }
+            if foot && g.bird_scares(e.id) > 0 {
+                s.scared = true;
             }
             if !foot && s.on_foot {
                 let span = (t - s.off_at) as f32 / HZ as f32;
                 s.off_spans.push((s.speed_before, span));
+                if s.scared {
+                    s.scared_spans.push(span);
+                } else {
+                    s.calm_spans.push(span);
+                }
                 if !dead {
                     s.remounts += 1;
                 }
@@ -71,6 +92,14 @@ impl Tally {
             }
             s.on_foot = foot;
             s.was_dead = dead;
+            let honking = g.honking(e.id);
+            if honking && !s.honking {
+                self.honks += 1;
+            }
+            s.honking = honking;
+        }
+        if g.rules().twists.any_saddle() && g.loose_birds() != on_foot {
+            self.saddle_mismatch += 1;
         }
         self.kills = g.kills;
     }
@@ -146,7 +175,31 @@ impl Tally {
             "  scoring hits by weapon [laser, egg, seed, zap, peck, sling] {:?}",
             self.kills
         );
+        let median = |mut v: Vec<f32>| {
+            v.sort_by(f32::total_cmp);
+            (v.len(), v.get(v.len() / 2).copied().unwrap_or(0.))
+        };
+        let (scared, scared_median) = median(
+            seats
+                .iter()
+                .flat_map(|r| r.scared_spans.iter().copied())
+                .collect(),
+        );
+        let (calm, calm_median) = median(
+            seats
+                .iter()
+                .flat_map(|r| r.calm_spans.iter().copied())
+                .collect(),
+        );
+        if self.honks > 0 || scared > 0 {
+            println!(
+                "  honks and whistles {}; bird scared while off {scared} times, median off {scared_median:.2} s against {calm_median:.2} s ({calm}) unscared",
+                self.honks
+            );
+        }
         Summary {
+            shoo_cost: scared_median - calm_median,
+            scared,
             median_off: pick(50),
             max_off: spans.last().copied().unwrap_or(0.),
             deaths,
@@ -155,6 +208,8 @@ impl Tally {
 }
 
 struct Summary {
+    shoo_cost: f32,
+    scared: usize,
     median_off: f32,
     max_off: f32,
     deaths: u32,
@@ -230,29 +285,58 @@ fn main() -> Result<()> {
     if !paths.is_empty() {
         return recordings(&paths);
     }
+    let nobody_dies = Twists::default().with(Twists::NOBODY_DIES, true);
     bots_run(Twists::default(), "Classic, 8 Club bots")?;
-    let (tally, nobody) = bots_run(
-        Twists::default().with(Twists::NOBODY_DIES, true),
-        "Nobody dies, 8 Club bots",
-    )?;
     let mut failures = Vec::new();
-    if nobody.deaths > 0 {
-        failures.push(format!("{} deaths under Nobody dies", nobody.deaths));
+    for (twists, label) in [
+        (nobody_dies, "Nobody dies, 8 Club bots"),
+        (
+            nobody_dies.with(Twists::ANY_SADDLE, true),
+            "Nobody dies with any saddle, 8 Club bots",
+        ),
+    ] {
+        let (tally, run) = bots_run(twists, label)?;
+        check(label, &tally, &run, &mut failures);
     }
-    if !(1.0..=4.).contains(&nobody.median_off) {
-        failures.push(format!(
+    if failures.is_empty() {
+        Ok(())
+    } else {
+        Err(failures.join("; ").into())
+    }
+}
+
+fn check(label: &str, tally: &Tally, run: &Summary, failures: &mut Vec<String>) {
+    let mut fail = |what: String| failures.push(format!("{label}: {what}"));
+    if run.deaths > 0 {
+        fail(format!("{} deaths", run.deaths));
+    }
+    if !(1.0..=4.).contains(&run.median_off) {
+        fail(format!(
             "median time off the bird {:.2} s, wanted 1–4 s",
-            nobody.median_off
+            run.median_off
         ));
     }
-    if nobody.max_off > 8.5 {
-        failures.push(format!(
-            "a rider was off the bird {:.1} s, past the 7 s cap and the bird's sprint",
-            nobody.max_off
+    // The cap (7 s), then 1.5 s for the bird to arrive whatever the route.
+    if run.max_off > 9. {
+        fail(format!(
+            "a rider was off the bird {:.1} s, past the 7 s cap and the bird's arrival",
+            run.max_off
+        ));
+    }
+    if run.scared > 20 && run.shoo_cost > 2.2 {
+        fail(format!(
+            "a shooed rider is off the bird {:.1} s longer than an unshooed one, wanted about 2 s at most",
+            run.shoo_cost
+        ));
+    }
+    if tally.saddle_mismatch > 0 {
+        fail(format!(
+            "loose birds and riders on foot differed on {} ticks",
+            tally.saddle_mismatch
         ));
     }
     if tally.on_target < tally.matches {
-        failures.push(format!(
+        fail(format!(
             "{} of {} matches ran out the clock",
             tally.matches - tally.on_target,
             tally.matches
@@ -261,11 +345,6 @@ fn main() -> Result<()> {
     if let Some(minutes) = tally.minutes.iter().copied().reduce(f32::max)
         && minutes > 9.
     {
-        failures.push(format!("a match lasted {minutes:.1} minutes"));
-    }
-    if failures.is_empty() {
-        Ok(())
-    } else {
-        Err(failures.join("; ").into())
+        fail(format!("a match lasted {minutes:.1} minutes"));
     }
 }

@@ -55,7 +55,7 @@ pub fn data_dir() -> PathBuf {
 }
 /// From v43 the header names the rules version. Versions 40 to 42 all wrote
 /// `PECKRE40`; only v40 was released with it, so that header replays as v40.
-const MAGIC: &[u8; 8] = b"PECKRE44";
+const MAGIC: &[u8; 8] = b"PECKRE45";
 const MAX_FRAME_BYTES: usize = 1024 * 1024;
 
 fn frame_size(bytes: [u8; 4]) -> Result<usize> {
@@ -335,6 +335,12 @@ mod recorder_tests {
             ..Rules::default()
         };
         assert!(Game::from_recorded_rules(unknown, 1, TWISTS_VERSION).is_err());
+        let saddle = Rules {
+            twists: twists.with(Twists::ANY_SADDLE, true),
+            ..Rules::default()
+        };
+        assert!(Game::from_recorded_rules(saddle, 1, 44).is_err());
+        assert!(Game::from_recorded_rules(saddle, 1, MISCHIEF_VERSION).is_ok());
     }
 
     #[cfg(target_os = "linux")]
@@ -441,6 +447,7 @@ impl Playback {
         let mut magic = [0; 8];
         file.read_exact(&mut magic)?;
         if &magic != MAGIC
+            && &magic != b"PECKRE44"
             && &magic != b"PECKRE43"
             && &magic != b"PECKRE40"
             && &magic != b"PECKRE39"
@@ -496,8 +503,8 @@ impl Playback {
             .into());
         }
         // v38 added the match mode to the header's rules; v40 added King of
-        // the Cake; v44 added the twists.
-        let (rules, seed): (Rules, u64) = if &magic == MAGIC {
+        // the Cake; v44 added the twists. v45 kept the v44 layout.
+        let (rules, seed): (Rules, u64) = if &magic == MAGIC || &magic == b"PECKRE44" {
             bincode::deserialize_from(&mut file)?
         } else if &magic == b"PECKRE43"
             || &magic == b"PECKRE40"
@@ -548,6 +555,7 @@ impl Playback {
                 b"PECKRE39" => 39,
                 b"PECKRE40" => 40,
                 b"PECKRE43" => 43,
+                b"PECKRE44" => 44,
                 _ => VERSION,
             },
         )?;

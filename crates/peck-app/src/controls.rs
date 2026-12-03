@@ -11,7 +11,7 @@ pub const KEYS: [(&str, &str); 17] = [
     ("Use / mount", "KeyF"),
     ("Peck", "KeyQ"),
     ("Cycle weapon", "KeyX"),
-    ("Retry course", "KeyR"),
+    ("Retry course / honk", "KeyR"),
     ("Slide alternate", "KeyC"),
     ("Training blast", "KeyE"),
     ("Starter weapon", "Digit1"),

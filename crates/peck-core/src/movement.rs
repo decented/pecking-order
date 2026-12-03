@@ -82,6 +82,13 @@ impl RideMotion {
     pub fn with_shield(self) -> Self {
         Self(self.0 | 16)
     }
+    /// Honked or whistled just now, set from v45.
+    pub fn honking(self) -> bool {
+        self.0 & 32 != 0
+    }
+    pub fn with_honk(self) -> Self {
+        Self(self.0 | 32)
+    }
 }
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq)]
 pub struct Rider {

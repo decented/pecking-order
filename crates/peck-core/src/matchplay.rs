@@ -15,6 +15,9 @@ mod companion;
 pub use companion::RETURN_SPEED;
 #[path = "cake.rs"]
 mod cake;
+#[path = "mischief.rs"]
+mod mischief;
+pub use mischief::{HONK, HONK_RANGE, HONK_SHOWN_TICKS, MISCHIEF_VERSION, STRANDED_TICKS};
 #[path = "remount.rs"]
 mod remount;
 #[path = "return_route.rs"]
@@ -28,7 +31,7 @@ pub use cake::{
     CAKE_TARGET_TICKS, CAKE_TOUCH, CAKE_VERSION, CakeEvent, CakeEventKind, CakeView,
     cake_reset_ticks, cake_spawns, cake_target_points, cake_target_ticks,
 };
-pub const VERSION: u8 = 44;
+pub const VERSION: u8 = 45;
 /// The first rules version with [`Twists`]: experimental rules chosen per
 /// match, stored in the recording header and sent in every snapshot.
 pub const TWISTS_VERSION: u8 = 44;
@@ -41,10 +44,25 @@ impl Twists {
     /// knock-off for whoever did it. A rider on foot can't be hit or attack,
     /// flies further the faster they were riding, and runs back to the bird.
     pub const NOBODY_DIES: u16 = 1;
+    /// Any saddle (from v45, with Nobody dies): a rider on foot can take any
+    /// loose bird, not only their own.
+    pub const ANY_SADDLE: u16 = 2;
     /// Every bit this build understands.
-    pub const KNOWN: u16 = Self::NOBODY_DIES;
+    pub const KNOWN: u16 = Self::NOBODY_DIES | Self::ANY_SADDLE;
+    /// The bits a recording of rules version `schema` may carry.
+    pub fn known_at(schema: u8) -> u16 {
+        if schema >= MISCHIEF_VERSION {
+            Self::KNOWN
+        } else {
+            Self::NOBODY_DIES
+        }
+    }
     pub fn nobody_dies(self) -> bool {
         self.0 & Self::NOBODY_DIES != 0
+    }
+    /// Any saddle takes effect only under Nobody dies.
+    pub fn any_saddle(self) -> bool {
+        self.nobody_dies() && self.0 & Self::ANY_SADDLE != 0
     }
     pub fn with(self, bit: u16, on: bool) -> Self {
         Self(if on { self.0 | bit } else { self.0 & !bit })
@@ -525,6 +543,8 @@ pub struct Snapshot {
     pub practice: bool,
     /// The match's experimental rules, from v44.
     pub twists: Twists,
+    /// This rider honked or whistled just now (v45).
+    pub honked: bool,
     /// Teammates of this rider in Team Frag. Not sent: an in-process frame
     /// fills it from the game and a client fills it from the standings.
     #[serde(skip)]
@@ -583,6 +603,9 @@ struct Seat {
     // From v40 in every mode: held cake ticks and a bot's look at the carrier.
     #[serde(skip_serializing_if = "Option::is_none")]
     cake: Option<cake::SeatCake>,
+    // From v45 in every mode: honk, whistle and dive state.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    mischief: Option<mischief::Mischief>,
 }
 impl Seat {
     fn trim_input_burst(&mut self, schema: u8) {
@@ -639,6 +662,7 @@ impl Seat {
             eliminator: Some(0),
             team: Some(0),
             cake: Some(Default::default()),
+            mischief: Some(Default::default()),
         }
     }
 }
@@ -738,7 +762,9 @@ impl Game {
             return Err(AuthorityError::new(ErrorCode::InvalidConfig, "match mode"));
         }
         if rules.twists != Twists::default()
-            && (schema < TWISTS_VERSION || rules.practice || rules.twists.0 & !Twists::KNOWN != 0)
+            && (schema < TWISTS_VERSION
+                || rules.practice
+                || rules.twists.0 & !Twists::known_at(schema) != 0)
         {
             return Err(AuthorityError::new(
                 ErrorCode::InvalidConfig,
@@ -907,6 +933,7 @@ impl Game {
         seat.eliminator = (self.schema >= 33).then_some(id);
         seat.team = (self.schema >= TEAMS_VERSION).then(|| Team::byte(self.join_team(bot)));
         seat.cake = (self.schema >= CAKE_VERSION).then(cake::SeatCake::default);
+        seat.mischief = (self.schema >= MISCHIEF_VERSION).then(Default::default);
         if self.is_target_practice() {
             seat.r.pos = Vec3::new(-3., 0.004, -39.);
             seat.r.vel = Vec3::ZERO;
@@ -1150,6 +1177,7 @@ impl Game {
             outcome: self.outcome,
             practice: self.rules.practice,
             twists: self.twists(),
+            honked: self.honking(id),
             allies: self
                 .seats
                 .keys()
@@ -1289,6 +1317,9 @@ impl Game {
         let mut remote = Remote::from_rider(id, *r, self.tick_no);
         if self.shielded(r) {
             remote.motion = remote.motion.with_shield();
+        }
+        if self.honking(id) {
+            remote.motion = remote.motion.with_honk();
         }
         remote
     }
@@ -1643,6 +1674,7 @@ impl Game {
         }
         self.advance_field();
         if !self.rules.practice {
+            self.mischief();
             self.interact(&jumps);
         }
         if self.schema >= 22 {
@@ -1971,6 +2003,9 @@ mod cake_tests;
 #[cfg(test)]
 #[path = "combat_tests.rs"]
 mod combat_tests;
+#[cfg(test)]
+#[path = "mischief_tests.rs"]
+mod mischief_tests;
 #[cfg(test)]
 #[path = "nobody_dies_tests.rs"]
 mod nobody_dies_tests;
