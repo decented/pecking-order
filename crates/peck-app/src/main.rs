@@ -629,6 +629,11 @@ impl GameApp {
                     } else {
                         peck_session::Mode::FreeForAll
                     },
+                    twists: if opt == Choice::Bots {
+                        self.settings.twists
+                    } else {
+                        Default::default()
+                    },
                 };
                 self.link = Some(Link::Local(Box::new(Offline::new(rules)?)));
                 if opt == Choice::Practice {
@@ -730,6 +735,7 @@ impl GameApp {
                         bots: self.settings.lan_bots.min(15),
                         difficulty: self.settings.difficulty,
                         mode: self.settings.lan_mode,
+                        twists: self.settings.twists,
                         ..Default::default()
                     },
                     134,

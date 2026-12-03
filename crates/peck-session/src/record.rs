@@ -55,7 +55,7 @@ pub fn data_dir() -> PathBuf {
 }
 /// From v43 the header names the rules version. Versions 40 to 42 all wrote
 /// `PECKRE40`; only v40 was released with it, so that header replays as v40.
-const MAGIC: &[u8; 8] = b"PECKRE43";
+const MAGIC: &[u8; 8] = b"PECKRE44";
 const MAX_FRAME_BYTES: usize = 1024 * 1024;
 
 fn frame_size(bytes: [u8; 4]) -> Result<usize> {
@@ -279,6 +279,64 @@ mod recorder_tests {
         Ok(())
     }
 
+    #[test]
+    fn a_nobody_dies_recording_carries_its_twists_and_replays() -> Result<()> {
+        let dir = std::env::temp_dir().join(format!("peck-record-twists-{}", std::process::id()));
+        let rules = Rules {
+            map: ArenaId::Coop,
+            bots: 7,
+            twists: Twists::default().with(Twists::NOBODY_DIES, true),
+            ..Rules::default()
+        };
+        let mut runner = Runner::new(&dir, rules, 19)?;
+        runner.events.push(Action::Join(1));
+        for _ in 0..3600 {
+            runner.step()?;
+        }
+        runner.flush()?;
+        assert!(
+            runner.game.kills.iter().sum::<u32>() > 0,
+            "a minute of bots knocks someone off"
+        );
+        let playback = Playback::open(&runner.path)?;
+        assert_eq!(playback.game.rules(), rules);
+        let mut deaths = 0;
+        assert_eq!(
+            replay_with(&runner.path, |game| {
+                deaths += game
+                    .scores()
+                    .filter(|s| game.rider(s.id).is_some_and(|r| r.dead > 0))
+                    .count();
+            })?,
+            3600
+        );
+        assert_eq!(deaths, 0, "nobody dies");
+        drop(runner);
+        fs::remove_dir_all(dir)?;
+        Ok(())
+    }
+
+    #[test]
+    fn twists_are_refused_before_version_44_and_in_practice() {
+        let twists = Twists::default().with(Twists::NOBODY_DIES, true);
+        let rules = Rules {
+            twists,
+            ..Rules::default()
+        };
+        assert!(Game::from_recorded_rules(rules, 1, 43).is_err());
+        assert!(Game::from_recorded_rules(rules, 1, TWISTS_VERSION).is_ok());
+        let practice = Rules {
+            practice: true,
+            ..rules
+        };
+        assert!(Game::from_recorded_rules(practice, 1, TWISTS_VERSION).is_err());
+        let unknown = Rules {
+            twists: Twists(0x8000),
+            ..Rules::default()
+        };
+        assert!(Game::from_recorded_rules(unknown, 1, TWISTS_VERSION).is_err());
+    }
+
     #[cfg(target_os = "linux")]
     #[test]
     fn replay_rejects_special_files_before_reading() {
@@ -383,6 +441,7 @@ impl Playback {
         let mut magic = [0; 8];
         file.read_exact(&mut magic)?;
         if &magic != MAGIC
+            && &magic != b"PECKRE43"
             && &magic != b"PECKRE40"
             && &magic != b"PECKRE39"
             && &magic != b"PECKRE38"
@@ -436,13 +495,17 @@ impl Playback {
             }
             .into());
         }
-        // v38 added the match mode to the header's rules; v40 added King of the Cake.
-        let (rules, seed): (Rules, u64) = if &magic == MAGIC
+        // v38 added the match mode to the header's rules; v40 added King of
+        // the Cake; v44 added the twists.
+        let (rules, seed): (Rules, u64) = if &magic == MAGIC {
+            bincode::deserialize_from(&mut file)?
+        } else if &magic == b"PECKRE43"
             || &magic == b"PECKRE40"
             || &magic == b"PECKRE39"
             || &magic == b"PECKRE38"
         {
-            bincode::deserialize_from(&mut file)?
+            let (rules, seed): (Rules43, u64) = bincode::deserialize_from(&mut file)?;
+            (rules.into(), seed)
         } else {
             let (rules, seed): (LegacyRules, u64) = bincode::deserialize_from(&mut file)?;
             (rules.into(), seed)
@@ -484,6 +547,7 @@ impl Playback {
                 b"PECKRE38" => 38,
                 b"PECKRE39" => 39,
                 b"PECKRE40" => 40,
+                b"PECKRE43" => 43,
                 _ => VERSION,
             },
         )?;
