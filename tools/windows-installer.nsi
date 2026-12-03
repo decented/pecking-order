@@ -1,0 +1,70 @@
+; Windows installer for Pecking Order: a per-user install (no administrator rights) with a
+; Start menu entry, an optional desktop shortcut and an uninstaller.
+; Built by tools/package-windows.sh:
+;   makensis -DVERSION=x.y.z -DGAME=game.exe -DICON=game.ico -DDOCS=dir -DOUT=setup.exe windows-installer.nsi
+Unicode true
+SetCompressor /SOLID lzma
+!include "MUI2.nsh"
+
+!define APP "Pecking Order"
+!define UNINSTALL_KEY "Software\Microsoft\Windows\CurrentVersion\Uninstall\PeckingOrder"
+
+Name "${APP} ${VERSION}"
+OutFile "${OUT}"
+InstallDir "$LOCALAPPDATA\Programs\${APP}"
+InstallDirRegKey HKCU "${UNINSTALL_KEY}" "InstallLocation"
+RequestExecutionLevel user
+BrandingText "${APP} ${VERSION}"
+VIProductVersion "${VERSION}.0"
+VIAddVersionKey "ProductName" "${APP}"
+VIAddVersionKey "ProductVersion" "${VERSION}"
+VIAddVersionKey "FileVersion" "${VERSION}"
+VIAddVersionKey "FileDescription" "${APP} installer"
+VIAddVersionKey "LegalCopyright" "MIT game source; 600B council characters under the 600B Character Licence"
+
+!define MUI_ICON "${ICON}"
+!define MUI_UNICON "${ICON}"
+!define MUI_FINISHPAGE_RUN "$INSTDIR\pecking-order.exe"
+!define MUI_FINISHPAGE_RUN_TEXT "Start ${APP}"
+!insertmacro MUI_PAGE_WELCOME
+!insertmacro MUI_PAGE_DIRECTORY
+!insertmacro MUI_PAGE_COMPONENTS
+!insertmacro MUI_PAGE_INSTFILES
+!insertmacro MUI_PAGE_FINISH
+!insertmacro MUI_UNPAGE_CONFIRM
+!insertmacro MUI_UNPAGE_INSTFILES
+!insertmacro MUI_LANGUAGE "English"
+
+Section "${APP}" SecGame
+    SectionIn RO
+    SetShellVarContext current
+    SetOutPath "$INSTDIR"
+    File "/oname=pecking-order.exe" "${GAME}"
+    File /r "${DOCS}\*.*"
+    WriteUninstaller "$INSTDIR\Uninstall.exe"
+    CreateDirectory "$SMPROGRAMS"
+    CreateShortcut "$SMPROGRAMS\${APP}.lnk" "$INSTDIR\pecking-order.exe" "" "$INSTDIR\pecking-order.exe" 0
+    WriteRegStr HKCU "${UNINSTALL_KEY}" "DisplayName" "${APP}"
+    WriteRegStr HKCU "${UNINSTALL_KEY}" "DisplayVersion" "${VERSION}"
+    WriteRegStr HKCU "${UNINSTALL_KEY}" "Publisher" "decented"
+    WriteRegStr HKCU "${UNINSTALL_KEY}" "DisplayIcon" "$INSTDIR\pecking-order.exe"
+    WriteRegStr HKCU "${UNINSTALL_KEY}" "InstallLocation" "$INSTDIR"
+    WriteRegStr HKCU "${UNINSTALL_KEY}" "UninstallString" '"$INSTDIR\Uninstall.exe"'
+    WriteRegStr HKCU "${UNINSTALL_KEY}" "URLInfoAbout" "https://github.com/decented/pecking-order"
+    WriteRegDWORD HKCU "${UNINSTALL_KEY}" "NoModify" 1
+    WriteRegDWORD HKCU "${UNINSTALL_KEY}" "NoRepair" 1
+SectionEnd
+
+Section "Desktop shortcut" SecDesktop
+    SetShellVarContext current
+    CreateShortcut "$DESKTOP\${APP}.lnk" "$INSTDIR\pecking-order.exe" "" "$INSTDIR\pecking-order.exe" 0
+SectionEnd
+
+Section "Uninstall"
+    SetShellVarContext current
+    Delete "$SMPROGRAMS\${APP}.lnk"
+    Delete "$DESKTOP\${APP}.lnk"
+    RMDir /r "$INSTDIR"
+    DeleteRegKey HKCU "${UNINSTALL_KEY}"
+    ; Settings and recordings in %LOCALAPPDATA%\pecking-order are kept.
+SectionEnd

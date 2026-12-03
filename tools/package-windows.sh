@@ -62,4 +62,17 @@ x86_64-w64-mingw32-windres --preprocessor=x86_64-w64-mingw32-gcc --preprocessor-
 cargo rustc --locked --release -j 3 --target x86_64-pc-windows-gnu -p pecking-order --bin pecking-order -- -C "link-arg=$stage/game.o"
 mkdir -p dist
 x86_64-w64-mingw32-strip -s -o "$stage/game.exe" target/x86_64-pc-windows-gnu/release/pecking-order.exe
-mv "$stage/game.exe" "dist/Pecking-Order-$version-Windows-x64.exe"
+cp "$stage/game.exe" "dist/Pecking-Order-$version-Windows-x64.exe"
+# The installer adds a Start menu entry, an optional desktop shortcut and an uninstaller.
+docs="$stage/docs"
+mkdir -p "$docs"
+install -m644 LICENSE "$docs/LICENSE.txt"
+install -m644 assets/fonts/OFL.txt "$docs/Barlow-LICENSE.txt"
+if [[ -n ${pack:-} && -f "$pack/LICENSE" ]]; then
+    install -m644 "$pack/LICENSE" "$docs/600B-Character-LICENSE.txt"
+fi
+makensis -V2 -DVERSION="$version" -DGAME="$stage/game.exe" -DICON="$stage/game.ico" -DDOCS="$docs" \
+    -DOUT="$PWD/dist/Pecking-Order-$version-Windows-x64-Setup.exe" tools/windows-installer.nsi
+# The no-install download: the game exe on its own, zipped.
+rm -f "dist/Pecking-Order-$version-Windows-x64.zip"
+(cd dist && zip -q -9 "Pecking-Order-$version-Windows-x64.zip" "Pecking-Order-$version-Windows-x64.exe")
