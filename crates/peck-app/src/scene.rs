@@ -1588,7 +1588,11 @@ impl Scene {
                         0.92,
                         settings.shadows,
                     );
-                    let shown = shown_weapon(other.held, other.weapon, other.last_shot, s.tick);
+                    let shown = if s.twists.nobody_dies() && !other.mounted {
+                        peck_session::Weapon::Peck
+                    } else {
+                        shown_weapon(other.held, other.weapon, other.last_shot, s.tick)
+                    };
                     let body = self.gear.jockey_pose(
                         self.jockeys
                             .entry(other.id)
@@ -2004,8 +2008,14 @@ impl Scene {
                     + side * (0.285 + 0.045 * tuck + jockey_grip.x)
                     - up * (0.245 + grip_bob - 0.020 * kick + 0.185 * tuck - jockey_grip.y);
                 let direction = (forward + up * 0.075 * kick).normalize();
+                // Thrown under Nobody dies: empty hands (the peck has no model).
+                let unarmed = s.twists.nobody_dies() && s.own.kit.foot_ticks > 0;
                 if let Some((item, muzzle)) = self.gear.held(
-                    held,
+                    if unarmed {
+                        peck_session::Weapon::Peck
+                    } else {
+                        held
+                    },
                     grip,
                     direction,
                     0.44,

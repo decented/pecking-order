@@ -660,7 +660,7 @@ impl Crowd {
             } else if left > FINALE_TICKS + 5 * HZ {
                 self.finale = false;
             }
-            let target = peck_session::frag_target(s.version, feed.scores.len());
+            let target = peck_session::score_target(s.version, s.twists, feed.scores.len());
             let close = close_score(feed.scores, left, target);
             if close && !self.close {
                 wanted.push(self.cue(Reaction::Chant, 0.8, None));

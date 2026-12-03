@@ -39,6 +39,7 @@ fn main() -> Result<()> {
             difficulty: 1,
             practice: false,
             mode: Mode::FreeForAll,
+            twists: Default::default(),
         },
         false,
         42,
