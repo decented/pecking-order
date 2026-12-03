@@ -77,6 +77,7 @@ fn ride_lap(use_launcher: bool) {
             bots: 0,
             seats: 1,
             mode: Mode::FreeForAll,
+            twists: Default::default(),
         },
         1,
     );

@@ -915,7 +915,13 @@ impl Game {
             .wrapping_add(r.yaw);
         let angle = f32::from(yaw) / 10430.378;
         let front = Vec3::new(libm::sinf(angle), 0., libm::cosf(angle));
-        let mut buttons = if !tactical || r.kit.foot_ticks > 0 || (swap && !s.used) {
+        // Nobody dies: a thrown bot takes a person's moment to get its bearings
+        // before it reaches for the saddle (0.6 s at Club, less at Pro).
+        let bearings = 45 - 9 * skill as u16;
+        let dazed = self.twists.is_some_and(Twists::nobody_dies)
+            && r.kit.foot_ticks > 0
+            && r.kit.foot_ticks < bearings;
+        let mut buttons = if (!tactical || r.kit.foot_ticks > 0 || (swap && !s.used)) && !dazed {
             USE
         } else {
             0

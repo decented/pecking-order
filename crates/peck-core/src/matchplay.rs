@@ -28,7 +28,31 @@ pub use cake::{
     CAKE_TARGET_TICKS, CAKE_TOUCH, CAKE_VERSION, CakeEvent, CakeEventKind, CakeView,
     cake_reset_ticks, cake_spawns, cake_target_points, cake_target_ticks,
 };
-pub const VERSION: u8 = 43;
+pub const VERSION: u8 = 44;
+/// The first rules version with [`Twists`]: experimental rules chosen per
+/// match, stored in the recording header and sent in every snapshot.
+pub const TWISTS_VERSION: u8 = 44;
+/// Experimental rules a match can switch on, from [`TWISTS_VERSION`]. A bit
+/// set, so later twists never change the recorded layout.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct Twists(pub u16);
+impl Twists {
+    /// Nobody dies: losing your grip throws you off your bird and scores a
+    /// knock-off for whoever did it. A rider on foot can't be hit or attack,
+    /// flies further the faster they were riding, and runs back to the bird.
+    pub const NOBODY_DIES: u16 = 1;
+    /// Every bit this build understands.
+    pub const KNOWN: u16 = Self::NOBODY_DIES;
+    pub fn nobody_dies(self) -> bool {
+        self.0 & Self::NOBODY_DIES != 0
+    }
+    pub fn with(self, bit: u16, on: bool) -> Self {
+        Self(if on { self.0 | bit } else { self.0 & !bit })
+    }
+}
+/// Seconds on foot under [`Twists::NOBODY_DIES`] before the bird sprints to
+/// its rider whatever happens.
+pub const RUN_BACK_CAP_TICKS: u16 = 7 * HZ as u16;
 /// The first rules version with a fair opening: everyone starts shielded for
 /// [`SPAWN_SHIELD_TICKS`], grid slots face around the arena rather than at its
 /// centre, The Coop's grid bots start on the far straight, and Team Frag teams
@@ -64,6 +88,31 @@ pub fn frag_target(version: u8, riders: usize) -> i16 {
         6 => 20,
         7 => 23,
         _ => FRAG_LIMIT,
+    }
+}
+/// Under [`Twists::NOBODY_DIES`] every knock-off scores, and riders are
+/// thrown about three times as often as they were killed under the classic
+/// rules, so the targets are three times the frag targets. Eight Club bots
+/// then finish in five to seven minutes.
+/// Knock-offs come about 1.4 times as often as frags, so the target is
+/// 11/4 of the frag target: a match runs about as long as a classic one.
+pub const KNOCK_OFF_SCALE: (i16, i16) = (11, 4);
+/// Points that win a free-for-all: frags, or knock-offs under Nobody dies.
+pub fn score_target(version: u8, twists: Twists, riders: usize) -> i16 {
+    let frags = frag_target(version, riders);
+    if twists.nobody_dies() {
+        frags * KNOCK_OFF_SCALE.0 / KNOCK_OFF_SCALE.1
+    } else {
+        frags
+    }
+}
+/// Points that win a team match: frags, or knock-offs under Nobody dies.
+pub fn team_score_target(twists: Twists, riders: usize) -> i16 {
+    let frags = team_frag_target(riders);
+    if twists.nobody_dies() {
+        frags * KNOCK_OFF_SCALE.0 / KNOCK_OFF_SCALE.1
+    } else {
+        frags
     }
 }
 pub const MATCH_TICKS: u32 = 60 * 600;
@@ -169,6 +218,8 @@ pub struct Rules {
     pub seats: u8,
     /// Carried on the wire and in recordings from v38.
     pub mode: Mode,
+    /// Recorded from v44.
+    pub twists: Twists,
 }
 impl Default for Rules {
     fn default() -> Self {
@@ -179,6 +230,30 @@ impl Default for Rules {
             bots: 0,
             seats: 16,
             mode: Mode::FreeForAll,
+            twists: Twists::default(),
+        }
+    }
+}
+/// The v38–43 recording header layout, before [`Twists`].
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct Rules43 {
+    pub map: ArenaId,
+    pub difficulty: u8,
+    pub practice: bool,
+    pub bots: u8,
+    pub seats: u8,
+    pub mode: Mode,
+}
+impl From<Rules43> for Rules {
+    fn from(r: Rules43) -> Self {
+        Self {
+            map: r.map,
+            difficulty: r.difficulty,
+            practice: r.practice,
+            bots: r.bots,
+            seats: r.seats,
+            mode: r.mode,
+            twists: Twists::default(),
         }
     }
 }
@@ -201,6 +276,7 @@ impl From<LegacyRules> for Rules {
             bots: r.bots,
             seats: r.seats,
             mode: Mode::FreeForAll,
+            twists: Twists::default(),
         }
     }
 }
@@ -447,6 +523,8 @@ pub struct Snapshot {
     pub trial: Trial,
     pub outcome: Option<u64>,
     pub practice: bool,
+    /// The match's experimental rules, from v44.
+    pub twists: Twists,
     /// Teammates of this rider in Team Frag. Not sent: an in-process frame
     /// fills it from the game and a client fills it from the standings.
     #[serde(skip)]
@@ -592,6 +670,9 @@ pub struct Game {
     // From v40 in every mode: the cake, present only in King of the Cake.
     #[serde(skip_serializing_if = "Option::is_none")]
     cake: Option<Option<cake::Cake>>,
+    // From v44 in every mode: the experimental rules of this match.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    twists: Option<Twists>,
     // Presentation output only: it stays out of the checkpoint and its hash.
     #[serde(skip)]
     feed: crate::feed::KillTrail,
@@ -656,6 +737,14 @@ impl Game {
         {
             return Err(AuthorityError::new(ErrorCode::InvalidConfig, "match mode"));
         }
+        if rules.twists != Twists::default()
+            && (schema < TWISTS_VERSION || rules.practice || rules.twists.0 & !Twists::KNOWN != 0)
+        {
+            return Err(AuthorityError::new(
+                ErrorCode::InvalidConfig,
+                "match twists",
+            ));
+        }
         Ok(Self::new_for_schema(rules, seed, schema))
     }
     fn new_for_schema(mut rules: Rules, seed: u64, schema: u8) -> Self {
@@ -681,6 +770,9 @@ impl Game {
                 (rules.mode == Mode::Cake && !rules.practice)
                     .then(|| cake::Cake::new(rules.map, seed))
             }),
+            twists: (schema >= TWISTS_VERSION)
+                .then_some(rules.twists)
+                .filter(|_| !rules.practice),
             feed: Default::default(),
             team_audit: Default::default(),
             joined: Vec::new(),
@@ -939,6 +1031,7 @@ impl Game {
     pub fn rules(&self) -> Rules {
         Rules {
             mode: self.mode(),
+            twists: self.twists(),
             ..self.rules
         }
     }
@@ -947,6 +1040,10 @@ impl Game {
     }
     pub fn mode(&self) -> Mode {
         self.mode.unwrap_or_default()
+    }
+    /// The experimental rules of this match: none before v44 or in practice.
+    pub fn twists(&self) -> Twists {
+        self.twists.unwrap_or_default()
     }
     /// The side of a seated rider in a Team Frag match.
     pub fn team(&self, id: u64) -> Option<Team> {
@@ -964,7 +1061,7 @@ impl Game {
     }
     /// The team frags that end this match, if it is a Team Frag match.
     pub fn team_target(&self) -> Option<i16> {
-        (self.mode() == Mode::Teams).then(|| team_frag_target(self.seats.len()))
+        (self.mode() == Mode::Teams).then(|| team_score_target(self.twists(), self.seats.len()))
     }
     /// Team for a new seat: the smaller side. Ties put bots on Copper and
     /// people on Mint, so the skirmish player rides for Mint.
@@ -1002,7 +1099,7 @@ impl Game {
     }
     /// Frags that win this free-for-all, for the riders seated now.
     pub fn frag_target(&self) -> i16 {
-        frag_target(self.schema, self.seats.len())
+        score_target(self.schema, self.twists(), self.seats.len())
     }
     pub fn bot_count(&self) -> u8 {
         self.rules.bots
@@ -1041,9 +1138,10 @@ impl Game {
             own: s.r,
             last_unseat: s.last_unseat.unwrap_or(0),
             last_frag: s.frags.latest,
-            eliminated_by: s
-                .eliminator
-                .filter(|_| s.r.dead > 0 && s.r.attacker_rider.is_some()),
+            eliminated_by: s.eliminator.filter(|_| {
+                (s.r.dead > 0 || (self.twists().nobody_dies() && s.r.kit.foot_ticks > 0))
+                    && s.r.attacker_rider.is_some()
+            }),
             confirmed_peck: s.r.shot != 0
                 && s.r.shot == s.r.confirmed_hit
                 && s.last_peck_hit == Some(s.r.shot),
@@ -1051,6 +1149,7 @@ impl Game {
             trial: s.trial,
             outcome: self.outcome,
             practice: self.rules.practice,
+            twists: self.twists(),
             allies: self
                 .seats
                 .keys()
@@ -1172,7 +1271,12 @@ impl Game {
     pub(crate) fn shielded(&self, r: &Rider) -> bool {
         self.schema >= SADDLE_RESPAWN_VERSION
             && !self.rules.practice
-            && shield_left(r, self.tick_no, self.schema) > 0
+            && (shield_left(r, self.tick_no, self.schema) > 0 || self.untouchable(r))
+    }
+    /// Under [`Twists::NOBODY_DIES`] a rider on foot can't be hit: shots,
+    /// eggs and pecks pass through them as through a shielded rider.
+    pub(crate) fn untouchable(&self, r: &Rider) -> bool {
+        self.twists().nobody_dies() && r.kit.foot_ticks > 0 && r.dead == 0
     }
     /// Whether seat `id` has spawn protection. A shielded rider neither takes
     /// nor stops a shot: lines, eggs and seeds pass through as if it were absent.
@@ -1512,8 +1616,13 @@ impl Game {
             let bot = seat.bot;
             let opponent = seat.mind.opponent();
             let target = seat.mind.target();
-            if let Some(shot) =
-                weapons::trigger(id, &mut seat.r, input, tick, seat.seen, close, self.schema)
+            // Nobody dies: a rider on foot has no weapon.
+            let unarmed = self.twists.is_some_and(Twists::nobody_dies) && seat.r.kit.foot_ticks > 0;
+            if let Some(shot) = (!unarmed)
+                .then(|| {
+                    weapons::trigger(id, &mut seat.r, input, tick, seat.seen, close, self.schema)
+                })
+                .flatten()
             {
                 if bot && self.team(id).is_some() {
                     self.team_audit.bot_shots += 1;
@@ -1862,6 +1971,9 @@ mod cake_tests;
 #[cfg(test)]
 #[path = "combat_tests.rs"]
 mod combat_tests;
+#[cfg(test)]
+#[path = "nobody_dies_tests.rs"]
+mod nobody_dies_tests;
 #[cfg(test)]
 #[path = "team_tests.rs"]
 mod team_tests;

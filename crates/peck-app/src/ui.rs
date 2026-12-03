@@ -1,7 +1,7 @@
 use egui::{Align2, Color32, FontFamily, FontId, Pos2, Rect, Stroke, TextureId, Ui, pos2, vec2};
 use peck_session::{
     AimTarget, GATES, Item, KillRecord, MATCH_TICKS, MedalAward, ScoreEntry, Snapshot, Team,
-    Weapon, team_frag_target, team_totals,
+    Weapon, team_totals,
 };
 pub const PAPER: Color32 = Color32::from_rgb(250, 240, 213);
 pub const INK: Color32 = Color32::from_rgb(23, 34, 39);
@@ -310,6 +310,8 @@ pub struct Settings {
     pub lan_mode: peck_session::Mode,
     /// Whether Basic training has been offered and finished.
     pub training: crate::basic_training::Record,
+    /// Experimental rules for skirmishes and hosted LAN rooms (v44).
+    pub twists: peck_session::Twists,
 }
 impl Default for Settings {
     fn default() -> Self {
@@ -371,6 +373,7 @@ impl Default for Settings {
             aim_assist: true,
             lan_mode: peck_session::Mode::FreeForAll,
             training: Default::default(),
+            twists: Default::default(),
         }
     }
 }
@@ -1053,7 +1056,48 @@ pub(crate) fn interface_scale(size: egui::Vec2, large_hud: bool) -> f32 {
     }
 }
 
+/// The experimental rules the screen is describing: the match on screen, or
+/// on the setup pages the rules about to be played. Presentation only: it
+/// picks words and targets ("knock-offs" under Nobody dies) and never feeds
+/// the simulation.
+mod wording {
+    use peck_session::Twists;
+    use std::cell::Cell;
+    thread_local! {
+        static TWISTS: Cell<Twists> = const { Cell::new(Twists(0)) };
+    }
+    pub fn set(twists: Twists) {
+        TWISTS.with(|t| t.set(twists));
+    }
+    pub fn twists() -> Twists {
+        TWISTS.with(Cell::get)
+    }
+    pub fn knock_offs() -> bool {
+        twists().nobody_dies()
+    }
+    /// "frag" or "knock-off", and its plural.
+    pub fn point(count: i32) -> &'static str {
+        match (knock_offs(), count == 1) {
+            (false, true) => "frag",
+            (false, false) => "frags",
+            (true, true) => "knock-off",
+            (true, false) => "knock-offs",
+        }
+    }
+    /// Free-for-all target for `riders` under rules `version`.
+    pub fn target(version: u8, riders: usize) -> i16 {
+        peck_session::score_target(version, twists(), riders)
+    }
+    pub fn team_target(riders: usize) -> i16 {
+        peck_session::team_score_target(twists(), riders)
+    }
+}
+
 pub fn paint(ui: &mut Ui, m: Menu<'_>) -> Option<Choice> {
+    wording::set(match (m.page, m.frame) {
+        (Page::SkirmishSelect | Page::HostSelect, _) | (_, None) => m.settings.twists,
+        (_, Some(frame)) => frame.twists,
+    });
     let screen = ui.max_rect();
     let scale = interface_scale(
         screen.size(),
@@ -1176,7 +1220,7 @@ pub fn paint(ui: &mut Ui, m: Menu<'_>) -> Option<Choice> {
                 let hint = if let Some((at, result)) = rail.fight_at(pos) {
                     let event = match (result.frags, result.knocked_out) {
                         (0, _) => "Knockout".into(),
-                        (1, false) => "Frag scored".into(),
+                        (1, false) => format!("{} scored", capitalised(wording::point(1))),
                         (count, true) => format!("Knockout and {}", frag_count(i16::from(count))),
                         (count, false) => format!("{count} frags scored"),
                     };
@@ -1508,7 +1552,7 @@ pub fn paint(ui: &mut Ui, m: Menu<'_>) -> Option<Choice> {
             }
             display(56., 69., &seconds.to_string(), ORANGE);
             let team_banner =
-                team_target(m.scores).map(|target| format!("TEAM FRAG  /  FIRST TEAM TO {target}"));
+                team_target(m.scores).map(|target| format!("TEAMS  /  FIRST TEAM TO {target}"));
             // The same targets the HUD counts toward once the grid goes green.
             let riders = m.scores.len().max(1 + frame.others.len());
             let target_banner = match &frame.cake {
@@ -1517,8 +1561,9 @@ pub fn paint(ui: &mut Ui, m: Menu<'_>) -> Option<Choice> {
                     cake.target_points()
                 ),
                 None => format!(
-                    "FIRST TO {} FRAGS  /  10-MINUTE LIMIT",
-                    peck_session::frag_target(frame.version, riders)
+                    "FIRST TO {} {}  /  10-MINUTE LIMIT",
+                    wording::target(frame.version, riders),
+                    wording::point(2).to_uppercase()
                 ),
             };
             display(
@@ -1880,9 +1925,15 @@ pub fn paint(ui: &mut Ui, m: Menu<'_>) -> Option<Choice> {
                     format!("{} FRAGS", s.own.score)
                 } else {
                     format!(
-                        "{} / {} frags",
+                        "{} / {} {}",
                         s.own.score,
-                        peck_session::frag_target(s.version, m.scores.len())
+                        wording::target(s.version, m.scores.len()),
+                        // The clock sits beside this line: keep it short.
+                        if wording::knock_offs() {
+                            "KOs"
+                        } else {
+                            "frags"
+                        }
                     )
                 };
                 p.text(31., 39., 27., &score, PAPER, true);
@@ -1894,7 +1945,7 @@ pub fn paint(ui: &mut Ui, m: Menu<'_>) -> Option<Choice> {
                     if closing { ORANGE } else { PAPER },
                     true,
                 );
-                let target = peck_session::frag_target(s.version, m.scores.len());
+                let target = wording::target(s.version, m.scores.len());
                 let (line, point) = race_position(m.scores, s.id, s.own.score, target);
                 p.text(
                     32.,
@@ -2038,6 +2089,8 @@ pub fn paint(ui: &mut Ui, m: Menu<'_>) -> Option<Choice> {
         }
         let rider_notice = if m.connection_stalled {
             Some(("Waiting for host updates", ORANGE))
+        } else if knocked_off(s) && s.twists.nobody_dies() {
+            Some(("Thrown · Run back to your bird", ORANGE))
         } else if knocked_off(s) {
             Some(("Knocked off · Remount for full health", ORANGE))
         } else if s.spawn_shield().is_some() && s.own.spawn_tick == 0 {
@@ -2336,6 +2389,8 @@ pub fn paint(ui: &mut Ui, m: Menu<'_>) -> Option<Choice> {
                 armed.name(),
                 if ammo == 1 { "round" } else { "rounds" }
             )
+        } else if kit.foot_ticks > 0 && s.twists.nobody_dies() {
+            "UNARMED   /   RUN BACK".into()
         } else if kit.foot_ticks > 0 {
             "SLINGSHOT   /   15 DMG".into()
         } else if primary == Weapon::Peck {
@@ -2406,12 +2461,23 @@ pub fn paint(ui: &mut Ui, m: Menu<'_>) -> Option<Choice> {
                     if close && !recovering { MINT } else { PAPER },
                     true,
                 );
-                let (status, tint) = if recovering {
-                    ("On foot  ·  Briefly protected", MINT)
+                let cap = peck_session::RUN_BACK_CAP_TICKS;
+                let (status, tint) = if s.twists.nobody_dies() {
+                    let left = cap.saturating_sub(kit.foot_ticks) / peck_session::HZ as u16;
+                    if kit.foot_ticks >= cap {
+                        ("Can't be hit  ·  Your bird is coming".to_owned(), MINT)
+                    } else {
+                        (
+                            format!("Can't be hit  ·  Bird comes to you in {}", left + 1),
+                            MINT,
+                        )
+                    }
+                } else if recovering {
+                    ("On foot  ·  Briefly protected".to_owned(), MINT)
                 } else {
-                    ("On foot  ·  One hit left", ORANGE)
+                    ("On foot  ·  One hit left".to_owned(), ORANGE)
                 };
-                p.text(30., h - 124., 15., status, tint, false);
+                p.text(30., h - 124., 15., &status, tint, false);
             } else if kit.foot_ticks > 0 && s.own.hp > 0 {
                 let nearest = s
                     .arena
@@ -2516,7 +2582,18 @@ pub fn paint(ui: &mut Ui, m: Menu<'_>) -> Option<Choice> {
         let equipment = panel(&p, w - 254., h - 115., 234., 95.);
         let left = w - 241.;
         p.text(left, h - 111., 14., &weapon, PAPER, true);
-        let (label, level, color) = weapon_meter(primary, &s.own, readiness);
+        let thrown = s.twists.nobody_dies() && s.own.kit.foot_ticks > 0;
+        let (label, level, color) = if thrown {
+            // The meter fills toward the bird coming to you.
+            let cap = peck_session::RUN_BACK_CAP_TICKS;
+            (
+                "BIRD RECALL".to_owned(),
+                f32::from(s.own.kit.foot_ticks.min(cap)) / f32::from(cap),
+                MINT,
+            )
+        } else {
+            weapon_meter(primary, &s.own, readiness)
+        };
         let meter = |x, y, width, height, fraction: f32, tint| {
             let r = p.rect(x, y, width, height);
             p.ui.painter().rect_filled(r, 1., Color32::from_gray(73));
@@ -2539,7 +2616,13 @@ pub fn paint(ui: &mut Ui, m: Menu<'_>) -> Option<Choice> {
             left,
             h - 64.,
             24.,
-            &format!("{} HP", s.own.hp),
+            &if thrown {
+                "THROWN".to_owned()
+            } else if wording::knock_offs() {
+                format!("{} GRIP", s.own.hp)
+            } else {
+                format!("{} HP", s.own.hp)
+            },
             if health_in_danger { ORANGE } else { PAPER },
             true,
         );
@@ -5651,16 +5734,33 @@ struct MatchResult {
     team: Option<Team>,
 }
 
+/// Standings column headings: what a rider scores and what they suffer.
+fn score_columns() -> (&'static str, &'static str) {
+    if wording::knock_offs() {
+        ("K-OFFS", "THROWN")
+    } else {
+        ("FRAGS", "DEATHS")
+    }
+}
+
+fn capitalised(word: &str) -> String {
+    let mut chars = word.chars();
+    chars
+        .next()
+        .map(|first| first.to_uppercase().chain(chars).collect())
+        .unwrap_or_default()
+}
+
 fn frag_count(count: impl Into<i32>) -> String {
     let count = count.into();
-    let unit = if count == 1 { "frag" } else { "frags" };
+    let unit = wording::point(count);
     format!("{count} {unit}")
 }
 
 /// The side that won, your side's result and your share of its frags.
 fn team_result(scores: &[ScoreEntry], own: &ScoreEntry, team: Team) -> MatchResult {
     let (mint, copper) = team_totals(scores.iter().copied());
-    let target = team_frag_target(scores.len());
+    let target = wording::team_target(scores.len());
     let winner = match mint.cmp(&copper) {
         std::cmp::Ordering::Greater => Some(Team::Mint),
         std::cmp::Ordering::Less => Some(Team::Copper),
@@ -5754,8 +5854,12 @@ fn match_result(scores: &[ScoreEntry], id: u64, version: u8) -> Option<MatchResu
     };
     Some(MatchResult {
         headline,
-        reason: if leader.frags >= peck_session::frag_target(version, scores.len()) {
-            "Frag limit reached"
+        reason: if leader.frags >= wording::target(version, scores.len()) {
+            if wording::knock_offs() {
+                "Knock-off target reached"
+            } else {
+                "Frag limit reached"
+            }
         } else {
             "Time expired"
         },
@@ -5790,8 +5894,9 @@ fn standings_board(
     );
     p.text(left + 18., top + 35., 12., "POS", PAPER, false);
     p.text(left + 58., top + 35., 12., "RIDER", PAPER, false);
-    p.text(left + 200., top + 35., 12., "FRAGS", PAPER, false);
-    p.text(left + 250., top + 35., 12., "DEATHS", PAPER, false);
+    let (scored, suffered) = score_columns();
+    p.text(left + 200., top + 35., 12., scored, PAPER, false);
+    p.text(left + 250., top + 35., 12., suffered, PAPER, false);
     for line in 0..rows {
         let index = if line + 1 == rows {
             own.filter(|index| *index >= rows).unwrap_or(line)
@@ -5909,8 +6014,9 @@ fn team_standings(
     );
     p.text(left + 18., top + 70., 12., "POS", PAPER, false);
     p.text(left + 58., top + 70., 12., "RIDER", PAPER, false);
-    p.text(left + 200., top + 70., 12., "FRAGS", PAPER, false);
-    p.text(left + 250., top + 70., 12., "DEATHS", PAPER, false);
+    let (scored, suffered) = score_columns();
+    p.text(left + 200., top + 70., 12., scored, PAPER, false);
+    p.text(left + 250., top + 70., 12., suffered, PAPER, false);
     for (line, (team, row)) in lines.iter().enumerate() {
         let y = top + 86. + line as f32 * 22.;
         let Some((position, entry)) = row else {
@@ -6720,7 +6826,10 @@ fn loadout_strip(
     let mut edge = p.xy(right, y);
     for index in (0..3).rev() {
         let active = usize::from(kit.selected) == index;
-        let name = if index == 0 && active {
+        // Thrown under Nobody dies: nothing in hand.
+        let name = if index == 0 && wording::knock_offs() && kit.foot_ticks > 0 {
+            "—"
+        } else if index == 0 && active {
             primary.label()
         } else if index == 0 {
             if kit.foot_ticks > 0 { "SLING" } else { "LASER" }
@@ -7202,7 +7311,7 @@ fn team_of(rows: &[ScoreEntry], id: u64) -> Option<Team> {
 fn team_target(rows: &[ScoreEntry]) -> Option<i16> {
     rows.iter()
         .any(|row| row.team().is_some())
-        .then(|| team_frag_target(rows.len()))
+        .then(|| wording::team_target(rows.len()))
 }
 
 /// A Mint diamond or a Copper chevron, centred in a square of `size`.
@@ -7356,7 +7465,11 @@ fn feed_sentence(r: &KillRecord, roster: &[ScoreEntry], awards: &[MedalAward]) -
         feed_name(roster, r.victim, r.victim_rider),
         side(r.victim)
     );
-    let verb = if r.is_frag() { "fragged" } else { "unseated" };
+    let verb = match (r.is_frag(), wording::knock_offs()) {
+        (true, true) => "knocked off",
+        (true, false) => "fragged",
+        (false, _) => "unseated",
+    };
     let mut line = format!("{killer} {verb} {victim} with {}", r.weapon.name());
     for award in awards.iter().filter(|a| a.seq == r.seq) {
         line.push_str(". ");
@@ -7587,6 +7700,15 @@ fn kill_feed(
 }
 
 /// Banner text for a frag scored on `tick`, and the medals it earned.
+/// The banner's word for a scoring hit.
+fn banner_word() -> &'static str {
+    if wording::knock_offs() {
+        "KNOCK-OFF"
+    } else {
+        "FRAG"
+    }
+}
+
 fn frag_banner_text(
     records: &[KillRecord],
     awards: &[MedalAward],
@@ -7603,13 +7725,14 @@ fn frag_banner_text(
         .collect();
     let Some(last) = frags.first() else {
         // The reliable record can trail the snapshot by a moment.
-        return (format!("FRAG  +{points}"), Vec::new());
+        return (format!("{}  +{points}", banner_word()), Vec::new());
     };
     let victim = feed_name(roster, last.victim, last.victim_rider);
     let label = match frags.len() {
-        1 => format!("FRAG  ·  {victim}  ·  {}", last.weapon.name()),
+        1 => format!("{}  ·  {victim}  ·  {}", banner_word(), last.weapon.name()),
         n => format!(
-            "FRAG ×{n}  ·  {victim} +{}  ·  {}",
+            "{} ×{n}  ·  {victim} +{}  ·  {}",
+            banner_word(),
             n - 1,
             last.weapon.name()
         ),
@@ -8096,12 +8219,14 @@ fn mode_description(mode: peck_session::Mode, bots: u8) -> String {
     let riders = usize::from(bots) + 1;
     match mode {
         Mode::FreeForAll => format!(
-            "Every rider for themselves. First to {} frags.",
-            peck_session::frag_target(VERSION, riders)
+            "Every rider for themselves. First to {} {}.",
+            wording::target(VERSION, riders),
+            wording::point(2)
         ),
         Mode::Teams => format!(
-            "Mint against Copper. First team to {} frags.",
-            team_frag_target(riders)
+            "Mint against Copper. First team to {} {}.",
+            wording::team_target(riders),
+            wording::point(2)
         ),
         Mode::Cake => format!(
             "Hold the cake to score a point a second. First to {}.",
@@ -8395,7 +8520,23 @@ fn arena_menu(p: &mut Panel<'_>, screen: Rect, base: f32, m: Menu<'_>) -> Option
     if chip(p, [28., back_y, 116., 34.], "Back", false) {
         return Some(Choice::Home);
     }
+    twist_switch(p, [150., back_y, 214., 34.], m.settings);
     None
+}
+
+/// The experimental "Nobody dies" rules, shared by the skirmish and LAN host
+/// pages: one chip that turns them on and off.
+fn twist_switch(p: &mut Panel<'_>, bounds: [f32; 4], settings: &mut Settings) {
+    use peck_session::Twists;
+    let on = settings.twists.nobody_dies();
+    let label = if on {
+        "Nobody dies  ·  ON"
+    } else {
+        "Nobody dies  ·  off"
+    };
+    if chip(p, bounds, label, on) {
+        settings.twists = settings.twists.with(Twists::NOBODY_DIES, !on);
+    }
 }
 
 #[cfg(test)]

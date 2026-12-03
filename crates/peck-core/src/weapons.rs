@@ -335,11 +335,33 @@ impl Game {
             let flags = flags | if high { crate::kill_flags::AIRBORNE } else { 0 };
             crate::KillRecord::between(self.tick_no, (owner, &k), (target, r), weapon, flags)
         });
+        let nobody_dies = self.twists.is_some_and(Twists::nobody_dies);
         if unseated {
-            companion::eject(&mut self.field, target, r, &mut seat.mount_target);
+            companion::eject(
+                &mut self.field,
+                target,
+                r,
+                &mut seat.mount_target,
+                nobody_dies,
+            );
+            // Nobody dies: the knock-off is the score.
+            let scored = nobody_dies && target != owner;
+            if scored && let Some(eliminator) = &mut seat.eliminator {
+                *eliminator = owner;
+            }
+            // Under Nobody dies a scoring knock-off is recorded as the
+            // match's scoring event, as a frag is under the classic rules.
             if let Some(mut record) = record {
-                record.flags |= crate::kill_flags::UNSEAT;
+                if !scored {
+                    record.flags |= crate::kill_flags::UNSEAT;
+                }
                 self.feed.push(record);
+            }
+            if scored && let Some(s) = self.seats.get_mut(&owner) {
+                s.r.score += 1;
+                s.frags.award(self.tick_no);
+                self.kills[weapon as usize] += 1;
+                self.standings_changed = true;
             }
         } else if r.hp == 0 {
             if let Some(eliminator) = &mut seat.eliminator {
@@ -783,6 +805,7 @@ impl Game {
     }
     pub(super) fn interact(&mut self, jumps: &[u64]) {
         let tick = self.tick_no;
+        let nobody_dies = self.twists.is_some_and(Twists::nobody_dies);
         for (&id, s) in &mut self.seats {
             let r = &mut s.r;
             if r.hp <= 0 {
@@ -876,9 +899,11 @@ impl Game {
                         r.kit.mounting.saturating_sub(1)
                     };
                 }
-                if let Some(index) = bird
-                    .filter(|_| (use_key || jump || pending_jump) && !r.kit.recovering_on_foot())
-                {
+                // Nobody dies: a thrown rider lands before they can remount.
+                let landed = !nobody_dies || r.grounded || r.kit.foot_ticks > HZ as u16;
+                if let Some(index) = bird.filter(|_| {
+                    (use_key || jump || pending_jump) && !r.kit.recovering_on_foot() && landed
+                }) {
                     let bird = self.field.objects.remove(index);
                     r.pos = bird.pos;
                     r.vel = bird.vel.clamp_length_max(MAX_RIDE_SPEED);
@@ -886,6 +911,20 @@ impl Game {
                     r.kit.foot_ticks = 0;
                     r.kit.mounting = 0;
                     s.mount_target = bird.id;
+                    if nobody_dies {
+                        // Back in the saddle with the two-second shield.
+                        r.spawn_tick = tick;
+                    }
+                } else if nobody_dies
+                    && r.kit.foot_ticks >= RUN_BACK_CAP_TICKS
+                    && !self
+                        .field
+                        .objects
+                        .iter()
+                        .any(|o| o.owner == id && o.kind == ObjectKind::ReturningBird)
+                {
+                    // The cap: the bird sprints to its rider whatever happens.
+                    companion::recall(&mut self.field, id, r.pos, r.livery);
                 }
                 continue;
             }
