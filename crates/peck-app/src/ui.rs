@@ -5315,6 +5315,9 @@ fn garage_menu(p: &mut Panel<'_>, screen: Rect, base: f32, m: Menu<'_>) -> Optio
         if chip(p, [345., base + 441., 80., 31.], "Next", false) {
             shelf.page = (shelf.page + 1) % pages;
         }
+        if let Some(credit) = option_env!("PECK_COUNCIL_CREDIT") {
+            p.text(28., base + 475., 12., credit, INK, false);
+        }
     } else if shelf.kit {
         for (j, (label, choices, selected)) in [
             (

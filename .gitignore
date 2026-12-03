@@ -11,7 +11,6 @@
 /assets/source/*.blend
 /assets/source/*.png
 /assets/source/mantle.svg
-/assets-local
 __pycache__/
 *.pyc
 .env
@@ -21,8 +20,3 @@ __pycache__/
 *.key
 
 /.cargo/config.toml
-/assets/runtime/council
-/assets/runtime/council-*.glb
-/assets/runtime/council-*.jpg
-/assets/runtime/d*.glb
-/assets/source/*.json

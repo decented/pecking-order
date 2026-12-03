@@ -348,7 +348,9 @@ impl Equipment {
         seat: &anim::Seat,
     ) -> Posed {
         let m = &self.0[7 + peck_session::Appearance::unpack(livery).rider];
-        let (offset, height) = if peck_session::Appearance::unpack(livery).rider == 0 {
+        // Riders built from a full avatar (Stampede's seated rig, with a spine) share the first
+        // council rider's seat; the club riders and simpler rigs sit a little lower.
+        let (offset, height) = if m.asset.node_index("spine").is_some() {
             (0.12, 1.13)
         } else {
             (0.10, 1.10)
