@@ -570,7 +570,7 @@ fn capture_combat_poses() -> Result<()> {
                 depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
                     view: &depth,
                     depth_ops: Some(wgpu::Operations {
-                        load: wgpu::LoadOp::Clear(1.),
+                        load: wgpu::LoadOp::Clear(crate::scene::DEPTH_CLEAR),
                         store: wgpu::StoreOp::Discard,
                     }),
                     stencil_ops: None,
