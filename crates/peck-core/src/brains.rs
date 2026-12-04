@@ -553,6 +553,35 @@ impl Game {
                     + Vec3::Y.cross(radial) * strafe * if carrying(Weapon::Seed) { 1.5 } else { 4. }
             };
         }
+        // The joust (v48): riding fast straight at a mounted rival, lower the
+        // beak and ride through them. Skill sets how keen a bot is. Once the
+        // beak is down, it stays down through the pass.
+        let bearing = horizontal(direction_to_enemy).normalize_or_zero();
+        let heading = flat_dir(r.vel).dot(bearing);
+        let committed = self.couched(id);
+        let jousting = self.joust_on()
+            && knows
+            && r.kit.foot_ticks == 0
+            && !carrying_cake
+            && mind.vitality != RECOVERING
+            && mind.vitality != SHIELDED
+            && if committed {
+                r.speed() >= JOUST_SPEED && range < 30. && heading > 0.3
+            } else {
+                r.speed() >= 12.
+                    && range < 22. + 6. * skill as f32
+                    && heading > 0.75
+                    // Closing on them, not chasing a rival who is as quick.
+                    && (r.vel - mind.velocity).dot(bearing) > 3.
+                    // A rookie only sometimes thinks of it.
+                    && (skill > 0 || (t / 240 + phase).is_multiple_of(2))
+            };
+        if jousting {
+            // Ride for where the rival will be, not where they are.
+            let lead = (range / r.speed()).min(1.);
+            goal = mind.aim + horizontal(mind.velocity) * lead;
+            engaging = true;
+        }
         let mut clear_to_mount = false;
         let mischief = self.mischief_on();
         let any_saddle = mischief && self.twists.is_some_and(Twists::any_saddle);
@@ -1115,6 +1144,9 @@ impl Game {
         if saddle_respawn && knows && mind.vitality == SHIELDED && r.kit.charge == 0 {
             buttons &= !(FIRE | MELEE);
         }
+        if jousting && mind.vitality != SHIELDED {
+            buttons = (buttons & !FIRE) | MELEE;
+        }
         let lift = armed == Weapon::Egg
             && !chasing_cake
             && r.hp > 60
@@ -1194,7 +1226,10 @@ impl Game {
                 }
             }
         }
-        let (forward, side) = if strafing {
+        let (forward, side) = if jousting {
+            // Full tilt at the rival: never ease off with the beak down.
+            (127, (Vec3::Y.cross(front).dot(steer) * 127.) as i8)
+        } else if strafing {
             (127, 127 * sweep as i8)
         } else {
             (

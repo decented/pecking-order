@@ -204,7 +204,8 @@ impl Game {
             return;
         }
         let double = self.final_furlong();
-        let crowned = self.crown() == Some(victim);
+        // The crown and a joust pay the whole run.
+        let crowned = self.crown() == Some(victim) || self.jousting;
         let Some(seat) = self.seats.get_mut(&victim) else {
             return;
         };

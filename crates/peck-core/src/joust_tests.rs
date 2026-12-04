@@ -1,0 +1,183 @@
+//! The joust (v48): hold Peck to lower the beak; a committed pass throws.
+use super::*;
+
+const ND: u16 = Twists::NOBODY_DIES;
+const FIELD: Vec3 = Vec3::new(0., 0.001, 0.);
+
+fn game(twists: u16) -> Game {
+    let rules = Rules {
+        twists: Twists(twists),
+        ..Rules::default()
+    };
+    let mut game = Game::new(rules, 19).past_opening();
+    for id in [1, 2, 3] {
+        let seat = game.start_seat(id, false);
+        game.seats.insert(id, seat);
+    }
+    // Nobody is shielded or close to anyone else.
+    for (id, x) in [(1, 0.), (2, 40.), (3, -40.)] {
+        let r = &mut game.seats.get_mut(&id).unwrap().r;
+        r.pos = FIELD + Vec3::X * x;
+        r.vel = Vec3::ZERO;
+        r.spawn_tick = 0;
+    }
+    game
+}
+
+/// Place `id` at `pos`, facing along `yaw`, riding at `speed` along it.
+fn ride(game: &mut Game, id: u64, pos: Vec3, yaw: i16, speed: f32) {
+    let r = &mut game.seats.get_mut(&id).unwrap().r;
+    r.pos = pos;
+    r.yaw = yaw;
+    r.vel = Input {
+        yaw,
+        ..Default::default()
+    }
+    .direction()
+    .with_y(0.)
+    .normalize()
+        * speed;
+}
+
+/// Hold Peck for `ticks`.
+fn hold(game: &mut Game, id: u64, ticks: u16) {
+    game.seats.get_mut(&id).unwrap().last.buttons = MELEE;
+    for _ in 0..ticks {
+        game.couch();
+    }
+}
+
+fn thrown(game: &Game, id: u64) -> bool {
+    game.rider(id).unwrap().kit.foot_ticks > 0
+}
+
+/// Yaw 0 faces +Z.
+const NORTH: i16 = 0;
+const SOUTH: i16 = i16::MIN;
+const EAST: i16 = 16384;
+
+#[test]
+fn a_tap_pecks_and_a_hold_lowers_the_beak() {
+    let mut game = game(ND);
+    hold(&mut game, 1, COUCH_TICKS - 1);
+    assert!(!game.couched(1), "a tap is a peck");
+    hold(&mut game, 1, 1);
+    assert!(game.couched(1));
+    assert_eq!(game.joust_record(1).0, 1);
+    let input = game.beak_input(
+        1,
+        Input {
+            buttons: FIRE | MELEE | JUMP,
+            ..Default::default()
+        },
+    );
+    assert_eq!(
+        input.buttons, JUMP,
+        "no shooting or pecking with the beak down"
+    );
+    assert!(game.snapshot(1).unwrap().couched);
+    assert!(
+        game.snapshot(2)
+            .unwrap()
+            .others
+            .iter()
+            .any(|o| o.id == 1 && o.motion.couched())
+            || game.snapshot(2).unwrap().others.iter().all(|o| o.id != 1)
+    );
+    game.seats.get_mut(&1).unwrap().last.buttons = 0;
+    game.couch();
+    assert!(!game.couched(1), "released: the beak comes up");
+}
+
+#[test]
+fn a_lowered_beak_throws_a_rival_from_the_side() {
+    let mut game = game(ND);
+    ride(&mut game, 1, FIELD, NORTH, 18.);
+    ride(&mut game, 2, FIELD + Vec3::Z * 2., EAST, 12.);
+    hold(&mut game, 1, COUCH_TICKS);
+    game.joust();
+    assert!(thrown(&game, 2));
+    assert!(!thrown(&game, 1));
+    assert_eq!(game.rider(1).unwrap().score, 1, "a scoring knock-off");
+    let record = game.kill_records().last().unwrap();
+    assert_ne!(record.flags & kill_flags::JOUST, 0);
+    assert_eq!(record.weapon, Weapon::Peck);
+    assert_eq!(game.joust_record(1), (1, 1));
+    assert!(!game.couched(1), "the pass raises the beak");
+    hold(&mut game, 1, COUCH_TICKS * 2);
+    assert!(!game.couched(1), "lowering it again needs a fresh hold");
+}
+
+#[test]
+fn a_slow_or_wide_pass_throws_nobody() {
+    let mut game = game(ND);
+    ride(&mut game, 1, FIELD, NORTH, JOUST_SPEED - 1.);
+    ride(&mut game, 2, FIELD + Vec3::Z * 2., EAST, 12.);
+    hold(&mut game, 1, COUCH_TICKS);
+    game.joust();
+    assert!(!thrown(&game, 2), "too slow");
+    ride(&mut game, 1, FIELD, NORTH, 20.);
+    ride(&mut game, 2, FIELD + Vec3::X * 2., EAST, 12.);
+    game.joust();
+    assert!(!thrown(&game, 2), "beside the beak, not in front of it");
+}
+
+#[test]
+fn head_on_the_faster_beak_wins_and_a_dead_heat_throws_both() {
+    let mut game = game(ND);
+    ride(&mut game, 1, FIELD, NORTH, 24.);
+    ride(&mut game, 2, FIELD + Vec3::Z * 2.5, SOUTH, 16.);
+    hold(&mut game, 1, COUCH_TICKS);
+    hold(&mut game, 2, COUCH_TICKS);
+    game.joust();
+    assert!(thrown(&game, 2) && !thrown(&game, 1), "the faster wins");
+
+    let mut game = self::game(ND);
+    ride(&mut game, 1, FIELD, NORTH, 20.);
+    ride(&mut game, 2, FIELD + Vec3::Z * 2.5, SOUTH, 20.5);
+    hold(&mut game, 1, COUCH_TICKS);
+    hold(&mut game, 2, COUCH_TICKS);
+    game.joust();
+    assert!(thrown(&game, 1) && thrown(&game, 2), "a dead heat");
+}
+
+#[test]
+fn a_lowered_beak_is_no_shield_from_behind() {
+    let mut game = game(ND);
+    ride(&mut game, 1, FIELD, NORTH, 24.);
+    // Rider 2 rides away with the beak down; rider 1 comes up behind.
+    ride(&mut game, 2, FIELD + Vec3::Z * 2.5, NORTH, 16.);
+    hold(&mut game, 1, COUCH_TICKS);
+    hold(&mut game, 2, COUCH_TICKS);
+    game.joust();
+    assert!(thrown(&game, 2) && !thrown(&game, 1));
+}
+
+#[test]
+fn a_joust_pays_the_whole_run() {
+    let mut game = game(ND | Twists::FURTHEST_RUN);
+    // Rider 3 leads, so rider 2 isn't the crown.
+    game.seats.get_mut(&3).unwrap().r.score = 2000;
+    for _ in 0..HZ * 10 {
+        for (&id, seat) in game.seats.iter_mut() {
+            seat.r.vel = if id == 2 { Vec3::Z * 20. } else { Vec3::ZERO };
+        }
+        game.ride_for_metres();
+    }
+    let run = game.run_metres(2);
+    let before = game.rider(1).unwrap().score;
+    ride(&mut game, 1, FIELD, NORTH, 18.);
+    ride(&mut game, 2, FIELD + Vec3::Z * 2., EAST, 12.);
+    hold(&mut game, 1, COUCH_TICKS);
+    game.joust();
+    assert!(thrown(&game, 2));
+    let bonus = f32::from(game.rider(1).unwrap().score - before);
+    assert!((bonus - run).abs() <= 1., "{bonus} for a {run} m run");
+}
+
+#[test]
+fn the_classic_rules_keep_the_held_peck() {
+    let mut game = game(0);
+    hold(&mut game, 1, COUCH_TICKS * 2);
+    assert!(!game.couched(1));
+}

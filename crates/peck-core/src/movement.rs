@@ -89,6 +89,13 @@ impl RideMotion {
     pub fn with_honk(self) -> Self {
         Self(self.0 | 32)
     }
+    /// The beak is down for a joust, set from v48.
+    pub fn couched(self) -> bool {
+        self.0 & 64 != 0
+    }
+    pub fn with_couch(self) -> Self {
+        Self(self.0 | 64)
+    }
 }
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq)]
 pub struct Rider {

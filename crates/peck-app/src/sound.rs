@@ -695,6 +695,10 @@ impl Crowd {
         if r.victim == s.id {
             return Some(self.cue(Reaction::Groan, 0.95, focus));
         }
+        // A joust always brings the crowd up.
+        if r.has(peck_session::kill_flags::JOUST) {
+            return Some(self.cue(Reaction::Roar, if mine { 1. } else { 0.85 }, focus));
+        }
         // Medals roar for the player; for everyone else only a chain of frags does.
         let earned = medals(feed.kills, r.killer).iter().any(|m| {
             m.seq == r.seq && (mine || matches!(m.medal, Medal::DoubleFrag | Medal::TripleFrag))
@@ -1167,6 +1171,8 @@ pub struct Sound {
     hp: i16,
     planted_side: Option<usize>,
     previous_zap: u16,
+    /// The last joust heard, by feed sequence.
+    heard_joust: u32,
 }
 impl Sound {
     pub fn open() -> Option<Self> {
@@ -1254,6 +1260,7 @@ impl Sound {
             hp: 100,
             planted_side: None,
             previous_zap: 0,
+            heard_joust: 0,
         })
     }
     fn effect(&self, clip: &Clip, volume: f32, speed: f32) {
@@ -1487,6 +1494,41 @@ impl Sound {
             let _ = self
                 .bus
                 .play_raw(self.contact.clone().amplify(effects * 0.60));
+        }
+        // A joust: a crunch and a buck where it happened, once each.
+        let jousts: Vec<&KillRecord> = feed
+            .kills
+            .iter()
+            .filter(|r| r.has(peck_session::kill_flags::JOUST) && r.seq > self.heard_joust)
+            .collect();
+        for r in jousts {
+            self.heard_joust = r.seq;
+            if discontinuity || s.tick.saturating_sub(r.tick) > 30 {
+                continue;
+            }
+            let at = if r.victim == s.id {
+                Some(s.own.pos)
+            } else {
+                s.others
+                    .iter()
+                    .find(|o| o.id == r.victim)
+                    .map(|o| o.position())
+            };
+            let Some(at) = at else { continue };
+            let (levels, cutoff) = arena_stereo(s.arena.map, view, at, 0.05);
+            let close = if r.killer == s.id || r.victim == s.id {
+                1.
+            } else {
+                0.8
+            };
+            self.in_world(&self.impact, levels, cutoff, effects * close, 0.68);
+            self.in_world(
+                &self.effects[2],
+                levels,
+                cutoff,
+                effects * close * 0.8,
+                0.82,
+            );
         }
         if discontinuity || s.own.spawn_tick > self.observed {
             if discontinuity {
