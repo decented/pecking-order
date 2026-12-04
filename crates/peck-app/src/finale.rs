@@ -213,6 +213,53 @@ pub struct Recorder {
     cake_seen: Option<u32>,
     take: Option<Clip>,
     takes: VecDeque<Clip>,
+    /// The most spectacular knock-off of the match so far (Nobody dies).
+    best: Option<Clip>,
+}
+
+/// How a knock-off ranks for the play of the match: a joust first, then a
+/// bunting catch, a knock-off from the air, a fast peck and a long shot,
+/// with speed breaking ties.
+pub fn spectacle(record: &KillRecord) -> f32 {
+    use peck_session::kill_flags::{AIRBORNE, FAST_PECK, JOUST, TRAP};
+    let kind = if record.has(JOUST) {
+        100.
+    } else if record.has(TRAP) {
+        80.
+    } else if record.has(AIRBORNE) {
+        60.
+    } else if record.has(FAST_PECK) {
+        50.
+    } else if record.distance() >= 40. {
+        30. + record.distance() / 10.
+    } else {
+        0.
+    };
+    kind + record.killer_speed().min(45.) / 2.
+}
+
+/// What the play of the match was, in a few words.
+pub fn play_words(record: &KillRecord, name: &dyn Fn(u64, u8) -> String) -> String {
+    use peck_session::kill_flags::{AIRBORNE, FAST_PECK, JOUST, TRAP};
+    let killer = name(record.killer, record.killer_rider);
+    let victim = name(record.victim, record.victim_rider);
+    let speed = record.killer_speed().round();
+    if record.has(JOUST) {
+        format!("{killer} jousts {victim} off at {speed} m/s")
+    } else if record.has(TRAP) {
+        format!("{victim} rides into {killer}'s bunting")
+    } else if record.has(AIRBORNE) {
+        format!("{killer} knocks {victim} off from the air")
+    } else if record.has(FAST_PECK) {
+        format!("{killer} pecks {victim} off at {speed} m/s")
+    } else if record.distance() >= 40. {
+        format!(
+            "{killer} knocks {victim} off from {:.0} m",
+            record.distance()
+        )
+    } else {
+        format!("{killer} knocks {victim} off")
+    }
 }
 
 impl Recorder {
@@ -331,11 +378,22 @@ impl Recorder {
             .find(|clip| clip.record.killer == winner)
             .cloned()
     }
+    /// The play of the match so far.
+    pub fn best(&self) -> Option<&Clip> {
+        self.best.as_ref()
+    }
     /// Close the clip that is still collecting its aftermath.
     pub fn finish(&mut self) {
         if let Some(clip) = self.open.take()
             && clip.len() > 1
         {
+            if self
+                .best
+                .as_ref()
+                .is_none_or(|best| spectacle(&clip.record) > spectacle(&best.record))
+            {
+                self.best = Some(clip.clone());
+            }
             if self.clips.len() == KEEP_CLIPS {
                 self.clips.pop_front();
             }
@@ -607,11 +665,19 @@ pub struct End<'a> {
 /// The title and subtitle of the banner.
 pub fn banner_text(end: &End, clip: Option<&Clip>) -> (String, String) {
     let unit = if end.heat { "Cup heat" } else { "match" };
+    let twists = end.latest.map(|s| s.twists).unwrap_or_default();
+    let (one, many) = if twists.furthest_run() {
+        ("1 m", " m")
+    } else if twists.nobody_dies() {
+        ("1 knock-off", " knock-offs")
+    } else {
+        ("1 frag", " frags")
+    };
     let frags = |n: i16| {
         if n == 1 {
-            "1 frag".to_owned()
+            one.to_owned()
         } else {
-            format!("{n} frags")
+            format!("{n}{many}")
         }
     };
     let (title, mut subtitle) = if let Some(side) = winning_side(end.standings) {
@@ -643,11 +709,15 @@ pub fn banner_text(end: &End, clip: Option<&Clip>) -> (String, String) {
     };
     if let Some(clip) = clip {
         let record = clip.record;
-        subtitle = format!(
-            "Final frag  ·  {} on {}",
-            (end.name)(record.killer, record.killer_rider),
-            (end.name)(record.victim, record.victim_rider)
-        );
+        subtitle = if twists.nobody_dies() && !end.heat {
+            format!("Play of the match  ·  {}", play_words(&record, end.name))
+        } else {
+            format!(
+                "Final frag  ·  {} on {}",
+                (end.name)(record.killer, record.killer_rider),
+                (end.name)(record.victim, record.victim_rider)
+            )
+        };
     }
     (title, subtitle)
 }
@@ -792,14 +862,24 @@ impl Finale {
                 (clip, Some(winner))
             }
             None => {
-                let clip = self
-                    .recorder
-                    .clips()
-                    .rev()
-                    .find(|clip| on_winning_side(clip.record.killer, end.standings))
-                    .cloned();
+                // Under Nobody dies the replay is the play of the match, the
+                // best knock-off anyone made; otherwise the winner's last frag.
+                let play = latest.twists.nobody_dies() && !end.heat;
+                let clip = if play {
+                    self.recorder.best().cloned()
+                } else {
+                    self.recorder
+                        .clips()
+                        .rev()
+                        .find(|clip| on_winning_side(clip.record.killer, end.standings))
+                        .cloned()
+                };
                 self.banner = Some(banner_text(end, clip.as_ref()));
-                let subject = camera_target(clip.as_ref().map(|c| &c.record), end.standings);
+                let subject = if play {
+                    clip.as_ref().map(|c| c.record.killer)
+                } else {
+                    camera_target(clip.as_ref().map(|c| &c.record), end.standings)
+                };
                 (clip, subject)
             }
         };
@@ -1135,6 +1215,38 @@ mod tests {
             .unwrap();
         let at = |s: &Snapshot| s.others.iter().find(|r| r.id == id).unwrap().position();
         assert!(at(&mid).distance(at(&a)) <= at(&b).distance(at(&a)) + 0.01);
+    }
+
+    #[test]
+    fn the_play_of_the_match_is_the_most_spectacular_knock_off() {
+        use peck_session::kill_flags::{AIRBORNE, JOUST, TRAP};
+        let all = frames(700);
+        let victim = all[0].others.iter().find(|r| r.id != all[0].id).unwrap().id;
+        let mut recorder = Recorder::default();
+        let mut kills = Vec::new();
+        let plays = [(100, AIRBORNE, 30), (300, JOUST, 180), (500, TRAP, 0)];
+        for frame in &all {
+            for (seq, &(tick, flags, speed)) in plays.iter().enumerate() {
+                if frame.tick == tick {
+                    let mut r = record(seq as u32, tick, 1001, victim);
+                    (r.flags, r.speed) = (flags, speed);
+                    kills.push(r);
+                }
+            }
+            recorder.observe(Some(frame), &kills);
+        }
+        let best = recorder.best().unwrap();
+        assert_eq!(
+            best.record.tick, 300,
+            "the joust beats the later bunting catch"
+        );
+        assert!(play_words(&best.record, &name).contains("jousts"));
+        let mut slow = record(0, 0, 1, 2);
+        slow.distance = 450;
+        assert!(
+            spectacle(&slow) > spectacle(&record(0, 0, 1, 2)),
+            "a long shot counts"
+        );
     }
 
     #[test]
