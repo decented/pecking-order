@@ -4192,12 +4192,13 @@ fn clear_of_hoodoos(p: Vec3, r: f32) -> bool {
         (c.x - p.x).hypot(c.z - p.z) > rr + r
     })
 }
-/// The first of a few candidate spots that stands clear of the hoodoo ring.
+/// The first of a few candidate spots that stands clear of the hoodoo ring
+/// and the rodeo bleachers.
 fn pick(spots: &[(f32, f32)], r: f32) -> Vec3 {
     spots
         .iter()
         .map(|&(x, z)| Vec3::new(x, -2., z))
-        .find(|p| clear_of_hoodoos(*p, r))
+        .find(|p| clear_of_hoodoos(*p, r) && clear_of_stands(*p, r * 0.6))
         .unwrap_or(Vec3::new(spots[0].0, -2., spots[0].1))
 }
 /// Ranger hut, water tank, ore cart, signs, dead trees, boulders and scrub beyond the nets.
@@ -4230,7 +4231,7 @@ fn gorge_outside(v: &mut Vec<Vertex>) {
         let z = lerp(-112., 112., rnd3(i, 1, 71));
         let x = (73. + 22. * rnd3(i, 2, 71)) * if i % 2 == 0 { 1. } else { -1. };
         let p = Vec3::new(x, -2., z);
-        if clear_of_hoodoos(p, 2.) && (p - hut).length() > 8. {
+        if clear_of_hoodoos(p, 2.) && clear_of_stands(p, 2.) && (p - hut).length() > 8. {
             dead_tree(v, p, i, 0.8 + 0.5 * rnd3(i, 3, 71));
         }
     }
@@ -4247,7 +4248,7 @@ fn gorge_outside(v: &mut Vec<Vertex>) {
             )
         };
         let p = Vec3::new(x, -2., z);
-        if clear_of_hoodoos(p, 1.5) {
+        if clear_of_hoodoos(p, 1.5) && clear_of_stands(p, 2.5) {
             let r = 0.6 + 1.2 * rnd3(i, 3, 81);
             boulder(
                 v,
@@ -4271,10 +4272,11 @@ fn gorge_outside(v: &mut Vec<Vertex>) {
         let z = lerp(-112., 112., rnd3(i, 1, 91));
         let x = (72. + 16. * rnd3(i, 2, 91)) * if i % 2 == 0 { 1. } else { -1. };
         let p = Vec3::new(x, -2., z);
-        if clear_of_hoodoos(p, 1.2) {
+        if clear_of_hoodoos(p, 1.2) && clear_of_stands(p, 1.) {
             scrub(v, p, i, 0.7 + 0.6 * rnd3(i, 3, 91));
         }
     }
+    rodeo_bleachers(v);
     // Pennants along the nets (a pole that would stand in a hoodoo is left out, and its lines).
     for sx in [-1., 1.] {
         let x = 71.5 * sx;
@@ -4290,6 +4292,147 @@ fn gorge_outside(v: &mut Vec<Vertex>) {
                 bunting(v, a, b, 1.1, (z as i32 + 500) as u32);
             }
         }
+    }
+}
+const TIMBER: [Paint; 3] = [[0.56, 0.41, 0.28], [0.47, 0.34, 0.24], [0.63, 0.48, 0.33]];
+const TIN: [Paint; 2] = [[0.66, 0.33, 0.24], [0.78, 0.66, 0.50]];
+/// Rows in a rodeo bleacher, the step between them and the rise per row.
+const RODEO_ROWS: u32 = 6;
+const RODEO_STEP: f32 = 1.35;
+const RODEO_RISE: f32 = 0.62;
+/// Where the rodeo bleachers stand: the side (+1 east, -1 west) and the
+/// centre of each along z, in the stretches of rim the hoodoos leave free.
+/// Each is 14 m long, 1.5 m clear of the nets.
+const RODEO_STANDS: [(f32, f32); 4] = [(1., -18.), (1., 98.), (-1., -10.), (-1., 96.)];
+const RODEO_HALF: f32 = 7.;
+/// Plain timber bleachers outside the nets, packed with locals who came out
+/// to watch: the gorge's answer to the Coop's grandstand. The fans are the
+/// Coop's, so they rock and roar on a knock-off the same way. Returns the
+/// number of figures.
+fn rodeo_bleachers(v: &mut Vec<Vertex>) -> usize {
+    let mut figures = 0;
+    for (n, &(side, zc)) in RODEO_STANDS.iter().enumerate() {
+        // Build every stand on the east side, facing -x, and mirror the west ones.
+        let mut part = Vec::new();
+        let (z0, z1) = (zc - RODEO_HALF, zc + RODEO_HALF);
+        let x0 = 73.;
+        let ground = -2.;
+        for j in 0..RODEO_ROWS {
+            let x = x0 + j as f32 * RODEO_STEP;
+            let h = ground + 0.45 + j as f32 * RODEO_RISE;
+            // The tread and the bench plank, then a footboard closing the riser.
+            slab(
+                &mut part,
+                Vec3::new(x, h - 0.12, z0),
+                Vec3::new(x + RODEO_STEP, h, z1),
+                TIMBER[(j % 2) as usize],
+            );
+            slab(
+                &mut part,
+                Vec3::new(x + 0.42, h, z0 + 0.2),
+                Vec3::new(x + 0.74, h + 0.36, z1 - 0.2),
+                TIMBER[2],
+            );
+            for k in 0..=7 {
+                let z = z0 + k as f32 * (z1 - z0) / 7.;
+                beam(
+                    &mut part,
+                    Vec3::new(x + RODEO_STEP * 0.5, ground, z),
+                    Vec3::new(x + RODEO_STEP * 0.5, h - 0.12, z),
+                    0.09,
+                    TIMBER[1],
+                );
+            }
+            for seat in 0..24u32 {
+                let hash = mix32(n as u32 * 7717 + j * 977 + seat * 17 + 11);
+                // A country crowd: thinner at the back and with gaps between families.
+                if (hash >> 3) % 100 < 22 + j * 6 {
+                    continue;
+                }
+                let bench = Vec3::new(x + 0.62, h + 0.36, z0 + 0.4 + seat as f32 * 0.55);
+                fan(&mut part, bench, h, mix32(hash ^ 0x5EED_0042));
+                figures += 1;
+            }
+        }
+        // A tin roof on posts, high at the back, to shade the top rows.
+        let back = x0 + RODEO_ROWS as f32 * RODEO_STEP;
+        let (front_h, back_h) = (ground + 5.4, ground + 6.6);
+        for k in 0..=3 {
+            let z = z0 + k as f32 * (z1 - z0) / 3.;
+            beam(
+                &mut part,
+                Vec3::new(back, ground, z),
+                Vec3::new(back, back_h, z),
+                0.13,
+                TIMBER[1],
+            );
+            beam(
+                &mut part,
+                Vec3::new(x0 + 2.2, ground, z),
+                Vec3::new(x0 + 2.2, front_h, z),
+                0.11,
+                TIMBER[1],
+            );
+        }
+        for k in 0..7 {
+            let (za, zb) = (z0 - 0.5 + k as f32 * 2.15, z0 - 0.5 + (k + 1) as f32 * 2.15);
+            let col = TIN[(mix32(n as u32 * 31 + k) % 5 == 0) as usize];
+            qo(
+                &mut part,
+                [
+                    Vec3::new(x0 + 1.6, front_h, za),
+                    Vec3::new(back + 0.4, back_h, za),
+                    Vec3::new(back + 0.4, back_h, zb),
+                    Vec3::new(x0 + 1.6, front_h, zb),
+                ],
+                col,
+                GROUND,
+                Vec3::Y,
+            );
+        }
+        // Bunting along the roof's front edge.
+        bunting(
+            &mut part,
+            Vec3::new(x0 + 1.6, front_h - 0.05, z0),
+            Vec3::new(x0 + 1.6, front_h - 0.05, z1),
+            0.5,
+            n as u32 * 13 + 7,
+        );
+        if side < 0. {
+            mirror_x(&mut part);
+        }
+        v.extend(part);
+    }
+    figures
+}
+/// The middle of each rodeo bleacher's seating, in world coordinates (the
+/// stadium is built in graphics coordinates, where z runs the other way).
+pub(crate) fn rodeo_stand_centres() -> [Vec3; RODEO_STANDS.len()] {
+    RODEO_STANDS.map(|(side, zc)| {
+        Vec3::new(
+            side * (73. + RODEO_ROWS as f32 * RODEO_STEP * 0.5),
+            -2. + RODEO_ROWS as f32 * RODEO_RISE * 0.5 + 1.,
+            -zc,
+        )
+    })
+}
+/// Whether `p` stands at least `r` clear of every rodeo bleacher.
+fn clear_of_stands(p: Vec3, r: f32) -> bool {
+    RODEO_STANDS.iter().all(|&(side, zc)| {
+        let x = p.x * side;
+        let inside_x = x > 72. - r && x < 73. + RODEO_ROWS as f32 * RODEO_STEP + 1. + r;
+        let inside_z = (p.z - zc).abs() < RODEO_HALF + 1. + r;
+        !(inside_x && inside_z)
+    })
+}
+/// Mirror a built part across x = 0, keeping its triangles facing outward.
+fn mirror_x(part: &mut [Vertex]) {
+    for x in part.iter_mut() {
+        x.p[0] = -x.p[0];
+        x.n[0] = -x.n[0];
+    }
+    for t in part.chunks_exact_mut(3) {
+        t.swap(1, 2);
     }
 }
 /// Prayer flags across the gorge, at least `OVERHEAD` above the floor along their whole length.
@@ -5041,6 +5184,48 @@ mod dressing_tests {
         }
     }
     #[test]
+    fn the_rodeo_bleachers_stand_clear_of_the_rocks_and_props() {
+        let mut v = Vec::new();
+        let figures = rodeo_bleachers(&mut v);
+        assert!(figures > 250, "{figures} fans");
+        for &(side, zc) in &RODEO_STANDS {
+            for k in 0..=8 {
+                for j in 0..=4 {
+                    let p = Vec3::new(
+                        side * (72. + j as f32 * 2.3),
+                        -2.,
+                        zc - RODEO_HALF + k as f32 * RODEO_HALF / 4.,
+                    );
+                    assert!(
+                        clear_of_hoodoos(p, 1.),
+                        "stand at z {zc} meets a hoodoo at {p}"
+                    );
+                }
+            }
+            // Clear of the signs, the hut, the tank and the ore cart.
+            for (x, z) in [
+                (-74., -64.),
+                (74., 20.),
+                (-74., 52.),
+                (74., -58.),
+                (-74., 86.),
+                (74., 76.),
+            ] {
+                assert!(clear_of_stands(Vec3::new(x, -2., z), 1.5), "a sign at {z}");
+            }
+        }
+        let hut = pick(&[(-78., 24.), (-79., -6.), (-78., 56.), (-79., -40.)], 6.);
+        let tank = pick(&[(-79., -26.), (-78., 82.), (-80., -52.)], 5.);
+        let cart = pick(&[(82., -34.), (82., 12.), (83., 60.)], 8.);
+        for (name, p, r) in [("hut", hut, 3.6), ("tank", tank, 3.), ("cart", cart, 3.)] {
+            assert!(clear_of_stands(p, r), "the {name} at {p} is inside a stand");
+        }
+        // Mirrored stands keep the crowd facing the track.
+        let facing: Vec<_> = v.iter().filter(|x| x.kind == FAN_LOW).collect();
+        assert!(facing.iter().any(|x| x.p[0] < 0.) && facing.iter().any(|x| x.p[0] > 0.));
+    }
+
+    #[test]
     fn dressing_clears_the_hoodoo_and_thorn_rings() {
         let mut v = Vec::new();
         gorge_outside(&mut v);
@@ -5190,6 +5375,18 @@ fn capture_wild_country() -> Result<(), Box<dyn std::error::Error>> {
             ArenaId::RedGorge,
             Vec3::new(-60., 0., 24.),
             Vec3::new(-1., 0.10, 0.),
+        ),
+        (
+            "gorge-rodeo-east",
+            ArenaId::RedGorge,
+            Vec3::new(52., 0., -92.),
+            Vec3::new(1., 0.08, -0.25),
+        ),
+        (
+            "gorge-rodeo-west",
+            ArenaId::RedGorge,
+            Vec3::new(-52., 0., -92.),
+            Vec3::new(-1., 0.08, -0.25),
         ),
         (
             "gorge-east",
