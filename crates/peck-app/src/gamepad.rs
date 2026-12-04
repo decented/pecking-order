@@ -4,9 +4,12 @@ use glam::{Vec2, vec2};
 
 pub struct Pad {
     gilrs: Gilrs,
+    /// The pad that drives the main player and the menus.
     active: Option<GamepadId>,
-    /// The pulse playing now. Dropping an effect stops it.
-    rumble: Option<gilrs::ff::Effect>,
+    /// Pads that belong to extra local players. The main player never takes one.
+    guests: Vec<GamepadId>,
+    /// The pulse playing on each pad. Dropping an effect stops it.
+    rumble: Vec<(GamepadId, gilrs::ff::Effect)>,
 }
 
 #[derive(Default)]
@@ -16,6 +19,16 @@ pub struct State {
     pub buttons: Vec<(Button, bool)>,
     pub changed_device: bool,
     pub connected: bool,
+    /// Every other connected pad, guest or not, so a free pad can ask to join.
+    pub others: Vec<Other>,
+}
+
+/// A pad that is not the main player's.
+pub struct Other {
+    pub id: GamepadId,
+    pub drive: Vec2,
+    pub look: Vec2,
+    pub buttons: Vec<(Button, bool)>,
 }
 
 #[derive(Clone, Copy, serde::Serialize, serde::Deserialize)]
@@ -68,22 +81,60 @@ impl Pad {
         Some(Self {
             gilrs,
             active,
-            rumble: None,
+            guests: Vec::new(),
+            rumble: Vec::new(),
         })
     }
 
-    /// Play a pulse on the active pad at the given strength. Pads without
-    /// motors, and failures to start one, are silently skipped.
+    /// Give a pad to an extra local player. If it was the main player's pad,
+    /// the main player falls back to another free pad, or to keyboard and mouse.
+    pub fn claim(&mut self, id: GamepadId) {
+        if !self.guests.contains(&id) {
+            self.guests.push(id);
+        }
+        if self.active == Some(id) {
+            self.active = self.free_pad();
+        }
+    }
+
+    /// Hand a guest's pad back to the pool.
+    pub fn release(&mut self, id: GamepadId) {
+        self.guests.retain(|&g| g != id);
+        self.rumble.retain(|(g, _)| *g != id);
+        if self.active.is_none() {
+            self.active = self.free_pad();
+        }
+    }
+
+    /// The main player's pad, if one is free for it.
+    pub fn active(&self) -> Option<GamepadId> {
+        self.active
+    }
+
+    fn free_pad(&self) -> Option<GamepadId> {
+        self.gilrs
+            .gamepads()
+            .map(|(id, _)| id)
+            .find(|id| !self.guests.contains(id))
+    }
+
+    /// Play a pulse on the main player's pad.
     pub fn rumble(&mut self, pulse: crate::rumble::Pulse, strength: f32) {
+        if let Some(id) = self.active {
+            self.rumble_on(id, pulse, strength);
+        }
+    }
+
+    /// Play a pulse on one pad at the given strength. Pads without motors,
+    /// and failures to start one, are silently skipped.
+    pub fn rumble_on(&mut self, id: GamepadId, pulse: crate::rumble::Pulse, strength: f32) {
         use gilrs::ff::{BaseEffect, BaseEffectType, EffectBuilder, Repeat, Replay, Ticks};
         let strength = strength.clamp(0., 1.);
-        let Some(id) = self.active.filter(|_| strength > 0.) else {
-            return;
-        };
-        if !self
-            .gilrs
-            .connected_gamepad(id)
-            .is_some_and(|g| g.is_ff_supported())
+        if strength <= 0.
+            || !self
+                .gilrs
+                .connected_gamepad(id)
+                .is_some_and(|g| g.is_ff_supported())
         {
             return;
         }
@@ -115,52 +166,86 @@ impl Pad {
         if let Ok(effect) = effect
             && effect.play().is_ok()
         {
-            self.rumble = Some(effect);
+            self.rumble.retain(|(g, _)| *g != id);
+            self.rumble.push((id, effect));
         }
     }
 
-    /// Stop any pulse that is still playing.
+    /// Stop the main player's pulse.
     pub fn stop_rumble(&mut self) {
-        self.rumble = None;
+        let active = self.active;
+        self.rumble.retain(|(g, _)| Some(*g) != active);
+    }
+
+    fn sticks_of(&self, id: GamepadId, sticks: Sticks) -> (Vec2, Vec2) {
+        let gamepad = self.gilrs.gamepad(id);
+        sticks.apply(
+            vec2(
+                gamepad.value(Axis::LeftStickX),
+                gamepad.value(Axis::LeftStickY),
+            ),
+            vec2(
+                gamepad.value(Axis::RightStickX),
+                gamepad.value(Axis::RightStickY),
+            ),
+        )
     }
 
     pub fn poll(&mut self, sticks: Sticks) -> State {
         let mut state = State::default();
+        let mut other_buttons: Vec<(GamepadId, Button, bool)> = Vec::new();
         while let Some(event) = self.gilrs.next_event() {
+            if event.event == EventType::Disconnected {
+                self.rumble.retain(|(g, _)| *g != event.id);
+            }
             if self.active == Some(event.id) && event.event == EventType::Disconnected {
                 self.active = None;
                 state.changed_device = true;
                 state.buttons.clear();
-            } else if self.active.is_none() && event.event == EventType::Connected {
+            } else if self.active.is_none()
+                && event.event == EventType::Connected
+                && !self.guests.contains(&event.id)
+            {
                 self.active = Some(event.id);
                 state.changed_device = true;
             }
-            if self.active != Some(event.id) {
-                continue;
-            }
-            match event.event {
-                EventType::ButtonPressed(button, _) => state.buttons.push((button, true)),
-                EventType::ButtonReleased(button, _) => state.buttons.push((button, false)),
-                _ => {}
+            let pressed = match event.event {
+                EventType::ButtonPressed(button, _) => (button, true),
+                EventType::ButtonReleased(button, _) => (button, false),
+                _ => continue,
+            };
+            if self.active == Some(event.id) {
+                state.buttons.push(pressed);
+            } else {
+                other_buttons.push((event.id, pressed.0, pressed.1));
             }
         }
         if self.active.is_none() {
-            self.active = self.gilrs.gamepads().next().map(|(id, _)| id);
+            self.active = self.free_pad();
             state.changed_device |= self.active.is_some();
         }
         if let Some(id) = self.active {
-            let gamepad = self.gilrs.gamepad(id);
-            state.connected = gamepad.is_connected();
-            (state.drive, state.look) = sticks.apply(
-                vec2(
-                    gamepad.value(Axis::LeftStickX),
-                    gamepad.value(Axis::LeftStickY),
-                ),
-                vec2(
-                    gamepad.value(Axis::RightStickX),
-                    gamepad.value(Axis::RightStickY),
-                ),
-            );
+            state.connected = self.gilrs.gamepad(id).is_connected();
+            (state.drive, state.look) = self.sticks_of(id, sticks);
+        }
+        let ids: Vec<_> = self
+            .gilrs
+            .gamepads()
+            .map(|(id, _)| id)
+            .filter(|&id| Some(id) != self.active)
+            .collect();
+        for id in ids {
+            let (drive, look) = self.sticks_of(id, sticks);
+            state.others.push(Other {
+                id,
+                drive,
+                look,
+                buttons: other_buttons
+                    .iter()
+                    .filter(|(g, _, _)| *g == id)
+                    .map(|&(_, b, p)| (b, p))
+                    .collect(),
+            });
         }
         state
     }
