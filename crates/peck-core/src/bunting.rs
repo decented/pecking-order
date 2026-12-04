@@ -388,8 +388,10 @@ fn segment_gap(p: Vec3, q: Vec3, a: Vec3, b: Vec3) -> f32 {
 }
 
 /// How often a bot of each skill sees a line in time to slide under it:
-/// Rookie, Club, Pro.
-const BOT_DODGE: [u32; 3] = [15, 55, 90];
+/// Rookie, Club, Pro. From v50 Pros look out a little more, since the
+/// joust's slower turning leaves them less room to save a late dodge.
+const BOT_DODGE: [u32; 3] = [15, 55, 95];
+const BOT_DODGE_V49: [u32; 3] = [15, 55, 90];
 
 impl Game {
     /// A bot's bunting this tick: whether to set its line, whether to keep
@@ -440,7 +442,12 @@ impl Game {
                     let noticed = (u64::from(l.object).wrapping_mul(0x9E37_79B9) ^ id) % 100;
                     !l.immune.contains(&id)
                         && crosses(r.pos, soon, l.a, l.b)
-                        && (noticed as u32) < BOT_DODGE[skill.min(2) as usize]
+                        && (noticed as u32)
+                            < if self.schema >= COUCHED_TURN_VERSION {
+                                BOT_DODGE
+                            } else {
+                                BOT_DODGE_V49
+                            }[skill.min(2) as usize]
                         && !self
                             .rules
                             .map

@@ -29,7 +29,9 @@ mod mischief;
 pub use furthest::{
     FURLONG_CLOCK_TICKS, FURLONG_SHARE, FURTHEST_VERSION, RunView, TROT_SPEED, distance_target,
 };
-pub use joust::{COUCH_TICKS, JOUST_MARGIN, JOUST_REACH, JOUST_SPEED, JOUST_VERSION};
+pub use joust::{
+    COUCH_TICKS, COUCHED_TURN_VERSION, JOUST_MARGIN, JOUST_REACH, JOUST_SPEED, JOUST_VERSION,
+};
 pub use mischief::{HONK, HONK_RANGE, HONK_SHOWN_TICKS, MISCHIEF_VERSION, STRANDED_TICKS};
 #[path = "remount.rs"]
 mod remount;
@@ -44,7 +46,7 @@ pub use cake::{
     CAKE_TARGET_TICKS, CAKE_TOUCH, CAKE_VERSION, CakeEvent, CakeEventKind, CakeView,
     cake_reset_ticks, cake_spawns, cake_target_points, cake_target_ticks,
 };
-pub const VERSION: u8 = 49;
+pub const VERSION: u8 = 50;
 /// The first rules version where, under Nobody dies, a faster rider hits
 /// harder with every weapon: see [`hit_scale`].
 pub const SPEED_HITS_VERSION: u8 = 47;
@@ -1645,6 +1647,9 @@ impl Game {
                 self.schema,
                 cap,
             );
+            if self.schema >= COUCHED_TURN_VERSION && s.joust.is_some_and(|j| j.down) {
+                couched_carve(&mut s.r, previous.vel);
+            }
             if previous.livery != s.r.livery
                 && crate::Appearance::unpack(previous.livery).rider
                     != crate::Appearance::unpack(s.r.livery).rider

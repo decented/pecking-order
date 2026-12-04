@@ -401,6 +401,33 @@ pub fn move_on(map: ArenaId, r: &mut Rider, i: Input, practice: bool) {
     move_with_rules(map, r, i, practice, crate::VERSION);
 }
 
+/// How fast a rider with the beak down can swing their line of travel
+/// (v50): about 115 degrees a second.
+pub const COUCHED_TURN: f32 = 2.;
+
+/// The joust's cost (v50): with the beak down, the bird's line of travel
+/// swings no faster than [`COUCHED_TURN`]. The view turns freely.
+pub fn couched_carve(r: &mut Rider, before: Vec3) {
+    let (old, new) = (before.with_y(0.), r.vel.with_y(0.));
+    if old.length_squared() < 4. || new.length_squared() < 4. {
+        return;
+    }
+    let angle = old.angle_between(new);
+    let limit = COUCHED_TURN * DT;
+    if angle <= limit {
+        return;
+    }
+    let side = if old.x * new.z - old.z * new.x > 0. {
+        -1.
+    } else {
+        1.
+    };
+    let turned = glam::Quat::from_rotation_y(side * limit) * old.normalize();
+    let swung = turned * new.length();
+    r.vel.x = swung.x;
+    r.vel.z = swung.z;
+}
+
 /// Returns whether the rider jumped from a supporting surface this tick.
 pub(crate) fn move_with_rules(
     map: ArenaId,
