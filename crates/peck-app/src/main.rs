@@ -849,6 +849,20 @@ impl GameApp {
                 self.reset();
                 self.set_page(Page::Replay);
             }
+            Choice::ReplayPhoto => {
+                if let Some(Link::Playback(viewer)) = &mut self.link {
+                    viewer.toggle_photo();
+                    self.accum = 0.;
+                }
+            }
+            Choice::ReplayPhotoSave => {
+                if let Some(Link::Playback(viewer)) = &mut self.link
+                    && viewer.photo.is_some()
+                {
+                    viewer.shutter = true;
+                    self.request_redraw();
+                }
+            }
             Choice::ReplayToggle => {
                 if let Some(Link::Playback(viewer)) = &mut self.link {
                     viewer.toggle()?;
@@ -2084,6 +2098,17 @@ impl GameApp {
                     scene::Camera::Preview(self.settings.map)
                 } else if self.page == Page::Intro {
                     scene::Camera::Opening
+                } else if let (Some(Link::Playback(v)), Some(s)) = (&self.link, frame.as_ref())
+                    && let Some(rig) = v.photo
+                {
+                    let heading = f32::from(s.own.yaw) / 10430.378;
+                    let height = if s.own.kit.foot_ticks > 0 { 0.95 } else { 1.38 };
+                    scene::vantage(
+                        s,
+                        s.own.pos + glam::Vec3::Y * height,
+                        rig.offset(heading),
+                        50.,
+                    )
                 } else if matches!(&self.link, Some(Link::Playback(v)) if v.chase) {
                     scene::Camera::Chase
                 } else if live_chase {
@@ -2260,7 +2285,18 @@ impl GameApp {
             .viewport_output
             .get(&egui::ViewportId::ROOT)
             .and_then(|viewport| Instant::now().checked_add(viewport.repaint_delay));
+        if let Some(Link::Playback(viewer)) = &mut self.link
+            && std::mem::take(&mut viewer.shutter)
+        {
+            d.photo_to = Some(photo_path());
+        }
         d.draw(output, draw_world);
+        if let Some(saved) = d.photo_saved.take() {
+            self.status = match saved {
+                Ok(path) => format!("Photo saved to {}", path.display()),
+                Err(error) => format!("Couldn’t save the photo. {error}"),
+            };
+        }
         self.finale.apply_queued_skip();
         if let Some(opt) = choice
             && let Err(e) = self.choose(opt)
@@ -2486,6 +2522,48 @@ impl ApplicationHandler<AccessibilityEvent> for GameApp {
                     return;
                 }
                 if let PhysicalKey::Code(k) = event.physical_key {
+                    if self.page == Page::Replay
+                        && event.state == ElementState::Pressed
+                        && let Some(Link::Playback(viewer)) = &mut self.link
+                    {
+                        if k == KeyCode::KeyP && !event.repeat {
+                            if let Err(e) = self.choose(Choice::ReplayPhoto) {
+                                self.status = e.to_string();
+                            }
+                            return;
+                        }
+                        if let Some(rig) = &mut viewer.photo {
+                            // Held keys repeat, so the camera keeps moving.
+                            let step = 0.06;
+                            let moved = match k {
+                                KeyCode::ArrowLeft | KeyCode::KeyA => Some((-step, 0., 1.)),
+                                KeyCode::ArrowRight | KeyCode::KeyD => Some((step, 0., 1.)),
+                                KeyCode::ArrowUp | KeyCode::KeyW => Some((0., step, 1.)),
+                                KeyCode::ArrowDown | KeyCode::KeyS => Some((0., -step, 1.)),
+                                KeyCode::Minus | KeyCode::PageDown => Some((0., 0., 1.08)),
+                                KeyCode::Equal | KeyCode::PageUp => Some((0., 0., 1. / 1.08)),
+                                _ => None,
+                            };
+                            if let Some((yaw, pitch, zoom)) = moved {
+                                rig.nudge(yaw, pitch, zoom);
+                                self.request_redraw();
+                                return;
+                            }
+                            let command = match k {
+                                KeyCode::Enter | KeyCode::NumpadEnter if !event.repeat => {
+                                    Some(Choice::ReplayPhotoSave)
+                                }
+                                KeyCode::Escape if !event.repeat => Some(Choice::ReplayPhoto),
+                                _ => None,
+                            };
+                            if let Some(command) = command {
+                                if let Err(e) = self.choose(command) {
+                                    self.status = e.to_string();
+                                }
+                                return;
+                            }
+                        }
+                    }
                     if event.state == ElementState::Pressed && !event.repeat {
                         if k == KeyCode::F5 && matches!(self.page, Page::Play | Page::Pause) {
                             if let Err(e) = self.choose(Choice::RideCamera) {
@@ -2657,6 +2735,19 @@ impl ApplicationHandler<AccessibilityEvent> for GameApp {
         }
     }
 }
+/// Where photo mode saves the next picture: a "photos" folder beside the
+/// replays, named by the time it was taken.
+fn photo_path() -> std::path::PathBuf {
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default();
+    data_dir().join("photos").join(format!(
+        "pecking-order-{}-{:03}.png",
+        now.as_secs(),
+        now.subsec_millis()
+    ))
+}
+
 fn main() -> Result<()> {
     let mut launch = std::env::args_os().skip(1);
     if launch.next().is_some_and(|arg| arg == "--replay") {

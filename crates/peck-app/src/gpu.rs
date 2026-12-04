@@ -37,6 +37,12 @@ pub struct Display {
     pub scene: Option<Scene>,
     eg: Renderer,
     pub state: egui_winit::State,
+    /// Save the next drawn frame here (photo mode).
+    pub photo_to: Option<std::path::PathBuf>,
+    /// How the last photo went, for the status line.
+    pub photo_saved: Option<std::result::Result<std::path::PathBuf, String>>,
+    /// The surface can be copied from, so photos are possible.
+    photo_ready: bool,
     pub ctx: egui::Context,
     pub crest: egui::TextureHandle,
     pub portraits: egui::TextureHandle,
@@ -110,6 +116,13 @@ impl Display {
         let mut cfg = surface
             .get_default_config(&adapter, size.width.max(1), size.height.max(1))
             .ok_or("missing surface config")?;
+        let photo_ready = surface
+            .get_capabilities(&adapter)
+            .usages
+            .contains(wgpu::TextureUsages::COPY_SRC);
+        if photo_ready {
+            cfg.usage |= wgpu::TextureUsages::COPY_SRC;
+        }
         if let Some(f) = surface
             .get_capabilities(&adapter)
             .formats
@@ -203,6 +216,9 @@ impl Display {
         }
         let eg = Renderer::new(&d, cfg.format, Default::default());
         Ok(Self {
+            photo_to: None,
+            photo_saved: None,
+            photo_ready,
             window,
             instance: ins,
             surface,
@@ -446,7 +462,21 @@ impl Display {
             });
             self.eg.render(&mut pass.forget_lifetime(), &jobs, &screen);
         }
+        let photo = self.photo_to.take().map(|path| {
+            if !self.photo_ready || !draw_world {
+                return Err((path, "This display can't be captured.".to_owned()));
+            }
+            Ok((path, self.copy_out(&mut enc, &frame.texture)))
+        });
         self.q.submit(extra.into_iter().chain([enc.finish()]));
+        match photo {
+            Some(Ok((path, (buffer, row)))) => {
+                let size = (self.cfg.width, self.cfg.height);
+                self.photo_saved = Some(self.save_photo(path, buffer, row, size));
+            }
+            Some(Err((_, error))) => self.photo_saved = Some(Err(error)),
+            None => {}
+        }
         frame.present();
         if draw_world {
             let now = Instant::now();
@@ -473,6 +503,81 @@ impl Display {
         }
     }
 
+    /// Queue a copy of the drawn frame into a readable buffer. Returns the
+    /// buffer and its padded row length.
+    fn copy_out(
+        &self,
+        enc: &mut wgpu::CommandEncoder,
+        texture: &wgpu::Texture,
+    ) -> (wgpu::Buffer, u32) {
+        let (w, h) = (self.cfg.width, self.cfg.height);
+        let row = (w * 4).div_ceil(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT)
+            * wgpu::COPY_BYTES_PER_ROW_ALIGNMENT;
+        let buffer = self.d.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("photo"),
+            size: u64::from(row) * u64::from(h),
+            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+            mapped_at_creation: false,
+        });
+        enc.copy_texture_to_buffer(
+            texture.as_image_copy(),
+            wgpu::TexelCopyBufferInfo {
+                buffer: &buffer,
+                layout: wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(row),
+                    rows_per_image: Some(h),
+                },
+            },
+            texture.size(),
+        );
+        (buffer, row)
+    }
+    /// Read the copied frame back and write it as a PNG.
+    fn save_photo(
+        &self,
+        path: std::path::PathBuf,
+        buffer: wgpu::Buffer,
+        row: u32,
+        (w, h): (u32, u32),
+    ) -> std::result::Result<std::path::PathBuf, String> {
+        let (tx, rx) = mpsc::channel();
+        buffer
+            .slice(..)
+            .map_async(wgpu::MapMode::Read, move |result| {
+                let _ = tx.send(result);
+            });
+        self.d
+            .poll(wgpu::PollType::wait_indefinitely())
+            .map_err(|e| e.to_string())?;
+        rx.recv()
+            .map_err(|e| e.to_string())?
+            .map_err(|e| e.to_string())?;
+        let bgra = matches!(
+            self.cfg.format,
+            wgpu::TextureFormat::Bgra8Unorm | wgpu::TextureFormat::Bgra8UnormSrgb
+        );
+        let mut pixels = Vec::with_capacity((w * h * 4) as usize);
+        {
+            let data = buffer.slice(..).get_mapped_range();
+            for line in data.chunks(row as usize).take(h as usize) {
+                pixels.extend_from_slice(&line[..(w * 4) as usize]);
+            }
+        }
+        buffer.unmap();
+        for px in pixels.chunks_exact_mut(4) {
+            if bgra {
+                px.swap(0, 2);
+            }
+            px[3] = 255;
+        }
+        let image = image::RgbaImage::from_raw(w, h, pixels).ok_or("bad frame size")?;
+        if let Some(folder) = path.parent() {
+            std::fs::create_dir_all(folder).map_err(|e| e.to_string())?;
+        }
+        image.save(&path).map_err(|e| e.to_string())?;
+        Ok(path)
+    }
     pub fn render_status(&self) -> String {
         let (width, height) = self.render_size;
         if self.frame_interval > 0. {
