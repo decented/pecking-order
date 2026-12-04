@@ -3783,17 +3783,17 @@ fn combat_tips(settings: &Settings) -> [CombatTip; 3] {
                 } else {
                     format!("{} {} {} {}", keys(0), keys(2), keys(1), keys(3))
                 },
-                detail: "Forward runs, the sides steer, back brakes. The mouse only aims. Turns widen as you speed up, but never cost speed.".into(),
+                detail: "The mouse only aims. Turns widen as you speed up, but never cost you speed.".into(),
             },
             CombatTip {
                 title: "Laser Eyes run on speed",
                 control: fire.map_or_else(|| "Bind Fire in Controls".into(), str::to_owned),
-                detail: "A walk gives a few blinks, a trot steady pulses, a gallop a beam you can hold. Running refills them.".into(),
+                detail: "Slow, they blink; at a trot, pulse; at a gallop, hold a beam. Running refills them.".into(),
             },
             CombatTip {
                 title: "Crates and the EMP",
                 control: use_key.map_or_else(|| "Bind Use in Controls".into(), str::to_owned),
-                detail: "Gadgets parachute in far from the fight: press Use to fire one. Bunch up slowly and the EMP siren sounds: ride out of the ring.".into(),
+                detail: "Gadgets drop far from the fight; Use fires one. Crowd slowly and the EMP comes: ride out.".into(),
             },
         ];
     }
