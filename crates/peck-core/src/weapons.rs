@@ -832,6 +832,23 @@ impl Game {
         let nobody_dies = self.twists.is_some_and(Twists::nobody_dies);
         let any_saddle = self.mischief_on() && self.twists.is_some_and(Twists::any_saddle);
         let bunting = self.bunting_on();
+        // From v51 a stranded bird is set down clear of every rider's body.
+        let bodies: Vec<(u64, Vec3, f32)> = if self.schema >= STRANDED_BESIDE_VERSION {
+            self.seats
+                .iter()
+                .filter(|(_, s)| s.r.hp > 0)
+                .map(|(&id, s)| {
+                    let radius = if s.r.kit.foot_ticks == 0 {
+                        0.86
+                    } else {
+                        RADIUS
+                    };
+                    (id, s.r.pos, radius)
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
         for (&id, s) in &mut self.seats {
             let r = &mut s.r;
             if r.hp <= 0 {
@@ -991,14 +1008,40 @@ impl Game {
                 {
                     // The cap is a promise: a bird that can't find a way back
                     // (a fence, a pocket) arrives beside its rider anyway.
+                    let map = self.rules.map;
+                    let once = self.schema >= STRANDED_BESIDE_VERSION;
+                    let spot = once
+                        .then(|| {
+                            let others: Vec<_> = bodies
+                                .iter()
+                                .filter(|b| b.0 != id)
+                                .map(|b| (b.1, b.2))
+                                .chain(
+                                    self.field
+                                        .objects
+                                        .iter()
+                                        .filter(|o| o.kind.is_bird() && o.owner != id)
+                                        .map(|o| (o.pos, 0.86)),
+                                )
+                                .collect();
+                            beside(map, r, &others)
+                        })
+                        .flatten();
                     if let Some(bird) = self
                         .field
                         .objects
                         .iter_mut()
                         .find(|o| o.owner == id && o.kind.is_bird())
+                        // From v51 a bird already standing within reach stays put.
+                        // and a bird with no clear spot beside its rider waits a tick.
+                        .filter(|o| {
+                            !once
+                                || (spot.is_some()
+                                    && (o.kind != ObjectKind::Bird || !map.can_mount(r, o.pos)))
+                        })
                     {
                         bird.kind = ObjectKind::Bird;
-                        bird.pos = r.pos;
+                        bird.pos = spot.unwrap_or(r.pos);
                         bird.vel = Vec3::ZERO;
                         bird.launch = Vec3::ZERO;
                         bird.ammo = 0;
