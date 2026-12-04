@@ -789,6 +789,12 @@ fn redline_whine(s: &Snapshot) -> (f32, f32) {
 }
 
 fn nearest_stand(map: ArenaId, from: Vec3) -> Option<Vec3> {
+    if map == ArenaId::RedGorge {
+        // The rodeo crowd: lean toward whichever bleacher is nearest.
+        return crate::scene::stadium::rodeo_stand_centres()
+            .into_iter()
+            .min_by(|a, b| a.distance(from).total_cmp(&b.distance(from)));
+    }
     if map != ArenaId::Coop {
         return None;
     }
@@ -2837,7 +2843,10 @@ mod tests {
         );
         let stand = nearest_stand(ArenaId::Coop, Vec3::new(0., 0., 200.)).unwrap();
         assert_eq!(stand.z, 40.);
-        assert!(nearest_stand(ArenaId::RedGorge, Vec3::ZERO).is_none());
+        assert!(nearest_stand(ArenaId::Thornwatch, Vec3::ZERO).is_none());
+        // In Red Gorge the crowd leans toward the nearest rodeo bleacher.
+        let north_east = nearest_stand(ArenaId::RedGorge, Vec3::new(60., 0., -95.)).unwrap();
+        assert!(north_east.x > 70. && north_east.z < -90., "{north_east}");
     }
 
     #[test]

@@ -342,7 +342,7 @@ fn arena_vertices(map: ArenaId) -> Result<Vec<Vertex>, String> {
 #[path = "rider_shadow.rs"]
 mod rider_shadow;
 #[path = "stadium.rs"]
-mod stadium;
+pub(crate) mod stadium;
 #[path = "track_shadow.rs"]
 mod track_shadow;
 /// Parts of an arena mesh that lower detail tiers leave out.
