@@ -663,3 +663,125 @@ fn step_up(map: ArenaId, origin: Vec3, delta: Vec3, height: f32) -> Option<Vec3>
     let landed = high - lift * (1.1 * t) + n * 0.001;
     (n.y > 0.68 && landed.y > origin.y + 0.002).then_some(landed)
 }
+
+/// Breakaway (v52): below this speed the bird runs where the rider looks,
+/// as it always has; above it, it holds its own line and is steered.
+pub const STEER_FROM: f32 = 2.5;
+
+/// How fast a Breakaway bird can swing its line, in radians a second: about
+/// 180 degrees at a walk, 90 at 20 m/s and 50 from 30 m/s.
+pub fn breakaway_turn_rate(speed: f32) -> f32 {
+    let points = [
+        (8., std::f32::consts::PI),
+        (20., std::f32::consts::FRAC_PI_2),
+        (30., 0.87),
+    ];
+    if speed <= points[0].0 {
+        return points[0].1;
+    }
+    for pair in points.windows(2) {
+        let ((a, x), (b, y)) = (pair[0], pair[1]);
+        if speed <= b {
+            return x + (y - x) * (speed - a) / (b - a);
+        }
+    }
+    points[2].1
+}
+
+fn heading_of(v: Vec3) -> f32 {
+    libm::atan2f(v.x, v.z)
+}
+
+fn wrap_angle(a: f32) -> f32 {
+    let tau = std::f32::consts::TAU;
+    let a = a % tau;
+    if a > std::f32::consts::PI {
+        a - tau
+    } else if a < -std::f32::consts::PI {
+        a + tau
+    } else {
+        a
+    }
+}
+
+/// Breakaway steering: turn the bird's line by the side input, at the rate
+/// its speed allows, without losing speed, and return the input the usual
+/// riding rules should see: straight along the new line. Forward drives,
+/// back brakes and neither coasts. The aim in `i` is untouched by the
+/// caller, who restores it after the move.
+pub fn breakaway_input(r: &mut Rider, mut i: Input) -> Input {
+    if r.kit.foot_ticks > 0 || r.hp <= 0 {
+        return i;
+    }
+    let speed = r.speed();
+    if speed < STEER_FROM {
+        return i;
+    }
+    let analog = i.analog_movement();
+    let side = if analog {
+        (f32::from(i.side) / 127.).clamp(-1., 1.)
+    } else {
+        f32::from(i.side.signum())
+    };
+    let air = if r.grounded { 1. } else { 0.6 };
+    let turn = side * breakaway_turn_rate(speed) * DT * air;
+    let heading = heading_of(r.vel) + turn;
+    let (s, c) = (libm::sinf(turn), libm::cosf(turn));
+    let (x, z) = (r.vel.x, r.vel.z);
+    r.vel.x = x * c + z * s;
+    r.vel.z = z * c - x * s;
+    i.yaw = (heading * 10430.378) as i32 as i16;
+    i.side = 0;
+    if i.forward == 0 {
+        // Coast: hold most of the speed, easing off slowly.
+        let keep = (speed.min(GALLOP_SPEED) / GALLOP_SPEED * 0.985 * 127.).round();
+        i.forward = keep.clamp(1., 127.) as i8;
+        i.slot |= ANALOG_MOVEMENT;
+    }
+    i
+}
+
+/// Move a Breakaway rider: steer, ride, and keep the rider's aim.
+pub(crate) fn move_breakaway(
+    map: ArenaId,
+    r: &mut Rider,
+    i: Input,
+    practice: bool,
+    schema: u8,
+    cap: Option<f32>,
+) -> bool {
+    let steered = breakaway_input(r, i);
+    let jumped = move_capped(map, r, steered, practice, schema, cap);
+    r.yaw = i.yaw;
+    r.pitch = i.pitch;
+    jumped
+}
+
+/// The client's [`move_breakaway`] for prediction.
+pub fn move_breakaway_on(map: ArenaId, r: &mut Rider, i: Input, practice: bool) -> bool {
+    move_breakaway(map, r, i, practice, crate::VERSION, None)
+}
+
+/// A bot rides as if the bird went where it pointed. Under Breakaway turn
+/// that wish into steering: side to swing towards it, and a brake for a
+/// line far behind.
+pub fn bot_breakaway_input(r: &Rider, mut i: Input) -> Input {
+    if r.kit.foot_ticks > 0 || r.hp <= 0 || r.speed() < STEER_FROM {
+        return i;
+    }
+    let a = i.yaw_rad();
+    let (s, c) = (libm::sinf(a), libm::cosf(a));
+    let forward = Vec3::new(s, 0., c);
+    let right = Vec3::new(c, 0., -s);
+    let wish = forward * f32::from(i.forward) + right * f32::from(i.side);
+    // Keep running: a bot circles back at speed rather than stopping.
+    let diff = if wish.length_squared() < 1. {
+        0.
+    } else {
+        wrap_angle(heading_of(wish) - heading_of(r.vel))
+    };
+    i.side = ((diff / 0.3).clamp(-1., 1.) * 127.) as i8;
+    i.forward = 127;
+    i.slot |= ANALOG_MOVEMENT;
+    i
+}

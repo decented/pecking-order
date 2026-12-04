@@ -45,7 +45,7 @@ pub(super) fn pipeline(
         depth_stencil: Some(wgpu::DepthStencilState {
             format: super::DEPTH,
             depth_write_enabled: Some(false),
-            depth_compare: Some(wgpu::CompareFunction::LessEqual),
+            depth_compare: Some(super::DEPTH_TEST),
             stencil: Default::default(),
             bias: Default::default(),
         }),
@@ -1055,4 +1055,233 @@ pub(super) fn bunting(out: &mut Vec<Vertex>, object: &peck_session::ObjectView, 
         super::tri(out, p, q, tip, colour, 4.);
         super::tri(out, q, p, tip, colour, 4.);
     }
+}
+
+/// Breakaway (v52): airdropped crates, the EMP's siren ring and ripple, the
+/// lasso and hook lines and the Hot Potato Egg.
+pub(super) fn breakaway_object(
+    out: &mut Vec<Vertex>,
+    object: &peck_session::ObjectView,
+    map: peck_session::ArenaId,
+    clock: f32,
+) {
+    use peck_session::ObjectKind;
+    let at = peck_session::unpack(object.xyz);
+    let pos = graphics(at);
+    let up = Vec3::Y;
+    let to = |v: [i8; 3]| graphics(at + Vec3::from(v.map(f32::from)));
+    match object.kind {
+        ObjectKind::Crate => {
+            let gadget = peck_session::Gadget::from_code(object.yaw.clamp(0, 8) as u8);
+            let colour = crate::equipment::gadget_color(gadget);
+            let ground = map
+                .trace(at + Vec3::Y * 0.2, Vec3::NEG_Y * 40., 0., 0.)
+                .map_or(0., |(t, _)| 40. * t - 0.2);
+            let spin = clock * 0.6 + object.id as f32;
+            let (s, c) = spin.sin_cos();
+            let (x, z) = (Vec3::new(c, 0., s) * 0.8, Vec3::new(-s, 0., c) * 0.8);
+            let base = pos + up * 0.02;
+            cube(out, base, x, z, up * 1.6, [0.55, 0.40, 0.24]);
+            // A band in the gadget's colour round the middle, and on the lid.
+            cube(out, base + up * 0.6, x * 1.04, z * 1.04, up * 0.4, colour);
+            let lid = base + up * 1.61;
+            super::quad(
+                out,
+                [
+                    lid - x * 0.5 - z * 0.5,
+                    lid + x * 0.5 - z * 0.5,
+                    lid + x * 0.5 + z * 0.5,
+                    lid - x * 0.5 + z * 0.5,
+                ],
+                colour,
+                4.,
+            );
+            // A beacon you can see from across the arena.
+            let pulse = 0.5 + 0.5 * (clock * 4. + object.id as f32).sin();
+            super::beam(out, lid, lid + up * 26., 0.06 + 0.04 * pulse, colour);
+            if ground > 0.6 {
+                // Falling: a striped parachute on four lines.
+                let canopy = lid + up * 3.2;
+                const PANELS: usize = 10;
+                for i in 0..PANELS {
+                    let a0 = i as f32 / PANELS as f32 * std::f32::consts::TAU;
+                    let a1 = (i + 1) as f32 / PANELS as f32 * std::f32::consts::TAU;
+                    let rim = |a: f32| canopy + Vec3::new(a.cos() * 2.6, -0.9, a.sin() * 2.6);
+                    let col = if i % 2 == 0 {
+                        [0.97, 0.95, 0.90]
+                    } else {
+                        colour
+                    };
+                    super::tri(out, canopy + up * 0.6, rim(a0), rim(a1), col, 4.);
+                    super::tri(out, canopy + up * 0.6, rim(a1), rim(a0), col, 4.);
+                }
+                for corner in [x + z, x - z, -x + z, -x - z] {
+                    let rim = canopy + Vec3::new(corner.x, 0., corner.z).normalize_or_zero() * 2.4
+                        - up * 0.85;
+                    super::beam(out, lid + corner * 0.5, rim, 0.015, [0.2, 0.18, 0.15]);
+                }
+            }
+        }
+        ObjectKind::EmpWarning => {
+            let left = f32::from(object.life_left) / peck_session::EMP_WARNING_TICKS as f32;
+            let radius = peck_session::EMP_BLAST_RADIUS;
+            let flash = if (clock * 6.).fract() < 0.5 { 1. } else { 0.55 };
+            // A flashing fence of light marks the edge of the blast, so it
+            // reads on banked track and from inside it.
+            fence(out, map, at, radius, 2.4, [1., 0.16 * flash, 0.1 * flash]);
+            // An inner ring closes in as the blast comes.
+            fence(
+                out,
+                map,
+                at,
+                radius * left.clamp(0.05, 1.),
+                0.5,
+                [1., 0.85, 0.2],
+            );
+            super::beam(out, pos, pos + up * 30., 0.25 * flash, [1., 0.2, 0.1]);
+        }
+        ObjectKind::EmpBlast => {
+            let age = 1. - f32::from(object.life_left) / 40.;
+            let radius = 2. + age * (peck_session::EMP_BLAST_RADIUS + 10.);
+            let fade = 1. - age;
+            ring(
+                out,
+                pos + up * 0.3,
+                radius,
+                1.4 * fade + 0.1,
+                [0.55 * fade + 0.3, 0.9, 1.],
+            );
+            ring(
+                out,
+                pos + up * (1.5 + age * 4.),
+                radius * 0.8,
+                0.6 * fade + 0.05,
+                [0.85, 0.95, 1.],
+            );
+        }
+        ObjectKind::Lasso => {
+            let start = pos + up * 1.5;
+            // End at the thrower's hands, short of their eyes.
+            let hands = to(object.velocity) + up * 1.1;
+            let end = hands + (start - hands).normalize_or_zero() * 1.2;
+            let col = [0.98, 0.45, 0.62];
+            const SEGMENTS: usize = 12;
+            let point = |t: f32| {
+                start.lerp(end, t)
+                    + up * ((t * std::f32::consts::PI * 3. + clock * 20.).sin()
+                        * 0.25
+                        * (1. - t)
+                        * t
+                        * 4.)
+            };
+            for i in 0..SEGMENTS {
+                let (a, b) = (
+                    point(i as f32 / SEGMENTS as f32),
+                    point((i + 1) as f32 / SEGMENTS as f32),
+                );
+                super::beam(out, a, b, 0.07, col);
+            }
+            ring(out, start, 0.9, 0.1, col);
+        }
+        ObjectKind::Hook => {
+            let hands = to(object.velocity) + up * 1.1;
+            let rider = hands + (pos - hands).normalize_or_zero() * 1.2;
+            super::beam(out, pos, rider, 0.04, [0.82, 0.84, 0.88]);
+            for a in [0_f32, 2.1, 4.2] {
+                let claw = pos + Vec3::new(a.cos(), -0.3, a.sin()) * 0.5;
+                super::beam(out, pos, claw, 0.05, [0.6, 0.62, 0.66]);
+            }
+        }
+        ObjectKind::HotEgg => {
+            let urgency = 1. - f32::from(object.life_left) / (5. * 60.);
+            let rate = 3. + 14. * urgency.clamp(0., 1.);
+            let hot = (clock * rate).sin() > 0.;
+            let col = if hot {
+                [1., 0.32, 0.05]
+            } else {
+                [1., 0.86, 0.35]
+            };
+            let centre = pos + up * (0.15 * (clock * 5.).sin());
+            // An egg from two stretched pyramids.
+            let top = centre + up * 0.55;
+            let bottom = centre - up * 0.4;
+            const SIDES: usize = 8;
+            for i in 0..SIDES {
+                let a0 = i as f32 / SIDES as f32 * std::f32::consts::TAU;
+                let a1 = (i + 1) as f32 / SIDES as f32 * std::f32::consts::TAU;
+                let rim = |a: f32| centre + Vec3::new(a.cos(), 0.05, a.sin()) * 0.36;
+                super::tri(out, top, rim(a1), rim(a0), col, 4.);
+                super::tri(out, bottom, rim(a0), rim(a1), col, 4.);
+            }
+            super::beam(out, top, top + up * 0.35, 0.03, [0.25, 0.2, 0.15]);
+        }
+        _ => {}
+    }
+}
+
+/// A ring of upright light following the ground round `centre`.
+fn fence(
+    out: &mut Vec<Vertex>,
+    map: peck_session::ArenaId,
+    centre: Vec3,
+    radius: f32,
+    height: f32,
+    colour: [f32; 3],
+) {
+    const SEGMENTS: usize = 40;
+    let ground = |a: f32| {
+        let p = centre + Vec3::new(a.cos(), 0., a.sin()) * radius;
+        let y = map
+            .trace(p + Vec3::Y * 6., Vec3::NEG_Y * 14., 0., 0.)
+            .map_or(p.y, |(t, _)| p.y + 6. - 14. * t);
+        graphics(p.with_y(y))
+    };
+    for i in 0..SEGMENTS {
+        let a0 = i as f32 / SEGMENTS as f32 * std::f32::consts::TAU;
+        let a1 = (i + 1) as f32 / SEGMENTS as f32 * std::f32::consts::TAU;
+        let (p, q) = (ground(a0), ground(a1));
+        let up = Vec3::Y * height;
+        // Dashed: every other panel, so it reads as a warning.
+        if i % 2 == 0 {
+            super::quad(out, [p, q, q + up, p + up], colour, 4.);
+            super::quad(out, [q, p, p + up, q + up], colour, 4.);
+        } else {
+            let low = Vec3::Y * 0.25;
+            super::quad(out, [p, q, q + low, p + low], colour, 4.);
+            super::quad(out, [q, p, p + low, q + low], colour, 4.);
+        }
+    }
+}
+
+/// A flat ring on the ground.
+fn ring(out: &mut Vec<Vertex>, centre: Vec3, radius: f32, width: f32, colour: [f32; 3]) {
+    const SEGMENTS: usize = 48;
+    for i in 0..SEGMENTS {
+        let a0 = i as f32 / SEGMENTS as f32 * std::f32::consts::TAU;
+        let a1 = (i + 1) as f32 / SEGMENTS as f32 * std::f32::consts::TAU;
+        let dir = |a: f32| Vec3::new(a.cos(), 0., a.sin());
+        let (inner, outer) = ((radius - width * 0.5).max(0.), radius + width * 0.5);
+        let q = [
+            centre + dir(a0) * inner,
+            centre + dir(a1) * inner,
+            centre + dir(a1) * outer,
+            centre + dir(a0) * outer,
+        ];
+        super::quad(out, q, colour, 4.);
+        super::quad(out, [q[3], q[2], q[1], q[0]], colour, 4.);
+    }
+}
+
+/// A box from its base centre and half-extents along x and z, and height.
+fn cube(out: &mut Vec<Vertex>, base: Vec3, x: Vec3, z: Vec3, height: Vec3, colour: [f32; 3]) {
+    let top = base + height;
+    let corners = |c: Vec3| [c - x - z, c + x - z, c + x + z, c - x + z];
+    let (b, t) = (corners(base), corners(top));
+    for i in 0..4 {
+        let j = (i + 1) % 4;
+        super::quad(out, [b[i], b[j], t[j], t[i]], colour, 4.);
+        super::quad(out, [t[i], t[j], b[j], b[i]], colour, 4.);
+    }
+    super::quad(out, [t[0], t[1], t[2], t[3]], colour, 4.);
+    super::quad(out, [t[3], t[2], t[1], t[0]], colour, 4.);
 }

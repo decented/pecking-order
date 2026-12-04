@@ -542,9 +542,12 @@ fn seed_zap_healing_and_slot_swaps_obey_their_limits() {
         ..Default::default()
     };
     for n in 1..36 {
-        assert!(super::weapons::trigger(1, &mut r, input, n, 0, None, 38).is_none());
+        assert!(
+            super::weapons::trigger(1, &mut r, input, n, 0, None, 38, LaserTier::Classic).is_none()
+        );
     }
-    let shot = super::weapons::trigger(1, &mut r, input, 36, 0, None, 38).unwrap();
+    let shot =
+        super::weapons::trigger(1, &mut r, input, 36, 0, None, 38, LaserTier::Classic).unwrap();
     assert_eq!(shot.damage, 100);
     assert_eq!(r.recharge, 90);
 }

@@ -11,6 +11,7 @@ const MINT: Color32 = Color32::from_rgb(110, 237, 206);
 /// riders as diamonds, so the sides never differ by colour alone.
 const COPPER: Color32 = Color32::from_rgb(232, 133, 74);
 const LOW_HEALTH: i16 = 30;
+mod breakaway_hud;
 mod cake_hud;
 mod hurt;
 mod options;
@@ -3772,6 +3773,30 @@ fn combat_tips(settings: &Settings) -> [CombatTip; 3] {
             "From the saddle, face a close rival to peck.".into(),
         )
     };
+    if settings.twists.breakaway() {
+        let keys = |i: usize| settings.bound_key(i).unwrap_or("?").to_owned();
+        return [
+            CombatTip {
+                title: "Steer the bird",
+                control: if settings.controller_active {
+                    keys(0)
+                } else {
+                    format!("{} {} {} {}", keys(0), keys(2), keys(1), keys(3))
+                },
+                detail: "The mouse only aims. Turns widen as you speed up, but never cost you speed.".into(),
+            },
+            CombatTip {
+                title: "Laser Eyes run on speed",
+                control: fire.map_or_else(|| "Bind Fire in Controls".into(), str::to_owned),
+                detail: "Slow, they blink; at a trot, pulse; at a gallop, hold a beam. Running refills them.".into(),
+            },
+            CombatTip {
+                title: "Crates and the EMP",
+                control: use_key.map_or_else(|| "Bind Use in Controls".into(), str::to_owned),
+                detail: "Gadgets drop far from the fight; Use fires one. Crowd slowly and the EMP comes: ride out.".into(),
+            },
+        ];
+    }
     let third = if settings.twists.bunting() {
         CombatTip {
             title: "Bunting",
@@ -4899,6 +4924,30 @@ fn weapon_glyph(painter: &egui::Painter, center: Pos2, size: f32, weapon: Weapon
             painter.line_segment([at(0., 0.1), at(-0.6, -0.85)], stroke);
             painter.line_segment([at(0., 0.1), at(0.6, -0.85)], stroke);
         }
+        Weapon::Lasso => {
+            painter.circle_stroke(at(0.25, -0.25), s * 0.55, stroke);
+            painter.line_segment([at(-0.2, 0.2), at(-0.9, 0.9)], stroke);
+        }
+        Weapon::Hook => {
+            painter.line_segment([at(0., -0.95), at(0., 0.5)], stroke);
+            painter.line_segment([at(0., 0.5), at(-0.6, 0.)], stroke);
+            painter.line_segment([at(0., 0.5), at(0.6, 0.)], stroke);
+        }
+        Weapon::HotEgg => {
+            painter.circle_filled(at(0., 0.15), s * 0.6, ink);
+            painter.line_segment([at(0.2, -0.5), at(0.5, -0.95)], stroke);
+        }
+        Weapon::Rod => {
+            let bolt = [
+                at(0.3, -0.95),
+                at(-0.35, 0.05),
+                at(0.25, 0.05),
+                at(-0.3, 0.95),
+            ];
+            for pair in bolt.windows(2) {
+                painter.line_segment([pair[0], pair[1]], stroke);
+            }
+        }
     }
 }
 
@@ -5933,7 +5982,7 @@ mod race_hud_tests {
         for (width, height, fov) in [(1200., 720., 78_f32), (660., 440., 90.)] {
             let screen = Rect::from_min_size(Pos2::ZERO, vec2(width, height));
             let safe = screen.shrink2(vec2(width * 0.08, height * 0.22));
-            let lens = glam::Mat4::perspective_rh(fov.to_radians(), width / height, 0.055, 950.);
+            let lens = crate::scene::projection(fov, width / height);
             let mut last: Option<Pos2> = None;
             for degree in -180_i32..=180 {
                 let (side, forward) = (degree as f32).to_radians().sin_cos();

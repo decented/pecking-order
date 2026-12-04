@@ -29,11 +29,19 @@ pub struct RiderPredictor {
     contact_forecast: Option<Box<ContactForecast>>,
     /// The last snapshot had our beak down (v50): turns are limited.
     couched: bool,
+    /// The match is played under Breakaway (v52).
+    breakaway: bool,
+    /// The grappling hook we swing on, from the last snapshot.
+    hook: Option<(Vec3, f32)>,
+    /// When our laser beam stops holding.
+    beam_until: u32,
 }
 
 impl RiderPredictor {
     pub fn observe_rivals(&mut self, current: &Snapshot, previous: Option<&Snapshot>) {
         self.couched = current.couched && current.version >= crate::COUCHED_TURN_VERSION;
+        self.breakaway = current.twists.breakaway() && !current.practice;
+        self.hook = current.breakaway.and_then(|b| b.hook());
         if let Some(forecast) = &mut self.contact_forecast {
             forecast.steps = 0;
         }
@@ -86,6 +94,7 @@ impl RiderPredictor {
     pub fn step(&mut self, r: &mut Rider, i: Input, practice: bool, tick: u32, world: &ArenaView) {
         let _ = self.step_with_rivals(r, i, practice, tick, world, &[], &[]);
     }
+    #[allow(clippy::too_many_arguments)]
     pub fn step_with_rivals(
         &mut self,
         r: &mut Rider,
@@ -101,10 +110,27 @@ impl RiderPredictor {
         i.livery = r.livery;
         let edge = i.buttons & !r.prev;
         let before = r.vel;
-        move_on(world.map, r, i, practice);
+        if self.breakaway {
+            crate::movement::move_breakaway_on(world.map, r, i, practice);
+        } else {
+            move_on(world.map, r, i, practice);
+        }
         if self.couched && r.kit.foot_ticks == 0 {
             crate::movement::couched_carve(r, before);
         }
+        if let Some((anchor, length)) = self.hook.filter(|_| r.kit.foot_ticks == 0) {
+            swing(r, anchor, length);
+        }
+        let tier = if self.breakaway {
+            let tier = breakaway::hold_beam(&mut self.beam_until, r.speed(), tick);
+            if r.kit.foot_ticks > 0 {
+                LaserTier::Blink
+            } else {
+                tier
+            }
+        } else {
+            LaserTier::Classic
+        };
         // Shot effects use confirmed impact endpoints from the last snapshot.
         let confirmed = (r.shot, r.kit.last_weapon);
         let close = if weapons::prepare_attack(r, i, edge, VERSION) {
@@ -112,7 +138,7 @@ impl RiderPredictor {
         } else {
             None
         };
-        let local_shot = weapons::trigger(0, r, i, tick, tick, close, VERSION);
+        let local_shot = weapons::trigger(0, r, i, tick, tick, close, VERSION, tier);
         // Only local body contacts use the estimate. Weapon cues keep the observed rivals.
         let contacts = self
             .contact_forecast

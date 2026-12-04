@@ -549,6 +549,17 @@ fn bounds_visible(clip: Mat4, (low, high): (Vec3, Vec3)) -> bool {
     .all(|p| p.dot(centre) + p.truncate().abs().dot(extent) >= 0.)
 }
 
+/// A Breakaway gadget's colour, on its crate and in the HUD.
+pub fn gadget_color(gadget: peck_session::Gadget) -> [f32; 3] {
+    match gadget {
+        peck_session::Gadget::Lasso => weapon_color(Weapon::Lasso),
+        peck_session::Gadget::Rod => weapon_color(Weapon::Rod),
+        peck_session::Gadget::Hook => weapon_color(Weapon::Hook),
+        peck_session::Gadget::HotEgg => weapon_color(Weapon::HotEgg),
+        peck_session::Gadget::None => [0.8, 0.8, 0.8],
+    }
+}
+
 pub fn weapon_color(weapon: Weapon) -> [f32; 3] {
     match weapon {
         Weapon::Laser => [1., 0.33, 0.08],
@@ -556,6 +567,10 @@ pub fn weapon_color(weapon: Weapon) -> [f32; 3] {
         Weapon::Egg => [0.22, 0.93, 0.75],
         Weapon::Zap => [0.62, 0.45, 1.],
         Weapon::Peck | Weapon::Sling => [0.95, 0.83, 0.62],
+        Weapon::Lasso => [0.98, 0.45, 0.62],
+        Weapon::Hook => [0.75, 0.78, 0.82],
+        Weapon::HotEgg => [1., 0.55, 0.12],
+        Weapon::Rod => [0.45, 0.85, 1.],
     }
 }
 
