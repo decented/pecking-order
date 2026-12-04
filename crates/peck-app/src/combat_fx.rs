@@ -2,7 +2,7 @@
 //! Width includes a pixel footprint for distant shots.
 use super::{Vertex, graphics};
 use glam::Vec3;
-use peck_session::{ArenaId, Balance, ObjectKind, Snapshot, Weapon};
+use peck_session::{ArenaId, Balance, ObjectKind, Snapshot, SpeedBand, Weapon};
 
 /// Ticks a laser beam stays live, then the ticks of its cooling afterglow.
 const LASER_LIVE: u32 = 7;
@@ -56,6 +56,53 @@ pub(super) fn pipeline(
     })
 }
 
+/// Laser Eyes' colour for the shooter's speed band: red to a trot, hotter at
+/// a gallop, white-hot at the redline.
+fn beam_colour(band: SpeedBand) -> [f32; 3] {
+    match band {
+        SpeedBand::Walk | SpeedBand::Trot => [1., 0.10, 0.03],
+        SpeedBand::Gallop => [1., 0.30, 0.06],
+        SpeedBand::Redline => [1., 0.78, 0.62],
+    }
+}
+
+/// A bird's eyes in its speed band (v47), so rivals can read its speed:
+/// amber at a trot, bright gold at a gallop, flickering white at the
+/// redline, and dark at a walk. Not a combat flash: it stays with Reduced
+/// combat flashes on. Far away each glow keeps a least angular size, larger
+/// for faster bands, so the bands still read apart across the arena.
+pub(super) fn band_eyes(
+    flashes: &mut Vec<Flash>,
+    eyes: [Vec3; 2],
+    band: SpeedBand,
+    clock: f32,
+    camera: Vec3,
+) {
+    let (color, glow, radius, angle): ([f32; 3], f32, f32, f32) = match band {
+        SpeedBand::Walk => return,
+        SpeedBand::Trot => ([1., 0.50, 0.08], 2.2, 0.10, 0.006),
+        SpeedBand::Gallop => ([1., 0.82, 0.32], 3.4, 0.17, 0.009),
+        SpeedBand::Redline => (
+            [1., 1., 1.],
+            4.6 * (1. + 0.15 * (clock * 31.).sin()),
+            0.26,
+            0.013,
+        ),
+    };
+    let distance = eyes[0].distance(camera);
+    let radius = radius.max(angle * distance);
+    for centre in eyes {
+        flashes.push(Flash {
+            color,
+            glow,
+            centre,
+            radius,
+            strength: 1.,
+            flare: false,
+        });
+    }
+}
+
 /// The simulation's laser power for a ground speed in m/s: 0 at a trot, 1 at full gallop.
 pub(super) fn laser_power(speed: f32) -> f32 {
     ((speed - 8.) / 12.).clamp(0., 1.)
@@ -69,6 +116,8 @@ pub(super) struct Shot {
     power: f32,
     /// Laser power of the shooter when the shot was drawn.
     heat: f32,
+    /// The shooter's speed band: the beam runs hotter and whiter with it.
+    band: SpeedBand,
     fired: u32,
 }
 impl Shot {
@@ -85,6 +134,7 @@ impl Shot {
             end: graphics(end),
             power: (1. - age.min(LASER_LIVE) as f32 / LASER_LIVE as f32).sqrt(),
             heat: laser_power(speed),
+            band: SpeedBand::of(speed),
             fired,
         })
     }
@@ -104,7 +154,7 @@ impl Shot {
                     Ray::new(
                         eye,
                         self.end,
-                        [1., 0.10, 0.03],
+                        beam_colour(self.band),
                         0.040 + 0.035 * heat,
                         self.power,
                     )

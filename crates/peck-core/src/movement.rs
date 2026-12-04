@@ -325,6 +325,64 @@ impl Rider {
 }
 pub const GALLOP_SPEED: f32 = 24.;
 pub const MAX_RIDE_SPEED: f32 = 42.;
+/// How fast a mounted rider is going, as rivals read it from the bird's
+/// eyes, beam and sound (v47).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum SpeedBand {
+    /// Below a trot: no glow, and no metres under Furthest run.
+    Walk,
+    /// Eyes amber.
+    Trot,
+    /// Eyes bright: holding forward on open ground gets here.
+    Gallop,
+    /// Eyes white, with a rising whine: only movement technique gets here.
+    Redline,
+}
+impl SpeedBand {
+    pub const TROT: f32 = 10.;
+    pub const GALLOP: f32 = 20.;
+    pub const REDLINE: f32 = 30.;
+    pub fn of(speed: f32) -> Self {
+        if speed >= Self::REDLINE {
+            Self::Redline
+        } else if speed >= Self::GALLOP {
+            Self::Gallop
+        } else if speed >= Self::TROT {
+            Self::Trot
+        } else {
+            Self::Walk
+        }
+    }
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Walk => "WALK",
+            Self::Trot => "TROT",
+            Self::Gallop => "GALLOP",
+            Self::Redline => "REDLINE",
+        }
+    }
+}
+/// From v47 under Nobody dies, how much harder a rider riding at `speed`
+/// hits: 0.8 at a walk, 1 at the gallop line, 1.2 at the redline and 1.4
+/// flat out, rising evenly between.
+pub fn hit_scale(speed: f32) -> f32 {
+    let points = [
+        (SpeedBand::TROT, 0.8),
+        (SpeedBand::GALLOP, 1.),
+        (SpeedBand::REDLINE, 1.2),
+        (MAX_RIDE_SPEED, 1.4),
+    ];
+    if speed <= points[0].0 {
+        return points[0].1;
+    }
+    for pair in points.windows(2) {
+        let ((a, x), (b, y)) = (pair[0], pair[1]);
+        if speed <= b {
+            return x + (y - x) * (speed - a) / (b - a);
+        }
+    }
+    points[3].1
+}
 fn accelerate(v: &mut Vec3, wish: Vec3, target: f32, accel: f32, factor: f32) {
     let add = (target - v.dot(wish)).clamp(0., accel * DT * factor);
     *v += wish * add;

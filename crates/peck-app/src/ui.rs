@@ -1837,7 +1837,7 @@ pub fn paint(ui: &mut Ui, m: Menu<'_>) -> Option<Choice> {
                 s,
                 view,
                 m.scores,
-                &project,
+                project,
                 m.viewpoint.position,
             );
             run_hud::crown_marker(&p, screen, s, view, m.matrix, m.scores);
@@ -2395,14 +2395,18 @@ pub fn paint(ui: &mut Ui, m: Menu<'_>) -> Option<Choice> {
         let kit = s.own.kit;
         let armed = kit.handheld();
         panel(&p, 20., h - 88., 176., 68.);
-        let movement = if s.own.belly_sliding() {
-            "SLIDING"
+        // The gauge names the speed band rivals read from your bird's eyes.
+        let band = peck_session::SpeedBand::of(s.own.speed());
+        let (movement, shade) = if s.own.belly_sliding() {
+            ("SLIDING", MINT)
         } else if s.own.crouched && s.own.grounded {
-            "CROUCHED"
+            ("CROUCHED", MINT)
+        } else if s.own.kit.foot_ticks > 0 || band == peck_session::SpeedBand::Walk {
+            ("SPEED", MINT)
         } else {
-            "SPEED"
+            (band.name(), band_shade(band))
         };
-        p.text(32., h - 82., 13., movement, MINT, true);
+        p.text(32., h - 82., 13., movement, shade, true);
         let power = if primary == Weapon::Peck {
             "PECK".into()
         } else if let Some(speed) = armed.projectile_speed() {
@@ -2439,10 +2443,24 @@ pub fn paint(ui: &mut Ui, m: Menu<'_>) -> Option<Choice> {
             let rail = p.rect(31., h - 32., 127., 5.);
             p.ui.painter().rect_filled(rail, 1., Color32::from_gray(77));
             let speed = s.own.speed();
+            use peck_session::SpeedBand;
             for (low, high, shade) in [
-                (0., 8., PAPER),
-                (8., 20., MINT),
-                (20., peck_session::MAX_RIDE_SPEED, ORANGE),
+                (0., SpeedBand::TROT, PAPER),
+                (
+                    SpeedBand::TROT,
+                    SpeedBand::GALLOP,
+                    band_shade(SpeedBand::Trot),
+                ),
+                (
+                    SpeedBand::GALLOP,
+                    SpeedBand::REDLINE,
+                    band_shade(SpeedBand::Gallop),
+                ),
+                (
+                    SpeedBand::REDLINE,
+                    peck_session::MAX_RIDE_SPEED,
+                    band_shade(SpeedBand::Redline),
+                ),
             ] {
                 if speed > low {
                     let start = rail.left() + rail.width() * low / peck_session::MAX_RIDE_SPEED;
@@ -5795,6 +5813,16 @@ fn match_seconds(tick: u32, started: Option<u32>, heat: Option<u32>) -> Option<u
 }
 
 // The local snapshot and the reliable score table can arrive on different frames.
+/// A speed band's colour on the HUD, matching the bird's eyes.
+fn band_shade(band: peck_session::SpeedBand) -> Color32 {
+    match band {
+        peck_session::SpeedBand::Walk => PAPER,
+        peck_session::SpeedBand::Trot => Color32::from_rgb(255, 150, 40),
+        peck_session::SpeedBand::Gallop => Color32::from_rgb(255, 214, 92),
+        peck_session::SpeedBand::Redline => Color32::WHITE,
+    }
+}
+
 fn race_position(scores: &[ScoreEntry], id: u64, own: i16, target: i16) -> (String, bool) {
     let Some(rival) = scores.iter().find(|e| e.id != id) else {
         return ("Waiting for a rival".into(), false);
