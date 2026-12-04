@@ -1173,6 +1173,9 @@ pub struct Sound {
     previous_zap: u16,
     /// The last joust heard, by feed sequence.
     heard_joust: u32,
+    /// Bunting lines heard going up, and lines already warned of.
+    strung: Vec<u32>,
+    warned: Vec<u32>,
 }
 impl Sound {
     pub fn open() -> Option<Self> {
@@ -1261,6 +1264,8 @@ impl Sound {
             planted_side: None,
             previous_zap: 0,
             heard_joust: 0,
+            strung: Vec::new(),
+            warned: Vec::new(),
         })
     }
     fn effect(&self, clip: &Clip, volume: f32, speed: f32) {
@@ -1494,6 +1499,40 @@ impl Sound {
             let _ = self
                 .bus
                 .play_raw(self.contact.clone().amplify(effects * 0.60));
+        }
+        // Bunting (v49): a snap as a line goes up, and a flutter the first
+        // time you come within 30 m of it.
+        let lines: Vec<(u32, Vec3)> = s
+            .arena
+            .objects
+            .iter()
+            .filter(|o| o.kind == peck_session::ObjectKind::Bunting)
+            .map(|o| {
+                (
+                    o.id,
+                    peck_session::unpack(o.xyz) + Vec3::Y * peck_session::ROPE_HEIGHT,
+                )
+            })
+            .collect();
+        self.strung.retain(|id| lines.iter().any(|l| l.0 == *id));
+        self.warned.retain(|id| lines.iter().any(|l| l.0 == *id));
+        for &(id, at) in &lines {
+            let distance = at.distance(s.own.pos);
+            if !self.strung.contains(&id) {
+                self.strung.push(id);
+                if !discontinuity && distance < 45. {
+                    let (levels, cutoff) = arena_stereo(s.arena.map, view, at, 0.05);
+                    self.in_world(&self.rack, levels, cutoff, effects * 0.8, 0.7);
+                }
+            }
+            if distance < 30. && !self.warned.contains(&id) {
+                self.warned.push(id);
+                if !discontinuity {
+                    let (levels, cutoff) = arena_stereo(s.arena.map, view, at, 0.03);
+                    self.in_world(&self.flap, levels, cutoff, effects * 0.9, 1.45);
+                    self.in_world(&self.flap, levels, cutoff, effects * 0.7, 1.7);
+                }
+            }
         }
         // A joust: a crunch and a buck where it happened, once each.
         let jousts: Vec<&KillRecord> = feed

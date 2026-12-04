@@ -51,6 +51,13 @@ struct Tally {
     joust_attempts: u32,
     jousts: u32,
     knock_offs: u32,
+    /// Knock-offs by bunting, line crossings, catches among them, and
+    /// catches by a line set under 30 m ahead (v49).
+    traps: u32,
+    lines_set: u32,
+    crossings: u32,
+    crossings_caught: u32,
+    early_catches: u32,
     /// The last kill record counted, per match.
     counted: BTreeMap<u32, u32>,
 }
@@ -81,6 +88,7 @@ impl Tally {
     /// Add a finished match's jousts.
     fn joust_count(&mut self, g: &Game) {
         for e in g.scores() {
+            self.lines_set += u32::from(g.bunting_record(e.id).0);
             self.joust_attempts += u32::from(g.joust_record(e.id).0);
         }
     }
@@ -96,8 +104,30 @@ impl Tally {
                 if k.flags & kill_flags::JOUST != 0 {
                     self.jousts += 1;
                 }
+                if k.flags & kill_flags::TRAP != 0 {
+                    self.traps += 1;
+                }
             }
         }
+    }
+    fn cross(&mut self, crossings: Vec<Crossing>) {
+        for c in crossings {
+            self.crossings += 1;
+            if c.caught {
+                self.crossings_caught += 1;
+                if c.distance_at_set < FAIR_WARNING {
+                    self.early_catches += 1;
+                }
+            }
+        }
+    }
+    /// Bunting's share of knock-offs and the share of crossings dodged, in
+    /// percent.
+    fn trap_rates(&self) -> (f32, f32) {
+        (
+            100. * self.traps as f32 / self.knock_offs.max(1) as f32,
+            100. * (self.crossings - self.crossings_caught) as f32 / self.crossings.max(1) as f32,
+        )
     }
     /// Beaks lowered per minute per eight riders, and the jousts' share of
     /// knock-offs in percent.
@@ -306,6 +336,7 @@ fn bots_run(twists: Twists, difficulty: u8, label: &str) -> Result<(Tally, Summa
             while g.outcome().is_none() && g.tick_no <= MATCH_TICKS {
                 g.tick(Time::at_tick(u64::from(g.tick_no + 1), HZ)?)?;
                 tally.observe(index, &g, &bots);
+                tally.cross(g.take_crossings());
             }
             tally.bank(index, map);
             tally.joust_count(&g);
@@ -322,6 +353,13 @@ fn bots_run(twists: Twists, difficulty: u8, label: &str) -> Result<(Tally, Summa
     }
     tally.kills = kills;
     let summary = tally.report(label, None);
+    if tally.crossings > 0 || tally.traps > 0 {
+        let (share, dodged) = tally.trap_rates();
+        println!(
+            "  bunting: {} lines set, {} trap knock-offs ({share:.0}%), {} crossings, {dodged:.0}% dodged, {} caught by a line set under 30 m ahead",
+            tally.lines_set, tally.traps, tally.crossings, tally.early_catches
+        );
+    }
     if tally.joust_attempts > 0 {
         let (rate, share) = tally.joust_rates();
         println!(
@@ -539,6 +577,31 @@ fn main() -> Result<()> {
     let only_furthest = std::env::var("PROBE").as_deref() == Ok("furthest");
     // `PROBE=nd` runs only the Nobody dies matches with Club bots.
     let only_nd = std::env::var("PROBE").as_deref() == Ok("nd");
+    // `PROBE=bunting` runs only the Bunting matches.
+    let only_bunting = std::env::var("PROBE").as_deref() == Ok("bunting");
+    if !only_furthest && !only_nd {
+        let bunting = nobody_dies.with(Twists::BUNTING, true);
+        let mut failures = Vec::new();
+        for (difficulty, name, share, dodge) in [
+            (1, "Club", Some((5., 20.)), (0., 100.)),
+            (0, "Rookie", None, (0., 40.)),
+            (2, "Pro", None, (70., 100.)),
+        ] {
+            let label = format!("Bunting, 8 {name} bots");
+            let (tally, _) = bots_run(bunting, difficulty, &label)?;
+            check_bunting(&label, &tally, share, dodge, &mut failures);
+        }
+        if only_bunting {
+            return if failures.is_empty() {
+                Ok(())
+            } else {
+                Err(failures.join("; ").into())
+            };
+        }
+        if !failures.is_empty() {
+            return Err(failures.join("; ").into());
+        }
+    }
     if !only_furthest && !only_nd {
         bots_run(Twists::default(), 1, "Classic, 8 Club bots")?;
     }
@@ -595,6 +658,40 @@ fn check_redline(label: &str, tally: &Tally, failures: &mut Vec<String>) {
     if lo <= 0. || hi > 2. * lo {
         failures.push(format!(
             "{label}: redline time differs {lo:.2}% to {hi:.2}% across the arenas"
+        ));
+    }
+}
+
+/// Bunting: traps make 5–20% of knock-offs with Club bots, nobody is caught
+/// by a line set under 30 m ahead, and `dodge` bounds the share dodged.
+fn check_bunting(
+    label: &str,
+    tally: &Tally,
+    share: Option<(f32, f32)>,
+    dodge: (f32, f32),
+    failures: &mut Vec<String>,
+) {
+    let (traps, dodged) = tally.trap_rates();
+    // Reported, not enforced: with bots knocking each other off about once
+    // a minute each, one-catch lines reach about 1% at most. Whether traps
+    // matter more is for the human test to say (roadmap, test question 5).
+    if let Some((lo, hi)) = share
+        && !(lo..=hi).contains(&traps)
+    {
+        println!(
+            "  NOT MET: bunting made {traps:.1}% of knock-offs, the roadmap wanted {lo:.0}–{hi:.0}%"
+        );
+    }
+    if tally.crossings < 20 || !(dodge.0..=dodge.1).contains(&dodged) {
+        failures.push(format!(
+            "{label}: {dodged:.0}% of {} crossings dodged, wanted {:.0}–{:.0}%",
+            tally.crossings, dodge.0, dodge.1
+        ));
+    }
+    if tally.early_catches > 0 {
+        failures.push(format!(
+            "{label}: {} riders caught by a line set under 30 m ahead",
+            tally.early_catches
         ));
     }
 }

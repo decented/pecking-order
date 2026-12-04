@@ -340,6 +340,9 @@ impl Game {
         if self.jousting {
             flags |= crate::kill_flags::JOUST;
         }
+        if self.trapping {
+            flags |= crate::kill_flags::TRAP;
+        }
         // The record observes the hit; it never feeds back into the simulation.
         let record = killer.map(|k| {
             let high = !k.grounded
@@ -516,6 +519,7 @@ impl Game {
         }
         let end = hit.end;
         self.seats.get_mut(&id).unwrap().r.beam = end;
+        self.cut_by_line(id, eye, end);
         if let Some(AimTarget::LooseBird(bird_id)) = hit.target {
             // Team Frag: a teammate's shot never startles a teammate's ostrich.
             if !self.teammates_bird(id, bird_id) {
@@ -579,6 +583,7 @@ impl Game {
             .map(|o| (o.id, o.pos))
     }
     pub(super) fn explode(&mut self, o: &MovingObject, direct: Option<u64>) {
+        self.cut_by_blast(o.owner, o.pos, 2.);
         for (i, p) in self.rules.map.signs().iter().enumerate() {
             if p.distance_squared(o.pos) < 5. {
                 self.field.sign_damage[i] = 100;
@@ -826,6 +831,7 @@ impl Game {
         let tick = self.tick_no;
         let nobody_dies = self.twists.is_some_and(Twists::nobody_dies);
         let any_saddle = self.mischief_on() && self.twists.is_some_and(Twists::any_saddle);
+        let bunting = self.bunting_on();
         for (&id, s) in &mut self.seats {
             let r = &mut s.r;
             if r.hp <= 0 {
@@ -837,6 +843,13 @@ impl Game {
             for (i, &(item, p)) in self.rules.map.pads().iter().enumerate() {
                 if self.field.pads[i] > tick || !Balance::at(self.schema).on_pad(r.pos, p) {
                     continue;
+                }
+                // Bunting (v49): any live pad hands a mounted rider a kit.
+                if bunting
+                    && r.kit.foot_ticks == 0
+                    && let Some(k) = s.bunting.as_mut()
+                {
+                    k.held = true;
                 }
                 if let Some(weapon) = item.weapon() {
                     let Some(old) = r.kit.collect_at(

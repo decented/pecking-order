@@ -132,6 +132,8 @@ fn capture_combat_poses() -> Result<()> {
         ("speed-bands-40m", Weapon::Laser, false, false),
         ("joust-beak-down", Weapon::Laser, false, false),
         ("joust-own-beak", Weapon::Laser, false, false),
+        ("bunting-10m", Weapon::Laser, false, false),
+        ("bunting-30m", Weapon::Laser, false, false),
     ] {
         snap.tick += 24;
         snap.own.shot = if local && weapon == Weapon::Laser {
@@ -428,6 +430,29 @@ fn capture_combat_poses() -> Result<()> {
             settings.outlines = name.ends_with("-ink");
         }
         snap.couched = name == "joust-own-beak";
+        if name.starts_with("bunting-") {
+            // A line across the straight ahead: it must read at 30 m.
+            let distance = if name.ends_with("10m") { 10. } else { 30. };
+            snap.arena.map = ArenaId::Coop;
+            snap.own.pos = pos;
+            snap.own.yaw = 0;
+            snap.own.pitch = 0;
+            snap.own.shot = 0;
+            snap.own.kit.foot_ticks = 0;
+            snap.others.truncate(1);
+            snap.others[0].xyz = (pos - Vec3::Z * 80.).to_array().map(|c| (c * 128.) as i16);
+            snap.arena.objects.push(ObjectView {
+                velocity: [0; 3],
+                id: 9,
+                kind: ObjectKind::Bunting,
+                life_left: 255,
+                livery: 0,
+                xyz: (pos + Vec3::new(0., 0., distance))
+                    .to_array()
+                    .map(|c| (c * 128.) as i16),
+                yaw: 16384,
+            });
+        }
         if name == "joust-beak-down" {
             // Two riders crossing in profile 9 m ahead: the near one has the
             // beak down, the far one doesn't.

@@ -1836,6 +1836,21 @@ pub fn paint(ui: &mut Ui, m: Menu<'_>) -> Option<Choice> {
             painter.rect_filled(plate, 3., INK.gamma_multiply(0.7));
             painter.galley(plate.center() - text.size() * 0.5, text, PAPER);
         }
+        // Bunting (v49): carrying a kit.
+        if s.bunting > 0 && s.own.kit.foot_ticks == 0 && !s.couched {
+            let painter = p.ui.painter();
+            let text = painter.layout_no_wrap(
+                format!("{}  ·  String bunting", m.settings.key(6)),
+                FontId::proportional(13. * scale),
+                PAPER,
+            );
+            let plate = Rect::from_center_size(
+                centre + vec2(0., 70. * scale),
+                text.size() + vec2(12., 4.) * scale,
+            );
+            painter.rect_filled(plate, 3., INK.gamma_multiply(0.7));
+            painter.galley(plate.center() - text.size() * 0.5, text, PAPER);
+        }
         // The joust (v48): your beak is down. No shooting until it's up.
         if s.couched {
             let painter = p.ui.painter();
@@ -1850,6 +1865,45 @@ pub fn paint(ui: &mut Ui, m: Menu<'_>) -> Option<Choice> {
             );
             painter.rect_filled(plate, 3., run_hud::CROWN_GOLD);
             painter.galley(plate.center() - text.size() * 0.5, text, INK);
+        }
+        // Bunting (v49): every line within 45 m is marked, so a rider at
+        // full speed has a fair second's warning.
+        for line in s
+            .arena
+            .objects
+            .iter()
+            .filter(|o| o.kind == peck_session::ObjectKind::Bunting)
+        {
+            let at =
+                peck_session::unpack(line.xyz) + glam::Vec3::Y * (peck_session::ROPE_HEIGHT + 0.9);
+            let distance = (at - s.own.pos).with_y(0.).length();
+            if distance > 45. {
+                continue;
+            }
+            if let Some(point) = project(at)
+                && screen.shrink(12. * scale).contains(point)
+                && !s.arena.map.occluded(m.viewpoint.position, at)
+            {
+                let painter = p.ui.painter();
+                let text = painter.layout_no_wrap(
+                    format!("BUNTING  {distance:.0} m"),
+                    FontId::new(14. * scale, FontFamily::Name("Display".into())),
+                    INK,
+                );
+                let plate = Rect::from_center_size(point, text.size() + vec2(12., 4.) * scale);
+                painter.rect_filled(plate, 3., run_hud::CROWN_GOLD);
+                painter.galley(plate.center() - text.size() * 0.5, text, INK);
+                let tip = plate.center_bottom() + vec2(0., 7. * scale);
+                painter.add(egui::Shape::convex_polygon(
+                    vec![
+                        plate.center_bottom() - vec2(6. * scale, 0.),
+                        plate.center_bottom() + vec2(6. * scale, 0.),
+                        tip,
+                    ],
+                    run_hud::CROWN_GOLD,
+                    Stroke::NONE,
+                ));
+            }
         }
         // A rival's honk or whistle (v45): a word above them while it lasts.
         for rival in s.others.iter().filter(|o| o.motion.honking()) {
@@ -6556,7 +6610,15 @@ struct CombatTip {
 fn combat_tips(settings: &Settings) -> [CombatTip; 3] {
     let fire = settings.bound_key(crate::controls::PRIMARY_FIRE);
     let use_key = settings.bound_key(6);
-    let (peck_control, peck_detail) = if let Some(peck) = settings.bound_key(7) {
+    let joust = settings.twists.nobody_dies();
+    let (peck_control, peck_detail) = if let Some(peck) = settings.bound_key(7)
+        && joust
+    {
+        (
+            format!("Tap or hold {peck}"),
+            "Tap to peck a close rival. Hold to lower the beak, then ride through a rival at a trot or faster to joust them off.".to_owned(),
+        )
+    } else if let Some(peck) = settings.bound_key(7) {
         let mut detail = "From the saddle, face a close rival with any weapon.".to_owned();
         if let Some(fire) = fire {
             detail.push_str(&format!(" {fire} also pecks with Laser Eyes."));
@@ -6573,9 +6635,28 @@ fn combat_tips(settings: &Settings) -> [CombatTip; 3] {
             "From the saddle, face a close rival to peck.".into(),
         )
     };
+    let third = if settings.twists.bunting() {
+        CombatTip {
+            title: "Bunting",
+            control: use_key.map_or_else(|| "Bind Use in Controls".into(), str::to_owned),
+            detail: "Any pad hands you a kit. Press Use in the saddle to string a line ahead. Slide under a line, or hop it."
+                .into(),
+        }
+    } else {
+        CombatTip {
+            title: "Swap weapon",
+            control: if let Some(use_key) = use_key {
+                format!("Hold {use_key}")
+            } else {
+                "Bind Use in Controls".into()
+            },
+            detail: "When both slots are full, hold Use as you move over a different weapon."
+                .into(),
+        }
+    };
     [
         CombatTip {
-            title: "Peck",
+            title: if joust { "Peck and joust" } else { "Peck" },
             control: peck_control,
             detail: peck_detail,
         },
@@ -6593,16 +6674,7 @@ fn combat_tips(settings: &Settings) -> [CombatTip; 3] {
             ),
             detail: "Get beside your ostrich and remount for full health.".into(),
         },
-        CombatTip {
-            title: "Swap weapon",
-            control: if let Some(use_key) = use_key {
-                format!("Hold {use_key}")
-            } else {
-                "Bind Use in Controls".into()
-            },
-            detail: "When both slots are full, hold Use as you move over a different weapon."
-                .into(),
-        },
+        third,
     ]
 }
 
@@ -7792,6 +7864,8 @@ fn kill_feed(
             Some(("UNSEAT".to_owned(), Color32::from_gray(104), PAPER))
         } else if r.has(peck_session::kill_flags::JOUST) {
             Some(("JOUST".to_owned(), run_hud::CROWN_GOLD, INK))
+        } else if r.has(peck_session::kill_flags::TRAP) {
+            Some(("BUNTING".to_owned(), run_hud::CROWN_GOLD, INK))
         } else {
             None
         };
@@ -8691,21 +8765,32 @@ fn arena_menu(p: &mut Panel<'_>, screen: Rect, base: f32, m: Menu<'_>) -> Option
     if p.button(28., button_y, 336., &action_label, true) || launch_key {
         return Some(launch);
     }
-    if chip(p, [28., back_y, 116., 34.], "Back", false) {
+    // Back is a narrow chip so the four rules switches fit beside it.
+    let back = chip_response(
+        p,
+        [28., back_y, 34., 34.],
+        egui::Id::new("skirmish-back"),
+        "‹",
+        false,
+    );
+    accessible_button(&back, "Back");
+    if back.clicked() {
         return Some(Choice::Home);
     }
-    twist_switch(p, [150., back_y, 214., 34.], m.settings);
+    twist_switch(p, [68., back_y, 278., 34.], m.settings);
     None
 }
 
 /// The experimental rules, shared by the skirmish and LAN host pages. The
 /// first chip picks the scoring: off, Nobody dies (knock-offs), or Furthest
-/// run (metres, free-for-all only). Any saddle needs Nobody dies and so turns
-/// it on.
+/// run (metres, free-for-all only). Any saddle and Bunting need Nobody dies
+/// and so turn it on.
 fn twist_switch(p: &mut Panel<'_>, bounds: [f32; 4], settings: &mut Settings) {
     use peck_session::Twists;
     let [x, y, width, height] = bounds;
-    let first = (width - 6.) * 0.52;
+    let first = (width - 12.) * 0.376;
+    let second = (width - 12.) * 0.346;
+    let third = width - 12. - first - second;
     // Furthest run scores a free-for-all only.
     let ffa = settings.skirmish_mode == peck_session::Mode::FreeForAll;
     let on = settings.twists.nobody_dies();
@@ -8727,24 +8812,34 @@ fn twist_switch(p: &mut Panel<'_>, bounds: [f32; 4], settings: &mut Settings) {
             settings.twists.with(Twists::FURTHEST_RUN, true)
         } else {
             settings.twists.with(
-                Twists::NOBODY_DIES | Twists::ANY_SADDLE | Twists::FURTHEST_RUN,
+                Twists::NOBODY_DIES | Twists::ANY_SADDLE | Twists::FURTHEST_RUN | Twists::BUNTING,
                 false,
             )
         };
     }
     let saddle = settings.twists.any_saddle();
-    if chip(
-        p,
-        [x + first + 6., y, width - first - 6., height],
-        "Any saddle",
-        saddle,
-    ) {
+    if chip(p, [x + first + 6., y, second, height], "Any saddle", saddle) {
         settings.twists = if saddle {
             settings.twists.with(Twists::ANY_SADDLE, false)
         } else {
             settings
                 .twists
                 .with(Twists::NOBODY_DIES | Twists::ANY_SADDLE, true)
+        };
+    }
+    let bunting = settings.twists.bunting();
+    if chip(
+        p,
+        [x + first + second + 12., y, third, height],
+        "Bunting",
+        bunting,
+    ) {
+        settings.twists = if bunting {
+            settings.twists.with(Twists::BUNTING, false)
+        } else {
+            settings
+                .twists
+                .with(Twists::NOBODY_DIES | Twists::BUNTING, true)
         };
     }
 }
