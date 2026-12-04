@@ -5,6 +5,8 @@ use glam::{Vec2, vec2};
 pub struct Pad {
     gilrs: Gilrs,
     active: Option<GamepadId>,
+    /// The pulse playing now. Dropping an effect stops it.
+    rumble: Option<gilrs::ff::Effect>,
 }
 
 #[derive(Default)]
@@ -22,6 +24,8 @@ pub struct Sticks {
     pub steering_deadzone: f32,
     pub aim_deadzone: f32,
     pub swapped: bool,
+    /// Rumble strength, 0 (off) to 1.
+    pub rumble: f32,
 }
 
 impl Default for Sticks {
@@ -30,6 +34,7 @@ impl Default for Sticks {
             steering_deadzone: 0.18,
             aim_deadzone: 0.16,
             swapped: false,
+            rumble: 0.7,
         }
     }
 }
@@ -60,7 +65,63 @@ impl Pad {
     pub fn open() -> Option<Self> {
         let gilrs = Gilrs::new().ok()?;
         let active = gilrs.gamepads().next().map(|(id, _)| id);
-        Some(Self { gilrs, active })
+        Some(Self {
+            gilrs,
+            active,
+            rumble: None,
+        })
+    }
+
+    /// Play a pulse on the active pad at the given strength. Pads without
+    /// motors, and failures to start one, are silently skipped.
+    pub fn rumble(&mut self, pulse: crate::rumble::Pulse, strength: f32) {
+        use gilrs::ff::{BaseEffect, BaseEffectType, EffectBuilder, Repeat, Replay, Ticks};
+        let strength = strength.clamp(0., 1.);
+        let Some(id) = self.active.filter(|_| strength > 0.) else {
+            return;
+        };
+        if !self
+            .gilrs
+            .connected_gamepad(id)
+            .is_some_and(|g| g.is_ff_supported())
+        {
+            return;
+        }
+        let length = Ticks::from_ms(pulse.ms.max(50));
+        let scheduling = Replay {
+            play_for: length,
+            ..Default::default()
+        };
+        let magnitude = |level: f32| (level.clamp(0., 1.) * strength * f32::from(u16::MAX)) as u16;
+        let mut builder = EffectBuilder::new();
+        for kind in [
+            BaseEffectType::Strong {
+                magnitude: magnitude(pulse.strong),
+            },
+            BaseEffectType::Weak {
+                magnitude: magnitude(pulse.weak),
+            },
+        ] {
+            builder.add_effect(BaseEffect {
+                kind,
+                scheduling,
+                ..Default::default()
+            });
+        }
+        let effect = builder
+            .gamepads(&[id])
+            .repeat(Repeat::For(length))
+            .finish(&mut self.gilrs);
+        if let Ok(effect) = effect
+            && effect.play().is_ok()
+        {
+            self.rumble = Some(effect);
+        }
+    }
+
+    /// Stop any pulse that is still playing.
+    pub fn stop_rumble(&mut self) {
+        self.rumble = None;
     }
 
     pub fn poll(&mut self, sticks: Sticks) -> State {
@@ -249,6 +310,7 @@ mod tests {
             steering_deadzone: 0.4,
             aim_deadzone: 0.1,
             swapped: true,
+            ..Default::default()
         };
         let (drive, look) = sticks.apply(vec2(0.25, 0.), vec2(0., 0.3));
         assert_eq!(drive, Vec2::ZERO);
