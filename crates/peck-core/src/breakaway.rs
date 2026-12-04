@@ -1,0 +1,1121 @@
+//! Breakaway (v52, with Nobody dies): speed is everything.
+//!
+//! - **Split steering.** The mouse or right stick aims the rider; the keys or
+//!   left stick steer the bird, which turns more slowly the faster it runs
+//!   and never loses speed by turning. See [`crate::breakaway_input`].
+//! - **Laser Eyes run on speed.** A walk gives a few blinks, a trot steady
+//!   pulses, a gallop a beam you can hold. Only running refills the laser.
+//! - **The EMP.** Riders bunched up and slow for a few seconds bring a siren
+//!   and, [`EMP_WARNING_TICKS`] later, a blast that flings everyone near its
+//!   centre off their birds and takes their gadgets and laser charge.
+//! - **Airdrops.** Weapon pads stay empty. Two crates parachute in at a time,
+//!   as far from the action as the arena allows, each with one gadget:
+//!   the Lasso Worm, the Lightning Rod, the Grappling Hook or the Hot Potato
+//!   Egg. Use (F) fires it.
+use super::*;
+
+/// The first rules version with [`Twists::BREAKAWAY`].
+pub const BREAKAWAY_VERSION: u8 = 52;
+/// A gallop: from here Laser Eyes are a beam.
+pub const BEAM_SPEED: f32 = 20.;
+/// A trot: from here Laser Eyes pulse.
+pub const PULSE_SPEED: f32 = 10.;
+/// A blink's damage, a beam's damage at each of its ten pulses a second,
+/// and the beam's refire.
+pub const BLINK_DAMAGE: i16 = 14;
+pub const BEAM_DAMAGE: i16 = 9;
+pub const BEAM_REFIRE: u8 = 6;
+/// The beam holds this long after the bird drops below a gallop.
+const BEAM_HOLD: u32 = 45;
+/// Riders within this distance of one another make a crowd.
+pub const EMP_CROWD_RADIUS: f32 = 15.;
+/// Riders in a crowd that brings the EMP.
+const EMP_CROWD: usize = 3;
+/// A crowd whose average speed is under this is fighting slowly.
+const EMP_SLOW: f32 = 12.;
+/// How long a slow crowd lasts before the siren.
+const EMP_BREW_TICKS: u16 = 3 * HZ as u16;
+/// The siren's warning.
+pub const EMP_WARNING_TICKS: u32 = 2 * HZ;
+/// The blast's reach.
+pub const EMP_BLAST_RADIUS: f32 = 18.;
+/// No natural EMP within this long of the last.
+const EMP_CALM_TICKS: u32 = 20 * HZ;
+/// A rider caught by an EMP is spared the next for this long.
+const EMP_SPARED_TICKS: u32 = 30 * HZ;
+/// The first airdrop comes this long after green, then one every
+/// [`DROP_EVERY`].
+const FIRST_DROP: u32 = 8 * HZ;
+const DROP_EVERY: u32 = 25 * HZ;
+/// A crate falls for this long, from this high.
+pub const CRATE_FALL_TICKS: u32 = 5 * HZ;
+pub const CRATE_DROP_HEIGHT: f32 = 32.;
+/// A landed crate waits this long.
+const CRATE_LIFE: u32 = 45 * HZ;
+/// At most this many crates are out at once.
+const MAX_CRATES: usize = 4;
+/// The Lasso Worm reaches this far, within this cone of the aim.
+const LASSO_RANGE: f32 = 30.;
+const LASSO_CONE: f32 = 0.985;
+/// A lasso thrown at this speed plucks the rider off; slower, it tugs.
+const LASSO_PLUCK_SPEED: f32 = 16.;
+/// The grappling hook reaches this far and holds this long.
+const HOOK_RANGE: f32 = 36.;
+const HOOK_TICKS: u32 = 150;
+/// The Hot Potato Egg: thrown this far, passed this close, hatching this
+/// long after each pass, and never lasting longer than this.
+const EGG_THROW: f32 = 9.;
+const EGG_PASS: f32 = 3.8;
+const EGG_FUSE: u32 = 5 * HZ;
+const EGG_LIFE: u32 = 24 * HZ;
+/// A rider who just passed the egg can't take it straight back.
+const EGG_BACK_OFF: u32 = 90;
+
+/// What an airdropped crate holds.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Gadget {
+    #[default]
+    None,
+    Lasso,
+    Rod,
+    Hook,
+    HotEgg,
+}
+impl Gadget {
+    pub const ALL: [Self; 4] = [Self::Lasso, Self::Rod, Self::Hook, Self::HotEgg];
+    pub fn uses(self) -> u8 {
+        match self {
+            Self::None => 0,
+            Self::Lasso => 3,
+            Self::Rod | Self::HotEgg => 1,
+            Self::Hook => 4,
+        }
+    }
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::None => "",
+            Self::Lasso => "Lasso Worm",
+            Self::Rod => "Lightning Rod",
+            Self::Hook => "Grappling Hook",
+            Self::HotEgg => "Hot Potato Egg",
+        }
+    }
+    /// What Use does with it, for the HUD.
+    pub fn hint(self) -> &'static str {
+        match self {
+            Self::None => "",
+            Self::Lasso => "aim at a rider and pass at a gallop to pluck them off",
+            Self::Rod => "call the EMP on yourself, then ride into the crowd",
+            Self::Hook => "hold to swing round a corner at full speed",
+            Self::HotEgg => "plant it on a rider beside you",
+        }
+    }
+    pub fn code(self) -> u8 {
+        self as u8
+    }
+    pub fn from_code(code: u8) -> Self {
+        match code {
+            1 => Self::Lasso,
+            2 => Self::Rod,
+            3 => Self::Hook,
+            4 => Self::HotEgg,
+            _ => Self::None,
+        }
+    }
+}
+
+/// How Laser Eyes fire.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LaserTier {
+    /// Every mode but Breakaway.
+    Classic,
+    /// Below a trot: a few short blinks before the laser is empty.
+    Blink,
+    /// A trot: steady pulses.
+    Pulse,
+    /// A gallop: a beam that holds as long as the speed does.
+    Beam,
+}
+impl LaserTier {
+    /// The tier at `speed`, without the beam's hold.
+    pub fn at(speed: f32) -> Self {
+        if speed >= BEAM_SPEED {
+            Self::Beam
+        } else if speed >= PULSE_SPEED {
+            Self::Pulse
+        } else {
+            Self::Blink
+        }
+    }
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Classic => "LASER",
+            Self::Blink => "BLINK",
+            Self::Pulse => "PULSE",
+            Self::Beam => "BEAM",
+        }
+    }
+}
+
+/// A rider swinging on a grappling hook.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Hook {
+    pub anchor: Vec3,
+    pub length: f32,
+    until: u32,
+    object: u32,
+}
+
+/// A rider's Breakaway kit.
+#[derive(Clone, Copy, Default, Debug, PartialEq, Serialize, Deserialize)]
+pub(crate) struct Gear {
+    pub gadget: Gadget,
+    pub uses: u8,
+    /// Use was down last tick.
+    using: bool,
+    /// The beam holds until this tick.
+    beam_until: u32,
+    /// The last EMP that caught this rider.
+    last_emp: u32,
+    hook: Option<Hook>,
+}
+impl Gear {
+    /// This tick's laser tier, holding the beam for a moment after a gallop.
+    pub fn tier(&mut self, r: &Rider, tick: u32) -> LaserTier {
+        let tier = hold_beam(&mut self.beam_until, r.speed(), tick);
+        if r.kit.foot_ticks > 0 {
+            LaserTier::Blink
+        } else {
+            tier
+        }
+    }
+}
+
+/// [`Gear::tier`], shared with the client's prediction.
+pub fn hold_beam(beam_until: &mut u32, speed: f32, tick: u32) -> LaserTier {
+    if speed >= BEAM_SPEED {
+        *beam_until = tick + BEAM_HOLD;
+    }
+    if tick < *beam_until {
+        LaserTier::Beam
+    } else {
+        LaserTier::at(speed)
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+struct Emp {
+    centre: Vec3,
+    blast_at: u32,
+    /// The Lightning Rod's wearer, who called it, rides at its centre and
+    /// scores everyone it throws.
+    rod: Option<u64>,
+    object: u32,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+struct CrateDrop {
+    object: u32,
+    gadget: Gadget,
+    ground: Vec3,
+    lands: u32,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+struct HotEgg {
+    holder: u64,
+    /// Who planted or last passed it: they score if it hatches.
+    giver: u64,
+    hatches: u32,
+    ends: u32,
+    object: u32,
+    back_off: (u64, u32),
+}
+
+/// The match's Breakaway state.
+#[derive(Clone, Default, Debug, PartialEq, Serialize, Deserialize)]
+pub(crate) struct State {
+    /// Ticks a slow crowd has lasted.
+    pressure: u16,
+    emp: Option<Emp>,
+    calm_until: u32,
+    next_drop: u32,
+    drops: u32,
+    crates: Vec<CrateDrop>,
+    egg: Option<HotEgg>,
+    /// Birds blown away by an EMP, and when they run back to their riders.
+    recalls: Vec<(u64, u32)>,
+    /// EMPs and the riders they threw, for the design probe and results.
+    pub blasts: u32,
+    pub thrown: u32,
+}
+
+/// What a rider's snapshot carries about Breakaway.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct BreakawayView {
+    /// [`Gadget::code`] of the gadget held.
+    pub gadget: u8,
+    pub uses: u8,
+    /// The beam is holding.
+    pub beam: bool,
+    /// A grappling hook's anchor and rope length in centimetres.
+    pub hook: Option<([i16; 3], u16)>,
+    /// Ticks until the Hot Potato Egg on this rider's saddle hatches.
+    pub egg: u16,
+    /// Ticks until an EMP whose blast would reach this rider, or 0.
+    pub emp: u16,
+}
+impl BreakawayView {
+    pub fn gadget(&self) -> Gadget {
+        Gadget::from_code(self.gadget)
+    }
+    pub fn hook(&self) -> Option<(Vec3, f32)> {
+        self.hook
+            .map(|(anchor, cm)| (unpack(anchor), f32::from(cm) / 100.))
+    }
+}
+
+/// Swing on a grappling hook: once the rope is taut, the bird's line turns
+/// round the anchor at the speed it had.
+pub fn swing(r: &mut Rider, anchor: Vec3, length: f32) {
+    let offset = (r.pos - anchor).with_y(0.);
+    let distance = offset.length();
+    if distance < 1. {
+        return;
+    }
+    let out = offset / distance;
+    let flat = r.vel.with_y(0.);
+    let speed = flat.length();
+    let radial = flat.dot(out);
+    if distance < length || radial <= 0. {
+        return;
+    }
+    let Some(tangent) = (flat - out * radial).try_normalize() else {
+        return;
+    };
+    let pull = (distance - length).min(3.) * 3.;
+    let v = tangent * speed - out * pull;
+    r.vel.x = v.x;
+    r.vel.z = v.z;
+}
+
+fn mix(seed: u64, a: u64, b: u64) -> u64 {
+    let mut x =
+        seed ^ a.wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ b.wrapping_mul(0xC2B2_AE3D_27D4_EB4F);
+    x ^= x >> 33;
+    x = x.wrapping_mul(0xFF51_AFD7_ED55_8CCD);
+    x ^= x >> 33;
+    x
+}
+
+fn towards(from: Vec3, to: Vec3) -> [i8; 3] {
+    (to - from)
+        .to_array()
+        .map(|v| v.round().clamp(-127., 127.) as i8)
+}
+
+impl Game {
+    pub(crate) fn breakaway_on(&self) -> bool {
+        self.schema >= BREAKAWAY_VERSION
+            && !self.rules.practice
+            && self.twists.is_some_and(Twists::breakaway)
+    }
+
+    /// `id`'s Breakaway HUD state.
+    pub(super) fn breakaway_view(&self, id: u64) -> Option<BreakawayView> {
+        if !self.breakaway_on() {
+            return None;
+        }
+        let seat = self.seats.get(&id)?;
+        let gear = seat.gear.unwrap_or_default();
+        let state = self.breakaway.as_ref()?;
+        let tick = self.tick_no;
+        let egg = state
+            .egg
+            .as_ref()
+            .filter(|e| e.holder == id)
+            .map_or(0, |e| e.hatches.min(e.ends).saturating_sub(tick) as u16);
+        let emp = state
+            .emp
+            .as_ref()
+            .filter(|e| {
+                e.rod != Some(id)
+                    && e.centre.with_y(0.).distance(seat.r.pos.with_y(0.)) < EMP_BLAST_RADIUS
+            })
+            .map_or(0, |e| e.blast_at.saturating_sub(tick).max(1) as u16);
+        Some(BreakawayView {
+            gadget: gear.gadget.code(),
+            uses: gear.uses,
+            beam: tick < gear.beam_until,
+            hook: gear
+                .hook
+                .map(|h| (pack(h.anchor), (h.length * 100.).min(65535.) as u16)),
+            egg,
+            emp,
+        })
+    }
+
+    /// EMPs so far and riders they threw.
+    pub fn emp_record(&self) -> (u32, u32) {
+        self.breakaway
+            .as_ref()
+            .map_or((0, 0), |s| (s.blasts, s.thrown))
+    }
+
+    /// The gadget `id` holds.
+    pub fn gadget(&self, id: u64) -> Gadget {
+        self.seats
+            .get(&id)
+            .and_then(|s| s.gear)
+            .map_or(Gadget::None, |g| g.gadget)
+    }
+
+    /// After movement and the joust: gadgets, the hot egg, crates and the EMP.
+    pub(super) fn run_breakaway(&mut self) {
+        if !self.breakaway_on() || self.started.is_none() {
+            return;
+        }
+        let tick = self.tick_no;
+        // Weapon pads stay empty: weapons come by air.
+        for (i, (item, _)) in self.rules.map.pads().iter().enumerate() {
+            if item.weapon().is_some() {
+                self.field.pads[i] = self.field.pads[i].max(tick + 60 * HZ);
+            }
+        }
+        self.use_gadgets();
+        self.swing_hooks();
+        self.pass_the_egg();
+        self.airdrop();
+        self.brew_emp();
+        let state = self.breakaway.get_or_insert_default();
+        let due: Vec<u64> = state
+            .recalls
+            .iter()
+            .filter(|(_, at)| *at <= tick)
+            .map(|(id, _)| *id)
+            .collect();
+        state.recalls.retain(|(_, at)| *at > tick);
+        for id in due {
+            if let Some(r) = self.rider(id).filter(|r| r.hp > 0 && r.kit.foot_ticks > 0) {
+                companion::recall(&mut self.field, id, r.pos, r.livery);
+            }
+        }
+    }
+
+    fn live_rivals(&self, id: u64) -> impl Iterator<Item = (u64, Rider)> + '_ {
+        self.seats
+            .iter()
+            .filter(move |(other, s)| {
+                let other = **other;
+                other != id
+                    && !self.allies(id, other)
+                    && s.r.hp > 0
+                    && s.r.dead == 0
+                    && s.r.kit.foot_ticks == 0
+                    && !self.shielded(&s.r)
+            })
+            .map(|(&other, s)| (other, s.r))
+    }
+
+    fn use_gadgets(&mut self) {
+        let tick = self.tick_no;
+        let ids: Vec<u64> = self.seats.keys().copied().collect();
+        for id in ids {
+            let seat = &self.seats[&id];
+            let Some(mut gear) = seat.gear else { continue };
+            let held = seat.last.buttons & USE != 0;
+            let pressed = held && !gear.using;
+            gear.using = held;
+            let r = seat.r;
+            let aim = seat.last.direction();
+            let mounted = r.hp > 0 && r.dead == 0 && r.kit.foot_ticks == 0;
+            if !mounted {
+                gear.hook = None;
+            } else if let Some(hook) = gear.hook
+                && (!held || tick >= hook.until)
+            {
+                gear.hook = None;
+            }
+            let mut spent = false;
+            if pressed && mounted && gear.uses > 0 {
+                spent = match gear.gadget {
+                    Gadget::None => false,
+                    Gadget::Lasso => self.throw_lasso(id, &r, aim),
+                    Gadget::Rod => self.call_emp(r.pos, Some(id)),
+                    Gadget::Hook => match self.fire_hook(id, &r, aim) {
+                        Some(hook) => {
+                            gear.hook = Some(hook);
+                            true
+                        }
+                        None => false,
+                    },
+                    Gadget::HotEgg => self.plant_egg(id, &r),
+                };
+            }
+            if spent {
+                gear.uses -= 1;
+                if gear.uses == 0 && gear.hook.is_none() {
+                    gear.gadget = Gadget::None;
+                }
+                self.standings_changed = true;
+            }
+            if gear.uses == 0 && gear.hook.is_none() {
+                gear.gadget = Gadget::None;
+            }
+            // The hook's line follows its rider.
+            let objects = &mut self.field.objects;
+            match gear.hook {
+                Some(h) => {
+                    if let Some(o) = objects
+                        .iter_mut()
+                        .find(|o| o.kind == ObjectKind::Hook && o.id == h.object)
+                    {
+                        o.vel = Vec3::from(towards(h.anchor, r.pos).map(f32::from));
+                        o.expires = tick + 2;
+                    }
+                }
+                None => objects.retain(|o| !(o.kind == ObjectKind::Hook && o.owner == id)),
+            }
+            self.seats.get_mut(&id).unwrap().gear = Some(gear);
+        }
+    }
+
+    fn throw_lasso(&mut self, id: u64, r: &Rider, aim: Vec3) -> bool {
+        let eye = r.eye();
+        let target = self
+            .live_rivals(id)
+            .filter_map(|(other, o)| {
+                let to = o.eye() - Vec3::Y * 0.4 - eye;
+                let distance = to.length();
+                let cos = aim.dot(to / distance.max(0.01));
+                (distance < LASSO_RANGE
+                    && cos > LASSO_CONE
+                    && !self.rules.map.occluded(eye, o.eye()))
+                .then_some((other, o, cos))
+            })
+            .max_by(|a, b| a.2.total_cmp(&b.2));
+        let Some((other, o, _)) = target else {
+            return false;
+        };
+        let tick = self.tick_no;
+        let mut line = weapons::object(ObjectKind::Lasso, id, o.pos, Vec3::ZERO, tick + 24);
+        line.vel = Vec3::from(towards(o.pos, r.pos).map(f32::from));
+        line.livery = r.livery;
+        self.field.add(line);
+        if r.speed() >= LASSO_PLUCK_SPEED {
+            self.damage(id, other, i16::MAX / 2, true, Weapon::Lasso, r.pos, false);
+        } else {
+            // A slow throw only tugs: the rival loses most of their speed.
+            if let Some(s) = self.seats.get_mut(&other) {
+                let pull = (r.pos - s.r.pos).with_y(0.).normalize_or_zero();
+                s.r.vel.x = s.r.vel.x * 0.35 + pull.x * 4.;
+                s.r.vel.z = s.r.vel.z * 0.35 + pull.z * 4.;
+            }
+            self.damage(id, other, 20, false, Weapon::Lasso, r.pos, false);
+        }
+        true
+    }
+
+    fn fire_hook(&mut self, id: u64, r: &Rider, aim: Vec3) -> Option<Hook> {
+        let eye = r.eye();
+        let (t, _) = self.rules.map.trace(eye, aim * HOOK_RANGE, 0., 0.)?;
+        let anchor = eye + aim * (HOOK_RANGE * t);
+        let length = (anchor - r.pos).with_y(0.).length();
+        if length < 4. {
+            return None;
+        }
+        let tick = self.tick_no;
+        let mut line = weapons::object(ObjectKind::Hook, id, anchor, Vec3::ZERO, tick + 2);
+        line.vel = Vec3::from(towards(anchor, r.pos).map(f32::from));
+        line.livery = r.livery;
+        self.field.add(line);
+        Some(Hook {
+            anchor,
+            length,
+            until: tick + HOOK_TICKS,
+            object: self.field.serial,
+        })
+    }
+
+    fn swing_hooks(&mut self) {
+        for s in self.seats.values_mut() {
+            if let Some(h) = s.gear.and_then(|g| g.hook) {
+                swing(&mut s.r, h.anchor, h.length);
+            }
+        }
+    }
+
+    fn plant_egg(&mut self, id: u64, r: &Rider) -> bool {
+        let tick = self.tick_no;
+        if self.breakaway.as_ref().is_some_and(|s| s.egg.is_some()) {
+            return false;
+        }
+        let Some((other, o)) = self
+            .live_rivals(id)
+            .filter(|(_, o)| o.pos.distance(r.pos) < EGG_THROW)
+            .min_by(|a, b| {
+                a.1.pos
+                    .distance_squared(r.pos)
+                    .total_cmp(&b.1.pos.distance_squared(r.pos))
+            })
+        else {
+            return false;
+        };
+        let mut egg = weapons::object(
+            ObjectKind::HotEgg,
+            other,
+            o.pos + Vec3::Y * 2.6,
+            Vec3::ZERO,
+            tick + EGG_LIFE,
+        );
+        egg.livery = r.livery;
+        self.field.add(egg);
+        let object = self.field.serial;
+        self.breakaway.get_or_insert_default().egg = Some(HotEgg {
+            holder: other,
+            giver: id,
+            hatches: tick + EGG_FUSE,
+            ends: tick + EGG_LIFE,
+            object,
+            back_off: (id, tick + EGG_BACK_OFF),
+        });
+        true
+    }
+
+    fn pass_the_egg(&mut self) {
+        let tick = self.tick_no;
+        let Some(mut egg) = self.breakaway.as_ref().and_then(|s| s.egg.clone()) else {
+            return;
+        };
+        let holder = self
+            .rider(egg.holder)
+            .filter(|r| r.hp > 0 && r.dead == 0 && r.kit.foot_ticks == 0);
+        let Some(h) = holder else {
+            // Thrown or gone: the egg breaks harmlessly.
+            self.drop_egg(egg.object);
+            return;
+        };
+        // Riding past a rival at a trot or faster hands it on.
+        if h.speed() >= PULSE_SPEED
+            && let Some((next, _)) = self
+                .live_rivals(egg.holder)
+                .filter(|(other, o)| {
+                    o.pos.distance(h.pos) < EGG_PASS
+                        && !(egg.back_off.0 == *other && tick < egg.back_off.1)
+                })
+                .min_by(|a, b| {
+                    a.1.pos
+                        .distance_squared(h.pos)
+                        .total_cmp(&b.1.pos.distance_squared(h.pos))
+                })
+        {
+            egg.back_off = (egg.holder, tick + EGG_BACK_OFF);
+            egg.giver = egg.holder;
+            egg.holder = next;
+            egg.hatches = tick + EGG_FUSE;
+        }
+        let at = self.rider(egg.holder).map_or(h.pos, |r| r.pos);
+        if let Some(o) = self
+            .field
+            .objects
+            .iter_mut()
+            .find(|o| o.kind == ObjectKind::HotEgg && o.id == egg.object)
+        {
+            o.pos = at + Vec3::Y * 2.6;
+            o.owner = egg.holder;
+            o.expires = egg.hatches.min(egg.ends).max(tick + 1);
+        }
+        if tick >= egg.hatches || tick >= egg.ends {
+            self.drop_egg(egg.object);
+            self.damage(
+                egg.giver,
+                egg.holder,
+                i16::MAX / 2,
+                true,
+                Weapon::HotEgg,
+                at + Vec3::Y * 2.6,
+                false,
+            );
+            let mut pop =
+                weapons::object(ObjectKind::Explosion, egg.giver, at, Vec3::ZERO, tick + 20);
+            pop.livery = 0;
+            self.field.add(pop);
+            return;
+        }
+        self.breakaway.get_or_insert_default().egg = Some(egg);
+    }
+
+    fn drop_egg(&mut self, object: u32) {
+        self.field
+            .objects
+            .retain(|o| !(o.kind == ObjectKind::HotEgg && o.id == object));
+        if let Some(s) = &mut self.breakaway {
+            s.egg = None;
+        }
+    }
+
+    /// The middle of the biggest slow crowd, and how many are in it.
+    fn crowd(&self) -> Option<(Vec3, usize, f32)> {
+        let riders: Vec<(Vec3, f32)> = self
+            .seats
+            .values()
+            .filter(|s| s.r.hp > 0 && s.r.dead == 0 && s.r.kit.foot_ticks == 0)
+            .filter(|s| !self.shielded(&s.r))
+            .map(|s| (s.r.pos, s.r.speed()))
+            .collect();
+        let mut best: Option<(Vec3, usize, f32)> = None;
+        for &(p, _) in &riders {
+            let group: Vec<&(Vec3, f32)> = riders
+                .iter()
+                .filter(|(q, _)| {
+                    (*q - p).with_y(0.).length() < EMP_CROWD_RADIUS && (q.y - p.y).abs() < 6.
+                })
+                .collect();
+            let n = group.len();
+            if n < EMP_CROWD || best.is_some_and(|b| b.1 >= n) {
+                continue;
+            }
+            let centre = group.iter().map(|g| g.0).sum::<Vec3>() / n as f32;
+            let speed = group.iter().map(|g| g.1).sum::<f32>() / n as f32;
+            best = Some((centre, n, speed));
+        }
+        best
+    }
+
+    /// Start the siren at `at`. False if one is already sounding.
+    fn call_emp(&mut self, at: Vec3, rod: Option<u64>) -> bool {
+        let tick = self.tick_no;
+        if self.breakaway.as_ref().is_some_and(|s| s.emp.is_some()) {
+            return false;
+        }
+        let ground = self
+            .rules
+            .map
+            .trace(at + Vec3::Y * 1.5, Vec3::NEG_Y * 30., 0., 0.)
+            .map_or(at, |(t, _)| at + Vec3::Y * (1.5 - 30. * t));
+        let mut siren = weapons::object(
+            ObjectKind::EmpWarning,
+            rod.unwrap_or(0),
+            ground,
+            Vec3::ZERO,
+            tick + EMP_WARNING_TICKS,
+        );
+        siren.ammo = u8::from(rod.is_some());
+        self.field.add(siren);
+        let object = self.field.serial;
+        let state = self.breakaway.get_or_insert_default();
+        state.emp = Some(Emp {
+            centre: ground,
+            blast_at: tick + EMP_WARNING_TICKS,
+            rod,
+            object,
+        });
+        state.pressure = 0;
+        true
+    }
+
+    fn brew_emp(&mut self) {
+        let tick = self.tick_no;
+        let opening = self.started.is_none_or(|t| tick < t + 10 * HZ);
+        let crowd = self.crowd().filter(|c| c.2 < EMP_SLOW);
+        let state = self.breakaway.get_or_insert_default();
+        match state.emp.clone() {
+            Some(mut emp) => {
+                // The Lightning Rod's siren follows its wearer.
+                if let Some(rod) = emp.rod
+                    && let Some(r) = self.rider(rod).filter(|r| r.hp > 0 && r.dead == 0)
+                {
+                    emp.centre = r.pos;
+                    if let Some(o) = self
+                        .field
+                        .objects
+                        .iter_mut()
+                        .find(|o| o.kind == ObjectKind::EmpWarning && o.id == emp.object)
+                    {
+                        o.pos = r.pos;
+                    }
+                }
+                if tick >= emp.blast_at {
+                    self.blast(&emp);
+                    let state = self.breakaway.get_or_insert_default();
+                    state.emp = None;
+                    state.calm_until = tick + EMP_CALM_TICKS;
+                } else {
+                    self.breakaway.get_or_insert_default().emp = Some(emp);
+                }
+            }
+            None => {
+                if crowd.is_some() && !opening {
+                    state.pressure = state.pressure.saturating_add(1);
+                } else {
+                    state.pressure = state.pressure.saturating_sub(2);
+                }
+                if state.pressure >= EMP_BREW_TICKS
+                    && tick >= state.calm_until
+                    && let Some((centre, _, _)) = crowd
+                {
+                    self.call_emp(centre, None);
+                }
+            }
+        }
+    }
+
+    fn blast(&mut self, emp: &Emp) {
+        let tick = self.tick_no;
+        let centre = emp.centre;
+        self.field
+            .objects
+            .retain(|o| !(o.kind == ObjectKind::EmpWarning && o.id == emp.object));
+        self.field.add(weapons::object(
+            ObjectKind::EmpBlast,
+            emp.rod.unwrap_or(0),
+            centre,
+            Vec3::ZERO,
+            tick + 40,
+        ));
+        let caught: Vec<(u64, f32, Vec3)> = self
+            .seats
+            .iter()
+            .filter(|(id, s)| {
+                Some(**id) != emp.rod
+                    && s.r.hp > 0
+                    && s.r.dead == 0
+                    && !self.shielded(&s.r)
+                    && !emp.rod.is_some_and(|rod| self.allies(rod, **id))
+                    && s.gear
+                        .is_none_or(|g| g.last_emp == 0 || tick >= g.last_emp + EMP_SPARED_TICKS)
+            })
+            .filter_map(|(&id, s)| {
+                let offset = (s.r.pos - centre).with_y(0.);
+                let d = offset.length();
+                (d < EMP_BLAST_RADIUS && (s.r.pos.y - centre.y).abs() < 8.).then(|| {
+                    let out = offset.try_normalize().unwrap_or_else(|| {
+                        let a = (mix(self.seed, id, u64::from(tick)) % 6283) as f32 / 1000.;
+                        Vec3::new(libm::sinf(a), 0., libm::cosf(a))
+                    });
+                    (id, (1. - d / EMP_BLAST_RADIUS).clamp(0.15, 1.), out)
+                })
+            })
+            .collect();
+        let state = self.breakaway.get_or_insert_default();
+        state.blasts += 1;
+        for &(id, strength, out) in &caught {
+            let mounted = self.seats[&id].r.kit.foot_ticks == 0;
+            if mounted {
+                match emp.rod {
+                    Some(rod) => {
+                        self.damage(rod, id, i16::MAX / 2, true, Weapon::Rod, centre, false);
+                    }
+                    None => {
+                        let seat = self.seats.get_mut(&id).unwrap();
+                        companion::eject(
+                            &mut self.field,
+                            id,
+                            &mut seat.r,
+                            &mut seat.mount_target,
+                            true,
+                        );
+                    }
+                }
+                self.breakaway.get_or_insert_default().thrown += 1;
+            }
+            let seat = self.seats.get_mut(&id).unwrap();
+            let r = &mut seat.r;
+            // Flung outward holding the reins: rider and bird fly together,
+            // further the nearer the middle.
+            r.vel = out * (12. + 22. * strength) + Vec3::Y * (7. + 7. * strength);
+            r.grounded = false;
+            r.kit.slots = Default::default();
+            r.kit.selected = 0;
+            r.kit.charge = 0;
+            r.heat = 100.;
+            r.overheat = 90;
+            if let Some(g) = &mut seat.gear {
+                g.gadget = Gadget::None;
+                g.uses = 0;
+                g.hook = None;
+                g.last_emp = tick;
+            }
+            let rider_vel = r.vel;
+            if let Some(bird) = self
+                .field
+                .objects
+                .iter_mut()
+                .find(|o| o.owner == id && o.kind.is_bird())
+            {
+                bird.kind = ObjectKind::Bird;
+                bird.vel = rider_vel * 0.8;
+                bird.ammo = 0;
+                bird.launch = Vec3::ZERO;
+            }
+            self.breakaway
+                .get_or_insert_default()
+                .recalls
+                .push((id, tick + 80));
+        }
+        // Loose birds in reach are blown away too.
+        for bird in self.field.objects.iter_mut().filter(|o| {
+            o.kind == ObjectKind::Bird
+                && o.pos.with_y(0.).distance(centre.with_y(0.)) < EMP_BLAST_RADIUS
+                && !caught.iter().any(|(id, _, _)| *id == o.owner)
+        }) {
+            let out = (bird.pos - centre).with_y(0.).normalize_or_zero();
+            bird.vel = out * 20. + Vec3::Y * 8.;
+        }
+        self.standings_changed = true;
+    }
+
+    /// Ground the crates can land on: the pads and the grid.
+    fn drop_sites(&self) -> Vec<Vec3> {
+        let map = self.rules.map;
+        let mut sites: Vec<Vec3> = map.pads().iter().map(|(_, p)| *p).collect();
+        sites.extend((0..16).map(|life| Rider::grid_start(map, 0, life).pos));
+        sites
+    }
+
+    fn airdrop(&mut self) {
+        let tick = self.tick_no;
+        let started = self.started.unwrap_or(tick);
+        // Landed crates can be taken; crates in the air fall.
+        let crates = self
+            .breakaway
+            .as_ref()
+            .map(|s| s.crates.clone())
+            .unwrap_or_default();
+        let mut taken = Vec::new();
+        for c in &crates {
+            let live = self
+                .field
+                .objects
+                .iter()
+                .any(|o| o.kind == ObjectKind::Crate && o.id == c.object);
+            if !live {
+                taken.push(c.object);
+                continue;
+            }
+            let height = if tick < c.lands {
+                CRATE_DROP_HEIGHT * (c.lands - tick) as f32 / CRATE_FALL_TICKS as f32
+            } else {
+                0.
+            };
+            if let Some(o) = self
+                .field
+                .objects
+                .iter_mut()
+                .find(|o| o.kind == ObjectKind::Crate && o.id == c.object)
+            {
+                o.pos = c.ground + Vec3::Y * height;
+            }
+            if tick < c.lands {
+                continue;
+            }
+            let taker = self
+                .seats
+                .iter()
+                .filter(|(_, s)| {
+                    s.r.hp > 0
+                        && s.r.dead == 0
+                        && s.r.kit.foot_ticks == 0
+                        && s.gear.is_some_and(|g| g.gadget == Gadget::None)
+                        && s.r.pos.with_y(0.).distance(c.ground.with_y(0.)) < 2.8
+                        && (s.r.pos.y - c.ground.y).abs() < 3.
+                })
+                .map(|(&id, _)| id)
+                .next();
+            if let Some(id) = taker {
+                if let Some(g) = self.seats.get_mut(&id).and_then(|s| s.gear.as_mut()) {
+                    g.gadget = c.gadget;
+                    g.uses = c.gadget.uses();
+                }
+                self.field
+                    .objects
+                    .retain(|o| !(o.kind == ObjectKind::Crate && o.id == c.object));
+                taken.push(c.object);
+                self.standings_changed = true;
+            }
+        }
+        // The action: the biggest crowd, or everyone's middle.
+        let riding: Vec<Vec3> = self
+            .seats
+            .values()
+            .filter(|s| s.r.hp > 0 && s.r.dead == 0)
+            .map(|s| s.r.pos)
+            .collect();
+        let action = self
+            .crowd()
+            .map(|c| c.0)
+            .unwrap_or_else(|| riding.iter().copied().sum::<Vec3>() / riding.len().max(1) as f32);
+        let all_sites = self.drop_sites();
+        let state = self.breakaway.get_or_insert_default();
+        state.crates.retain(|c| !taken.contains(&c.object));
+        if state.next_drop == 0 {
+            state.next_drop = started.max(1) + FIRST_DROP;
+        }
+        if tick < state.next_drop {
+            return;
+        }
+        state.next_drop = tick + DROP_EVERY;
+        let room = MAX_CRATES.saturating_sub(state.crates.len()).min(2);
+        let drops = state.drops;
+        if room == 0 {
+            return;
+        }
+        let taken_sites: Vec<Vec3> = state.crates.iter().map(|c| c.ground).collect();
+        let sites: Vec<Vec3> = all_sites
+            .into_iter()
+            .filter(|p| taken_sites.iter().all(|t| t.distance(*p) > 6.))
+            .collect();
+        let flat = |a: Vec3, b: Vec3| a.with_y(0.).distance(b.with_y(0.));
+        let mut chosen: Vec<Vec3> = Vec::new();
+        for _ in 0..room {
+            let best = sites
+                .iter()
+                .filter(|p| chosen.iter().all(|c| c.distance(**p) > 6.))
+                .max_by(|a, b| {
+                    let score = |p: Vec3| {
+                        let away = flat(p, action);
+                        let apart = chosen.iter().map(|c| flat(p, *c)).fold(0., f32::max);
+                        away + 0.6 * apart
+                    };
+                    score(**a).total_cmp(&score(**b))
+                })
+                .copied();
+            if let Some(p) = best {
+                chosen.push(p);
+            }
+        }
+        for (n, ground) in chosen.into_iter().enumerate() {
+            let roll = mix(self.seed, u64::from(drops), n as u64);
+            let gadget = Gadget::ALL[(roll % 4) as usize];
+            let mut o = weapons::object(
+                ObjectKind::Crate,
+                0,
+                ground + Vec3::Y * CRATE_DROP_HEIGHT,
+                Vec3::ZERO,
+                tick + CRATE_FALL_TICKS + CRATE_LIFE,
+            );
+            o.yaw = i16::from(gadget.code());
+            self.field.add(o);
+            let object = self.field.serial;
+            let state = self.breakaway.get_or_insert_default();
+            state.crates.push(CrateDrop {
+                object,
+                gadget,
+                ground,
+                lands: tick + CRATE_FALL_TICKS,
+            });
+        }
+        let state = self.breakaway.get_or_insert_default();
+        state.drops += 1;
+    }
+
+    /// Where a Breakaway bot rides: out of an EMP's reach, to a crate, at
+    /// a rival to plant the egg, or away from an egg's holder.
+    pub(super) fn bot_breakaway_goal(&self, id: u64, r: &Rider, skill: u32) -> Option<Vec3> {
+        if !self.breakaway_on() || r.hp <= 0 || r.kit.foot_ticks > 0 {
+            return None;
+        }
+        let state = self.breakaway.as_ref()?;
+        let gear = self.seats.get(&id)?.gear?;
+        if let Some(emp) = &state.emp
+            && emp.rod != Some(id)
+        {
+            let offset = (r.pos - emp.centre).with_y(0.);
+            if offset.length() < EMP_BLAST_RADIUS + 4. {
+                // Rookies are often caught napping.
+                let heard = skill > 0 || (emp.object + id as u32).is_multiple_of(2);
+                if heard {
+                    let out = offset.try_normalize().unwrap_or(Vec3::X);
+                    return Some(r.pos + out * 30.);
+                }
+            }
+        }
+        if let Some(egg) = &state.egg {
+            if egg.holder == id {
+                // Pass it on: ride at the nearest rival.
+                return self
+                    .live_rivals(id)
+                    .filter(|(other, _)| *other != egg.back_off.0)
+                    .min_by(|a, b| {
+                        a.1.pos
+                            .distance_squared(r.pos)
+                            .total_cmp(&b.1.pos.distance_squared(r.pos))
+                    })
+                    .map(|(_, o)| o.pos + o.vel * 0.3);
+            }
+            if let Some(h) = self.rider(egg.holder)
+                && h.pos.distance(r.pos) < 14.
+                && skill > 0
+            {
+                let away = (r.pos - h.pos).with_y(0.).normalize_or_zero();
+                return Some(r.pos + away * 20.);
+            }
+        }
+        if gear.gadget == Gadget::Rod
+            && let Some((centre, _, _)) = self.crowd()
+        {
+            return Some(centre);
+        }
+        if gear.gadget == Gadget::None {
+            return state
+                .crates
+                .iter()
+                .filter(|c| c.lands <= self.tick_no + 2 * HZ)
+                .map(|c| c.ground)
+                .filter(|p| p.distance(r.pos) < 60. + 30. * skill as f32)
+                .min_by(|a, b| {
+                    a.distance_squared(r.pos)
+                        .total_cmp(&b.distance_squared(r.pos))
+                });
+        }
+        None
+    }
+
+    /// Whether a Breakaway bot presses Use this tick.
+    pub(super) fn bot_breakaway_use(&self, id: u64, r: &Rider, aim: Vec3) -> bool {
+        if !self.breakaway_on() || r.hp <= 0 || r.kit.foot_ticks > 0 {
+            return false;
+        }
+        let Some(gear) = self.seats.get(&id).and_then(|s| s.gear) else {
+            return false;
+        };
+        if gear.using {
+            // Let go first, so the next press counts.
+            return gear.hook.is_some();
+        }
+        let tick = self.tick_no;
+        let eye = r.eye();
+        match gear.gadget {
+            Gadget::None => false,
+            Gadget::Lasso => {
+                r.speed() >= LASSO_PLUCK_SPEED
+                    && self.live_rivals(id).any(|(_, o)| {
+                        let to = o.eye() - Vec3::Y * 0.4 - eye;
+                        let d = to.length();
+                        d < LASSO_RANGE - 4.
+                            && aim.dot(to / d.max(0.01)) > LASSO_CONE
+                            && !self.rules.map.occluded(eye, o.eye())
+                    })
+            }
+            Gadget::Rod => {
+                self.live_rivals(id)
+                    .filter(|(_, o)| o.pos.distance(r.pos) < EMP_BLAST_RADIUS - 6.)
+                    .count()
+                    >= 2
+            }
+            Gadget::HotEgg => self
+                .live_rivals(id)
+                .any(|(_, o)| o.pos.distance(r.pos) < EGG_THROW - 1.),
+            Gadget::Hook => {
+                // Now and then, swing off something ahead at speed.
+                r.speed() > 14.
+                    && (tick / 30 + id as u32).is_multiple_of(9)
+                    && self
+                        .rules
+                        .map
+                        .trace(eye, aim * HOOK_RANGE, 0., 0.)
+                        .is_some_and(|(t, _)| HOOK_RANGE * t > 10.)
+            }
+        }
+    }
+}

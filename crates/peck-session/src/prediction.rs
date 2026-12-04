@@ -569,6 +569,7 @@ mod tests {
             couched: false,
             bunting: 0,
             furthest: None,
+            breakaway: None,
         };
         view.receive(&encode(&snapshot));
 

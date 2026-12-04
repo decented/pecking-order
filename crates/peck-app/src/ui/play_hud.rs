@@ -260,6 +260,8 @@ pub(super) fn play_hud(p: Panel<'_>, screen: Rect, scale: f32, m: Menu<'_>) -> O
         painter.rect_filled(plate, 3., INK.gamma_multiply(0.7));
         painter.galley(plate.center() - text.size() * 0.5, text, PAPER);
     }
+    // Breakaway (v52): laser level, gadget, EMP, hot egg and crates.
+    breakaway_hud::breakaway_hud(&p, screen, scale, centre, &project, s, &m);
     // The joust (v48): your beak is down. No shooting until it's up.
     if s.couched {
         let painter = p.ui.painter();

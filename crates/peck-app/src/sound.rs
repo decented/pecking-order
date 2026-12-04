@@ -51,6 +51,48 @@ fn oneshot(mut s: Vec<f32>, rate: u32) -> Vec<f32> {
     }
     s
 }
+/// Breakaway's EMP siren: a two-tone wail for the two-second warning.
+fn siren() -> Clip {
+    const RATE: u32 = 24000;
+    let len = (RATE as f32 * 2.) as usize;
+    let mut phase = 0_f32;
+    let samples = (0..len)
+        .map(|i| {
+            let t = i as f32 / RATE as f32;
+            let sweep = (t * 2.5 * std::f32::consts::TAU).sin() * 0.5 + 0.5;
+            let freq = 620. + 520. * sweep;
+            phase += freq / RATE as f32;
+            let tone = (phase * std::f32::consts::TAU).sin() * 0.6
+                + (phase * 2. * std::f32::consts::TAU).sin() * 0.2;
+            tone * 0.55
+        })
+        .collect();
+    SamplesBuffer::new(1, RATE, oneshot(samples, RATE))
+}
+
+/// Breakaway's EMP blast: a falling boom under an electric crackle.
+fn emp_boom() -> Clip {
+    const RATE: u32 = 24000;
+    let len = (RATE as f32 * 1.4) as usize;
+    let mut phase = 0_f32;
+    let mut noise = 0x1234_5678_u32;
+    let samples = (0..len)
+        .map(|i| {
+            let t = i as f32 / RATE as f32;
+            let freq = 30. + 140. * (-t * 4.).exp();
+            phase += freq / RATE as f32;
+            noise ^= noise << 13;
+            noise ^= noise >> 17;
+            noise ^= noise << 5;
+            let hiss = (noise as f32 / u32::MAX as f32 - 0.5) * 2.;
+            let boom = (phase * std::f32::consts::TAU).sin() * (-t * 2.6).exp();
+            let crackle = hiss * (-t * 7.).exp() * 0.45;
+            (boom * 0.9 + crackle) * 0.8
+        })
+        .collect();
+    SamplesBuffer::new(1, RATE, oneshot(samples, RATE))
+}
+
 fn pcm(bytes: &[u8], rate: u32) -> Clip {
     SamplesBuffer::new(1, rate, oneshot(samples(bytes), rate))
 }
@@ -1222,6 +1264,12 @@ pub struct Sound {
     /// Bunting lines heard going up, and lines already warned of.
     strung: Vec<u32>,
     warned: Vec<u32>,
+    /// Breakaway (v52): the siren and boom, and the objects already heard.
+    siren: Clip,
+    boom: Clip,
+    heard: Vec<u32>,
+    egg_beat: u16,
+    gadget: u8,
 }
 impl Sound {
     pub fn open() -> Option<Self> {
@@ -1312,6 +1360,11 @@ impl Sound {
             heard_joust: 0,
             strung: Vec::new(),
             warned: Vec::new(),
+            siren: siren(),
+            boom: emp_boom(),
+            heard: Vec::new(),
+            egg_beat: 0,
+            gadget: 0,
         })
     }
     fn effect(&self, clip: &Clip, volume: f32, speed: f32) {
@@ -1579,6 +1632,76 @@ impl Sound {
                     self.in_world(&self.flap, levels, cutoff, effects * 0.7, 1.7);
                 }
             }
+        }
+        // Breakaway (v52): the siren, the blast, crates landing, the lasso
+        // and hook, and the hot egg ticking faster on your saddle.
+        let live: Vec<u32> = s.arena.objects.iter().map(|o| o.id).collect();
+        self.heard.retain(|id| live.contains(id));
+        for o in &s.arena.objects {
+            use peck_session::ObjectKind as K;
+            if !matches!(
+                o.kind,
+                K::EmpWarning | K::EmpBlast | K::Lasso | K::Hook | K::Crate
+            ) {
+                continue;
+            }
+            let at = peck_session::unpack(o.xyz);
+            let landed = o.kind != K::Crate
+                || s.arena
+                    .map
+                    .trace(at + Vec3::Y * 0.2, Vec3::NEG_Y * 1.2, 0., 0.)
+                    .is_some();
+            if self.heard.contains(&o.id) || !landed {
+                continue;
+            }
+            self.heard.push(o.id);
+            if discontinuity {
+                continue;
+            }
+            let distance = at.distance(s.own.pos);
+            let (levels, cutoff) = arena_stereo(s.arena.map, view, at, 0.02);
+            match o.kind {
+                K::EmpWarning if distance < 90. => {
+                    let near = 1. - (distance / 90.).min(1.);
+                    self.in_world(
+                        &self.siren,
+                        levels,
+                        cutoff,
+                        effects * (0.35 + 0.65 * near),
+                        1.,
+                    );
+                }
+                K::EmpBlast if distance < 120. => {
+                    let near = 1. - (distance / 120.).min(1.);
+                    self.in_world(&self.boom, levels, cutoff, effects * (0.4 + 0.6 * near), 1.);
+                    self.in_world(&self.effects[0], levels, cutoff, effects * near, 0.6);
+                }
+                K::Lasso | K::Hook if distance < 50. => {
+                    self.in_world(&self.flap, levels, cutoff, effects * 0.8, 1.9);
+                    self.in_world(&self.rack, levels, cutoff, effects * 0.6, 1.3);
+                }
+                K::Crate if distance < 140. => {
+                    self.in_world(&self.landing, levels, cutoff, effects * 0.9, 0.7);
+                }
+                _ => {}
+            }
+        }
+        // A gadget taken from a crate.
+        let gadget = s.breakaway.map_or(0, |b| b.gadget);
+        if gadget != 0 && self.gadget == 0 && !discontinuity {
+            self.effect(&self.rack, effects, 1.1);
+            self.call(3, race_calls * 0.8);
+        }
+        self.gadget = gadget;
+        if let Some(b) = s.breakaway.filter(|b| b.egg > 0) {
+            // Ticks faster as the hatch nears.
+            let gap = (8 + b.egg / 6).min(40);
+            if b.egg < self.egg_beat.saturating_sub(gap) || self.egg_beat == 0 {
+                self.egg_beat = b.egg;
+                self.effect(&self.effects[BELL], effects * 0.7, 1.6);
+            }
+        } else {
+            self.egg_beat = 0;
         }
         // A joust: a crunch and a buck where it happened, once each.
         let jousts: Vec<&KillRecord> = feed

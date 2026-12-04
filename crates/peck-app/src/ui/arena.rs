@@ -310,8 +310,8 @@ pub(super) fn arena_menu(
 fn twist_switch(p: &mut Panel<'_>, bounds: [f32; 4], settings: &mut Settings) {
     use peck_session::Twists;
     let [x, y, width, height] = bounds;
-    let first = (width - 12.) * 0.376;
-    let second = (width - 12.) * 0.346;
+    let first = (width - 12.) * 0.35;
+    let second = (width - 12.) * 0.31;
     let third = width - 12. - first - second;
     // Furthest run scores a free-for-all only.
     let ffa = settings.skirmish_mode == peck_session::Mode::FreeForAll;
@@ -334,7 +334,11 @@ fn twist_switch(p: &mut Panel<'_>, bounds: [f32; 4], settings: &mut Settings) {
             settings.twists.with(Twists::FURTHEST_RUN, true)
         } else {
             settings.twists.with(
-                Twists::NOBODY_DIES | Twists::ANY_SADDLE | Twists::FURTHEST_RUN | Twists::BUNTING,
+                Twists::NOBODY_DIES
+                    | Twists::ANY_SADDLE
+                    | Twists::FURTHEST_RUN
+                    | Twists::BUNTING
+                    | Twists::BREAKAWAY,
                 false,
             )
         };
@@ -349,19 +353,29 @@ fn twist_switch(p: &mut Panel<'_>, bounds: [f32; 4], settings: &mut Settings) {
                 .with(Twists::NOBODY_DIES | Twists::ANY_SADDLE, true)
         };
     }
+    // The third chip: off, Breakaway, Bunting, then off again. Both need
+    // Nobody dies, and both use Use (F), so only one is on at a time.
+    let breakaway = settings.twists.breakaway();
     let bunting = settings.twists.bunting();
+    let label = if bunting { "Bunting" } else { "Breakaway" };
     if chip(
         p,
         [x + first + second + 12., y, third, height],
-        "Bunting",
-        bunting,
+        label,
+        breakaway || bunting,
     ) {
-        settings.twists = if bunting {
+        settings.twists = if breakaway {
+            settings
+                .twists
+                .with(Twists::BREAKAWAY, false)
+                .with(Twists::BUNTING, true)
+        } else if bunting {
             settings.twists.with(Twists::BUNTING, false)
         } else {
             settings
                 .twists
-                .with(Twists::NOBODY_DIES | Twists::BUNTING, true)
+                .with(Twists::BUNTING, false)
+                .with(Twists::NOBODY_DIES | Twists::BREAKAWAY, true)
         };
     }
 }

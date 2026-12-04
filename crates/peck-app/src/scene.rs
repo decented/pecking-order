@@ -1797,7 +1797,13 @@ impl Scene {
                         } else {
                             graphics(other.position())
                         },
-                        other.yaw as f32 * std::f32::consts::PI / 32768.,
+                        if s.twists.breakaway() {
+                            other.heading
+                        } else {
+                            other.yaw
+                        } as f32
+                            * std::f32::consts::PI
+                            / 32768.,
                         2.12,
                         other.id,
                         other.speed as f32 / 7.,
@@ -1853,6 +1859,14 @@ impl Scene {
                         ));
                     }
                     peck_session::ObjectKind::Bunting => combat_fx::bunting(&mut dyns, o, clock),
+                    peck_session::ObjectKind::Crate
+                    | peck_session::ObjectKind::EmpWarning
+                    | peck_session::ObjectKind::EmpBlast
+                    | peck_session::ObjectKind::Lasso
+                    | peck_session::ObjectKind::Hook
+                    | peck_session::ObjectKind::HotEgg => {
+                        combat_fx::breakaway_object(&mut dyns, o, s.arena.map, clock)
+                    }
                     peck_session::ObjectKind::Explosion => {
                         let age = 1. - f32::from(o.life_left) / peck_session::BLAST_TICKS as f32;
                         combat_fx::egg_burst(

@@ -134,6 +134,13 @@ fn capture_combat_poses() -> Result<()> {
         ("joust-own-beak", Weapon::Laser, false, false),
         ("bunting-10m", Weapon::Laser, false, false),
         ("bunting-30m", Weapon::Laser, false, false),
+        ("breakaway-crates", Weapon::Laser, false, false),
+        ("breakaway-emp-siren", Weapon::Laser, false, false),
+        ("breakaway-emp-blast", Weapon::Laser, false, false),
+        ("breakaway-lasso-hook", Weapon::Laser, false, false),
+        ("breakaway-lasso", Weapon::Laser, false, false),
+        ("breakaway-hook", Weapon::Laser, false, false),
+        ("breakaway-hot-egg", Weapon::Laser, false, false),
     ] {
         snap.tick += 24;
         snap.own.shot = if local && weapon == Weapon::Laser {
@@ -452,6 +459,125 @@ fn capture_combat_poses() -> Result<()> {
                     .map(|c| (c * 128.) as i16),
                 yaw: 16384,
             });
+        }
+        if name.starts_with("breakaway-") {
+            snap.arena.map = ArenaId::Coop;
+            snap.own.pos = pos;
+            snap.own.yaw = 0;
+            snap.own.pitch = -1500;
+            snap.own.shot = 0;
+            snap.own.kit.foot_ticks = 0;
+            snap.twists = Twists(Twists::NOBODY_DIES | Twists::BREAKAWAY);
+            snap.others.truncate(1);
+            snap.others[0].xyz = (pos - Vec3::Z * 80.).to_array().map(|c| (c * 128.) as i16);
+            snap.others[0].last_shot = 0;
+            snap.others[0].hurt_age = u8::MAX;
+            snap.others[0].hp = 100;
+            let at = |v: Vec3| (pos + v).to_array().map(|c| (c * 128.) as i16);
+            let object = |id, kind, xyz, life_left, yaw, velocity| ObjectView {
+                velocity,
+                id,
+                kind,
+                life_left,
+                livery: 0,
+                xyz,
+                yaw,
+            };
+            match name {
+                "breakaway-crates" => {
+                    snap.arena.objects.push(object(
+                        20,
+                        ObjectKind::Crate,
+                        at(Vec3::new(-3., 0., 12.)),
+                        255,
+                        1,
+                        [0; 3],
+                    ));
+                    snap.arena.objects.push(object(
+                        21,
+                        ObjectKind::Crate,
+                        at(Vec3::new(5., 14., 30.)),
+                        255,
+                        4,
+                        [0; 3],
+                    ));
+                }
+                "breakaway-emp-siren" => {
+                    snap.arena.objects.push(object(
+                        22,
+                        ObjectKind::EmpWarning,
+                        at(Vec3::new(0., 0., 14.)),
+                        70,
+                        0,
+                        [0; 3],
+                    ));
+                }
+                "breakaway-emp-blast" => {
+                    snap.arena.objects.push(object(
+                        23,
+                        ObjectKind::EmpBlast,
+                        at(Vec3::new(0., 0., 16.)),
+                        26,
+                        0,
+                        [0; 3],
+                    ));
+                }
+                "breakaway-lasso" => {
+                    snap.others[0].xyz = at(Vec3::new(1.5, 0., 12.));
+                    snap.others[0].mounted = true;
+                    snap.arena.objects.push(object(
+                        24,
+                        ObjectKind::Lasso,
+                        at(Vec3::new(1.5, 0., 12.)),
+                        20,
+                        0,
+                        [-2, 0, -11],
+                    ));
+                }
+                "breakaway-hook" => {
+                    snap.arena.objects.push(object(
+                        25,
+                        ObjectKind::Hook,
+                        at(Vec3::new(-9., 3., 20.)),
+                        2,
+                        0,
+                        [9, -3, -20],
+                    ));
+                }
+                "breakaway-lasso-hook" => {
+                    snap.others[0].xyz = at(Vec3::new(1.5, 0., 12.));
+                    snap.others[0].heading = 0;
+                    snap.others[0].mounted = true;
+                    snap.arena.objects.push(object(
+                        24,
+                        ObjectKind::Lasso,
+                        at(Vec3::new(1.5, 0., 12.)),
+                        20,
+                        0,
+                        [-2, 0, -11],
+                    ));
+                    snap.arena.objects.push(object(
+                        25,
+                        ObjectKind::Hook,
+                        at(Vec3::new(-9., 3., 20.)),
+                        2,
+                        0,
+                        [9, -3, -20],
+                    ));
+                }
+                _ => {
+                    snap.others[0].xyz = at(Vec3::new(0., 0., 8.));
+                    snap.others[0].mounted = true;
+                    snap.arena.objects.push(object(
+                        26,
+                        ObjectKind::HotEgg,
+                        at(Vec3::new(0., 2.6, 8.)),
+                        90,
+                        0,
+                        [0; 3],
+                    ));
+                }
+            }
         }
         if name == "joust-beak-down" {
             // Two riders crossing in profile 9 m ahead: the near one has the
