@@ -3,6 +3,7 @@ mod aim_assist;
 mod assets;
 mod basic_training;
 mod benchmark;
+mod clip_export;
 #[cfg(test)]
 mod combat_capture;
 mod composite;
@@ -193,6 +194,8 @@ struct GameApp {
     from_cup: bool,
     saved_replays: Vec<viewer::SavedReplay>,
     replay_scan: Option<std::sync::mpsc::Receiver<viewer::SavedReplay>>,
+    /// A clip being written on a worker thread.
+    clip_saving: Option<std::sync::mpsc::Receiver<std::result::Result<PathBuf, String>>>,
     replay_path: String,
     pending_recording: Option<PathBuf>,
     replay_from_library: bool,
@@ -303,6 +306,7 @@ impl GameApp {
             from_cup: false,
             saved_replays: Vec::new(),
             replay_scan: None,
+            clip_saving: None,
             replay_path: String::new(),
             pending_recording,
             replay_from_library: false,
@@ -855,6 +859,16 @@ impl GameApp {
                     self.accum = 0.;
                 }
             }
+            Choice::ReplayClip => {
+                if self.clip_saving.is_some() {
+                    self.status = "Still saving the last clip.".into();
+                } else if let Some(Link::Playback(viewer)) = &mut self.link {
+                    viewer.start_export()?;
+                    self.status = String::new();
+                    self.accum = 0.;
+                    self.request_redraw();
+                }
+            }
             Choice::ReplayPhotoSave => {
                 if let Some(Link::Playback(viewer)) = &mut self.link
                     && viewer.photo.is_some()
@@ -893,6 +907,7 @@ impl GameApp {
             | Choice::ReplaySpeed
             | Choice::ReplayCamera => {
                 if let Some(Link::Playback(viewer)) = &mut self.link {
+                    viewer.export = None;
                     match opt {
                         Choice::ReplaySpeed => viewer.half_speed = !viewer.half_speed,
                         Choice::ReplayCamera => viewer.chase = !viewer.chase,
@@ -2285,12 +2300,58 @@ impl GameApp {
             .viewport_output
             .get(&egui::ViewportId::ROOT)
             .and_then(|viewport| Instant::now().checked_add(viewport.repaint_delay));
-        if let Some(Link::Playback(viewer)) = &mut self.link
-            && std::mem::take(&mut viewer.shutter)
-        {
-            d.photo_to = Some(photo_path());
+        if let Some(Link::Playback(viewer)) = &mut self.link {
+            if std::mem::take(&mut viewer.shutter) {
+                d.photo_to = Some(photo_path());
+            }
+            if viewer.export.is_some() && !viewer.seeking() {
+                d.grab_world = Some(CLIP_WIDTH);
+            }
         }
         d.draw(output, draw_world);
+        if let Some(grab) = d.grabbed.take()
+            && let Some(Link::Playback(viewer)) = &mut self.link
+            && let Some(clip) = &mut viewer.export
+        {
+            let next = match grab {
+                Ok(image) => {
+                    clip.frames.push(image);
+                    viewer.step_export()
+                }
+                Err(error) => {
+                    viewer.export = None;
+                    Err(error.into())
+                }
+            };
+            match next {
+                Ok(Some(frames)) => {
+                    self.status = "Saving the clip…".into();
+                    self.clip_saving = Some(clip_export::spawn(
+                        frames,
+                        clip_export::clip_path(&data_dir()),
+                    ));
+                }
+                Ok(None) => {}
+                Err(error) => {
+                    viewer.export = None;
+                    self.status = format!("Couldn’t save the clip. {error}");
+                }
+            }
+        }
+        if let Some(saving) = &self.clip_saving
+            && let Ok(saved) = saving.try_recv()
+        {
+            self.clip_saving = None;
+            self.status = match saved {
+                Ok(path) => format!("Clip saved to {}", path.display()),
+                Err(error) => format!("Couldn’t save the clip. {error}"),
+            };
+        }
+        if self.clip_saving.is_some()
+            || matches!(&self.link, Some(Link::Playback(v)) if v.export.is_some())
+        {
+            d.window.request_redraw();
+        }
         if let Some(saved) = d.photo_saved.take() {
             self.status = match saved {
                 Ok(path) => format!("Photo saved to {}", path.display()),
@@ -2585,6 +2646,7 @@ impl ApplicationHandler<AccessibilityEvent> for GameApp {
                                     | KeyCode::Period
                                     | KeyCode::BracketLeft
                                     | KeyCode::BracketRight
+                                    | KeyCode::KeyC
                             )
                         {
                             let Some(Link::Playback(viewer)) = &self.link else {
@@ -2593,6 +2655,7 @@ impl ApplicationHandler<AccessibilityEvent> for GameApp {
                             let transport = viewer.controls();
                             let command = match k {
                                 KeyCode::Space => Choice::ReplayToggle,
+                                KeyCode::KeyC => Choice::ReplayClip,
                                 KeyCode::Comma => Choice::ReplayFrame(false),
                                 KeyCode::Period => Choice::ReplayFrame(true),
                                 KeyCode::ArrowLeft | KeyCode::PageUp => Choice::ReplayRewind,
@@ -2735,6 +2798,9 @@ impl ApplicationHandler<AccessibilityEvent> for GameApp {
         }
     }
 }
+/// Width in pixels of exported clips.
+const CLIP_WIDTH: u32 = 480;
+
 /// Where photo mode saves the next picture: a "photos" folder beside the
 /// replays, named by the time it was taken.
 fn photo_path() -> std::path::PathBuf {

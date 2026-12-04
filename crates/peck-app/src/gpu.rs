@@ -43,6 +43,10 @@ pub struct Display {
     pub photo_saved: Option<std::result::Result<std::path::PathBuf, String>>,
     /// The surface can be copied from, so photos are possible.
     photo_ready: bool,
+    /// Grab the next world image (before the HUD), scaled to this width.
+    pub grab_world: Option<u32>,
+    /// The last grabbed world image.
+    pub grabbed: Option<std::result::Result<image::RgbaImage, String>>,
     pub ctx: egui::Context,
     pub crest: egui::TextureHandle,
     pub portraits: egui::TextureHandle,
@@ -219,6 +223,8 @@ impl Display {
             photo_to: None,
             photo_saved: None,
             photo_ready,
+            grab_world: None,
+            grabbed: None,
             window,
             instance: ins,
             surface,
@@ -447,6 +453,14 @@ impl Display {
             self.post
                 .resolve(&mut enc, &self.q, &target, scene.emissive(), None);
         }
+        // A clip frame is the world alone: copy it before the HUD goes on.
+        let grab = self.grab_world.take().map(|width| {
+            if self.photo_ready && draw_world {
+                Ok((width, self.copy_out(&mut enc, &frame.texture)))
+            } else {
+                Err("This display can't be captured.".to_owned())
+            }
+        });
         {
             let pass = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("HUD"),
@@ -469,6 +483,22 @@ impl Display {
             Ok((path, self.copy_out(&mut enc, &frame.texture)))
         });
         self.q.submit(extra.into_iter().chain([enc.finish()]));
+        let size = (self.cfg.width, self.cfg.height);
+        match grab {
+            Some(Ok((width, (buffer, row)))) => {
+                self.grabbed = Some(self.read_back(buffer, row, size).map(|image| {
+                    let height = (size.1 * width / size.0.max(1)).max(1) & !1;
+                    image::imageops::resize(
+                        &image,
+                        width,
+                        height,
+                        image::imageops::FilterType::Triangle,
+                    )
+                }));
+            }
+            Some(Err(error)) => self.grabbed = Some(Err(error)),
+            None => {}
+        }
         match photo {
             Some(Ok((path, (buffer, row)))) => {
                 let size = (self.cfg.width, self.cfg.height);
@@ -539,8 +569,22 @@ impl Display {
         path: std::path::PathBuf,
         buffer: wgpu::Buffer,
         row: u32,
-        (w, h): (u32, u32),
+        size: (u32, u32),
     ) -> std::result::Result<std::path::PathBuf, String> {
+        let image = self.read_back(buffer, row, size)?;
+        if let Some(folder) = path.parent() {
+            std::fs::create_dir_all(folder).map_err(|e| e.to_string())?;
+        }
+        image.save(&path).map_err(|e| e.to_string())?;
+        Ok(path)
+    }
+    /// Wait for a copied frame and unpack it as an opaque RGBA image.
+    fn read_back(
+        &self,
+        buffer: wgpu::Buffer,
+        row: u32,
+        (w, h): (u32, u32),
+    ) -> std::result::Result<image::RgbaImage, String> {
         let (tx, rx) = mpsc::channel();
         buffer
             .slice(..)
@@ -571,12 +615,7 @@ impl Display {
             }
             px[3] = 255;
         }
-        let image = image::RgbaImage::from_raw(w, h, pixels).ok_or("bad frame size")?;
-        if let Some(folder) = path.parent() {
-            std::fs::create_dir_all(folder).map_err(|e| e.to_string())?;
-        }
-        image.save(&path).map_err(|e| e.to_string())?;
-        Ok(path)
+        image::RgbaImage::from_raw(w, h, pixels).ok_or_else(|| "bad frame size".to_owned())
     }
     pub fn render_status(&self) -> String {
         let (width, height) = self.render_size;
