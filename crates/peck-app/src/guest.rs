@@ -1,0 +1,238 @@
+//! Extra local players for split-screen. Each one is a separate network
+//! guest in the same room, with its own pad, aim and rumble, so the host
+//! needs nothing new and the same code works on one computer, over a LAN,
+//! and later over the internet.
+
+use crate::{aim_assist, controls, gamepad, rumble, scene};
+use gilrs::GamepadId;
+use glam::Vec2;
+use peck_session::{Browse, Client, Input, Snapshot};
+use std::net::SocketAddr;
+use std::path::Path;
+
+/// How the main player reached the room, so a guest can follow.
+#[derive(Clone)]
+pub enum Door {
+    /// An address and token, as the host's own client and invitations use.
+    Dial(SocketAddr, String),
+    /// A room found on the LAN.
+    Room(SocketAddr),
+}
+
+enum Link {
+    /// Still looking for the room on the LAN.
+    Searching(Browse, SocketAddr),
+    Joined(Client),
+}
+
+pub struct Guest {
+    /// None only for the QA guest that `PECK_QA_GUEST` adds.
+    pub pad: Option<GamepadId>,
+    /// This player's rider and colours, varied from the main player's.
+    pub livery: u64,
+    link: Link,
+    yaw: f32,
+    pitch: f32,
+    aligned: bool,
+    spawn_tick: u32,
+    controls: controls::RideControls,
+    drive: Vec2,
+    look: Vec2,
+    assist: aim_assist::Assist,
+    rumble: rumble::Watch,
+    /// This player's camera state in the shared scene.
+    pub view: scene::ViewState,
+}
+
+impl Guest {
+    /// Join as local player `number` (2 to 4), looking unlike the main player.
+    pub fn join(
+        data: &Path,
+        pad: Option<GamepadId>,
+        door: &Door,
+        main_livery: u64,
+        number: usize,
+    ) -> Result<Self, String> {
+        let mut looks = peck_session::Appearance::unpack(main_livery);
+        looks.rider = (looks.rider + 7 * (number - 1)) % peck_session::RIDERS;
+        looks.coat = (looks.coat + 2 * (number - 1)) % peck_session::COATS;
+        looks.coat_rgb = None;
+        looks.trim_rgb = None;
+        let livery = looks.pack();
+        let character = looks.rider as u8;
+        let link = match door {
+            Door::Dial(addr, token) => {
+                Link::Joined(Client::dial(data, *addr, token).with_character(character))
+            }
+            Door::Room(addr) => {
+                Link::Searching(Browse::new(data).map_err(|e| e.to_string())?, *addr)
+            }
+        };
+        Ok(Self {
+            pad,
+            livery,
+            link,
+            yaw: 0.,
+            pitch: 0.,
+            aligned: false,
+            spawn_tick: 0,
+            controls: Default::default(),
+            drive: Vec2::ZERO,
+            look: Vec2::ZERO,
+            assist: Default::default(),
+            rumble: Default::default(),
+            view: Default::default(),
+        })
+    }
+
+    pub fn client(&self) -> Option<&Client> {
+        match &self.link {
+            Link::Joined(c) => Some(c),
+            Link::Searching(..) => None,
+        }
+    }
+
+    /// The frame to draw for this player.
+    pub fn frame(&self) -> Option<Snapshot> {
+        self.client().and_then(|c| c.view.frame())
+    }
+
+    /// Network upkeep, once per rendered frame. An error means the room is gone.
+    pub fn poll(&mut self, dt: f32) -> Result<(), String> {
+        if let Link::Searching(browse, addr) = &mut self.link {
+            browse.refresh();
+            let addr = *addr;
+            if let Some(client) = browse.join(addr) {
+                self.link = Link::Joined(
+                    client
+                        .with_character(peck_session::Appearance::unpack(self.livery).rider as u8),
+                );
+            }
+            return Ok(());
+        }
+        if let Link::Joined(c) = &mut self.link {
+            if c.closed.is_none()
+                && let Err(error) = c.poll()
+            {
+                if c.view.finished.is_none() {
+                    return Err(error.to_string());
+                }
+                c.closed = Some(error.to_string());
+            }
+            c.view.elapse(dt);
+        }
+        Ok(())
+    }
+
+    /// Take this pad's sticks and button changes for the frame.
+    pub fn read_pad(&mut self, pad: &gamepad::Other, bindings: &gamepad::Bindings, practice: bool) {
+        self.drive = pad.drive;
+        self.look = pad.look;
+        for &(button, pressed) in &pad.buttons {
+            if let Some(action) = bindings.action(button, practice) {
+                self.controls.set(action, pressed);
+            }
+        }
+    }
+
+    /// Run one simulation tick: turn the look stick into aim and send input.
+    pub fn tick(&mut self, settings: &crate::ui::Settings, riding: bool, dt: f32) {
+        let Link::Joined(c) = &mut self.link else {
+            return;
+        };
+        align(
+            c,
+            &mut self.aligned,
+            &mut self.spawn_tick,
+            &mut self.yaw,
+            &mut self.pitch,
+        );
+        if !self.aligned {
+            return;
+        }
+        if riding && self.look != Vec2::ZERO {
+            let targets = if settings.aim_assist {
+                let scores: Vec<_> = c.view.scores.values().copied().collect();
+                c.view
+                    .latest
+                    .as_ref()
+                    .map(|s| aim_assist::targets(s, &scores))
+                    .unwrap_or_default()
+            } else {
+                Vec::new()
+            };
+            self.assist.step(
+                self.look,
+                &mut self.yaw,
+                &mut self.pitch,
+                &targets,
+                settings.controller_sensitivity,
+                if settings.invert_y { -1. } else { 1. },
+                settings.aim_assist,
+                dt,
+            );
+        } else {
+            self.assist.reset();
+        }
+        let aim = Input {
+            yaw: (self.yaw * 10430.378) as i32 as i16,
+            pitch: (self.pitch * 20860.75) as i16,
+            livery: self.livery,
+            ..Default::default()
+        };
+        let input = if riding {
+            controls::ride_input(self.controls.next_tick(), self.drive, false, aim)
+        } else {
+            self.controls.settle();
+            aim
+        };
+        c.step(input);
+        align(
+            c,
+            &mut self.aligned,
+            &mut self.spawn_tick,
+            &mut self.yaw,
+            &mut self.pitch,
+        );
+    }
+
+    /// The aim the camera should show.
+    pub fn aim(&self) -> Input {
+        Input {
+            yaw: (self.yaw * 10430.378) as i32 as i16,
+            pitch: (self.pitch * 20860.75) as i16,
+            ..Default::default()
+        }
+    }
+
+    pub fn rumble(&mut self, frame: Option<&Snapshot>, live: bool) -> Option<rumble::Pulse> {
+        match frame.filter(|_| live) {
+            Some(s) => self.rumble.observe(s),
+            None => {
+                self.rumble.reset();
+                None
+            }
+        }
+    }
+}
+
+/// Face the way a new life starts, as the main player does.
+fn align(c: &Client, aligned: &mut bool, spawn_tick: &mut u32, yaw: &mut f32, pitch: &mut f32) {
+    let Some(frame) = c.view.latest.as_ref() else {
+        return;
+    };
+    let rider = frame.own;
+    if *aligned && rider.spawn_tick == *spawn_tick {
+        return;
+    }
+    (*yaw, *pitch) = if *aligned {
+        (crate::respawn_yaw(frame), 0.)
+    } else {
+        (
+            f32::from(rider.yaw) / 10430.378,
+            f32::from(rider.pitch) / 20860.75,
+        )
+    };
+    *spawn_tick = rider.spawn_tick;
+    *aligned = true;
+}

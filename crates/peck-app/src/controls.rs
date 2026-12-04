@@ -194,3 +194,43 @@ mod tests {
         assert_eq!(b.label(11), "Unbound");
     }
 }
+
+/// One tick of riding input from the held actions (bit per entry in `KEYS`)
+/// and the analog steering stick. Aim, livery and anything else come from `base`.
+pub fn ride_input(
+    actions: u32,
+    drive: glam::Vec2,
+    carrying: bool,
+    base: peck_session::Input,
+) -> peck_session::Input {
+    use peck_session::{ANALOG_MOVEMENT, CYCLE, EGG_JUMP, FIRE, JUMP, MELEE, SLIDE, USE};
+    let bound = |i: usize| actions & (1u32 << i) != 0;
+    let axis = |a, b| 127 * (i8::from(bound(a)) - i8::from(bound(b)));
+    let buttons = (u8::from(bound(4)) * JUMP)
+        | (u8::from(bound(5) || bound(10)) * SLIDE)
+        | (u8::from(bound(PRIMARY_FIRE)) * FIRE)
+        | (u8::from(bound(11)) * EGG_JUMP)
+        | (u8::from(bound(9)) * 16)
+        | (u8::from(bound(6)) * USE)
+        | (u8::from(bound(7)) * MELEE)
+        | (u8::from(bound(8)) * CYCLE);
+    let mut forward = axis(0, 1);
+    let mut side = axis(3, 2);
+    let analog = forward == 0 && side == 0 && drive != glam::Vec2::ZERO;
+    if analog {
+        forward = (drive.y * 127.).round() as i8;
+        side = (drive.x * 127.).round() as i8;
+    }
+    let choice = if carrying {
+        1
+    } else {
+        (12..15).position(bound).map_or(0, |n| n as u8 + 1)
+    };
+    peck_session::Input {
+        slot: choice | (u8::from(analog) * ANALOG_MOVEMENT),
+        forward,
+        side,
+        buttons: if carrying { buttons & !CYCLE } else { buttons },
+        ..base
+    }
+}
