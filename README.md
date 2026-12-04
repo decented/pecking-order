@@ -12,6 +12,14 @@ You don't need to build anything on Linux or Windows. Download the latest releas
 | Windows 10 and 11 (64-bit) | `Pecking-Order-0.9.41-Windows-x64-Setup.exe` | Run it. It installs for your account without administrator rights, adds **Pecking Order** to the Start menu and can add a desktop shortcut. Uninstall it from Settings → Apps. |
 | Windows, no install | `Pecking-Order-0.9.41-Windows-x64.zip` | Unzip it and run the `.exe`. |
 
+On Debian, Ubuntu or Linux Mint you can add the Pecking Order apt repository instead, so new versions arrive with your normal software updates. Run this once; it also upgrades a copy installed from a downloaded `.deb`:
+
+```sh
+curl -fsSL https://decented.github.io/pecking-order/apt/pecking-order.gpg | sudo tee /usr/share/keyrings/pecking-order.gpg > /dev/null
+echo "deb [arch=amd64 signed-by=/usr/share/keyrings/pecking-order.gpg] https://decented.github.io/pecking-order/apt stable main" | sudo tee /etc/apt/sources.list.d/pecking-order.list
+sudo apt update && sudo apt install pecking-order
+```
+
 Windows may warn about an unrecognised app because the game isn't code-signed: choose **More info** → **Run anyway**. Windows saves settings and recordings under `%LOCALAPPDATA%\pecking-order`.
 
 On Apple Silicon Macs, build from source using the steps below. The macOS build has been smoke-tested on macOS 14.6.1.
