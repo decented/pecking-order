@@ -14,6 +14,7 @@ const LOW_HEALTH: i16 = 30;
 mod cake_hud;
 mod hurt;
 mod progress;
+mod run_hud;
 mod stats;
 pub mod training;
 const PICKUP_MARKER_HEIGHT: f32 = 1.65;
@@ -1073,10 +1074,17 @@ mod wording {
         TWISTS.with(Cell::get)
     }
     pub fn knock_offs() -> bool {
-        twists().nobody_dies()
+        twists().nobody_dies() && !furthest()
     }
-    /// "frag" or "knock-off", and its plural.
+    /// Furthest run: the score is metres.
+    pub fn furthest() -> bool {
+        twists().furthest_run()
+    }
+    /// "frag", "knock-off" or "metre", and its plural.
     pub fn point(count: i32) -> &'static str {
+        if furthest() {
+            return if count == 1 { "metre" } else { "metres" };
+        }
         match (knock_offs(), count == 1) {
             (false, true) => "frag",
             (false, false) => "frags",
@@ -1095,7 +1103,13 @@ mod wording {
 
 pub fn paint(ui: &mut Ui, m: Menu<'_>) -> Option<Choice> {
     wording::set(match (m.page, m.frame) {
-        (Page::SkirmishSelect | Page::HostSelect, _) | (_, None) => m.settings.twists,
+        (Page::SkirmishSelect | Page::HostSelect, _) | (_, None) => {
+            let ffa = m.settings.skirmish_mode == peck_session::Mode::FreeForAll;
+            m.settings.twists.with(
+                peck_session::Twists::FURTHEST_RUN,
+                m.settings.twists.0 & peck_session::Twists::FURTHEST_RUN != 0 && ffa,
+            )
+        }
         (_, Some(frame)) => frame.twists,
     });
     let screen = ui.max_rect();
@@ -1815,6 +1829,19 @@ pub fn paint(ui: &mut Ui, m: Menu<'_>) -> Option<Choice> {
         }
         let w = screen.width() / scale;
         let h = screen.height() / scale;
+        // Furthest run: each rival's place and run, and the crown.
+        if let Some(view) = s.furthest.as_ref().filter(|_| !m.heat) {
+            run_hud::overheads(
+                &p,
+                screen,
+                s,
+                view,
+                m.scores,
+                &project,
+                m.viewpoint.position,
+            );
+            run_hud::crown_marker(&p, screen, s, view, m.matrix, m.scores);
+        }
         // King of the Cake: the cake or its carrier, marked through walls.
         let cake = s.cake.as_ref().filter(|_| !s.practice && !m.heat);
         if let Some(cake) = cake {
@@ -1949,7 +1976,9 @@ pub fn paint(ui: &mut Ui, m: Menu<'_>) -> Option<Choice> {
                         s.own.score,
                         wording::target(s.version, m.scores.len()),
                         // The clock sits beside this line: keep it short.
-                        if wording::knock_offs() {
+                        if wording::furthest() {
+                            "m"
+                        } else if wording::knock_offs() {
                             "KOs"
                         } else {
                             "frags"
@@ -1966,7 +1995,10 @@ pub fn paint(ui: &mut Ui, m: Menu<'_>) -> Option<Choice> {
                     true,
                 );
                 let target = wording::target(s.version, m.scores.len());
-                let (line, point) = race_position(m.scores, s.id, s.own.score, target);
+                let (line, point) = match (&s.furthest, m.heat) {
+                    (Some(view), false) => run_hud::status_line(m.scores, s.id, view),
+                    _ => race_position(m.scores, s.id, s.own.score, target),
+                };
                 p.text(
                     32.,
                     75.,
@@ -2051,6 +2083,16 @@ pub fn paint(ui: &mut Ui, m: Menu<'_>) -> Option<Choice> {
                 let cake_feed = cake_hud::feed(&p, w - 20., below, s.tick, cake, m.roster);
                 upper_panel = upper_panel.union(cake_feed);
                 cake_hud::banner(&p, w, s, cake, m.scores);
+            }
+            // Furthest run: the pecking order under the feed.
+            if let Some(view) = s.furthest.as_ref().filter(|_| !m.heat && !m.scoreboard) {
+                let below = if upper_panel.is_finite() {
+                    (upper_panel.bottom() - screen.top()) / scale + 6.
+                } else {
+                    20.
+                };
+                let bottom = run_hud::ladder_board(&p, w - 220., below, m.scores, s.id, view);
+                upper_panel = upper_panel.union(p.rect(w - 220., below, 200., bottom - below));
             }
         }
         if let Some(objective) = m.training.objective {
@@ -3882,12 +3924,19 @@ pub fn paint(ui: &mut Ui, m: Menu<'_>) -> Option<Choice> {
                         if let Some(detail) = &result.detail {
                             p.text(40., base + 252., 18., detail, PAPER, false);
                         }
+                        // Furthest run: your longest run and flight, and
+                        // time in the saddle.
+                        let run_line = s.furthest.as_ref().map(run_hud::result_line);
+                        let below_detail = if result.detail.is_some() {
+                            base + 280.
+                        } else {
+                            base + 254.
+                        };
+                        if let Some(line) = &run_line {
+                            p.text(40., below_detail - 2., 15., line, MINT, false);
+                        }
                         if !medals.is_empty() {
-                            let y = if result.detail.is_some() {
-                                base + 280.
-                            } else {
-                                base + 254.
-                            };
+                            let y = below_detail + if run_line.is_some() { 24. } else { 0. };
                             medal_list(&p, 40., y, bw, base + 334. + shift - y, &medals);
                         }
                         let medals = if medals.is_empty() {
@@ -3897,7 +3946,10 @@ pub fn paint(ui: &mut Ui, m: Menu<'_>) -> Option<Choice> {
                         };
                         let detail = result
                             .detail
-                            .map_or_else(String::new, |text| format!(" {text}."));
+                            .into_iter()
+                            .chain(run_line)
+                            .map(|text| format!(" {text}."))
+                            .collect::<String>();
                         p.announce(
                             p.rect(40., base + 138., bw, 136.),
                             egui::Id::new("match result"),
@@ -5782,7 +5834,9 @@ struct MatchResult {
 
 /// Standings column headings: what a rider scores and what they suffer.
 fn score_columns() -> (&'static str, &'static str) {
-    if wording::knock_offs() {
+    if wording::furthest() {
+        ("METRES", "THROWN")
+    } else if wording::knock_offs() {
         ("K-OFFS", "THROWN")
     } else {
         ("FRAGS", "DEATHS")
@@ -5901,7 +5955,9 @@ fn match_result(scores: &[ScoreEntry], id: u64, version: u8) -> Option<MatchResu
     Some(MatchResult {
         headline,
         reason: if leader.frags >= wording::target(version, scores.len()) {
-            if wording::knock_offs() {
+            if wording::furthest() {
+                "Distance reached"
+            } else if wording::knock_offs() {
                 "Knock-off target reached"
             } else {
                 "Frag limit reached"
@@ -8576,22 +8632,38 @@ fn arena_menu(p: &mut Panel<'_>, screen: Rect, base: f32, m: Menu<'_>) -> Option
     None
 }
 
-/// The experimental "Nobody dies" rules, shared by the skirmish and LAN host
-/// pages: one chip that turns them on and off.
-/// Two lit chips: Nobody dies, and Any saddle, which needs it and so turns
+/// The experimental rules, shared by the skirmish and LAN host pages. The
+/// first chip picks the scoring: off, Nobody dies (knock-offs), or Furthest
+/// run (metres, free-for-all only). Any saddle needs Nobody dies and so turns
 /// it on.
 fn twist_switch(p: &mut Panel<'_>, bounds: [f32; 4], settings: &mut Settings) {
     use peck_session::Twists;
     let [x, y, width, height] = bounds;
     let first = (width - 6.) * 0.52;
+    // Furthest run scores a free-for-all only.
+    let ffa = settings.skirmish_mode == peck_session::Mode::FreeForAll;
     let on = settings.twists.nobody_dies();
-    if chip(p, [x, y, first, height], "Nobody dies", on) {
-        settings.twists = if on {
+    let furthest = ffa && settings.twists.furthest_run();
+    let label = if furthest {
+        "Furthest run"
+    } else {
+        "Nobody dies"
+    };
+    // One chip for the scoring: off, Nobody dies (knock-offs), Furthest run
+    // (metres), then off again.
+    if chip(p, [x, y, first, height], label, on) {
+        settings.twists = if !on {
             settings
                 .twists
-                .with(Twists::NOBODY_DIES | Twists::ANY_SADDLE, false)
+                .with(Twists::NOBODY_DIES, true)
+                .with(Twists::FURTHEST_RUN, false)
+        } else if !furthest && ffa {
+            settings.twists.with(Twists::FURTHEST_RUN, true)
         } else {
-            settings.twists.with(Twists::NOBODY_DIES, true)
+            settings.twists.with(
+                Twists::NOBODY_DIES | Twists::ANY_SADDLE | Twists::FURTHEST_RUN,
+                false,
+            )
         };
     }
     let saddle = settings.twists.any_saddle();

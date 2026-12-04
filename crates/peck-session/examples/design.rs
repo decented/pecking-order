@@ -5,6 +5,9 @@
 //! bot matches under the classic rules and under each twist, and fails if a
 //! twist's matches stall, keep riders off their birds too long, let shooing
 //! cost more than about two seconds, or strand a rider without a loose bird.
+//! Furthest run must also end on its distance in 4–8 minutes with at least
+//! six lead changes, put a rider who never attacks in the bottom half, and
+//! score about the same metres a minute on every arena.
 //!
 //! `... --example design -- FILE.peck ...` replays recordings instead and
 //! reports human seats and bot seats separately. Bot figures say whether the
@@ -251,6 +254,169 @@ fn bots_run(twists: Twists, label: &str) -> Result<(Tally, Summary)> {
     Ok((tally, summary))
 }
 
+/// One Furthest run match, as the probe sees it.
+struct Race {
+    map: ArenaId,
+    minutes: f32,
+    lead_changes: u32,
+    /// 1 for the winner, 8 for last, of the bot that never attacks.
+    pacifist_rank: usize,
+    /// Mean score per rider per minute.
+    metres_a_minute: f32,
+    furlong_at: Option<f32>,
+    winner_score: i16,
+    longest_run: f32,
+    longest_flight: f32,
+    /// Share of all metres scored that came from knock-off bonuses.
+    bonus_share: f32,
+}
+
+/// Furthest run: 18 matches, six seeds on each arena, with one bot holding
+/// its fire throughout.
+fn furthest_run(
+    twists: Twists,
+    riders: u8,
+    pacifist_on: bool,
+    label: &str,
+) -> Result<(Tally, Summary, Vec<Race>)> {
+    let mut tally = Tally::default();
+    let mut races = Vec::new();
+    let mut kills = [0u32; 6];
+    for map in ArenaId::ALL {
+        for seed in [19u64, 142, 318, 7, 2024, 555] {
+            let rules = Rules {
+                map,
+                bots: riders,
+                seats: riders,
+                difficulty: 1,
+                twists,
+                ..Rules::default()
+            };
+            let mut g = Game::new(rules, seed);
+            let bots: Vec<u64> = g.scores().map(|s| s.id).collect();
+            let pacifist = bots[(seed % u64::from(riders)) as usize];
+            if pacifist_on {
+                g.hold_fire(pacifist);
+            }
+            let index = tally.matches;
+            let (mut crown, mut lead_changes, mut furlong_at) = (None, 0, None);
+            while g.outcome().is_none() && g.tick_no <= MATCH_TICKS {
+                g.tick(Time::at_tick(u64::from(g.tick_no + 1), HZ)?)?;
+                tally.observe(index, &g, &bots);
+                let now = g.crown();
+                if now.is_some() && crown.is_some() && now != crown {
+                    lead_changes += 1;
+                }
+                if now.is_some() {
+                    crown = now;
+                }
+                if furlong_at.is_none() && g.final_furlong() {
+                    furlong_at = Some(g.tick_no as f32 / (60. * HZ as f32));
+                }
+            }
+            let minutes = g.tick_no as f32 / (60. * HZ as f32);
+            tally.matches += 1;
+            tally.minutes.push(minutes);
+            if g.tick_no < MATCH_TICKS {
+                tally.on_target += 1;
+            }
+            for (k, v) in kills.iter_mut().zip(g.kills) {
+                *k += v;
+            }
+            let mut order: Vec<(i16, u64)> = g.scores().map(|e| (e.frags, e.id)).collect();
+            order.sort_by_key(|&(score, id)| (std::cmp::Reverse(score), id));
+            let total: i32 = order.iter().map(|&(score, _)| i32::from(score)).sum();
+            races.push(Race {
+                map,
+                minutes,
+                lead_changes,
+                pacifist_rank: 1 + order.iter().position(|&(_, id)| id == pacifist).unwrap(),
+                metres_a_minute: total as f32 / order.len() as f32 / minutes,
+                furlong_at,
+                winner_score: order[0].0,
+                longest_run: bots.iter().map(|&id| g.longest_run(id)).fold(0., f32::max),
+                longest_flight: bots
+                    .iter()
+                    .map(|&id| g.longest_flight(id))
+                    .fold(0., f32::max),
+                bonus_share: bots.iter().map(|&id| g.bonus_metres(id)).sum::<f32>()
+                    / total.max(1) as f32,
+            });
+        }
+    }
+    tally.kills = kills;
+    let summary = tally.report(label, None);
+    for race in &races {
+        println!(
+            "    {:?}: {:.1} min, winner {} m, {} lead changes, pacifist {}th, {:.0}% from bonuses, {:.0} m/min a rider, furlong from {}, longest run {:.0} m, flight {:.0} m",
+            race.map,
+            race.minutes,
+            race.winner_score,
+            race.lead_changes,
+            race.pacifist_rank,
+            100. * race.bonus_share,
+            race.metres_a_minute,
+            race.furlong_at
+                .map_or("-".into(), |m| format!("{m:.1} min")),
+            race.longest_run,
+            race.longest_flight,
+        );
+    }
+    Ok((tally, summary, races))
+}
+
+/// `pacifist` names the field size when one bot never attacked.
+fn check_races(label: &str, pacifist: Option<u8>, races: &[Race], failures: &mut Vec<String>) {
+    let mut fail = |what: String| failures.push(format!("{label}: {what}"));
+    let short = races
+        .iter()
+        .filter(|r| !(4.0..=8.0).contains(&r.minutes))
+        .count();
+    if short > 0 {
+        fail(format!(
+            "{short} of {} matches outside 4–8 minutes",
+            races.len()
+        ));
+    }
+    let by_map: Vec<f32> = ArenaId::ALL
+        .iter()
+        .map(|&map| {
+            let v: Vec<f32> = races
+                .iter()
+                .filter(|r| r.map == map)
+                .map(|r| r.metres_a_minute)
+                .collect();
+            v.iter().sum::<f32>() / v.len().max(1) as f32
+        })
+        .collect();
+    println!("    metres a minute a rider by arena {by_map:.0?}");
+    let (lo, hi) = by_map
+        .iter()
+        .fold((f32::MAX, 0f32), |(lo, hi), &m| (lo.min(m), hi.max(m)));
+    if hi > lo * 1.25 {
+        fail(format!(
+            "metres a minute differ by {:.0}% across the arenas",
+            100. * (hi / lo - 1.)
+        ));
+    }
+    let Some(riders) = pacifist else {
+        return;
+    };
+    let few = races.iter().filter(|r| r.lead_changes < 6).count();
+    if few > 0 {
+        fail(format!("{few} matches with fewer than six lead changes"));
+    }
+    let top = races
+        .iter()
+        .filter(|r| r.pacifist_rank <= usize::from(riders) / 2)
+        .count();
+    if top > 0 {
+        fail(format!(
+            "the rider who never attacks finished in the top half {top} times"
+        ));
+    }
+}
+
 fn recordings(paths: &[String]) -> Result<()> {
     let mut tally = Tally::default();
     let mut kills = [0u32; 6];
@@ -286,17 +452,34 @@ fn main() -> Result<()> {
         return recordings(&paths);
     }
     let nobody_dies = Twists::default().with(Twists::NOBODY_DIES, true);
-    bots_run(Twists::default(), "Classic, 8 Club bots")?;
+    // `PROBE=furthest` runs only the Furthest run matches.
+    let only_furthest = std::env::var("PROBE").as_deref() == Ok("furthest");
+    if !only_furthest {
+        bots_run(Twists::default(), "Classic, 8 Club bots")?;
+    }
     let mut failures = Vec::new();
-    for (twists, label) in [
+    let others = [
         (nobody_dies, "Nobody dies, 8 Club bots"),
         (
             nobody_dies.with(Twists::ANY_SADDLE, true),
             "Nobody dies with any saddle, 8 Club bots",
         ),
-    ] {
+    ];
+    for (twists, label) in others.into_iter().filter(|_| !only_furthest) {
         let (tally, run) = bots_run(twists, label)?;
         check(label, &tally, &run, &mut failures);
+    }
+    let furthest = nobody_dies.with(Twists::FURTHEST_RUN, true);
+    let label = "Furthest run, 8 Club bots, one never attacks";
+    let (tally, run, races) = furthest_run(furthest, 8, true, label)?;
+    check(label, &tally, &run, &mut failures);
+    check_races(label, Some(8), &races, &mut failures);
+    // Smaller fields only report how long they run: few bots on a big arena
+    // spend a lot of time looking for each other, which people don't.
+    for riders in [4, 2] {
+        let label = format!("Furthest run, {riders} Club bots");
+        let (_, _, races) = furthest_run(furthest, riders, false, &label)?;
+        check_races(&label, None, &races, &mut Vec::new());
     }
     if failures.is_empty() {
         Ok(())
