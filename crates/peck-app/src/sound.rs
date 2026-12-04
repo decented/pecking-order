@@ -2895,15 +2895,24 @@ mod tests {
         for entry in std::fs::read_dir(dir).unwrap() {
             let path = entry.unwrap().path();
             let name = path.file_stem().unwrap().to_string_lossy().into_owned();
-            if path.extension().is_none_or(|e| e != "pcm") || ["wind", "belly-slide"].contains(&name.as_str()) {
+            if path.extension().is_none_or(|e| e != "pcm")
+                || ["wind", "belly-slide"].contains(&name.as_str())
+            {
                 continue;
             }
-            let rate = if name.starts_with("fire-") { FIRE_RATE } else { 24000 };
+            let rate = if name.starts_with("fire-") {
+                FIRE_RATE
+            } else {
+                24000
+            };
             let s = oneshot(samples(&std::fs::read(&path).unwrap()), rate);
             if s.is_empty() {
                 continue;
             }
-            assert!(s[0].abs() < 0.01 && s[s.len() - 1].abs() < 0.01, "{name} clicks at an end");
+            assert!(
+                s[0].abs() < 0.01 && s[s.len() - 1].abs() < 0.01,
+                "{name} clicks at an end"
+            );
             let step = s.windows(2).map(|w| (w[1] - w[0]).abs()).fold(0., f32::max);
             assert!(step < 0.6, "{name} jumps {step} between samples");
         }

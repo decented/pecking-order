@@ -225,6 +225,10 @@ fn align(c: &Client, aligned: &mut bool, spawn_tick: &mut u32, yaw: &mut f32, pi
     if *aligned && rider.spawn_tick == *spawn_tick {
         return;
     }
+    if *aligned && crate::remounted(frame) {
+        *spawn_tick = rider.spawn_tick;
+        return;
+    }
     (*yaw, *pitch) = if *aligned {
         (crate::respawn_yaw(frame), 0.)
     } else {
