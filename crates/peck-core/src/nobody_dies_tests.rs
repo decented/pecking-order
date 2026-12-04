@@ -178,3 +178,40 @@ fn remounting_gives_the_shield_and_full_grip() {
     assert_eq!(back.hp, 100);
     assert!(game.shielded(&back), "shielded after remounting");
 }
+
+#[test]
+fn speed_bands_read_from_the_birds_speed() {
+    assert_eq!(SpeedBand::of(5.), SpeedBand::Walk);
+    assert_eq!(SpeedBand::of(12.), SpeedBand::Trot);
+    assert_eq!(SpeedBand::of(GALLOP_SPEED), SpeedBand::Gallop);
+    assert_eq!(SpeedBand::of(31.), SpeedBand::Redline);
+}
+
+#[test]
+fn a_faster_rider_hits_harder_across_the_whole_range() {
+    let scales: Vec<f32> = [0., 10., 15., 20., 25., 30., 36., 42., 50.]
+        .map(hit_scale)
+        .to_vec();
+    assert!(scales.windows(2).all(|w| w[1] >= w[0]), "{scales:?}");
+    assert!((scales[1] - 0.8).abs() < 1e-6 && (scales[3] - 1.).abs() < 1e-6);
+    assert!((scales[5] - 1.2).abs() < 1e-6 && (scales[7] - 1.4).abs() < 1e-6);
+    // Strictly rising inside each band.
+    assert!(scales[2] > scales[1] && scales[4] > scales[3] && scales[6] > scales[5]);
+}
+
+#[test]
+fn from_v47_an_egg_from_a_faster_rider_takes_more_grip() {
+    let grip_after = |twists: Twists, speed: f32, weapon: Weapon| {
+        let mut game = duel(twists);
+        game.seats.get_mut(&1).unwrap().r.vel = Vec3::Z * speed;
+        let from = game.rider(1).unwrap().pos;
+        game.damage(1, 2, 20, false, weapon, from, false);
+        game.rider(2).unwrap().hp
+    };
+    assert_eq!(grip_after(nobody_dies(), 0., Weapon::Egg), 100 - 16);
+    assert_eq!(grip_after(nobody_dies(), 20., Weapon::Egg), 100 - 20);
+    assert_eq!(grip_after(nobody_dies(), 30., Weapon::Egg), 100 - 24);
+    // Laser Eyes already scale with speed; the classic rules are unchanged.
+    assert_eq!(grip_after(nobody_dies(), 30., Weapon::Laser), 100 - 20);
+    assert_eq!(grip_after(Twists::default(), 30., Weapon::Egg), 100 - 20);
+}

@@ -127,6 +127,9 @@ fn capture_combat_poses() -> Result<()> {
         ("fallen-oval", Weapon::Laser, false, false),
         ("fallen-surf", Weapon::Laser, false, false),
         ("finish-near-cover", Weapon::Laser, false, false),
+        // Last: it adds riders to the frame.
+        ("speed-bands-10m", Weapon::Laser, false, false),
+        ("speed-bands-40m", Weapon::Laser, false, false),
     ] {
         snap.tick += 24;
         snap.own.shot = if local && weapon == Weapon::Laser {
@@ -422,6 +425,37 @@ fn capture_combat_poses() -> Result<()> {
             snap.others[0].last_shot = 0;
             settings.outlines = name.ends_with("-ink");
         }
+        if name.starts_with("speed-bands-") {
+            let distance = if name.ends_with("10m") { 10. } else { 40. };
+            // A trot, a gallop and the redline, side by side 40 m ahead and
+            // riding at the camera: their eyes must read apart.
+            snap.arena.map = ArenaId::Coop;
+            snap.own.pos = pos;
+            snap.own.yaw = 0;
+            snap.own.pitch = 0;
+            snap.own.shot = 0;
+            snap.own.kit.foot_ticks = 0;
+            let template = snap.others[0];
+            let spread = if distance > 20. { 1.8 } else { 1. };
+            snap.others = [(-spread, 14.), (0., 24.), (spread, 34.)]
+                .iter()
+                .enumerate()
+                .map(|(i, &(x, speed))| Remote {
+                    id: 2000 + i as u64,
+                    xyz: (pos + Vec3::new(6. + x, 0., distance))
+                        .to_array()
+                        .map(|c| (c * 128.) as i16),
+                    yaw: i16::MIN,
+                    speed: (speed * 7.) as u8,
+                    mounted: true,
+                    hp: 100,
+                    hurt_age: u8::MAX,
+                    last_shot: 0,
+                    motion: RideMotion::new(false, true, false),
+                    ..template
+                })
+                .collect();
+        }
         let mut camera = Camera::Rider(None);
         if name == "finish-near-cover" {
             scene.clear_motion_history();
@@ -524,16 +558,21 @@ fn capture_combat_poses() -> Result<()> {
             Camera::RideChase(Input::default(), false),
             Camera::RideChase(Input::default(), true),
         ] {
-            run.others.clear();
-            if matches!(camera, Camera::RideChase(..)) {
-                run.others
-                    .push(Remote::from_rider(run.id, run.own, run.tick));
-            }
+            let chase = matches!(camera, Camera::RideChase(..));
+            let start = run.own.pos;
             scene.clear_motion_history();
             let mut contacts = 0;
             let mut last = None;
             for tick in 0..60 {
                 run.tick = tick;
+                // The jockey on foot steps as its position moves, so the
+                // rider must actually travel at its speed.
+                run.own.pos = start + run.own.vel * (tick as f32 / 60.);
+                run.others.clear();
+                if chase {
+                    run.others
+                        .push(Remote::from_rider(run.id, run.own, run.tick));
+                }
                 scene.prepare(
                     &queue,
                     Some(&run),
@@ -548,6 +587,15 @@ fn capture_combat_poses() -> Result<()> {
                 }
                 last = Some(side);
             }
+            run.own.pos = start;
+            // Seen from the chase camera, a jockey on foot is animated with
+            // a stride capped at the model's leg reach, so at a run it
+            // scampers: shorter, quicker steps than the saddle-view cadence.
+            let expected = if on_foot && chase {
+                3..=9
+            } else {
+                expected.clone()
+            };
             assert!(
                 expected.contains(&contacts),
                 "{contacts} footfalls in one second"

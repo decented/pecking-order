@@ -263,6 +263,11 @@ pub(super) fn sign_intersection(
         .min_by(|a, b| a.1.total_cmp(&b.1))
 }
 impl Game {
+    fn speed_hits_on(&self) -> bool {
+        self.schema >= SPEED_HITS_VERSION
+            && !self.rules.practice
+            && self.twists.is_some_and(Twists::nobody_dies)
+    }
     pub(super) fn damage(
         &mut self,
         owner: u64,
@@ -284,6 +289,14 @@ impl Game {
             return;
         }
         let killer = self.rider(owner).filter(|_| owner != target);
+        // From v47 under Nobody dies, faster riders hit harder. Laser Eyes
+        // already grow with speed.
+        let damage = match killer {
+            Some(k) if self.speed_hits_on() && weapon != Weapon::Laser => {
+                libm::roundf(f32::from(damage) * hit_scale(k.speed())) as i16
+            }
+            _ => damage,
+        };
         let attacker = killer.map(|r| Appearance::unpack(r.livery).rider as u8);
         // King of the Cake: an unseat or frag of the carrier knocks it loose.
         let cake_carrier = self.cake_carrier() == Some(target);
