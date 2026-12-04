@@ -23,6 +23,7 @@ mod practice_pace;
 mod profile;
 mod progression;
 mod rival_marker;
+mod rumble;
 mod scene;
 mod sound;
 mod spring_return;
@@ -174,6 +175,7 @@ struct GameApp {
     last_gate: u8,
     gate_visit: ui::GateVisit,
     spring_return: spring_return::SpringReturn,
+    rumble: rumble::Watch,
     circuit_map: ui::CircuitMapView,
     prior_course_best: ui::CourseBest,
     previous_range_best: u32,
@@ -288,6 +290,7 @@ impl GameApp {
             last_gate: 0,
             gate_visit: Default::default(),
             spring_return: Default::default(),
+            rumble: Default::default(),
             circuit_map: Default::default(),
             prior_course_best: Default::default(),
             previous_range_best: 0,
@@ -1084,6 +1087,7 @@ impl GameApp {
         self.last_gate = 0;
         self.gate_visit = Default::default();
         self.spring_return = Default::default();
+        self.rumble.reset();
         self.circuit_map = Default::default();
         self.accum = 0.;
         self.aligned = false;
@@ -1169,6 +1173,29 @@ impl GameApp {
         self.pad_drive = glam::Vec2::ZERO;
         self.pad_look = glam::Vec2::ZERO;
         self.pad_navigation.clear();
+    }
+
+    /// Rumble the pad for the local rider's hits, falls and shots. Only in a
+    /// live match, while the pad is the device in use and the window has focus.
+    fn update_rumble(&mut self, frame: Option<&peck_session::Snapshot>) {
+        let live = self.page == Page::Play
+            && matches!(self.link, Some(Link::Local(_) | Link::Lan { .. }))
+            && self.settings.controller_active
+            && self.lost_focus.is_none();
+        let Some(pad) = &mut self.gamepad else {
+            return;
+        };
+        match frame.filter(|_| live) {
+            Some(s) => {
+                if let Some(pulse) = self.rumble.observe(s) {
+                    pad.rumble(pulse, self.settings.controller_sticks.rumble);
+                }
+            }
+            None => {
+                self.rumble.reset();
+                pad.stop_rumble();
+            }
+        }
     }
 
     fn update_gamepad(&mut self) -> Result<()> {
@@ -1849,6 +1876,7 @@ impl GameApp {
         let spring_cue = self
             .spring_return
             .observe(frame.as_ref().filter(|_| self.page == Page::Play));
+        self.update_rumble(frame.as_ref());
         let companion = frame.as_ref().and_then(|s| {
             let confirmed = self.view().and_then(|v| v.latest.as_ref()).unwrap_or(s);
             ui::CompanionGuide::from_frames(s, confirmed)
