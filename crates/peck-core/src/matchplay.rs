@@ -32,7 +32,10 @@ pub use furthest::{
 pub use joust::{
     COUCH_TICKS, COUCHED_TURN_VERSION, JOUST_MARGIN, JOUST_REACH, JOUST_SPEED, JOUST_VERSION,
 };
-pub use mischief::{HONK, HONK_RANGE, HONK_SHOWN_TICKS, MISCHIEF_VERSION, STRANDED_TICKS};
+use mischief::beside;
+pub use mischief::{
+    HONK, HONK_RANGE, HONK_SHOWN_TICKS, MISCHIEF_VERSION, STRANDED_BESIDE_VERSION, STRANDED_TICKS,
+};
 #[path = "remount.rs"]
 mod remount;
 #[path = "return_route.rs"]
@@ -46,7 +49,7 @@ pub use cake::{
     CAKE_TARGET_TICKS, CAKE_TOUCH, CAKE_VERSION, CakeEvent, CakeEventKind, CakeView,
     cake_reset_ticks, cake_spawns, cake_target_points, cake_target_ticks,
 };
-pub const VERSION: u8 = 50;
+pub const VERSION: u8 = 51;
 /// The first rules version where, under Nobody dies, a faster rider hits
 /// harder with every weapon: see [`hit_scale`].
 pub const SPEED_HITS_VERSION: u8 = 47;
