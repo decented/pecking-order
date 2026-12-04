@@ -16,6 +16,7 @@ mod gait;
 mod gamepad;
 mod garage;
 mod gpu;
+mod guest;
 #[cfg(test)]
 mod menu_art;
 mod pickups;
@@ -45,9 +46,11 @@ use winit::{
     raw_window_handle::{HasWindowHandle, RawWindowHandle},
     window::{CursorGrabMode, Window, WindowId},
 };
+/// Extra local players beside the main one: four to a screen.
+const MAX_GUESTS: usize = 3;
 const GRID_TICKS: u16 = 3 * HZ as u16;
 
-fn respawn_yaw(frame: &Snapshot) -> f32 {
+pub(crate) fn respawn_yaw(frame: &Snapshot) -> f32 {
     let rider = &frame.own;
     let fallback = f32::from(rider.spawn_yaw) / 10430.378;
     if rider.hp <= 0 || rider.kit.foot_ticks == 0 || frame.version < 19 {
@@ -176,6 +179,10 @@ struct GameApp {
     gate_visit: ui::GateVisit,
     spring_return: spring_return::SpringReturn,
     rumble: rumble::Watch,
+    /// Extra local players (split-screen), each a guest in the LAN room.
+    guests: Vec<guest::Guest>,
+    /// How this window reached its LAN room, so extra players can follow.
+    lan_door: Option<guest::Door>,
     circuit_map: ui::CircuitMapView,
     prior_course_best: ui::CourseBest,
     previous_range_best: u32,
@@ -291,6 +298,8 @@ impl GameApp {
             gate_visit: Default::default(),
             spring_return: Default::default(),
             rumble: Default::default(),
+            guests: Vec::new(),
+            lan_door: None,
             circuit_map: Default::default(),
             prior_course_best: Default::default(),
             previous_range_best: 0,
@@ -778,6 +787,7 @@ impl GameApp {
                     .join(addr)
                     .ok_or("That room is full or has left the network")?
                     .with_character(self.character());
+                self.lan_door = Some(guest::Door::Room(addr));
                 self.link = Some(Link::Lan {
                     host: None,
                     client: Some(client),
@@ -786,6 +796,7 @@ impl GameApp {
             }
             Choice::Address => {
                 let (addr, token) = parse_invitation(&self.address)?;
+                self.lan_door = Some(guest::Door::Dial(addr, token.to_owned()));
                 self.link = Some(Link::Lan {
                     host: None,
                     client: Some(
@@ -1203,8 +1214,10 @@ impl GameApp {
         let Some(gamepad) = &mut self.gamepad else {
             return Ok(());
         };
-        let pad = gamepad.poll(self.settings.controller_sticks);
+        let mut pad = gamepad.poll(self.settings.controller_sticks);
+        let main_pad = gamepad.active();
         self.pad_connected = pad.connected;
+        self.update_guest_pads(main_pad, &mut pad)?;
         if pad.changed_device {
             self.clear_pad_controls();
             self.settings.controller_active = false;
@@ -1294,6 +1307,98 @@ impl GameApp {
         Ok(())
     }
 
+    /// Extra local players: Y on a free pad in the LAN lobby joins, B on a
+    /// guest's pad there leaves, and guests' pads drive their riders.
+    fn update_guest_pads(
+        &mut self,
+        main_pad: Option<gilrs::GamepadId>,
+        pad: &mut gamepad::State,
+    ) -> Result<()> {
+        use gilrs::Button;
+        if self.guests.is_empty() && self.lan_door.is_none() {
+            return Ok(());
+        }
+        let lobby = self.page == Page::Waiting;
+        let practice = self.mode == Choice::Practice;
+        let mut join = Vec::new();
+        let mut leave = Vec::new();
+        if lobby
+            && let Some(id) = main_pad
+            && pad.buttons.iter().any(|&(b, p)| b == Button::North && p)
+        {
+            join.push(id);
+            pad.buttons.clear();
+        }
+        for other in &pad.others {
+            let pressed = |button| other.buttons.iter().any(|&(b, p)| b == button && p);
+            match self.guests.iter_mut().find(|g| g.pad == Some(other.id)) {
+                Some(guest) => {
+                    if lobby && pressed(Button::East) {
+                        leave.push(other.id);
+                    } else {
+                        guest.read_pad(other, &self.settings.controller_bindings, practice);
+                    }
+                }
+                None if lobby && pressed(Button::North) => join.push(other.id),
+                None => {}
+            }
+        }
+        for id in leave {
+            self.drop_guest(Some(id));
+        }
+        // QA: PECK_QA_GUEST=1 adds one padless guest in the lobby, for headless checks.
+        if lobby
+            && self.guests.is_empty()
+            && std::env::var_os("PECK_QA_GUEST").is_some()
+            && let Some(door) = self.lan_door.clone()
+        {
+            self.guests.push(guest::Guest::join(
+                &data_dir(),
+                None,
+                &door,
+                self.settings.livery,
+                2,
+            )?);
+        }
+        for id in join {
+            let Some(door) = self.lan_door.clone() else {
+                break;
+            };
+            if self.guests.len() >= MAX_GUESTS {
+                self.status = format!("Up to {} players can share this screen.", MAX_GUESTS + 1);
+                break;
+            }
+            let number = self.guests.len() + 2;
+            let guest =
+                guest::Guest::join(&data_dir(), Some(id), &door, self.settings.livery, number)?;
+            if let Some(gamepad) = &mut self.gamepad {
+                gamepad.claim(id);
+            }
+            if Some(id) == main_pad {
+                // Player 1 is on keyboard and mouse now: show those prompts.
+                self.clear_pad_controls();
+                self.settings.controller_active = false;
+            }
+            self.guests.push(guest);
+            self.status = format!("Player {number} joined.");
+        }
+        Ok(())
+    }
+
+    fn drop_guest(&mut self, id: Option<gilrs::GamepadId>) {
+        self.guests.retain(|g| g.pad != id);
+        if let (Some(gamepad), Some(id)) = (&mut self.gamepad, id) {
+            gamepad.release(id);
+        }
+    }
+
+    fn drop_all_guests(&mut self) {
+        let pads: Vec<_> = self.guests.iter().map(|g| g.pad).collect();
+        for id in pads {
+            self.drop_guest(id);
+        }
+    }
+
     fn reset_training_aim(&mut self) {
         if self.mode == Choice::Practice {
             let start = Rider::spawn(1, 0);
@@ -1318,38 +1423,12 @@ impl GameApp {
             return self.aim();
         }
         let actions = self.controls.next_tick() | self.pad_controls.next_tick();
-        let bound = |i: usize| actions & (1u32 << i) != 0;
-        let axis = |a, b| 127 * (i8::from(bound(a)) - i8::from(bound(b)));
-        let buttons = (u8::from(bound(4)) * JUMP)
-            | (u8::from(bound(5) || bound(10)) * SLIDE)
-            | (u8::from(bound(controls::PRIMARY_FIRE)) * FIRE)
-            | (u8::from(bound(11)) * EGG_JUMP)
-            | (u8::from(bound(9)) * 16)
-            | (u8::from(bound(6)) * USE)
-            | (u8::from(bound(7)) * MELEE)
-            | (u8::from(bound(8)) * CYCLE);
-        let mut forward = axis(0, 1);
-        let mut side = axis(3, 2);
-        let analog = forward == 0 && side == 0 && self.pad_drive != glam::Vec2::ZERO;
-        if analog {
-            forward = (self.pad_drive.y * 127.).round() as i8;
-            side = (self.pad_drive.x * 127.).round() as i8;
-        }
         // The cake carrier fires only the starter: predict what the authority allows.
         let carrying = matches!(&self.link, Some(Link::Local(o))
             if o.runner.game.cake_carrier().is_some()
                 && o.runner.game.cake_carrier() == o.view.latest.as_ref().map(|s| s.id));
-        let choice = if carrying {
-            1
-        } else {
-            (12..15).position(bound).map_or(0, |n| n as u8 + 1)
-        };
         Input {
-            slot: choice | (u8::from(analog) * ANALOG_MOVEMENT),
-            forward,
-            side,
-            buttons: if carrying { buttons & !CYCLE } else { buttons },
-            ..self.aim()
+            ..controls::ride_input(actions, self.pad_drive, carrying, self.aim())
         }
     }
     fn view(&self) -> Option<&ClientView> {
@@ -1386,6 +1465,13 @@ impl GameApp {
         self.aligned = true;
     }
     fn advance(&mut self, dt: f32) -> Result<()> {
+        // Split-screen players belong to a LAN room: leaving it lets them go.
+        if !matches!(self.link, Some(Link::Lan { .. })) {
+            self.lan_door = None;
+            if !self.guests.is_empty() {
+                self.drop_all_guests();
+            }
+        }
         if let Some(scan) = &self.replay_scan {
             use std::sync::mpsc::TryRecvError;
             for _ in 0..16 {
@@ -1402,7 +1488,10 @@ impl GameApp {
         let mut join = None;
         if let Some(Link::Search(b)) = &mut self.link {
             if self.mode == Choice::QuickJoin {
-                join = b.poll().map(|c| c.with_character(self.character()));
+                if let Some((addr, client)) = b.poll_room() {
+                    self.lan_door = Some(guest::Door::Room(addr));
+                    join = Some(client.with_character(self.character()));
+                }
             } else {
                 b.refresh();
             }
@@ -1435,8 +1524,23 @@ impl GameApp {
                             Client::dial(&data_dir(), address.socket, &address.token)
                                 .with_character(character),
                         );
+                        self.lan_door =
+                            Some(guest::Door::Dial(address.socket, address.token.clone()));
                     }
                 }
+            }
+            let mut lost = Vec::new();
+            for g in &mut self.guests {
+                if let Err(error) = g.poll(dt) {
+                    lost.push((g.pad, error));
+                }
+            }
+            for (id, error) in lost {
+                self.guests.retain(|g| g.pad != id);
+                if let (Some(gamepad), Some(id)) = (&mut self.gamepad, id) {
+                    gamepad.release(id);
+                }
+                self.status = format!("A split-screen player lost the room: {error}");
             }
             if let Some(c) = client {
                 let old_countdown = c.lobby.as_ref().and_then(|lobby| lobby.countdown);
@@ -1629,6 +1733,11 @@ impl GameApp {
                     ..
                 }) if self.aligned => {
                     client.step(i);
+                    // Player 1's pause menu or a lost window focus doesn't stop the others.
+                    let guests_riding = matches!(self.page, Page::Play | Page::Pause);
+                    for g in &mut self.guests {
+                        g.tick(&self.settings, guests_riding, DT);
+                    }
                     if let Some(weapon) = client.view.take_fired_weapon()
                         && riding
                         && !self.occluded
@@ -2101,6 +2210,19 @@ impl GameApp {
         if let Some(scene) = &mut d.scene {
             scene.view_shift = staged.as_ref().map_or(0., |shot| shot.shift * pan);
         }
+        // Split-screen: each local player gets a part of the window while riding.
+        let guest_frames: Vec<Option<Snapshot>> = self.guests.iter().map(|g| g.frame()).collect();
+        let split = draw_world
+            && staged.is_none()
+            && venue.is_none()
+            && matches!(self.page, Page::Play | Page::Pause)
+            && guest_frames.iter().any(Option::is_some);
+        let parts = if split {
+            ui::split_parts(1 + self.guests.len())
+        } else {
+            vec![[0., 0., 1., 1.]]
+        };
+        d.viewport = parts[0];
         if draw_world && let Some(shot) = &staged {
             d.prepare(
                 Some(&shot.frame),
@@ -2161,6 +2283,41 @@ impl GameApp {
                 },
                 frame_time,
             );
+        }
+        if split {
+            d.draw_view();
+            let wide = self.settings.ride_camera == ui::RideCamera::Wide;
+            for ((g, f), part) in self.guests.iter_mut().zip(&guest_frames).zip(&parts[1..]) {
+                let (Some(f), Some(scene)) = (f, &mut d.scene) else {
+                    continue;
+                };
+                scene.swap_view(&mut g.view);
+                d.viewport = *part;
+                let aim = g.aim();
+                let camera = if f.own.dead > 0 {
+                    scene::Camera::Fallen
+                } else if live_chase {
+                    scene::Camera::RideChase(aim, wide)
+                } else {
+                    scene::Camera::Rider(Some(aim))
+                };
+                d.prepare_view(Some(f), self.animation_clock, &self.settings, camera);
+                d.draw_view();
+                if let Some(scene) = &mut d.scene {
+                    scene.swap_view(&mut g.view);
+                }
+            }
+            d.viewport = [0., 0., 1., 1.];
+        }
+        // Each guest's pad rumbles for its own rider.
+        let guests_live = matches!(self.page, Page::Play | Page::Pause);
+        for (g, f) in self.guests.iter_mut().zip(&guest_frames) {
+            if let Some(pulse) = g.rumble(f.as_ref(), guests_live)
+                && let Some(pad) = &mut self.gamepad
+                && let Some(id) = g.pad
+            {
+                pad.rumble_on(id, pulse, self.settings.controller_sticks.rumble);
+            }
         }
         if let (Some(sound), Some(scene)) = (&mut self.sound, &d.scene) {
             sound.update(
@@ -2229,10 +2386,31 @@ impl GameApp {
             ui::arrow_focus(&d.ctx, &mut raw.events);
         }
         raw.events.append(&mut self.pad_navigation);
+        let guest_huds: Vec<ui::GuestHud> = if split {
+            self.guests
+                .iter()
+                .zip(guest_frames)
+                .enumerate()
+                .map(|(i, (g, frame))| ui::GuestHud {
+                    number: i + 2,
+                    frame,
+                    scores: g
+                        .client()
+                        .map(|c| c.view.scores.values().copied().collect())
+                        .unwrap_or_default(),
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
+        let lobby_players =
+            (self.page == Page::Waiting && self.lan_door.is_some()).then(|| 1 + self.guests.len());
+        let large_hud = self.settings.accessibility.large_hud;
         let mut choice = None;
         let output = d.ctx.run_ui(raw, |u| {
-            choice = ui::paint(
+            choice = ui::paint_in(
                 u,
+                split.then_some(parts[0]),
                 ui::Menu {
                     page: self.page,
                     pending_scene: self.pending_scene,
@@ -2323,6 +2501,12 @@ impl GameApp {
                     settings: &mut self.settings,
                 },
             );
+            if split {
+                ui::paint_guests(u, &parts, &guest_huds, large_hud);
+            }
+            if let Some(players) = lobby_players {
+                ui::paint_split_hint(u, players);
+            }
         });
         self.ui_repaint_at = output
             .viewport_output

@@ -722,11 +722,20 @@ impl Browse {
     }
     /// Command-line quick join uses the first room that still has a free seat.
     pub fn poll(&mut self) -> Option<Client> {
+        self.poll_room().map(|(_, client)| client)
+    }
+    /// As `poll`, with the room's address, so more local players can follow.
+    pub fn poll_room(&mut self) -> Option<(SocketAddr, Client)> {
         self.refresh();
         self.rooms
             .iter()
             .find(|r| r.player_count < r.max_players)
-            .map(|room| Client::from_handle(net::join_lan(&self.cfg, &self.id, room)))
+            .map(|room| {
+                (
+                    room.addr,
+                    Client::from_handle(net::join_lan(&self.cfg, &self.id, room)),
+                )
+            })
     }
 }
 

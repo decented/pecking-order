@@ -53,6 +53,11 @@ pub struct Display {
     pub plans: [egui::TextureHandle; 3],
     pub menu_art: egui::TextureHandle,
     pub recommended_graphics: crate::ui::GraphicsPreset,
+    /// The part of the window the next prepared view fills: x, y, width,
+    /// height as fractions. The whole window unless split-screen is on.
+    pub viewport: [f32; 4],
+    /// World views already drawn this frame by `draw_view`.
+    views_drawn: u8,
 }
 fn depth(d: &wgpu::Device, w: u32, h: u32) -> wgpu::TextureView {
     d.create_texture(&wgpu::TextureDescriptor {
@@ -252,6 +257,8 @@ impl Display {
             portraits,
             plans: plans.try_into().ok().expect("three courses"),
             recommended_graphics,
+            viewport: [0., 0., 1., 1.],
+            views_drawn: 0,
         })
     }
     pub fn load_scene(&mut self, texture: u8) -> Result<()> {
@@ -368,9 +375,80 @@ impl Display {
             self.depth = depth(&self.d, size.0, size.1);
         }
         self.post.configure(&self.d, &self.q, size, settings);
+        self.prepare_view(f, clock, settings, camera);
+    }
+
+    /// Prepare the scene for the current `viewport` alone, after `prepare`
+    /// has sized the frame. Split-screen calls it once per extra player.
+    pub fn prepare_view(
+        &mut self,
+        f: Option<&Snapshot>,
+        clock: f32,
+        settings: &crate::ui::Settings,
+        camera: crate::scene::Camera,
+    ) {
+        let [_, _, w, h] = self.viewport;
+        let size = (
+            ((self.render_size.0 as f32 * w).round() as u32).max(1),
+            ((self.render_size.1 as f32 * h).round() as u32).max(1),
+        );
         if let Some(scene) = &mut self.scene {
-            scene.prepare(&self.q, f, self.render_size, clock, camera, settings);
+            scene.prepare(&self.q, f, size, clock, camera, settings);
         }
+    }
+
+    /// Draw the prepared scene into its viewport now, so the next
+    /// `prepare_view` can reuse the scene's buffers. The first view of a
+    /// frame clears the world image; `draw` then skips its own world pass.
+    pub fn draw_view(&mut self) {
+        let (Some(scene), Some(world)) = (self.scene.as_ref(), self.post.target()) else {
+            return;
+        };
+        let [x, y, w, h] = self.viewport;
+        let (width, height) = (self.render_size.0 as f32, self.render_size.1 as f32);
+        let mut enc = self.d.create_command_encoder(&Default::default());
+        {
+            let mut pass = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("arena view"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: world,
+                    depth_slice: None,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: if self.views_drawn == 0 {
+                            wgpu::LoadOp::Clear(wgpu::Color {
+                                r: 0.67,
+                                g: 0.79,
+                                b: 0.79,
+                                a: 1.,
+                            })
+                        } else {
+                            wgpu::LoadOp::Load
+                        },
+                        store: wgpu::StoreOp::Store,
+                    },
+                })],
+                depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                    view: &self.depth,
+                    depth_ops: Some(wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(1.),
+                        store: wgpu::StoreOp::Discard,
+                    }),
+                    stencil_ops: None,
+                }),
+                ..Default::default()
+            });
+            let (px, py) = ((x * width).round(), (y * height).round());
+            let (pw, ph) = (
+                (w * width).round().min(width - px).max(1.),
+                (h * height).round().min(height - py).max(1.),
+            );
+            pass.set_viewport(px, py, pw, ph, 0., 1.);
+            pass.set_scissor_rect(px as u32, py as u32, pw as u32, ph as u32);
+            scene.draw(&mut pass);
+        }
+        self.q.submit([enc.finish()]);
+        self.views_drawn = self.views_drawn.saturating_add(1);
     }
     pub fn draw(&mut self, output: egui::FullOutput, draw_world: bool) {
         self.state
@@ -423,10 +501,11 @@ impl Display {
                 },
             })
         };
+        let views_drawn = std::mem::take(&mut self.views_drawn);
         if let Some(scene) = self.scene.as_ref().filter(|_| draw_world)
             && let Some(world) = self.post.target()
         {
-            {
+            if views_drawn == 0 {
                 let mut pass = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
                     label: Some("arena"),
                     color_attachments: &[attachment(
