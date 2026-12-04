@@ -1807,6 +1807,50 @@ pub fn paint(ui: &mut Ui, m: Menu<'_>) -> Option<Choice> {
                 }
             }
         }
+        // The joust (v48): riding at a rival ahead, a reminder of the beak.
+        let (x, z) = (f32::from(s.own.yaw) / 10430.378).sin_cos();
+        let nose = glam::Vec3::new(x, 0., z);
+        let joust_rules =
+            s.twists.nobody_dies() && s.version >= peck_session::JOUST_VERSION && !s.practice;
+        let rival_ahead = s.others.iter().any(|o| {
+            let gap = (o.position() - s.own.pos).with_y(0.);
+            o.mounted && gap.length() < 25. && nose.dot(gap.normalize_or_zero()) > 0.85
+        });
+        if joust_rules
+            && !s.couched
+            && s.own.kit.foot_ticks == 0
+            && s.own.speed() >= peck_session::SpeedBand::TROT + 2.
+            && rival_ahead
+        {
+            let hint = format!("Hold {}  ·  Lower the beak", m.settings.key(7));
+            let painter = p.ui.painter();
+            let text = painter.layout_no_wrap(
+                hint,
+                FontId::proportional(13. * scale),
+                PAPER.gamma_multiply(0.85),
+            );
+            let plate = Rect::from_center_size(
+                centre + vec2(0., 44. * scale),
+                text.size() + vec2(12., 4.) * scale,
+            );
+            painter.rect_filled(plate, 3., INK.gamma_multiply(0.7));
+            painter.galley(plate.center() - text.size() * 0.5, text, PAPER);
+        }
+        // The joust (v48): your beak is down. No shooting until it's up.
+        if s.couched {
+            let painter = p.ui.painter();
+            let text = painter.layout_no_wrap(
+                "BEAK DOWN".into(),
+                FontId::new(15. * scale, FontFamily::Name("Display".into())),
+                INK,
+            );
+            let plate = Rect::from_center_size(
+                centre + vec2(0., 44. * scale),
+                text.size() + vec2(14., 5.) * scale,
+            );
+            painter.rect_filled(plate, 3., run_hud::CROWN_GOLD);
+            painter.galley(plate.center() - text.size() * 0.5, text, INK);
+        }
         // A rival's honk or whistle (v45): a word above them while it lasts.
         for rival in s.others.iter().filter(|o| o.motion.honking()) {
             let at = peck_session::unpack(rival.xyz)
@@ -1831,15 +1875,7 @@ pub fn paint(ui: &mut Ui, m: Menu<'_>) -> Option<Choice> {
         let h = screen.height() / scale;
         // Furthest run: each rival's place and run, and the crown.
         if let Some(view) = s.furthest.as_ref().filter(|_| !m.heat) {
-            run_hud::overheads(
-                &p,
-                screen,
-                s,
-                view,
-                m.scores,
-                project,
-                m.viewpoint.position,
-            );
+            run_hud::overheads(&p, screen, s, view, m.scores, project, m.viewpoint.position);
             run_hud::crown_marker(&p, screen, s, view, m.matrix, m.scores);
         }
         // King of the Cake: the cake or its carrier, marked through walls.
@@ -7754,6 +7790,8 @@ fn kill_feed(
             medal_tag(awards, r.seq).map(|text| (text, MINT, INK))
         } else if !r.is_frag() {
             Some(("UNSEAT".to_owned(), Color32::from_gray(104), PAPER))
+        } else if r.has(peck_session::kill_flags::JOUST) {
+            Some(("JOUST".to_owned(), run_hud::CROWN_GOLD, INK))
         } else {
             None
         };
