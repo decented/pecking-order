@@ -759,6 +759,31 @@ fn close_score(scores: &[ScoreEntry], ticks_left: u32, target: i16) -> bool {
 /// scattered spectators and have no stand to lean toward.
 const COOP_STAND: (Vec3, Vec3) = (Vec3::new(76., 5., -46.), Vec3::new(76., 5., 40.));
 
+/// How loud the redline whine is (0..1) and how far it has risen (0..1):
+/// from your own bird past the redline, or the nearest rival's within 35 m.
+fn redline_whine(s: &Snapshot) -> (f32, f32) {
+    use peck_session::{MAX_RIDE_SPEED, SpeedBand};
+    let rise = |speed: f32| {
+        ((speed - SpeedBand::REDLINE) / (MAX_RIDE_SPEED - SpeedBand::REDLINE)).clamp(0., 1.)
+    };
+    let own = s.own.speed();
+    if s.own.kit.foot_ticks == 0 && SpeedBand::of(own) == SpeedBand::Redline {
+        return (0.6 + 0.4 * rise(own), rise(own));
+    }
+    s.others
+        .iter()
+        .filter(|o| o.mounted)
+        .map(|o| (o, f32::from(o.speed) / 7.))
+        .filter(|&(_, speed)| SpeedBand::of(speed) == SpeedBand::Redline)
+        .map(|(o, speed)| {
+            let near = 1. - o.position().distance(s.own.pos) / 35.;
+            (0.5 * near, rise(speed))
+        })
+        .filter(|&(level, _)| level > 0.)
+        .max_by(|a, b| a.0.total_cmp(&b.0))
+        .unwrap_or((0., 0.))
+}
+
 fn nearest_stand(map: ArenaId, from: Vec3) -> Option<Vec3> {
     if map != ArenaId::Coop {
         return None;
@@ -1134,6 +1159,8 @@ pub struct Sound {
     _bed: Sink,
     stem_gains: StemGains,
     wind: Sink,
+    /// The redline whine (v47): your own bird's, or the nearest rival's.
+    whine: Sink,
     slide: Sink,
     observed: u32,
     foot: u16,
@@ -1153,6 +1180,13 @@ impl Sound {
         let wind = bus.sink();
         wind.set_volume(0.);
         wind.append(clip!("wind").repeat_infinite());
+        let whine = bus.sink();
+        whine.set_volume(0.);
+        whine.append(
+            rodio::source::SineWave::new(880.)
+                .mix(rodio::source::SineWave::new(1318.5).amplify(0.35))
+                .amplify(0.6),
+        );
         let slide = bus.sink();
         slide.pause();
         slide.set_volume(0.);
@@ -1170,6 +1204,7 @@ impl Sound {
             _bed: bed,
             stem_gains,
             wind,
+            whine,
             slide,
             fire: [
                 fire_set!("laser"),
@@ -1260,6 +1295,7 @@ impl Sound {
             self.set_stem(stem, 0.);
         }
         self.wind.set_volume(0.);
+        self.whine.set_volume(0.);
         if let Some(venue) = self.active_venue.take() {
             self.venues[venue].pause();
         }
@@ -1365,6 +1401,11 @@ impl Sound {
                     0.035
                 },
         );
+        // The redline whine rises with speed past the redline: your own, or
+        // a rival's close by.
+        let (whine, pitch) = s.filter(|_| active).map_or((0., 0.), redline_whine);
+        self.whine.set_speed(0.85 + 0.55 * pitch);
+        self.whine.set_volume(effects * 0.11 * whine);
         let venue = s.filter(|_| active).map(|s| s.arena.map as usize);
         if self.active_venue != venue {
             if let Some(i) = self.active_venue {
@@ -2168,6 +2209,31 @@ mod tests {
         frame
     }
 
+    #[test]
+    fn the_redline_whine_follows_your_speed_or_a_close_rivals() {
+        let mut frame = match_frame();
+        frame.own.kit.foot_ticks = 0;
+        frame.own.vel = Vec3::Z * 20.;
+        for other in &mut frame.others {
+            other.speed = 0;
+        }
+        assert_eq!(redline_whine(&frame), (0., 0.), "a gallop is quiet");
+        frame.own.vel = Vec3::Z * peck_session::MAX_RIDE_SPEED;
+        assert_eq!(redline_whine(&frame), (1., 1.), "flat out");
+        frame.own.vel = Vec3::ZERO;
+        let rival = &mut frame.others[0];
+        rival.mounted = true;
+        rival.speed = 34 * 7;
+        rival.xyz = peck_session::pack(frame.own.pos + Vec3::X * 17.5);
+        let (level, pitch) = redline_whine(&frame);
+        assert!(
+            (level - 0.25).abs() < 0.02 && pitch > 0.3,
+            "{level} {pitch}"
+        );
+        frame.others[0].xyz = peck_session::pack(frame.own.pos + Vec3::X * 40.);
+        assert_eq!(redline_whine(&frame).0, 0., "too far to hear");
+    }
+
     fn record(seq: u32, tick: u32, killer: u64, victim: u64, flags: u8) -> KillRecord {
         KillRecord {
             seq,
@@ -2722,6 +2788,7 @@ mod tests {
         let stack = reaction_volume(ambience, 1.) * 0.89 // loudest kit peak
             + bed_volume(ambience, 0., 1., 1.)
             + ambience * 0.78 // wind
+            + cfg.effects_volume() * 0.11 * 0.6 * 1.35 // redline whine, both partials
             + 0.42 + 0.44 // the loudest music stems
             + 6. * cfg.effects_volume() * 0.65; // six overlapping effects
         assert!(stack > 3., "the stack really overloads: {stack}");

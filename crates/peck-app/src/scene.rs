@@ -2320,6 +2320,16 @@ impl Scene {
             if remote.is_none() && !self.paddock || remote.is_some_and(|r| r.hp == 0) {
                 continue;
             }
+            // Speed you can see (v47): the bird's eyes show its speed band.
+            if remote.is_some() {
+                combat_fx::band_eyes(
+                    &mut flashes,
+                    pose.pupils.map(|p| pose.model.transform_point3(p)),
+                    peck_session::SpeedBand::of(speed),
+                    clock,
+                    eye,
+                );
+            }
             let tuck = if remote.is_some_and(|r| r.motion.crouched()) {
                 Mat4::from_rotation_x(0.66)
             } else {

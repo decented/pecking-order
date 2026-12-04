@@ -36,7 +36,10 @@ pub use cake::{
     CAKE_TARGET_TICKS, CAKE_TOUCH, CAKE_VERSION, CakeEvent, CakeEventKind, CakeView,
     cake_reset_ticks, cake_spawns, cake_target_points, cake_target_ticks,
 };
-pub const VERSION: u8 = 46;
+pub const VERSION: u8 = 47;
+/// The first rules version where, under Nobody dies, a faster rider hits
+/// harder with every weapon: see [`hit_scale`].
+pub const SPEED_HITS_VERSION: u8 = 47;
 /// The first rules version with [`Twists`]: experimental rules chosen per
 /// match, stored in the recording header and sent in every snapshot.
 pub const TWISTS_VERSION: u8 = 44;

@@ -45,9 +45,33 @@ struct Tally {
     /// Ticks where loose birds and riders on foot didn't match.
     saddle_mismatch: u32,
     honks: u32,
+    /// Mounted ticks, and those at a gallop and at the redline, per arena.
+    bands: BTreeMap<String, [u64; 3]>,
 }
 
 impl Tally {
+    /// Add match `n`'s mounted time to `map`'s speed bands.
+    fn bank(&mut self, n: u32, map: ArenaId) {
+        let entry = self.bands.entry(format!("{map:?}")).or_default();
+        for ((index, _), r) in &self.riders {
+            if *index == n {
+                entry[0] += r.mounted;
+                entry[1] += r.fast[1];
+                entry[2] += r.fast[2];
+            }
+        }
+    }
+    /// Per arena: (name, gallop share, redline share) of mounted time.
+    fn band_shares(&self) -> Vec<(String, f32, f32)> {
+        self.bands
+            .iter()
+            .map(|(map, [mounted, gallop, redline])| {
+                let share = |n: u64| 100. * n as f32 / (*mounted).max(1) as f32;
+                (map.clone(), share(*gallop), share(*redline))
+            })
+            .collect()
+    }
+
     fn observe(&mut self, n: u32, g: &Game, bots: &[u64]) {
         let t = g.tick_no;
         let mut on_foot = 0;
@@ -87,7 +111,11 @@ impl Tally {
                 s.mounted += 1;
                 let v = r.speed();
                 s.speed_before = v;
-                for (band, floor) in s.fast.iter_mut().zip([8., 20., 30.]) {
+                for (band, floor) in
+                    s.fast
+                        .iter_mut()
+                        .zip([SpeedBand::TROT, SpeedBand::GALLOP, SpeedBand::REDLINE])
+                {
                     if v >= floor {
                         *band += 1;
                     }
@@ -169,11 +197,14 @@ impl Tally {
             println!("    thrown at {name}: {count}, median time off {median:.2} s");
         }
         println!(
-            "  mounted time at 8+ m/s {:.0}%, 20+ {:.0}%, 30+ {:.0}%",
+            "  mounted time at 10+ m/s {:.0}%, 20+ {:.0}%, 30+ {:.0}%",
             fast(0),
             fast(1),
             fast(2)
         );
+        for (map, gallop, redline) in self.band_shares() {
+            println!("    {map}: gallop or faster {gallop:.1}%, redline {redline:.2}%");
+        }
         println!(
             "  scoring hits by weapon [laser, egg, seed, zap, peck, sling] {:?}",
             self.kills
@@ -218,7 +249,7 @@ struct Summary {
     deaths: u32,
 }
 
-fn bots_run(twists: Twists, label: &str) -> Result<(Tally, Summary)> {
+fn bots_run(twists: Twists, difficulty: u8, label: &str) -> Result<(Tally, Summary)> {
     let mut tally = Tally::default();
     let mut kills = [0u32; 6];
     for map in ArenaId::ALL {
@@ -227,7 +258,7 @@ fn bots_run(twists: Twists, label: &str) -> Result<(Tally, Summary)> {
                 map,
                 bots: 8,
                 seats: 8,
-                difficulty: 1,
+                difficulty,
                 twists,
                 ..Rules::default()
             };
@@ -238,6 +269,7 @@ fn bots_run(twists: Twists, label: &str) -> Result<(Tally, Summary)> {
                 g.tick(Time::at_tick(u64::from(g.tick_no + 1), HZ)?)?;
                 tally.observe(index, &g, &bots);
             }
+            tally.bank(index, map);
             tally.matches += 1;
             tally.minutes.push(g.tick_no as f32 / (60. * HZ as f32));
             if g.tick_no < MATCH_TICKS {
@@ -315,6 +347,7 @@ fn furthest_run(
                 }
             }
             let minutes = g.tick_no as f32 / (60. * HZ as f32);
+            tally.bank(index, map);
             tally.matches += 1;
             tally.minutes.push(minutes);
             if g.tick_no < MATCH_TICKS {
@@ -455,7 +488,7 @@ fn main() -> Result<()> {
     // `PROBE=furthest` runs only the Furthest run matches.
     let only_furthest = std::env::var("PROBE").as_deref() == Ok("furthest");
     if !only_furthest {
-        bots_run(Twists::default(), "Classic, 8 Club bots")?;
+        bots_run(Twists::default(), 1, "Classic, 8 Club bots")?;
     }
     let mut failures = Vec::new();
     let others = [
@@ -466,8 +499,14 @@ fn main() -> Result<()> {
         ),
     ];
     for (twists, label) in others.into_iter().filter(|_| !only_furthest) {
-        let (tally, run) = bots_run(twists, label)?;
+        let (tally, run) = bots_run(twists, 1, label)?;
         check(label, &tally, &run, &mut failures);
+    }
+    // Pros are the bots that reach the redline: every arena must offer it.
+    if !only_furthest {
+        let label = "Nobody dies, 8 Pro bots";
+        let (tally, _) = bots_run(nobody_dies, 2, label)?;
+        check_redline(label, &tally, &mut failures);
     }
     let furthest = nobody_dies.with(Twists::FURTHEST_RUN, true);
     let label = "Furthest run, 8 Club bots, one never attacks";
@@ -485,6 +524,18 @@ fn main() -> Result<()> {
         Ok(())
     } else {
         Err(failures.join("; ").into())
+    }
+}
+
+/// Speed you can see: no arena more than doubles another's redline time.
+fn check_redline(label: &str, tally: &Tally, failures: &mut Vec<String>) {
+    let redlines: Vec<f32> = tally.band_shares().iter().map(|b| b.2).collect();
+    let lo = redlines.iter().copied().fold(f32::MAX, f32::min);
+    let hi = redlines.iter().copied().fold(0., f32::max);
+    if lo <= 0. || hi > 2. * lo {
+        failures.push(format!(
+            "{label}: redline time differs {lo:.2}% to {hi:.2}% across the arenas"
+        ));
     }
 }
 
