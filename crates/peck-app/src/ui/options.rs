@@ -198,7 +198,26 @@ pub(super) fn advanced_options(
                     )
                     .on_hover_text("Raise the deadzone if the stick drifts when released.");
                 }
-                if u.button("Restore default stick settings").clicked() {
+                u.add(
+                    egui::Slider::new(&mut settings.controller_sticks.rumble, 0.0..=1.0)
+                        .text("Rumble")
+                        .custom_formatter(|v, _| {
+                            if v <= 0. {
+                                "Off".into()
+                            } else {
+                                format!("{:.0}%", v * 100.)
+                            }
+                        })
+                        .custom_parser(|s| {
+                            let s = s.trim();
+                            if s.eq_ignore_ascii_case("off") {
+                                return Some(0.);
+                            }
+                            s.trim_end_matches('%').parse::<f64>().ok().map(|v| v / 100.)
+                        }),
+                )
+                .on_hover_text("Controller vibration for hits, falls, shots and scores. Slide to 0 to turn it off.");
+                if u.button("Restore default controller settings").clicked() {
                     settings.controller_sticks = Default::default();
                 }
             }
