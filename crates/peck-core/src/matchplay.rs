@@ -15,8 +15,13 @@ mod companion;
 pub use companion::RETURN_SPEED;
 #[path = "cake.rs"]
 mod cake;
+#[path = "furthest.rs"]
+mod furthest;
 #[path = "mischief.rs"]
 mod mischief;
+pub use furthest::{
+    FURLONG_CLOCK_TICKS, FURLONG_SHARE, FURTHEST_VERSION, RunView, TROT_SPEED, distance_target,
+};
 pub use mischief::{HONK, HONK_RANGE, HONK_SHOWN_TICKS, MISCHIEF_VERSION, STRANDED_TICKS};
 #[path = "remount.rs"]
 mod remount;
@@ -31,7 +36,7 @@ pub use cake::{
     CAKE_TARGET_TICKS, CAKE_TOUCH, CAKE_VERSION, CakeEvent, CakeEventKind, CakeView,
     cake_reset_ticks, cake_spawns, cake_target_points, cake_target_ticks,
 };
-pub const VERSION: u8 = 45;
+pub const VERSION: u8 = 46;
 /// The first rules version with [`Twists`]: experimental rules chosen per
 /// match, stored in the recording header and sent in every snapshot.
 pub const TWISTS_VERSION: u8 = 44;
@@ -47,12 +52,17 @@ impl Twists {
     /// Any saddle (from v45, with Nobody dies): a rider on foot can take any
     /// loose bird, not only their own.
     pub const ANY_SADDLE: u16 = 2;
+    /// Furthest run (from v46, with Nobody dies, free-for-all): the score is
+    /// metres ridden, plus half the run of every rider you knock off.
+    pub const FURTHEST_RUN: u16 = 4;
     /// Every bit this build understands.
-    pub const KNOWN: u16 = Self::NOBODY_DIES | Self::ANY_SADDLE;
+    pub const KNOWN: u16 = Self::NOBODY_DIES | Self::ANY_SADDLE | Self::FURTHEST_RUN;
     /// The bits a recording of rules version `schema` may carry.
     pub fn known_at(schema: u8) -> u16 {
-        if schema >= MISCHIEF_VERSION {
+        if schema >= FURTHEST_VERSION {
             Self::KNOWN
+        } else if schema >= MISCHIEF_VERSION {
+            Self::NOBODY_DIES | Self::ANY_SADDLE
         } else {
             Self::NOBODY_DIES
         }
@@ -63,6 +73,10 @@ impl Twists {
     /// Any saddle takes effect only under Nobody dies.
     pub fn any_saddle(self) -> bool {
         self.nobody_dies() && self.0 & Self::ANY_SADDLE != 0
+    }
+    /// Furthest run takes effect only under Nobody dies.
+    pub fn furthest_run(self) -> bool {
+        self.nobody_dies() && self.0 & Self::FURTHEST_RUN != 0
     }
     pub fn with(self, bit: u16, on: bool) -> Self {
         Self(if on { self.0 | bit } else { self.0 & !bit })
@@ -116,9 +130,12 @@ pub fn frag_target(version: u8, riders: usize) -> i16 {
 /// 11/4 of the frag target: a match runs about as long as a classic one.
 pub const KNOCK_OFF_SCALE: (i16, i16) = (11, 4);
 /// Points that win a free-for-all: frags, or knock-offs under Nobody dies.
+/// Under Furthest run (from v46), metres: [`distance_target`].
 pub fn score_target(version: u8, twists: Twists, riders: usize) -> i16 {
     let frags = frag_target(version, riders);
-    if twists.nobody_dies() {
+    if version >= FURTHEST_VERSION && twists.furthest_run() {
+        distance_target(riders)
+    } else if twists.nobody_dies() {
         frags * KNOCK_OFF_SCALE.0 / KNOCK_OFF_SCALE.1
     } else {
         frags
@@ -395,6 +412,8 @@ pub struct Remote {
     pub speed: u8,
     pub hp: u8,
     pub score: i16,
+    /// The rider's run in whole metres under Furthest run (v46), else 0.
+    pub run: u16,
     pub motion: RideMotion,
     pub last_shot: u32,
     pub end: [i16; 3],
@@ -420,6 +439,7 @@ impl Remote {
             speed: (r.speed() * 7.) as u8,
             hp: r.hp.max(0) as u8,
             score: r.score,
+            run: 0,
             motion: r.motion(),
             last_shot: r.shot,
             end: pack(r.beam),
@@ -545,6 +565,8 @@ pub struct Snapshot {
     pub twists: Twists,
     /// This rider honked or whistled just now (v45).
     pub honked: bool,
+    /// Furthest run (v46): this rider's run, the crown and the final furlong.
+    pub furthest: Option<RunView>,
     /// Teammates of this rider in Team Frag. Not sent: an in-process frame
     /// fills it from the game and a client fills it from the standings.
     #[serde(skip)]
@@ -606,6 +628,12 @@ struct Seat {
     // From v45 in every mode: honk, whistle and dive state.
     #[serde(skip_serializing_if = "Option::is_none")]
     mischief: Option<mischief::Mischief>,
+    // From v46 in every mode: metres ridden for Furthest run.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    run: Option<furthest::Run>,
+    // Diagnostics only: a bot that never attacks. Outside the checkpoint.
+    #[serde(skip)]
+    holding_fire: bool,
 }
 impl Seat {
     fn trim_input_burst(&mut self, schema: u8) {
@@ -663,6 +691,8 @@ impl Seat {
             team: Some(0),
             cake: Some(Default::default()),
             mischief: Some(Default::default()),
+            run: Some(Default::default()),
+            holding_fire: false,
         }
     }
 }
@@ -934,6 +964,7 @@ impl Game {
         seat.team = (self.schema >= TEAMS_VERSION).then(|| Team::byte(self.join_team(bot)));
         seat.cake = (self.schema >= CAKE_VERSION).then(cake::SeatCake::default);
         seat.mischief = (self.schema >= MISCHIEF_VERSION).then(Default::default);
+        seat.run = (self.schema >= FURTHEST_VERSION).then(Default::default);
         if self.is_target_practice() {
             seat.r.pos = Vec3::new(-3., 0.004, -39.);
             seat.r.vel = Vec3::ZERO;
@@ -1069,8 +1100,13 @@ impl Game {
         self.mode.unwrap_or_default()
     }
     /// The experimental rules of this match: none before v44 or in practice.
+    /// Furthest run scores only a free-for-all.
     pub fn twists(&self) -> Twists {
-        self.twists.unwrap_or_default()
+        let twists = self.twists.unwrap_or_default();
+        twists.with(
+            Twists::FURTHEST_RUN,
+            twists.0 & Twists::FURTHEST_RUN != 0 && self.mode() == Mode::FreeForAll,
+        )
     }
     /// The side of a seated rider in a Team Frag match.
     pub fn team(&self, id: u64) -> Option<Team> {
@@ -1128,6 +1164,13 @@ impl Game {
     pub fn frag_target(&self) -> i16 {
         score_target(self.schema, self.twists(), self.seats.len())
     }
+    /// Diagnostics: bot `id` never fires or pecks from now on. For design
+    /// probes; it isn't recorded.
+    pub fn hold_fire(&mut self, id: u64) {
+        if let Some(seat) = self.seats.get_mut(&id) {
+            seat.holding_fire = true;
+        }
+    }
     pub fn bot_count(&self) -> u8 {
         self.rules.bots
     }
@@ -1178,6 +1221,7 @@ impl Game {
             practice: self.rules.practice,
             twists: self.twists(),
             honked: self.honking(id),
+            furthest: self.run_view(id),
             allies: self
                 .seats
                 .keys()
@@ -1321,6 +1365,9 @@ impl Game {
         if self.honking(id) {
             remote.motion = remote.motion.with_honk();
         }
+        if self.furthest_on() {
+            remote.run = self.run_metres(id) as u16;
+        }
         remote
     }
     /// Rebuild a recorded tick without producing packets for each rider.
@@ -1446,8 +1493,11 @@ impl Game {
                 (id, (input, mind))
             })
             .collect();
-        for (id, (input, mind)) in brains {
+        for (id, (mut input, mind)) in brains {
             let s = self.seats.get_mut(&id).unwrap();
+            if s.holding_fire {
+                input.buttons &= !(FIRE | crate::MELEE);
+            }
             s.last = input;
             s.mind = mind;
             s.seen = tick;
@@ -1676,6 +1726,7 @@ impl Game {
         if !self.rules.practice {
             self.mischief();
             self.interact(&jumps);
+            self.ride_for_metres();
         }
         if self.schema >= 22 {
             // A remount places the rider at the saddle and changes their body size.
@@ -2003,6 +2054,9 @@ mod cake_tests;
 #[cfg(test)]
 #[path = "combat_tests.rs"]
 mod combat_tests;
+#[cfg(test)]
+#[path = "furthest_tests.rs"]
+mod furthest_tests;
 #[cfg(test)]
 #[path = "mischief_tests.rs"]
 mod mischief_tests;

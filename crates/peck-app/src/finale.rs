@@ -509,6 +509,7 @@ pub fn staged(base: &Snapshot, site: Site, stands: &[Stand]) -> Snapshot {
             speed: 0,
             hp: 100,
             score: stand.score,
+            run: 0,
             motion: RideMotion::new(false, true, false),
             last_shot: 0,
             end: pack(pos),
