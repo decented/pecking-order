@@ -996,6 +996,20 @@ impl ShotPoseSource {
     }
 }
 
+/// The parts of the scene that belong to one camera. Split-screen keeps one
+/// per extra player and swaps it in around that player's prepare.
+#[derive(Default)]
+pub struct ViewState {
+    shot_pose: ShotPoseSource,
+    jockey_grip: crate::gait::JockeyGrip,
+    chase_arm: ChaseArm,
+    fallen_shot: Option<FallenShot>,
+    target_markers: Vec<crate::rival_marker::TargetMarker>,
+    matrix: Mat4,
+    viewpoint: Viewpoint,
+    first_person: bool,
+}
+
 pub struct Scene {
     training_gates: [Vec<Vertex>; GATES.len()],
     pub show_course_gates: bool,
@@ -1338,6 +1352,18 @@ impl Scene {
             first_person: false,
             view_shift: 0.,
         })
+    }
+    /// Exchange this scene's camera state with another player's.
+    pub fn swap_view(&mut self, v: &mut ViewState) {
+        use std::mem::swap;
+        swap(&mut self.shot_pose, &mut v.shot_pose);
+        swap(&mut self.jockey_grip, &mut v.jockey_grip);
+        swap(&mut self.chase_arm, &mut v.chase_arm);
+        swap(&mut self.fallen_shot, &mut v.fallen_shot);
+        swap(&mut self.target_markers, &mut v.target_markers);
+        swap(&mut self.matrix, &mut v.matrix);
+        swap(&mut self.viewpoint, &mut v.viewpoint);
+        swap(&mut self.first_person, &mut v.first_person);
     }
     pub fn clear_motion_history(&mut self) {
         self.reactions.clear();

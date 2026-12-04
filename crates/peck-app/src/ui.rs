@@ -18,6 +18,8 @@ mod play_hud;
 mod progress;
 mod replay_hud;
 mod run_hud;
+mod split_hud;
+pub use split_hud::{GuestHud, paint_guests, paint_in, paint_split_hint, split_parts};
 mod stats;
 pub mod training;
 use options::advanced_options;
@@ -244,7 +246,7 @@ pub struct Accessibility {
     pub reduce_motion: bool,
     pub reduce_flashes: bool,
     pub directional_captions: bool,
-    large_hud: bool,
+    pub large_hud: bool,
 }
 
 fn camera_notice(
