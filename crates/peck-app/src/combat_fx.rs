@@ -45,7 +45,7 @@ pub(super) fn pipeline(
         depth_stencil: Some(wgpu::DepthStencilState {
             format: super::DEPTH,
             depth_write_enabled: Some(false),
-            depth_compare: Some(wgpu::CompareFunction::LessEqual),
+            depth_compare: Some(super::DEPTH_TEST),
             stencil: Default::default(),
             bias: Default::default(),
         }),

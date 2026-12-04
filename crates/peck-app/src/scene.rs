@@ -131,6 +131,17 @@ impl Mount {
 }
 pub const CREST: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/crest.png"));
 pub const DEPTH: wgpu::TextureFormat = wgpu::TextureFormat::Depth32Float;
+/// Reversed depth: the near plane is 1 and the far plane 0. With a float
+/// depth buffer that spreads precision evenly over the whole 950 m view, so
+/// distant surfaces laid close together (roofs and their trim) stop fighting.
+/// Every pass that draws the scene clears depth to this and tests with
+/// `DEPTH_TEST`.
+pub const DEPTH_CLEAR: f32 = 0.;
+pub const DEPTH_TEST: wgpu::CompareFunction = wgpu::CompareFunction::GreaterEqual;
+/// The scene's lens, with reversed depth.
+pub fn projection(fov_degrees: f32, aspect: f32) -> Mat4 {
+    Mat4::perspective_rh(fov_degrees.to_radians(), aspect, 950., 0.055)
+}
 pub fn graphics(p: Vec3) -> Vec3 {
     Vec3::new(p.x, p.y, -p.z)
 }
@@ -1097,7 +1108,7 @@ impl Scene {
                 depth_stencil: Some(wgpu::DepthStencilState {
                     format: DEPTH,
                     depth_write_enabled: Some(true),
-                    depth_compare: Some(wgpu::CompareFunction::LessEqual),
+                    depth_compare: Some(DEPTH_TEST),
                     stencil: Default::default(),
                     bias: Default::default(),
                 }),
@@ -1223,6 +1234,8 @@ impl Scene {
             mapped_at_creation: false,
         });
         let mut chars = CharacterRenderer::with_capacity(d, q, format, DEPTH, 1, 256);
+        // The scene uses reversed depth (see `DEPTH_TEST`); the characters share its buffer.
+        chars.set_reversed_depth(true);
         chars.ensure_samples(d, 1);
         let mut mounts = Vec::new();
         for (_, bytes) in BIRDS.into_iter().chain(LODS) {
@@ -2163,7 +2176,7 @@ impl Scene {
         };
         self.viewpoint = Viewpoint::from_camera(eye, focus);
         self.matrix = Mat4::from_translation(Vec3::new(self.view_shift, 0., 0.))
-            * Mat4::perspective_rh(fov.to_radians(), w as f32 / h as f32, 0.055, 950.)
+            * projection(fov, w as f32 / h as f32)
             * Mat4::look_at_rh(eye, focus, Vec3::Y);
         if !self.paddock {
             self.gear

@@ -5933,7 +5933,7 @@ mod race_hud_tests {
         for (width, height, fov) in [(1200., 720., 78_f32), (660., 440., 90.)] {
             let screen = Rect::from_min_size(Pos2::ZERO, vec2(width, height));
             let safe = screen.shrink2(vec2(width * 0.08, height * 0.22));
-            let lens = glam::Mat4::perspective_rh(fov.to_radians(), width / height, 0.055, 950.);
+            let lens = crate::scene::projection(fov, width / height);
             let mut last: Option<Pos2> = None;
             for degree in -180_i32..=180 {
                 let (side, forward) = (degree as f32).to_radians().sin_cos();

@@ -91,7 +91,7 @@ impl TargetMarker {
             .enumerate()
         {
             let clip = view * point.extend(1.);
-            if clip.w <= 0. || clip.z < 0. {
+            if clip.w <= 0. || clip.z < 0. || clip.z > clip.w {
                 return None;
             }
             if i < self.head.len() {

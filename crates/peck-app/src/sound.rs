@@ -16,15 +16,47 @@ use std::{
 
 type Clip = SamplesBuffer<f32>;
 /// Raw mono signed 16-bit little-endian samples at `rate` Hz.
+fn samples(bytes: &[u8]) -> Vec<f32> {
+    bytes
+        .chunks_exact(2)
+        .map(|b| f32::from(i16::from_le_bytes([b[0], b[1]])) / 32768.)
+        .collect()
+}
+/// A clip that plays once: faded in and out so it never starts or stops on
+/// a click, and with the sample-to-sample spikes above the hearing range
+/// taken off, which otherwise crack on small speakers when hits pile up.
+fn oneshot(mut s: Vec<f32>, rate: u32) -> Vec<f32> {
+    // Butterworth low-pass at 8 kHz: the sounds keep their body, which sits
+    // well below, and lose the single-sample spikes that crack.
+    let cutoff = 8_000_f32.min(rate as f32 * 0.4);
+    let w = std::f32::consts::TAU * cutoff / rate as f32;
+    let alpha = w.sin() / std::f32::consts::SQRT_2;
+    let a0 = 1. + alpha;
+    let b1 = (1. - w.cos()) / a0;
+    let b0 = b1 / 2.;
+    let a1 = -2. * w.cos() / a0;
+    let a2 = (1. - alpha) / a0;
+    let (mut x1, mut x2, mut y1, mut y2) = (0., 0., 0., 0.);
+    for x in &mut s {
+        let y = b0 * *x + b1 * x1 + b0 * x2 - a1 * y1 - a2 * y2;
+        (x2, x1, y2, y1) = (x1, *x, y1, y);
+        *x = y;
+    }
+    let fade = (rate as usize * 3 / 1000).min(s.len() / 2).max(1);
+    let n = s.len();
+    for i in 0..fade {
+        let g = i as f32 / fade as f32;
+        s[i] *= g;
+        s[n - 1 - i] *= g;
+    }
+    s
+}
 fn pcm(bytes: &[u8], rate: u32) -> Clip {
-    SamplesBuffer::new(
-        1,
-        rate,
-        bytes
-            .chunks_exact(2)
-            .map(|b| f32::from(i16::from_le_bytes([b[0], b[1]])) / 32768.)
-            .collect::<Vec<_>>(),
-    )
+    SamplesBuffer::new(1, rate, oneshot(samples(bytes), rate))
+}
+/// A clip that repeats: untouched, so the loop stays seamless.
+fn pcm_loop(bytes: &[u8], rate: u32) -> Clip {
+    SamplesBuffer::new(1, rate, samples(bytes))
 }
 macro_rules! clip {
     ($name:expr) => {
@@ -34,6 +66,14 @@ macro_rules! clip {
         pcm(
             include_bytes!(concat!("../../../assets/audio/", $name, ".pcm")),
             $rate,
+        )
+    };
+}
+macro_rules! clip_loop {
+    ($name:expr) => {
+        pcm_loop(
+            include_bytes!(concat!("../../../assets/audio/", $name, ".pcm")),
+            24000,
         )
     };
 }
@@ -1194,7 +1234,7 @@ impl Sound {
         bed.append(MusicBed::new(stem_gains.clone())?);
         let wind = bus.sink();
         wind.set_volume(0.);
-        wind.append(clip!("wind").repeat_infinite());
+        wind.append(clip_loop!("wind").repeat_infinite());
         let whine = bus.sink();
         whine.set_volume(0.);
         whine.append(
@@ -1205,7 +1245,7 @@ impl Sound {
         let slide = bus.sink();
         slide.pause();
         slide.set_volume(0.);
-        slide.append(clip!("belly-slide").repeat_infinite());
+        slide.append(clip_loop!("belly-slide").repeat_infinite());
         let mut venues = Vec::new();
         for bytes in VENUE_BEDS {
             let sink = bus.sink();
@@ -2847,6 +2887,26 @@ mod tests {
         // In Red Gorge the crowd leans toward the nearest rodeo bleacher.
         let north_east = nearest_stand(ArenaId::RedGorge, Vec3::new(60., 0., -95.)).unwrap();
         assert!(north_east.x > 70. && north_east.z < -90., "{north_east}");
+    }
+
+    #[test]
+    fn one_shot_clips_start_and_end_silent_without_full_swing_spikes() {
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../assets/audio");
+        for entry in std::fs::read_dir(dir).unwrap() {
+            let path = entry.unwrap().path();
+            let name = path.file_stem().unwrap().to_string_lossy().into_owned();
+            if path.extension().is_none_or(|e| e != "pcm") || ["wind", "belly-slide"].contains(&name.as_str()) {
+                continue;
+            }
+            let rate = if name.starts_with("fire-") { FIRE_RATE } else { 24000 };
+            let s = oneshot(samples(&std::fs::read(&path).unwrap()), rate);
+            if s.is_empty() {
+                continue;
+            }
+            assert!(s[0].abs() < 0.01 && s[s.len() - 1].abs() < 0.01, "{name} clicks at an end");
+            let step = s.windows(2).map(|w| (w[1] - w[0]).abs()).fold(0., f32::max);
+            assert!(step < 0.6, "{name} jumps {step} between samples");
+        }
     }
 
     #[test]
