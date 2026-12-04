@@ -34,7 +34,9 @@ pub mod kill_flags {
     pub const ON_FOOT: u8 = 16;
     /// The victim was carrying the cake and dropped it (King of the Cake, v40).
     pub const CAKE: u8 = 32;
-    pub const ALL: u8 = UNSEAT | FAST_PECK | DIRECT_EGG | AIRBORNE | ON_FOOT | CAKE;
+    /// A joust: a lowered beak threw the victim (v48).
+    pub const JOUST: u8 = 64;
+    pub const ALL: u8 = UNSEAT | FAST_PECK | DIRECT_EGG | AIRBORNE | ON_FOOT | CAKE | JOUST;
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]

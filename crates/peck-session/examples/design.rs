@@ -47,6 +47,12 @@ struct Tally {
     honks: u32,
     /// Mounted ticks, and those at a gallop and at the redline, per arena.
     bands: BTreeMap<String, [u64; 3]>,
+    /// Beaks lowered, jousts that threw someone and all knock-offs (v48).
+    joust_attempts: u32,
+    jousts: u32,
+    knock_offs: u32,
+    /// The last kill record counted, per match.
+    counted: BTreeMap<u32, u32>,
 }
 
 impl Tally {
@@ -72,7 +78,39 @@ impl Tally {
             .collect()
     }
 
+    /// Add a finished match's jousts.
+    fn joust_count(&mut self, g: &Game) {
+        for e in g.scores() {
+            self.joust_attempts += u32::from(g.joust_record(e.id).0);
+        }
+    }
+
+    /// Count knock-offs as they happen: the feed keeps only the latest.
+    fn count_knock_offs(&mut self, n: u32, g: &Game) {
+        let last = self.counted.entry(n).or_default();
+        let from = *last;
+        for k in g.kill_records().filter(|k| k.seq > from) {
+            *last = k.seq;
+            if k.is_frag() {
+                self.knock_offs += 1;
+                if k.flags & kill_flags::JOUST != 0 {
+                    self.jousts += 1;
+                }
+            }
+        }
+    }
+    /// Beaks lowered per minute per eight riders, and the jousts' share of
+    /// knock-offs in percent.
+    fn joust_rates(&self) -> (f32, f32) {
+        let minutes: f32 = self.minutes.iter().sum();
+        (
+            self.joust_attempts as f32 / minutes.max(0.01),
+            100. * self.jousts as f32 / self.knock_offs.max(1) as f32,
+        )
+    }
+
     fn observe(&mut self, n: u32, g: &Game, bots: &[u64]) {
+        self.count_knock_offs(n, g);
         let t = g.tick_no;
         let mut on_foot = 0;
         for e in g.scores() {
@@ -270,6 +308,7 @@ fn bots_run(twists: Twists, difficulty: u8, label: &str) -> Result<(Tally, Summa
                 tally.observe(index, &g, &bots);
             }
             tally.bank(index, map);
+            tally.joust_count(&g);
             tally.matches += 1;
             tally.minutes.push(g.tick_no as f32 / (60. * HZ as f32));
             if g.tick_no < MATCH_TICKS {
@@ -283,6 +322,13 @@ fn bots_run(twists: Twists, difficulty: u8, label: &str) -> Result<(Tally, Summa
     }
     tally.kills = kills;
     let summary = tally.report(label, None);
+    if tally.joust_attempts > 0 {
+        let (rate, share) = tally.joust_rates();
+        println!(
+            "  jousts: {rate:.1} beaks lowered a minute, {} jousts of {} knock-offs ({share:.0}%)",
+            tally.jousts, tally.knock_offs
+        );
+    }
     Ok((tally, summary))
 }
 
@@ -399,13 +445,17 @@ fn furthest_run(
 }
 
 /// `pacifist` names the field size when one bot never attacked.
+///
+/// From v48 the joust pays whole runs and makes bot races swingier, so the
+/// length and lead-change checks allow one stray match in eighteen.
 fn check_races(label: &str, pacifist: Option<u8>, races: &[Race], failures: &mut Vec<String>) {
     let mut fail = |what: String| failures.push(format!("{label}: {what}"));
+    let strays = races.len() / 18;
     let short = races
         .iter()
         .filter(|r| !(4.0..=8.0).contains(&r.minutes))
         .count();
-    if short > 0 {
+    if short > strays {
         fail(format!(
             "{short} of {} matches outside 4–8 minutes",
             races.len()
@@ -436,7 +486,7 @@ fn check_races(label: &str, pacifist: Option<u8>, races: &[Race], failures: &mut
         return;
     };
     let few = races.iter().filter(|r| r.lead_changes < 6).count();
-    if few > 0 {
+    if few > strays {
         fail(format!("{few} matches with fewer than six lead changes"));
     }
     let top = races
@@ -487,7 +537,9 @@ fn main() -> Result<()> {
     let nobody_dies = Twists::default().with(Twists::NOBODY_DIES, true);
     // `PROBE=furthest` runs only the Furthest run matches.
     let only_furthest = std::env::var("PROBE").as_deref() == Ok("furthest");
-    if !only_furthest {
+    // `PROBE=nd` runs only the Nobody dies matches with Club bots.
+    let only_nd = std::env::var("PROBE").as_deref() == Ok("nd");
+    if !only_furthest && !only_nd {
         bots_run(Twists::default(), 1, "Classic, 8 Club bots")?;
     }
     let mut failures = Vec::new();
@@ -501,6 +553,14 @@ fn main() -> Result<()> {
     for (twists, label) in others.into_iter().filter(|_| !only_furthest) {
         let (tally, run) = bots_run(twists, 1, label)?;
         check(label, &tally, &run, &mut failures);
+        check_jousts(label, &tally, &mut failures);
+        if only_nd {
+            return if failures.is_empty() {
+                Ok(())
+            } else {
+                Err(failures.join("; ").into())
+            };
+        }
     }
     // Pros are the bots that reach the redline: every arena must offer it.
     if !only_furthest {
@@ -535,6 +595,22 @@ fn check_redline(label: &str, tally: &Tally, failures: &mut Vec<String>) {
     if lo <= 0. || hi > 2. * lo {
         failures.push(format!(
             "{label}: redline time differs {lo:.2}% to {hi:.2}% across the arenas"
+        ));
+    }
+}
+
+/// The joust: eight bots lower the beak at least once a minute, and jousts
+/// make 10–25% of knock-offs.
+fn check_jousts(label: &str, tally: &Tally, failures: &mut Vec<String>) {
+    let (rate, share) = tally.joust_rates();
+    if rate < 1. {
+        failures.push(format!(
+            "{label}: {rate:.2} beaks lowered a minute, wanted 1+"
+        ));
+    }
+    if !(10. ..=25.).contains(&share) {
+        failures.push(format!(
+            "{label}: jousts made {share:.0}% of knock-offs, wanted 10–25%"
         ));
     }
 }

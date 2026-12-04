@@ -337,6 +337,9 @@ impl Game {
         if cake_carrier {
             flags |= crate::kill_flags::CAKE;
         }
+        if self.jousting {
+            flags |= crate::kill_flags::JOUST;
+        }
         // The record observes the hit; it never feeds back into the simulation.
         let record = killer.map(|k| {
             let high = !k.grounded
