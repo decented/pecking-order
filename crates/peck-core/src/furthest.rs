@@ -16,7 +16,7 @@ use super::*;
 /// The first rules version with [`Twists::FURTHEST_RUN`].
 pub const FURTHEST_VERSION: u8 = 46;
 /// Below this speed a mounted rider isn't riding for metres.
-pub const TROT_SPEED: f32 = 10.;
+pub const TROT_SPEED: f32 = SpeedBand::TROT;
 /// The final furlong starts at this share of the target (7/8), or at
 /// [`FURLONG_CLOCK_TICKS`] before time.
 pub const FURLONG_SHARE: (i32, i32) = (7, 8);
