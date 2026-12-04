@@ -27,10 +27,13 @@ impl ContactForecast {
 pub struct RiderPredictor {
     blasts: Vec<LocalBlast>,
     contact_forecast: Option<Box<ContactForecast>>,
+    /// The last snapshot had our beak down (v50): turns are limited.
+    couched: bool,
 }
 
 impl RiderPredictor {
     pub fn observe_rivals(&mut self, current: &Snapshot, previous: Option<&Snapshot>) {
+        self.couched = current.couched && current.version >= crate::COUCHED_TURN_VERSION;
         if let Some(forecast) = &mut self.contact_forecast {
             forecast.steps = 0;
         }
@@ -97,7 +100,11 @@ impl RiderPredictor {
         // Only the authority knows which bird a jockey has mounted.
         i.livery = r.livery;
         let edge = i.buttons & !r.prev;
+        let before = r.vel;
         move_on(world.map, r, i, practice);
+        if self.couched && r.kit.foot_ticks == 0 {
+            crate::movement::couched_carve(r, before);
+        }
         // Shot effects use confirmed impact endpoints from the last snapshot.
         let confirmed = (r.shot, r.kit.last_weapon);
         let close = if weapons::prepare_attack(r, i, edge, VERSION) {

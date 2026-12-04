@@ -15,6 +15,8 @@ use super::*;
 
 /// The first rules version with the joust.
 pub const JOUST_VERSION: u8 = 48;
+/// From this version a lowered beak slows the bird's turning.
+pub const COUCHED_TURN_VERSION: u8 = 50;
 /// How long Peck is held before the beak goes down: a quarter second.
 pub const COUCH_TICKS: u16 = HZ as u16 / 4;
 /// The least speed for a lowered beak to throw anyone: a trot.
