@@ -1,0 +1,68 @@
+#!/usr/bin/env bash
+# Publish a built .deb to the Pecking Order apt repository on GitHub Pages.
+#
+#   tools/publish-apt.sh 0.9.41
+#
+# The repository lives on the gh-pages branch, served at
+# https://decented.github.io/pecking-order/apt. It holds only the latest
+# package, and the branch is replaced on each publish so its history stays
+# small. The signing key stays outside the repository, in
+# ~/.local/opt/peck-apt/gnupg (override with PECK_APT_GNUPG).
+set -euo pipefail
+
+version=${1:?usage: tools/publish-apt.sh VERSION}
+root=$(cd "$(dirname "$0")/.." && pwd)
+deb=$root/dist/pecking-order_${version}_amd64.deb
+[ -f "$deb" ] || { echo "missing $deb: run tools/package.sh first" >&2; exit 1; }
+export GNUPGHOME=${PECK_APT_GNUPG:-$HOME/.local/opt/peck-apt/gnupg}
+key=$(gpg --list-secret-keys --with-colons | awk -F: '/^fpr/{print $10; exit}')
+[ -n "$key" ] || { echo "no signing key in $GNUPGHOME" >&2; exit 1; }
+remote=$(git -C "$root" remote get-url origin)
+
+site=$(mktemp -d)
+trap 'rm -rf "$site"' EXIT
+apt=$site/apt
+mkdir -p "$apt/pool/main" "$apt/dists/stable/main/binary-amd64"
+cp "$deb" "$apt/pool/main/"
+gpg --export "$key" > "$apt/pecking-order.gpg"
+
+(
+    cd "$apt"
+    apt-ftparchive packages pool > dists/stable/main/binary-amd64/Packages
+    gzip -9kn dists/stable/main/binary-amd64/Packages
+    apt-ftparchive \
+        -o APT::FTPArchive::Release::Origin="Pecking Order" \
+        -o APT::FTPArchive::Release::Label="Pecking Order" \
+        -o APT::FTPArchive::Release::Suite=stable \
+        -o APT::FTPArchive::Release::Codename=stable \
+        -o APT::FTPArchive::Release::Architectures=amd64 \
+        -o APT::FTPArchive::Release::Components=main \
+        release dists/stable > dists/stable/Release
+    gpg --batch --yes --local-user "$key" --clearsign \
+        -o dists/stable/InRelease dists/stable/Release
+    gpg --batch --yes --local-user "$key" --armor --detach-sign \
+        -o dists/stable/Release.gpg dists/stable/Release
+)
+
+cat > "$site/index.html" <<'EOF'
+<!DOCTYPE html>
+<html lang="en"><meta charset="utf-8"><title>Pecking Order apt repository</title>
+<body style="font-family:sans-serif;max-width:46em;margin:2em auto;line-height:1.5">
+<h1>Pecking Order apt repository</h1>
+<p>On Debian, Ubuntu or Linux Mint (64-bit), run this once. After that, new
+versions of Pecking Order arrive through your normal software updates.</p>
+<pre style="background:#eee;padding:1em;white-space:pre-wrap">curl -fsSL https://decented.github.io/pecking-order/apt/pecking-order.gpg | sudo tee /usr/share/keyrings/pecking-order.gpg > /dev/null
+echo "deb [arch=amd64 signed-by=/usr/share/keyrings/pecking-order.gpg] https://decented.github.io/pecking-order/apt stable main" | sudo tee /etc/apt/sources.list.d/pecking-order.list
+sudo apt update && sudo apt install pecking-order</pre>
+<p><a href="https://github.com/decented/pecking-order">Source and other downloads</a></p>
+</body></html>
+EOF
+touch "$site/.nojekyll"
+
+git -C "$site" init -q -b gh-pages
+git -C "$site" add -A
+git -C "$site" -c user.name="$(git -C "$root" config user.name)" \
+    -c user.email="$(git -C "$root" config user.email)" \
+    commit -q -m "apt repository: pecking-order $version"
+git -C "$site" push -q --force "$remote" gh-pages
+echo "published pecking-order $version to the apt repository"
