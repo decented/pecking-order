@@ -136,6 +136,8 @@ pub struct Controls {
     pub rider_number: Option<RiderNumber>,
     pub half_speed: bool,
     pub chase: bool,
+    pub photo: bool,
+    pub shutter: bool,
     pub seeking: bool,
     pub scrubbing: bool,
     pub fights: Vec<(u32, CombatMoment)>,
@@ -239,6 +241,50 @@ impl Checkpoints {
     }
 }
 
+/// Photo mode's free camera: an orbit around the followed rider.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub struct PhotoRig {
+    /// Radians about the vertical, 0 behind the rider's heading.
+    pub yaw: f32,
+    /// Radians above the horizon.
+    pub pitch: f32,
+    /// Metres out from the rider.
+    pub radius: f32,
+}
+
+impl Default for PhotoRig {
+    fn default() -> Self {
+        Self {
+            yaw: 0.7,
+            pitch: 0.22,
+            radius: 6.,
+        }
+    }
+}
+
+impl PhotoRig {
+    pub const NEAR: f32 = 2.5;
+    pub const FAR: f32 = 30.;
+    /// Swing round by `yaw` and up by `pitch` radians, and move out by `zoom`
+    /// (a factor: below 1 moves in).
+    pub fn nudge(&mut self, yaw: f32, pitch: f32, zoom: f32) {
+        self.yaw = (self.yaw + yaw).rem_euclid(std::f32::consts::TAU);
+        self.pitch = (self.pitch + pitch).clamp(-0.12, 1.35);
+        self.radius = (self.radius * zoom).clamp(Self::NEAR, Self::FAR);
+    }
+    /// The camera arm from the rider, in world coordinates, for a rider
+    /// facing `heading` radians.
+    pub fn offset(&self, heading: f32) -> glam::Vec3 {
+        let around = heading + std::f32::consts::PI + self.yaw;
+        let flat = self.radius * self.pitch.cos();
+        glam::Vec3::new(
+            around.sin() * flat,
+            self.radius * self.pitch.sin(),
+            around.cos() * flat,
+        )
+    }
+}
+
 pub struct Viewer {
     checkpoints: Arc<Mutex<Checkpoints>>,
     length_scan: Option<RecordingLength>,
@@ -249,6 +295,10 @@ pub struct Viewer {
     held_frame: Option<(Snapshot, RiderNumber)>,
     pub half_speed: bool,
     pub chase: bool,
+    /// Photo mode: the replay holds still and the camera is free.
+    pub photo: Option<PhotoRig>,
+    /// The next frame is a photo: draw it without the HUD.
+    pub shutter: bool,
     track: Playback,
     followed: Option<u64>,
     pub transport: Transport,
@@ -279,6 +329,8 @@ impl Viewer {
             held_frame: None,
             half_speed: false,
             chase: false,
+            photo: None,
+            shutter: false,
             followed: None,
             transport: Transport::Playing,
         })
@@ -450,6 +502,8 @@ impl Viewer {
             rider_number: self.rider_number(),
             half_speed: self.half_speed,
             chase: self.chase,
+            photo: self.photo.is_some(),
+            shutter: self.shutter,
             seeking: self.seek_to.is_some(),
             scrubbing: self.scrubbing,
             fights: rider
@@ -472,7 +526,19 @@ impl Viewer {
     pub fn roster(&self) -> Vec<peck_session::ScoreEntry> {
         self.track.game.scores().collect()
     }
+    /// Enter photo mode, pausing the replay, or leave it.
+    pub fn toggle_photo(&mut self) {
+        self.shutter = false;
+        if self.photo.take().is_none() {
+            if self.transport == Transport::Playing {
+                self.transport = Transport::Paused;
+            }
+            self.photo = Some(PhotoRig::default());
+        }
+    }
     pub fn toggle(&mut self) -> Result<()> {
+        // Playing on leaves photo mode.
+        self.photo = None;
         self.scrubbing = false;
         self.transport = match self.transport {
             Transport::Playing => Transport::Paused,
@@ -505,7 +571,9 @@ impl Viewer {
         if let Some((frame, _)) = &self.held_frame {
             return Some(frame.clone());
         }
-        if self.chase {
+        // The chase camera and photo mode look at the rider from outside,
+        // so they need the full field with the followed rider in it.
+        if self.chase || self.photo.is_some() {
             self.track.game.broadcast_frame(self.current()?)
         } else {
             self.track.game.snapshot(self.current()?)
@@ -538,6 +606,23 @@ impl Viewer {
 mod tests {
     use super::*;
     use peck_session::{Action, Rules, Runner};
+
+    #[test]
+    fn the_photo_camera_orbits_within_its_limits() {
+        let mut rig = PhotoRig {
+            yaw: 0.,
+            pitch: 0.,
+            radius: 6.,
+        };
+        // Yaw 0 sits straight behind a rider facing +z.
+        let behind = rig.offset(0.);
+        assert!(behind.z < -5.9 && behind.x.abs() < 1e-4, "{behind}");
+        rig.nudge(0., 9., 0.01);
+        assert_eq!((rig.pitch, rig.radius), (1.35, PhotoRig::NEAR));
+        rig.nudge(0., -9., 100.);
+        assert_eq!((rig.pitch, rig.radius), (-0.12, PhotoRig::FAR));
+        assert!((rig.offset(1.).length() - PhotoRig::FAR).abs() < 1e-3);
+    }
 
     #[test]
     fn replay_library_sorts_verified_records_by_save_time() -> Result<()> {

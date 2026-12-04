@@ -67,9 +67,16 @@ pub enum Choice {
     ReplayFrame(bool),
     ReplaySeek(u32),
     ReplayFight(u32),
-    ReplayScrub { tick: u32, held: bool },
+    ReplayScrub {
+        tick: u32,
+        held: bool,
+    },
     ReplaySpeed,
     ReplayCamera,
+    /// Enter or leave photo mode in the replay viewer.
+    ReplayPhoto,
+    /// Save the current photo-mode view as a picture.
+    ReplayPhotoSave,
     RideCamera,
     ReconnectAudio,
     Garage,
@@ -1128,6 +1135,35 @@ pub fn paint(ui: &mut Ui, m: Menu<'_>) -> Option<Choice> {
             .rect_filled(rect, 2., Color32::from_rgba_unmultiplied(20, 30, 35, 224));
         rect
     };
+    if m.page == Page::Replay
+        && let Some(replay) = m.replay.as_ref().filter(|r| r.photo)
+    {
+        // The shutter frame is the picture: nothing over it.
+        if replay.shutter {
+            return None;
+        }
+        let y = screen.height() / scale - 64.;
+        panel(&p, 20., y, 860., 44.);
+        p.text(
+            32.,
+            y + 10.,
+            19.,
+            "PHOTO   Arrows orbit · + − zoom · Enter saves · Esc leaves",
+            PAPER,
+            true,
+        );
+        let mut choice = None;
+        if chip(&mut p, [672., y + 7., 96., 30.], "Save", false) {
+            choice = Some(Choice::ReplayPhotoSave);
+        }
+        if chip(&mut p, [776., y + 7., 96., 30.], "Leave", false) {
+            choice = Some(Choice::ReplayPhoto);
+        }
+        if !m.status.is_empty() {
+            p.text(32., y - 26., 17., m.status, PAPER, false);
+        }
+        return choice;
+    }
     if let Some(pending) = m.pending_scene {
         let x = screen.width() / scale * 0.5 - 215.;
         let y = screen.height() / scale * 0.5 - 127.;
@@ -1176,9 +1212,9 @@ pub fn paint(ui: &mut Ui, m: Menu<'_>) -> Option<Choice> {
                 format!("{base}.{:03}", (tick % 60) * 1000 / 60)
             }
         };
-        let y = screen.height() / scale - 176.;
+        let y = screen.height() / scale - 216.;
         let extra = if replay.interrupted { 25. } else { 0. };
-        panel(&p, 20., y - 74. - extra, 493., 227. + extra);
+        panel(&p, 20., y - 74. - extra, 493., 267. + extra);
         if replay.interrupted {
             p.text(
                 32.,
@@ -1445,6 +1481,9 @@ pub fn paint(ui: &mut Ui, m: Menu<'_>) -> Option<Choice> {
                 Stroke::new(2. * scale, color),
             );
             p.text(x + 14., y + 118., 15., label, PAPER, false);
+        }
+        if m.frame.is_some() && chip(&mut p, [32., y + 152., 157., 30.], "Photo mode   P", false) {
+            control = Some(Choice::ReplayPhoto);
         }
         // Team Frag recordings carry the same score line as the live HUD.
         let rows = if m.scores.is_empty() {
