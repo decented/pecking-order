@@ -77,6 +77,8 @@ pub enum Choice {
     ReplayPhoto,
     /// Save the current photo-mode view as a picture.
     ReplayPhotoSave,
+    /// Save a clip around the current replay frame.
+    ReplayClip,
     RideCamera,
     ReconnectAudio,
     Garage,
@@ -1484,6 +1486,24 @@ pub fn paint(ui: &mut Ui, m: Menu<'_>) -> Option<Choice> {
         }
         if m.frame.is_some() && chip(&mut p, [32., y + 152., 157., 30.], "Photo mode   P", false) {
             control = Some(Choice::ReplayPhoto);
+        }
+        // Photo and clip outcomes, and replay errors.
+        if !m.status.is_empty() {
+            let top = y - 104. - extra;
+            p.text(32., top, 16., m.status, PAPER, false);
+            p.announce(
+                p.rect(32., top, 460., 22.),
+                egui::Id::new("replay status"),
+                m.status,
+            );
+        }
+        if let Some(done) = replay.exporting {
+            let label = format!("Saving clip   {:.0}%", done * 100.);
+            p.text(206., y + 157., 18., &label, MINT, true);
+        } else if m.frame.is_some()
+            && chip(&mut p, [197., y + 152., 157., 30.], "Save clip   C", false)
+        {
+            control = Some(Choice::ReplayClip);
         }
         // Team Frag recordings carry the same score line as the live HUD.
         let rows = if m.scores.is_empty() {

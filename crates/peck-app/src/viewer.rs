@@ -138,6 +138,8 @@ pub struct Controls {
     pub chase: bool,
     pub photo: bool,
     pub shutter: bool,
+    /// How far a clip export has got, while one runs.
+    pub exporting: Option<f32>,
     pub seeking: bool,
     pub scrubbing: bool,
     pub fights: Vec<(u32, CombatMoment)>,
@@ -285,6 +287,28 @@ impl PhotoRig {
     }
 }
 
+/// A clip being captured for export: the replay steps three ticks per drawn
+/// frame (20 frames a second) from a few seconds before the moment to just
+/// after it.
+pub struct ClipExport {
+    /// The frame the export was asked for, returned to afterwards.
+    pub moment: u32,
+    pub start: u32,
+    pub end: u32,
+    pub frames: Vec<image::RgbaImage>,
+}
+
+impl ClipExport {
+    /// Seconds kept before and after the moment.
+    pub const BEFORE: u32 = 180;
+    pub const AFTER: u32 = 90;
+    pub const STEP: u32 = 3;
+    /// How far through the capture is, 0 to 1.
+    pub fn progress(&self, tick: u32) -> f32 {
+        (tick.saturating_sub(self.start) as f32 / (self.end - self.start).max(1) as f32).min(1.)
+    }
+}
+
 pub struct Viewer {
     checkpoints: Arc<Mutex<Checkpoints>>,
     length_scan: Option<RecordingLength>,
@@ -299,6 +323,8 @@ pub struct Viewer {
     pub photo: Option<PhotoRig>,
     /// The next frame is a photo: draw it without the HUD.
     pub shutter: bool,
+    /// A clip export in progress.
+    pub export: Option<ClipExport>,
     track: Playback,
     followed: Option<u64>,
     pub transport: Transport,
@@ -331,6 +357,7 @@ impl Viewer {
             chase: false,
             photo: None,
             shutter: false,
+            export: None,
             followed: None,
             transport: Transport::Playing,
         })
@@ -504,6 +531,10 @@ impl Viewer {
             chase: self.chase,
             photo: self.photo.is_some(),
             shutter: self.shutter,
+            exporting: self
+                .export
+                .as_ref()
+                .map(|clip| clip.progress(self.seek_to.unwrap_or_else(|| self.tick()))),
             seeking: self.seek_to.is_some(),
             scrubbing: self.scrubbing,
             fights: rider
@@ -526,9 +557,54 @@ impl Viewer {
     pub fn roster(&self) -> Vec<peck_session::ScoreEntry> {
         self.track.game.scores().collect()
     }
+    /// Capture a clip around the frame on screen: rewind a few seconds, then
+    /// step through it a frame at a time.
+    pub fn start_export(&mut self) -> Result<()> {
+        let moment = self.seek_to.unwrap_or_else(|| self.tick());
+        let start = moment.saturating_sub(ClipExport::BEFORE);
+        let mut end = moment + ClipExport::AFTER;
+        if let Some(duration) = self.duration {
+            end = end.min(duration);
+        }
+        if end <= start + ClipExport::STEP {
+            return Err("There's no clip to save here.".into());
+        }
+        self.photo = None;
+        self.scrubbing = false;
+        self.transport = Transport::Paused;
+        self.seek(start)?;
+        self.export = Some(ClipExport {
+            moment,
+            start,
+            end,
+            frames: Vec::new(),
+        });
+        Ok(())
+    }
+    /// Move a clip export on by one frame. Returns the frames once it has
+    /// reached the end.
+    pub fn step_export(&mut self) -> Result<Option<Vec<image::RgbaImage>>> {
+        let Some(clip) = &self.export else {
+            return Ok(None);
+        };
+        let (end, moment) = (clip.end, clip.moment);
+        for _ in 0..ClipExport::STEP {
+            if self.tick() >= end || !self.step()? {
+                break;
+            }
+        }
+        if self.tick() >= end || self.transport == Transport::Finished {
+            let frames = self.export.take().map(|clip| clip.frames);
+            self.transport = Transport::Paused;
+            self.seek(moment)?;
+            return Ok(frames);
+        }
+        Ok(None)
+    }
     /// Enter photo mode, pausing the replay, or leave it.
     pub fn toggle_photo(&mut self) {
         self.shutter = false;
+        self.export = None;
         if self.photo.take().is_none() {
             if self.transport == Transport::Playing {
                 self.transport = Transport::Paused;
@@ -537,8 +613,9 @@ impl Viewer {
         }
     }
     pub fn toggle(&mut self) -> Result<()> {
-        // Playing on leaves photo mode.
+        // Playing on leaves photo mode and cancels a clip export.
         self.photo = None;
+        self.export = None;
         self.scrubbing = false;
         self.transport = match self.transport {
             Transport::Playing => Transport::Paused,
