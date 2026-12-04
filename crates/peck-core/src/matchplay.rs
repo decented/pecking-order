@@ -13,6 +13,13 @@ pub use predicted_blast::RiderPredictor;
 #[path = "companion.rs"]
 mod companion;
 pub use companion::RETURN_SPEED;
+#[path = "breakaway.rs"]
+mod breakaway;
+pub use breakaway::{
+    BEAM_DAMAGE, BEAM_REFIRE, BEAM_SPEED, BLINK_DAMAGE, BREAKAWAY_VERSION, BreakawayView,
+    CRATE_DROP_HEIGHT, CRATE_FALL_TICKS, EMP_BLAST_RADIUS, EMP_WARNING_TICKS, Gadget, LaserTier,
+    PULSE_SPEED, swing,
+};
 #[path = "bunting.rs"]
 mod bunting;
 #[path = "cake.rs"]
@@ -49,7 +56,7 @@ pub use cake::{
     CAKE_TARGET_TICKS, CAKE_TOUCH, CAKE_VERSION, CakeEvent, CakeEventKind, CakeView,
     cake_reset_ticks, cake_spawns, cake_target_points, cake_target_ticks,
 };
-pub const VERSION: u8 = 51;
+pub const VERSION: u8 = 52;
 /// The first rules version where, under Nobody dies, a faster rider hits
 /// harder with every weapon: see [`hit_scale`].
 pub const SPEED_HITS_VERSION: u8 = 47;
@@ -74,13 +81,18 @@ impl Twists {
     /// Bunting (from v49, with Nobody dies): pads hand out a kit that strings
     /// a line across the lane ahead, throwing riders who meet it.
     pub const BUNTING: u16 = 8;
+    /// Breakaway (from v52, with Nobody dies): split steering, Laser Eyes
+    /// that run on speed, the EMP on crowds and airdropped gadgets.
+    pub const BREAKAWAY: u16 = 16;
     /// Every bit this build understands.
     pub const KNOWN: u16 =
-        Self::NOBODY_DIES | Self::ANY_SADDLE | Self::FURTHEST_RUN | Self::BUNTING;
+        Self::NOBODY_DIES | Self::ANY_SADDLE | Self::FURTHEST_RUN | Self::BUNTING | Self::BREAKAWAY;
     /// The bits a recording of rules version `schema` may carry.
     pub fn known_at(schema: u8) -> u16 {
-        if schema >= BUNTING_VERSION {
+        if schema >= BREAKAWAY_VERSION {
             Self::KNOWN
+        } else if schema >= BUNTING_VERSION {
+            Self::KNOWN & !Self::BREAKAWAY
         } else if schema >= FURTHEST_VERSION {
             Self::NOBODY_DIES | Self::ANY_SADDLE | Self::FURTHEST_RUN
         } else if schema >= MISCHIEF_VERSION {
@@ -102,7 +114,11 @@ impl Twists {
     }
     /// Bunting takes effect only under Nobody dies.
     pub fn bunting(self) -> bool {
-        self.nobody_dies() && self.0 & Self::BUNTING != 0
+        self.nobody_dies() && self.0 & Self::BUNTING != 0 && !self.breakaway()
+    }
+    /// Breakaway takes effect only under Nobody dies, and replaces Bunting.
+    pub fn breakaway(self) -> bool {
+        self.nobody_dies() && self.0 & Self::BREAKAWAY != 0
     }
     pub fn with(self, bit: u16, on: bool) -> Self {
         Self(if on { self.0 | bit } else { self.0 & !bit })
@@ -443,6 +459,9 @@ pub struct Remote {
     pub motion: RideMotion,
     pub last_shot: u32,
     pub end: [i16; 3],
+    /// The bird's line of travel, in yaw units: under Breakaway (v52) the
+    /// bird faces where it runs while the rider aims anywhere.
+    pub heading: i16,
 }
 impl Remote {
     pub fn from_rider(id: u64, r: Rider, tick: u32) -> Self {
@@ -469,6 +488,11 @@ impl Remote {
             motion: r.motion(),
             last_shot: r.shot,
             end: pack(r.beam),
+            heading: if r.speed() > crate::movement::STEER_FROM {
+                (libm::atan2f(r.vel.x, r.vel.z) * 10430.378) as i32 as i16
+            } else {
+                r.yaw
+            },
         }
     }
     fn hit_body(&self) -> HitBody {
@@ -597,6 +621,8 @@ pub struct Snapshot {
     pub bunting: u8,
     /// Furthest run (v46): this rider's run, the crown and the final furlong.
     pub furthest: Option<RunView>,
+    /// Breakaway (v52): this rider's gadget, laser and hook.
+    pub breakaway: Option<BreakawayView>,
     /// Teammates of this rider in Team Frag. Not sent: an in-process frame
     /// fills it from the game and a client fills it from the standings.
     #[serde(skip)]
@@ -667,6 +693,9 @@ struct Seat {
     // From v49 in every mode: the bunting kit.
     #[serde(skip_serializing_if = "Option::is_none")]
     bunting: Option<bunting::Kit>,
+    // From v52 in every mode: Breakaway's gadget, laser and hook.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    gear: Option<breakaway::Gear>,
     // Diagnostics only: a bot that never attacks. Outside the checkpoint.
     #[serde(skip)]
     holding_fire: bool,
@@ -730,6 +759,7 @@ impl Seat {
             run: Some(Default::default()),
             joust: Some(Default::default()),
             bunting: Some(Default::default()),
+            gear: Some(Default::default()),
             holding_fire: false,
         }
     }
@@ -786,6 +816,9 @@ pub struct Game {
     // Riders seated since the last tick, who are owed the current feed window.
     #[serde(skip)]
     joined: Vec<u64>,
+    // From v52 in every mode: Breakaway's EMP, crates and hot egg.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    breakaway: Option<breakaway::State>,
 }
 /// Friendly-fire diagnostics for Team Frag tests and tools. Not hashed.
 #[derive(Clone, Default, Debug)]
@@ -886,6 +919,7 @@ impl Game {
             trapping: false,
             crossings: Vec::new(),
             joined: Vec::new(),
+            breakaway: (schema >= BREAKAWAY_VERSION).then(Default::default),
         };
         for n in 0..rules.bots {
             let id = 1001 + n as u64;
@@ -1021,6 +1055,7 @@ impl Game {
         seat.run = (self.schema >= FURTHEST_VERSION).then(Default::default);
         seat.joust = (self.schema >= JOUST_VERSION).then(Default::default);
         seat.bunting = (self.schema >= BUNTING_VERSION).then(Default::default);
+        seat.gear = (self.schema >= BREAKAWAY_VERSION).then(Default::default);
         if self.is_target_practice() {
             seat.r.pos = Vec3::new(-3., 0.004, -39.);
             seat.r.vel = Vec3::ZERO;
@@ -1280,6 +1315,7 @@ impl Game {
             couched: self.couched(id),
             bunting: u8::from(self.has_bunting(id)),
             furthest: self.run_view(id),
+            breakaway: self.breakaway_view(id),
             allies: self
                 .seats
                 .keys()
@@ -1554,10 +1590,26 @@ impl Game {
                 (id, (input, mind))
             })
             .collect();
+        let breakaway = self.breakaway_on();
         for (id, (mut input, mind)) in brains {
+            let map = self.rules.map;
             let s = self.seats.get_mut(&id).unwrap();
             if s.holding_fire {
                 input.buttons &= !(FIRE | crate::MELEE);
+            }
+            if breakaway {
+                input = bot_breakaway_input(&s.r, input);
+                // A gallop builds on the ground: hop only over what's ahead.
+                let r = s.r;
+                if r.kit.foot_ticks == 0 && input.buttons & JUMP != 0 {
+                    let ahead = r.vel.with_y(0.).normalize_or_zero() * (2. + r.speed() * 0.25);
+                    let blocked = map
+                        .trace(r.pos + Vec3::Y * 0.3, ahead, RADIUS, 1.)
+                        .is_some();
+                    if !blocked {
+                        input.buttons &= !JUMP;
+                    }
+                }
             }
             s.last = input;
             s.mind = mind;
@@ -1642,14 +1694,25 @@ impl Game {
             }
             let previous = s.r;
             let cap = (carrier == Some(id)).then_some(CAKE_SPEED_CAP);
-            let jumped = move_capped(
-                self.rules.map,
-                &mut s.r,
-                i,
-                self.rules.practice,
-                self.schema,
-                cap,
-            );
+            let jumped = if breakaway {
+                move_breakaway(
+                    self.rules.map,
+                    &mut s.r,
+                    i,
+                    self.rules.practice,
+                    self.schema,
+                    cap,
+                )
+            } else {
+                move_capped(
+                    self.rules.map,
+                    &mut s.r,
+                    i,
+                    self.rules.practice,
+                    self.schema,
+                    cap,
+                )
+            };
             if self.schema >= COUCHED_TURN_VERSION && s.joust.is_some_and(|j| j.down) {
                 couched_carve(&mut s.r, previous.vel);
             }
@@ -1765,9 +1828,23 @@ impl Game {
             let target = seat.mind.target();
             // Nobody dies: a rider on foot has no weapon.
             let unarmed = self.twists.is_some_and(Twists::nobody_dies) && seat.r.kit.foot_ticks > 0;
+            let tier = if breakaway {
+                seat.gear.get_or_insert_default().tier(&seat.r, tick)
+            } else {
+                LaserTier::Classic
+            };
             if let Some(shot) = (!unarmed)
                 .then(|| {
-                    weapons::trigger(id, &mut seat.r, input, tick, seat.seen, close, self.schema)
+                    weapons::trigger(
+                        id,
+                        &mut seat.r,
+                        input,
+                        tick,
+                        seat.seen,
+                        close,
+                        self.schema,
+                        tier,
+                    )
                 })
                 .flatten()
             {
@@ -1794,6 +1871,7 @@ impl Game {
             self.interact(&jumps);
             self.joust();
             self.string_bunting();
+            self.run_breakaway();
             self.ride_for_metres();
         }
         if self.schema >= 22 {
@@ -2119,6 +2197,9 @@ impl Authority for Game {
     }
 }
 
+#[cfg(test)]
+#[path = "breakaway_tests.rs"]
+mod breakaway_tests;
 #[cfg(test)]
 #[path = "bunting_tests.rs"]
 mod bunting_tests;

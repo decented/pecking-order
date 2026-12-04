@@ -1,0 +1,200 @@
+//! Breakaway (v52): the laser's level and charge, the gadget in hand, the
+//! EMP's warning, the hot egg's fuse and where the crates are.
+use super::*;
+
+fn gadget_colour(gadget: peck_session::Gadget) -> Color32 {
+    let [r, g, b] = crate::equipment::gadget_color(gadget);
+    Color32::from_rgb((r * 255.) as u8, (g * 255.) as u8, (b * 255.) as u8)
+}
+
+fn plate(
+    painter: &egui::Painter,
+    at: Pos2,
+    text: String,
+    size: f32,
+    fill: Color32,
+    ink: Color32,
+) -> Rect {
+    let galley = painter.layout_no_wrap(
+        text,
+        FontId::new(size, FontFamily::Name("Display".into())),
+        ink,
+    );
+    let rect = Rect::from_center_size(at, galley.size() + vec2(14., 6.) * (size / 15.));
+    painter.rect_filled(rect, 3., fill);
+    painter.galley(rect.center() - galley.size() * 0.5, galley, ink);
+    rect
+}
+
+pub(super) fn breakaway_hud(
+    p: &Panel<'_>,
+    screen: Rect,
+    scale: f32,
+    centre: Pos2,
+    project: &dyn Fn(glam::Vec3) -> Option<Pos2>,
+    s: &peck_session::Snapshot,
+    m: &Menu<'_>,
+) {
+    let Some(b) = s.breakaway else {
+        return;
+    };
+    let painter = p.ui.painter();
+    let mounted = s.own.kit.foot_ticks == 0 && s.own.hp > 0;
+    // Laser Eyes: a ring round the sight, its level and what's left.
+    if mounted && s.own.kit.handheld() == Weapon::Laser {
+        let tier = if b.beam {
+            peck_session::LaserTier::Beam
+        } else {
+            peck_session::LaserTier::at(s.own.speed())
+        };
+        let (colour, word) = match tier {
+            peck_session::LaserTier::Beam => (Color32::from_rgb(255, 236, 170), "BEAM"),
+            peck_session::LaserTier::Pulse => (Color32::from_rgb(255, 170, 60), "PULSE"),
+            _ => (Color32::from_rgb(230, 80, 50), "BLINK"),
+        };
+        let left = if s.own.overheat > 0 {
+            0.
+        } else {
+            (1. - s.own.heat / 100.).clamp(0., 1.)
+        };
+        let radius = 22. * scale;
+        let full = std::f32::consts::TAU;
+        let steps = 40;
+        let arc = |fraction: f32, colour: Color32, width: f32| {
+            let n = ((steps as f32 * fraction).ceil() as usize).max(1);
+            let points: Vec<Pos2> = (0..=n)
+                .map(|i| {
+                    let a = -std::f32::consts::FRAC_PI_2 + full * fraction * i as f32 / n as f32;
+                    centre + vec2(a.cos(), a.sin()) * radius
+                })
+                .collect();
+            painter.add(egui::Shape::line(points, Stroke::new(width, colour)));
+        };
+        arc(1., INK.gamma_multiply(0.45), 3. * scale);
+        if tier == peck_session::LaserTier::Beam {
+            arc(1., colour, 3. * scale);
+        } else if left > 0. {
+            arc(left, colour, 3. * scale);
+        }
+        let label = if s.own.overheat > 0 {
+            "EMPTY · RUN TO REFILL".to_owned()
+        } else {
+            word.to_owned()
+        };
+        let text = painter.layout_no_wrap(
+            label,
+            FontId::new(11. * scale, FontFamily::Name("Display".into())),
+            colour,
+        );
+        painter.galley(
+            centre + vec2(-text.size().x * 0.5, radius + 6. * scale),
+            text,
+            colour,
+        );
+    }
+    // The gadget in hand, and what Use does with it.
+    let gadget = b.gadget();
+    if mounted && gadget != peck_session::Gadget::None {
+        let uses = if gadget.uses() > 1 {
+            format!(" ×{}", b.uses)
+        } else {
+            String::new()
+        };
+        let rect = plate(
+            painter,
+            centre + vec2(0., 72. * scale),
+            format!(
+                "{}  ·  {}{uses}",
+                m.settings.key(6),
+                gadget.name().to_uppercase()
+            ),
+            14. * scale,
+            gadget_colour(gadget),
+            INK,
+        );
+        let hint = painter.layout_no_wrap(
+            gadget.hint().to_owned(),
+            FontId::proportional(12. * scale),
+            PAPER,
+        );
+        let back = Rect::from_center_size(
+            rect.center_bottom() + vec2(0., 4. * scale + hint.size().y * 0.5),
+            hint.size() + vec2(10., 2.) * scale,
+        );
+        painter.rect_filled(back, 3., INK.gamma_multiply(0.7));
+        painter.galley(back.center() - hint.size() * 0.5, hint, PAPER);
+    }
+    // The EMP: get out of the ring.
+    if b.emp > 0 {
+        let seconds = f32::from(b.emp) / peck_session::HZ as f32;
+        let flash = (s.tick / 8) % 2 == 0;
+        plate(
+            painter,
+            pos2(screen.center().x, screen.top() + 120. * scale),
+            format!("EMP!  RIDE OUT OF THE RING  {seconds:.1}"),
+            24. * scale,
+            if flash {
+                Color32::from_rgb(220, 40, 30)
+            } else {
+                Color32::from_rgb(255, 200, 40)
+            },
+            if flash { PAPER } else { INK },
+        );
+    }
+    // The hot egg on your saddle.
+    if b.egg > 0 {
+        let seconds = f32::from(b.egg) / peck_session::HZ as f32;
+        plate(
+            painter,
+            pos2(screen.center().x, screen.top() + 160. * scale),
+            format!("HOT EGG  {seconds:.1}  ·  ride past a rival to pass it on"),
+            18. * scale,
+            Color32::from_rgb(255, 120, 20),
+            INK,
+        );
+    }
+    // Crates, wherever they are: an arrow on the edge for those behind.
+    for o in s
+        .arena
+        .objects
+        .iter()
+        .filter(|o| o.kind == peck_session::ObjectKind::Crate)
+    {
+        let gadget = peck_session::Gadget::from_code(o.yaw.clamp(0, 8) as u8);
+        let at = peck_session::unpack(o.xyz) + glam::Vec3::Y * 3.;
+        let distance = (at - s.own.pos).with_y(0.).length();
+        let colour = gadget_colour(gadget);
+        let edge = screen.shrink(40. * scale);
+        let point = project(at).filter(|pt| edge.contains(*pt));
+        let text = format!("{}  {distance:.0} m", gadget.name().to_uppercase());
+        match point {
+            Some(point) => {
+                plate(painter, point, text, 13. * scale, colour, INK);
+            }
+            None => {
+                // Off screen: an arrow at the edge, pointing the way.
+                let look = m.aim.with_y(0.).normalize_or_zero();
+                let to = (at - s.own.pos).with_y(0.).normalize_or_zero();
+                let right = glam::Vec3::new(look.z, 0., -look.x);
+                let (x, y) = (to.dot(right), -to.dot(look));
+                let dir = vec2(x, y).normalized();
+                let half = edge.size() * 0.5;
+                let t = (half.x / dir.x.abs().max(1e-3)).min(half.y / dir.y.abs().max(1e-3));
+                let point = edge.center() + dir * t;
+                let rect = plate(painter, point, text, 12. * scale, colour, INK);
+                let tip =
+                    rect.center() + dir * (rect.width().max(rect.height()) * 0.5 + 10. * scale);
+                let side = vec2(-dir.y, dir.x) * 6. * scale;
+                painter.add(egui::Shape::convex_polygon(
+                    vec![
+                        tip,
+                        rect.center() + dir * rect.height() * 0.6 + side,
+                        rect.center() + dir * rect.height() * 0.6 - side,
+                    ],
+                    colour,
+                    Stroke::NONE,
+                ));
+            }
+        }
+    }
+}

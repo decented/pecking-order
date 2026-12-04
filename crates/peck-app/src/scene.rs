@@ -131,6 +131,17 @@ impl Mount {
 }
 pub const CREST: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/crest.png"));
 pub const DEPTH: wgpu::TextureFormat = wgpu::TextureFormat::Depth32Float;
+/// Reversed depth: the near plane is 1 and the far plane 0. With a float
+/// depth buffer that spreads precision evenly over the whole 950 m view, so
+/// distant surfaces laid close together (roofs and their trim) stop fighting.
+/// Every pass that draws the scene clears depth to this and tests with
+/// `DEPTH_TEST`.
+pub const DEPTH_CLEAR: f32 = 0.;
+pub const DEPTH_TEST: wgpu::CompareFunction = wgpu::CompareFunction::GreaterEqual;
+/// The scene's lens, with reversed depth.
+pub fn projection(fov_degrees: f32, aspect: f32) -> Mat4 {
+    Mat4::perspective_rh(fov_degrees.to_radians(), aspect, 950., 0.055)
+}
 pub fn graphics(p: Vec3) -> Vec3 {
     Vec3::new(p.x, p.y, -p.z)
 }
@@ -996,6 +1007,62 @@ impl ShotPoseSource {
     }
 }
 
+/// Smooths the camera from the rider's eyes on foot into the saddle when
+/// they get back on, instead of cutting to the bird's position.
+#[derive(Default, Clone, Copy)]
+pub struct MountBlend {
+    /// The rider and whether they were on foot last frame.
+    last: Option<(u64, bool)>,
+    last_eye: Vec3,
+    /// Where the eyes were and when the blend began.
+    from: Option<(Vec3, f32)>,
+}
+/// How long the camera takes to settle into the saddle, in seconds.
+const MOUNT_BLEND: f32 = 0.32;
+impl MountBlend {
+    /// The eye to use this frame, given where the rules put it.
+    pub fn eye(&mut self, id: u64, on_foot: bool, alive: bool, eye: Vec3, clock: f32) -> Vec3 {
+        if self.last == Some((id, true)) && !on_foot && alive {
+            self.from = Some((self.last_eye, clock));
+        } else if self.last.is_none_or(|(last, _)| last != id) || !alive {
+            self.from = None;
+        }
+        self.last = Some((id, on_foot));
+        let blended = match self.from {
+            Some((from, start)) if (0. ..MOUNT_BLEND).contains(&(clock - start)) => {
+                let t = (clock - start) / MOUNT_BLEND;
+                let k = t * t * (3. - 2. * t);
+                // A small hop up and over into the saddle.
+                from.lerp(eye, k) + Vec3::Y * 0.22 * (std::f32::consts::PI * t).sin()
+            }
+            _ => {
+                self.from = None;
+                eye
+            }
+        };
+        self.last_eye = blended;
+        blended
+    }
+}
+
+/// A loose bird near its rider on foot turns to face the way the rider faces,
+/// so they mount it without the view swinging round. Drawing only: the
+/// rules keep the bird's own heading.
+fn facing_rider(s: &Snapshot, at: peck_session::Vec3, yaw: f32) -> f32 {
+    if s.own.kit.foot_ticks == 0 || s.own.hp <= 0 {
+        return yaw;
+    }
+    let distance = (at - s.own.pos).with_y(0.).length();
+    let k = ((3.2 - distance) / 2.).clamp(0., 1.);
+    if k == 0. {
+        return yaw;
+    }
+    let rider = f32::from(s.own.yaw) / 10430.378;
+    let turn = (rider - yaw + std::f32::consts::PI).rem_euclid(std::f32::consts::TAU)
+        - std::f32::consts::PI;
+    yaw + turn * k * k * (3. - 2. * k)
+}
+
 /// The parts of the scene that belong to one camera. Split-screen keeps one
 /// per extra player and swaps it in around that player's prepare.
 #[derive(Default)]
@@ -1008,6 +1075,7 @@ pub struct ViewState {
     matrix: Mat4,
     viewpoint: Viewpoint,
     first_person: bool,
+    mount_blend: MountBlend,
 }
 
 pub struct Scene {
@@ -1054,6 +1122,7 @@ pub struct Scene {
     pub matrix: Mat4,
     pub viewpoint: Viewpoint,
     pub first_person: bool,
+    mount_blend: MountBlend,
     /// Slides the picture sideways, as a fraction of half the screen width, so the subject
     /// sits in the open part of a menu rather than behind its panel.
     pub view_shift: f32,
@@ -1097,7 +1166,7 @@ impl Scene {
                 depth_stencil: Some(wgpu::DepthStencilState {
                     format: DEPTH,
                     depth_write_enabled: Some(true),
-                    depth_compare: Some(wgpu::CompareFunction::LessEqual),
+                    depth_compare: Some(DEPTH_TEST),
                     stencil: Default::default(),
                     bias: Default::default(),
                 }),
@@ -1223,6 +1292,8 @@ impl Scene {
             mapped_at_creation: false,
         });
         let mut chars = CharacterRenderer::with_capacity(d, q, format, DEPTH, 1, 256);
+        // The scene uses reversed depth (see `DEPTH_TEST`); the characters share its buffer.
+        chars.set_reversed_depth(true);
         chars.ensure_samples(d, 1);
         let mut mounts = Vec::new();
         for (_, bytes) in BIRDS.into_iter().chain(LODS) {
@@ -1350,6 +1421,7 @@ impl Scene {
             matrix: Mat4::IDENTITY,
             viewpoint: Viewpoint::default(),
             first_person: false,
+            mount_blend: Default::default(),
             view_shift: 0.,
         })
     }
@@ -1364,8 +1436,10 @@ impl Scene {
         swap(&mut self.matrix, &mut v.matrix);
         swap(&mut self.viewpoint, &mut v.viewpoint);
         swap(&mut self.first_person, &mut v.first_person);
+        swap(&mut self.mount_blend, &mut v.mount_blend);
     }
     pub fn clear_motion_history(&mut self) {
+        self.mount_blend = Default::default();
         self.reactions.clear();
         self.jockeys.clear();
         self.wings.clear();
@@ -1457,7 +1531,13 @@ impl Scene {
             } else {
                 glam::Vec2::ZERO
             };
-            let mut eye = graphics(s.own.eye());
+            let mut eye = self.mount_blend.eye(
+                s.id,
+                s.own.kit.foot_ticks > 0,
+                s.own.hp > 0 && s.own.dead == 0,
+                graphics(s.own.eye()),
+                clock,
+            );
             self.reactions
                 .retain(|_, r| r.seen <= s.tick && s.tick - r.seen < 120);
             self.jockeys
@@ -1717,7 +1797,13 @@ impl Scene {
                         } else {
                             graphics(other.position())
                         },
-                        other.yaw as f32 * std::f32::consts::PI / 32768.,
+                        if s.twists.breakaway() {
+                            other.heading
+                        } else {
+                            other.yaw
+                        } as f32
+                            * std::f32::consts::PI
+                            / 32768.,
                         2.12,
                         other.id,
                         other.speed as f32 / 7.,
@@ -1749,7 +1835,7 @@ impl Scene {
                         loose_birds.push((birds.len(), o.id));
                         birds.push((
                             pos,
-                            o.yaw as f32 / 10430.378,
+                            facing_rider(s, unpack(o.xyz), o.yaw as f32 / 10430.378),
                             2.12,
                             crate::gait::loose_bird_id(o.id),
                             f32::from(o.velocity[0]).hypot(f32::from(o.velocity[2])),
@@ -1773,6 +1859,14 @@ impl Scene {
                         ));
                     }
                     peck_session::ObjectKind::Bunting => combat_fx::bunting(&mut dyns, o, clock),
+                    peck_session::ObjectKind::Crate
+                    | peck_session::ObjectKind::EmpWarning
+                    | peck_session::ObjectKind::EmpBlast
+                    | peck_session::ObjectKind::Lasso
+                    | peck_session::ObjectKind::Hook
+                    | peck_session::ObjectKind::HotEgg => {
+                        combat_fx::breakaway_object(&mut dyns, o, s.arena.map, clock)
+                    }
                     peck_session::ObjectKind::Explosion => {
                         let age = 1. - f32::from(o.life_left) / peck_session::BLAST_TICKS as f32;
                         combat_fx::egg_burst(
@@ -2163,7 +2257,7 @@ impl Scene {
         };
         self.viewpoint = Viewpoint::from_camera(eye, focus);
         self.matrix = Mat4::from_translation(Vec3::new(self.view_shift, 0., 0.))
-            * Mat4::perspective_rh(fov.to_radians(), w as f32 / h as f32, 0.055, 950.)
+            * projection(fov, w as f32 / h as f32)
             * Mat4::look_at_rh(eye, focus, Vec3::Y);
         if !self.paddock {
             self.gear
@@ -3083,5 +3177,56 @@ mod opening_tests {
             near,
             far
         );
+    }
+}
+
+#[cfg(test)]
+mod mount_tests {
+    use super::*;
+
+    #[test]
+    fn getting_back_on_eases_the_eye_into_the_saddle() {
+        let mut blend = MountBlend::default();
+        let foot = Vec3::new(0., 0.9, 0.);
+        let saddle = Vec3::new(1.5, 1.4, 0.);
+        assert_eq!(blend.eye(7, true, true, foot, 10.), foot);
+        // The frame the rules put the rider in the saddle still starts from the old eye.
+        let first = blend.eye(7, false, true, saddle, 10.01);
+        assert!(first.distance(foot) < 0.1, "{first}");
+        let middle = blend.eye(7, false, true, saddle, 10.01 + MOUNT_BLEND / 2.);
+        // Halfway across, and lifted above the straight line by the hop.
+        assert!(
+            middle.x > 0.4 && middle.x < 1.1 && middle.y > (foot.y + saddle.y) / 2. + 0.1,
+            "{middle}"
+        );
+        assert_eq!(
+            blend.eye(7, false, true, saddle, 10.02 + MOUNT_BLEND),
+            saddle
+        );
+    }
+
+    #[test]
+    fn a_new_rider_or_a_knockout_does_not_blend() {
+        let mut blend = MountBlend::default();
+        blend.eye(7, true, true, Vec3::ZERO, 1.);
+        let other = Vec3::new(9., 1.4, 9.);
+        assert_eq!(blend.eye(8, false, true, other, 1.01), other);
+        blend.eye(8, true, true, Vec3::ZERO, 2.);
+        assert_eq!(blend.eye(8, false, false, other, 2.01), other);
+    }
+
+    #[test]
+    fn a_nearby_bird_turns_to_face_its_rider_on_foot() {
+        let mut s = peck_session::Exhibition::new().frame().expect("frame");
+        s.own.hp = 100;
+        s.own.kit.foot_ticks = 30;
+        s.own.pos = peck_session::Vec3::ZERO;
+        s.own.yaw = (1.0_f32 * 10430.378) as i16;
+        let near = peck_session::Vec3::new(1., 0., 0.);
+        let far = peck_session::Vec3::new(10., 0., 0.);
+        assert!((facing_rider(&s, near, -2.) - 1.).abs() < 1e-3);
+        assert_eq!(facing_rider(&s, far, -2.), -2.);
+        s.own.kit.foot_ticks = 0;
+        assert_eq!(facing_rider(&s, near, -2.), -2.);
     }
 }

@@ -23,8 +23,15 @@ pub enum Weapon {
     Zap,
     Peck,
     Sling,
+    /// Breakaway gadgets (v52), named in the feed when they score.
+    Lasso,
+    Hook,
+    HotEgg,
+    Rod,
 }
 impl Weapon {
+    /// The weapons counted in the match's shot and kill tallies.
+    pub const TALLIED: usize = 6;
     pub fn name(self) -> &'static str {
         match self {
             Self::Laser => "Laser eyes",
@@ -33,6 +40,10 @@ impl Weapon {
             Self::Zap => "Zap Cannon",
             Self::Peck => "Peck",
             Self::Sling => "Slingshot",
+            Self::Lasso => "Lasso Worm",
+            Self::Hook => "Grappling Hook",
+            Self::HotEgg => "Hot Potato Egg",
+            Self::Rod => "Lightning Rod",
         }
     }
     /// Whether firing spends a round from the selected slot.
@@ -47,6 +58,7 @@ impl Weapon {
             Self::Zap => 90,
             Self::Peck => 42,
             Self::Sling => 27,
+            Self::Lasso | Self::Hook | Self::HotEgg | Self::Rod => 30,
         }
     }
     pub fn projectile_speed(self) -> Option<f32> {
@@ -64,6 +76,10 @@ impl Weapon {
             Self::Peck => "PECK",
             Self::Sling => "SLING",
             Self::Laser => "LASER",
+            Self::Lasso => "LASSO",
+            Self::Hook => "HOOK",
+            Self::HotEgg => "HOT EGG",
+            Self::Rod => "EMP",
         }
     }
 }
@@ -266,6 +282,22 @@ pub enum ObjectKind {
     Scorch,
     /// A line of bunting (v49): at its centre, yawed along the rope.
     Bunting,
+    /// Breakaway (v52): an airdropped crate. Its yaw is the gadget inside.
+    Crate,
+    /// Breakaway: the EMP siren at the centre of a crowd. Its life left is
+    /// the ticks until the blast.
+    EmpWarning,
+    /// Breakaway: the EMP's ripple, at the centre of the blast.
+    EmpBlast,
+    /// Breakaway: a Lasso Worm at its catch. Its velocity points to the
+    /// thrower, in metres.
+    Lasso,
+    /// Breakaway: a grappling hook at its anchor. Its velocity points to the
+    /// rider swinging on it, in metres.
+    Hook,
+    /// Breakaway: the Hot Potato Egg over its holder's saddle. Its life left
+    /// is the ticks until it hatches.
+    HotEgg,
 }
 impl ObjectKind {
     pub fn is_bird(self) -> bool {

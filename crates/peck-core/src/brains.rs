@@ -729,6 +729,10 @@ impl Game {
         }
         // A run for the Zap Cannon gives way to the cake.
         let power_run = power_run && !chasing_cake && !carrying_cake;
+        // Breakaway (v52): flee the siren, fetch crates, pass the hot egg.
+        if let Some(g) = self.bot_breakaway_goal(id, &r, skill) {
+            goal = g;
+        }
         // A fast rider looks further ahead for the wall it is about to meet.
         let look_ahead = if modern && skill > 0 && r.kit.foot_ticks == 0 {
             (r.speed() * 0.35).max(3.)
@@ -1160,6 +1164,19 @@ impl Game {
         let (set_line, keep_down, duck) = self.bot_bunting(id, &r, skill, phase, pad);
         if set_line {
             buttons |= USE;
+        }
+        // Breakaway (v52): Use is the gadget, pressed only when it pays.
+        if self.breakaway_on() && r.kit.foot_ticks == 0 {
+            buttons &= !USE;
+            let facing = Input {
+                yaw: r.yaw,
+                pitch: r.pitch,
+                ..Default::default()
+            }
+            .direction();
+            if self.bot_breakaway_use(id, &r, facing) {
+                buttons |= USE;
+            }
         }
         if keep_down {
             buttons &= !JUMP;
