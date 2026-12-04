@@ -264,6 +264,8 @@ pub enum ObjectKind {
     SeedDrop,
     ZapDrop,
     Scorch,
+    /// A line of bunting (v49): at its centre, yawed along the rope.
+    Bunting,
 }
 impl ObjectKind {
     pub fn is_bird(self) -> bool {
@@ -383,7 +385,7 @@ impl Field {
                 kind if schema >= 22 && kind.is_bird() && o.pos.distance_squared(eye) < 8. * 8. => {
                     -1
                 }
-                ObjectKind::Egg | ObjectKind::Explosion => 0,
+                ObjectKind::Egg | ObjectKind::Explosion | ObjectKind::Bunting => 0,
                 ObjectKind::Bird | ObjectKind::ReturningBird => 1,
                 ObjectKind::Scorch => 3,
                 _ => 2,

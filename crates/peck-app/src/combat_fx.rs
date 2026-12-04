@@ -977,3 +977,82 @@ mod perimeter_tests {
         assert_eq!(near_fade(30.), 1.);
     }
 }
+
+/// A line of bunting (v49): two posts, a taut rope at rider height and a
+/// row of bright pennants that flutter, readable from 30 m at speed.
+pub(super) fn bunting(out: &mut Vec<Vertex>, object: &peck_session::ObjectView, clock: f32) {
+    let centre = graphics(peck_session::unpack(object.xyz));
+    let along = graphics(Vec3::new(
+        (f32::from(object.yaw) / 10430.378).sin(),
+        0.,
+        (f32::from(object.yaw) / 10430.378).cos(),
+    ))
+    .normalize_or_zero();
+    let up = Vec3::Y;
+    let side = along.cross(up).normalize_or_zero();
+    let half = peck_session::HALF_SPAN;
+    let rope = peck_session::ROPE_HEIGHT;
+    let (a, b) = (centre - along * half, centre + along * half);
+    // Posts: striped poles with a cap.
+    for base in [a, b] {
+        for k in 0..3 {
+            let (y0, y1) = (
+                k as f32 * (rope + 0.3) / 3.,
+                (k + 1) as f32 * (rope + 0.3) / 3.,
+            );
+            let colour = if k % 2 == 0 {
+                [0.93, 0.89, 0.80]
+            } else {
+                [0.86, 0.18, 0.14]
+            };
+            for (u, w) in [(along, side), (side, -along)] {
+                let (u, w) = (u * 0.07, w * 0.07);
+                let foot = base + up * y0;
+                let head = base + up * y1;
+                super::quad(
+                    out,
+                    [foot - u + w, foot + u + w, head + u + w, head - u + w],
+                    colour,
+                    4.,
+                );
+                super::quad(
+                    out,
+                    [foot + u - w, foot - u - w, head - u - w, head + u - w],
+                    colour,
+                    4.,
+                );
+            }
+        }
+    }
+    // The rope sags a little between the posts.
+    let point = |t: f32| a.lerp(b, t) + up * (rope - 0.18 * (1. - (2. * t - 1.).powi(2)));
+    const SEGMENTS: usize = 16;
+    for i in 0..SEGMENTS {
+        let (p, q) = (
+            point(i as f32 / SEGMENTS as f32),
+            point((i + 1) as f32 / SEGMENTS as f32),
+        );
+        for w in [up * 0.025, side * 0.025] {
+            super::quad(out, [p - w, q - w, q + w, p + w], [0.18, 0.14, 0.10], 4.);
+        }
+    }
+    // Pennants, alternating colours, hanging from the rope.
+    const COLOURS: [[f32; 3]; 5] = [
+        [0.95, 0.20, 0.16],
+        [1.00, 0.80, 0.18],
+        [0.16, 0.50, 0.95],
+        [0.98, 0.97, 0.92],
+        [0.22, 0.75, 0.38],
+    ];
+    const FLAGS: usize = 12;
+    for i in 0..FLAGS {
+        let t0 = (i as f32 + 0.04) / FLAGS as f32;
+        let t1 = (i as f32 + 0.96) / FLAGS as f32;
+        let (p, q) = (point(t0), point(t1));
+        let sway = (clock * 7. + i as f32 * 1.3 + object.id as f32).sin() * 0.18;
+        let tip = (p + q) * 0.5 - up * 0.62 + side * sway;
+        let colour = COLOURS[(i + object.id as usize) % COLOURS.len()];
+        super::tri(out, p, q, tip, colour, 4.);
+        super::tri(out, q, p, tip, colour, 4.);
+    }
+}
