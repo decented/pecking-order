@@ -50,6 +50,12 @@ use winit::{
 const MAX_GUESTS: usize = 3;
 const GRID_TICKS: u16 = 3 * HZ as u16;
 
+/// Under Nobody dies, getting back on your bird restarts the shield, which
+/// looks like a new life. It isn't one, so the view must not turn.
+pub(crate) fn remounted(frame: &Snapshot) -> bool {
+    frame.twists.nobody_dies() && frame.own.kit.foot_ticks == 0 && frame.own.hp > 0
+}
+
 pub(crate) fn respawn_yaw(frame: &Snapshot) -> f32 {
     let rider = &frame.own;
     let fallback = f32::from(rider.spawn_yaw) / 10430.378;
@@ -1450,6 +1456,11 @@ impl GameApp {
         }
         if !self.aligned && !frame.practice {
             frame.arena.map.preload_return_routes();
+        }
+        if self.aligned && remounted(frame) {
+            // Back in the saddle: keep looking where you were looking.
+            self.spawn_tick = rider.spawn_tick;
+            return;
         }
         let (yaw, pitch) = if self.aligned {
             (respawn_yaw(frame), 0.)
