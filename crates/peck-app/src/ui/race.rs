@@ -1,0 +1,186 @@
+use super::*;
+
+/// Keep the race programme controls in screen space and crop the match still independently.
+pub(super) fn race_program(
+    p: &mut Panel<'_>,
+    screen: Rect,
+    base: f32,
+    m: Menu<'_>,
+) -> Option<Choice> {
+    let stock = Color32::from_rgb(239, 223, 184);
+    let carbon = Color32::from_rgb(35, 44, 40);
+    let red = Color32::from_rgb(164, 56, 34);
+    let green = Color32::from_rgb(49, 95, 86);
+    let rule = Color32::from_rgb(160, 151, 122);
+    let left = p.xy(390., 0.).x;
+    if m.world_visible {
+        // The arena shows through to the right of the card.
+        p.ui.painter().rect_filled(
+            Rect::from_min_max(screen.min, pos2(left, screen.bottom())),
+            0.,
+            stock,
+        );
+    } else {
+        p.ui.painter().rect_filled(screen, 0., stock);
+    }
+    let art = Rect::from_min_max(pos2(left, screen.top()), screen.max);
+    let aspect = art.width() / art.height();
+    let source_aspect = m.menu_art.aspect_ratio();
+    let half = vec2(
+        (aspect / source_aspect).min(1.),
+        (source_aspect / aspect).min(1.),
+    ) * 0.5;
+    // Keep the racing line and riders' feet in the wider crops.
+    let center = pos2(0.5, 0.50 + (1. - 2. * half.y) * 0.15);
+    if !m.world_visible {
+        p.ui.painter().image(
+            m.menu_art.id(),
+            art,
+            Rect::from_min_max(center - half, center + half),
+            Color32::WHITE,
+        );
+    }
+    let top = base + 30.;
+    p.ui.painter().image(
+        m.crest,
+        p.rect(37., top, 65., 44.),
+        Rect::from_min_max(Pos2::ZERO, pos2(1., 1.)),
+        Color32::WHITE,
+    );
+    p.text(112., top + 8., 17., "THE COOP", carbon, true);
+    p.text(112., top + 27., 12., "SALT FLATS CIRCUIT", green, false);
+    let line = |p: &Panel<'_>, y: f32, color: Color32, w: f32| {
+        p.ui.painter().line_segment(
+            [p.xy(40., y), p.xy(349., y)],
+            Stroke::new(w * p.scale, color),
+        )
+    };
+    line(p, top + 53., carbon, 2.);
+    p.text(35., base + 79., 75., "PECKING", carbon, true);
+    p.text(35., base + 136., 80., "ORDER", red, true);
+    let cup_id = m.settings.heat_cup();
+    let cup_def = crate::cup::def(cup_id);
+    let cup = m.settings.cup_at(cup_id);
+    let stage = cup.stage();
+    let label = match stage {
+        0 => format!("Enter the {}", cup_def.name),
+        3 => "Your Cup results".to_owned(),
+        _ => format!("Continue the {}", cup_def.name),
+    };
+    let new_rewards = m.settings.rewards_unseen() != 0;
+    let mut selected = p
+        .primary_button(40., base + 230., 309., &label)
+        .then_some(Choice::CupCard);
+    p.text(
+        41.,
+        base + 278.,
+        14.,
+        &match stage {
+            0 => format!("SOLO  /  THREE {}-SECOND HEATS", cup_def.heat_secs),
+            3 => format!(
+                "{}  /  {} CUP FRAGS",
+                cup.medal(cup_def).to_uppercase(),
+                cup.total()
+            ),
+            _ => format!(
+                "NEXT  /  HEAT {}  /  {}",
+                stage + 1,
+                cup.next_map(cup_def).title()
+            ),
+        },
+        green,
+        true,
+    );
+    if new_rewards {
+        p.text(262., base + 278., 14., "NEW REWARD", red, true);
+    }
+    let entries = [
+        ("Arena skirmish", Choice::SelectSkirmish),
+        ("Movement course", Choice::Practice),
+        ("Rider garage", Choice::Garage),
+        ("Host LAN match", Choice::SelectHost),
+        ("Join LAN match", Choice::Browse),
+        ("Settings", Choice::Settings),
+        ("Quit", Choice::Quit),
+    ];
+    let row_step = if m.status.is_empty() { 48. } else { 42. };
+    for (i, (label, choice)) in entries.into_iter().enumerate() {
+        let y = base + 305. + i as f32 * row_step;
+        let row = |x: f32, w: f32, title: &str, primary: bool| {
+            let rect = p.rect(x, y, w, 40.);
+            let action =
+                p.ui.interact(rect, egui::Id::new(title), egui::Sense::click());
+            accessible_button(&action, title);
+            let active = primary || action.hovered() || action.has_focus();
+            if active {
+                p.ui.painter()
+                    .rect_filled(rect, 0., if primary { red } else { green });
+            } else {
+                p.ui.painter().line_segment(
+                    [rect.left_bottom(), rect.right_bottom()],
+                    Stroke::new(p.scale, rule),
+                );
+            }
+            p.text(
+                x + 8.,
+                y + if w < 140. && title.len() > 11 { 5. } else { 3. },
+                if w < 140. && title.len() > 11 {
+                    19.
+                } else {
+                    24.
+                },
+                title,
+                if active { stock } else { carbon },
+                true,
+            );
+            if choice != Choice::Practice && !(choice == Choice::SelectSkirmish && w < 200.) {
+                let right = p.xy(x + w - 18., y + 21.);
+                let pen = Stroke::new(p.scale * 1.7, if active { stock } else { green });
+                for (a, b) in [
+                    (vec2(-10., 0.), vec2(2., 0.)),
+                    (vec2(-3., -5.), vec2(2., 0.)),
+                    (vec2(-3., 5.), vec2(2., 0.)),
+                ] {
+                    p.ui.painter()
+                        .line_segment([right + a * p.scale, right + b * p.scale], pen);
+                }
+            }
+            action.clicked()
+        };
+        // Make the left item first so Tab and the D-pad read each row left to right.
+        let (width, beside) = match choice {
+            Choice::Quit => (101., Some((156., 193., "Replays", Choice::ReplayLibrary))),
+            Choice::Practice => (171., Some((220., 129., "Field guide", Choice::FieldGuide))),
+            Choice::SelectSkirmish => (
+                171.,
+                Some((220., 129., "Basic training", Choice::BasicTraining)),
+            ),
+            _ => (309., None),
+        };
+        if row(40., width, label, false) {
+            selected = Some(choice);
+        }
+        if let Some((x, w, title, action)) = beside
+            && row(x, w, title, false)
+        {
+            selected = Some(action);
+        }
+    }
+    progress::challenges_panel(p, screen, m.settings, m.now);
+    if p.fullscreen_button(screen, m.settings) {
+        selected = Some(Choice::Fullscreen);
+    }
+    if !m.status.is_empty() {
+        let bounds = p.rect(40., base + 607., 309., 55.);
+        let painter = p.ui.painter().with_clip_rect(bounds);
+        let message = painter.layout(
+            m.status.to_owned(),
+            FontId::proportional(14. * p.scale),
+            red,
+            bounds.width(),
+        );
+        painter.galley(bounds.min, message, red);
+        p.announce(bounds, egui::Id::new("programme status"), m.status);
+    }
+    selected
+}
