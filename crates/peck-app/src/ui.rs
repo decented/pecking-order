@@ -5924,7 +5924,9 @@ fn race_position(scores: &[ScoreEntry], id: u64, own: i16, target: i16) -> (Stri
         std::cmp::Ordering::Greater => format!("You lead by {}", own - rival.frags),
         std::cmp::Ordering::Equal if point => "Joint match point".into(),
         std::cmp::Ordering::Equal if own == 0 => format!("Level on 0 · {} riders", scores.len()),
-        std::cmp::Ordering::Equal => format!("Joint lead · {own} frags"),
+        std::cmp::Ordering::Equal => {
+            format!("Joint lead · {own} {}", wording::point(i32::from(own)))
+        }
         std::cmp::Ordering::Less if point => {
             let rivals = scores
                 .iter()
