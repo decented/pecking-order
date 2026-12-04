@@ -20,6 +20,54 @@ pub const HONK_RANGE: f32 = 16.;
 /// From v45, how long after the cap a bird that still hasn't reached its
 /// rider is placed beside them.
 pub const STRANDED_TICKS: u16 = 90;
+/// From v51 a stranded bird is set down once, beside its rider. Before, it
+/// was put on the rider every tick until they mounted, and the two bodies
+/// shoved the rider across the arena at about 78 m/s.
+pub const STRANDED_BESIDE_VERSION: u8 = 51;
+/// How far from the rider a stranded bird is set down: clear of their body
+/// (0.86 + 0.48 m) and inside mounting reach (2.24 m).
+const BESIDE: f32 = 1.6;
+/// A bird's body radius, as rider contact uses it.
+const BIRD_RADIUS: f32 = 0.86;
+
+/// Where to set a stranded bird down beside rider `r`: the first spot round
+/// them, right side first, with a clear path from the rider, within mounting
+/// reach and clear of every other body (`others`: position and radius). None
+/// if there's no room yet; the bird then waits a tick and tries again.
+pub(super) fn beside(map: ArenaId, r: &Rider, others: &[(Vec3, f32)]) -> Option<Vec3> {
+    let ahead = Input {
+        yaw: r.yaw,
+        ..Default::default()
+    }
+    .direction()
+    .with_y(0.)
+    .try_normalize()
+    .unwrap_or(Vec3::Z);
+    let right = Vec3::new(ahead.z, 0., -ahead.x);
+    let start = r.pos + Vec3::Y * 0.015;
+    let diagonal = std::f32::consts::FRAC_1_SQRT_2;
+    [
+        right,
+        -right,
+        -ahead,
+        (right - ahead) * diagonal,
+        (-right - ahead) * diagonal,
+        ahead,
+        (right + ahead) * diagonal,
+        (-right + ahead) * diagonal,
+    ]
+    .into_iter()
+    .flat_map(|side| [side * BESIDE, side * (BESIDE + 0.35)])
+    .map(|step| r.pos + step)
+    .find(|&spot| {
+        map.trace(start, spot - r.pos, RADIUS, HEIGHT).is_none()
+            && map.can_mount(r, spot)
+            && others.iter().all(|&(at, radius)| {
+                (at - spot).with_y(0.).length() > BIRD_RADIUS + radius + 0.05
+                    || (at.y - spot.y).abs() > 2.2
+            })
+    })
+}
 const HONK_COOLDOWN: u32 = HZ * 3 / 2;
 const WHISTLE_COOLDOWN: u32 = 2 * HZ;
 const WHISTLE_TICKS: u8 = 30;

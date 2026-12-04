@@ -39,7 +39,14 @@ fn main() -> Result<()> {
             difficulty: 1,
             practice: false,
             mode: Mode::FreeForAll,
-            twists: Default::default(),
+            // SOAK_TWISTS sets the experimental rules (bits as in Twists), e.g. 9 for
+            // Nobody dies with Bunting.
+            twists: Twists(
+                std::env::var("SOAK_TWISTS")
+                    .ok()
+                    .and_then(|bits| bits.parse().ok())
+                    .unwrap_or(0),
+            ),
         },
         false,
         42,

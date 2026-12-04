@@ -244,3 +244,73 @@ fn a_stranded_bird_arrives_after_the_cap_whatever_the_route() {
         "the bird is beside its rider"
     );
 }
+
+#[test]
+fn a_stranded_bird_is_set_down_once_and_never_drags_its_rider() {
+    let mut game = game(ND);
+    throw(&mut game, 2);
+    while game.rider(2).unwrap().kit.foot_ticks < RUN_BACK_CAP_TICKS {
+        step(&mut game);
+    }
+    let r = game.rider(2).unwrap();
+    for _ in 0..STRANDED_TICKS - 1 {
+        place_bird(&mut game, 2, r.pos + Vec3::X * 40.);
+        step(&mut game);
+    }
+    // The rider stays on foot for three more seconds without mounting. Before
+    // v51 the bird was put on them every tick and shoved them along.
+    let mut last = game.rider(2).unwrap().pos;
+    let mut placed = None;
+    for _ in 0..3 * HZ {
+        step(&mut game);
+        let r = game.rider(2).unwrap();
+        assert!(r.kit.foot_ticks > 0, "nobody pressed mount");
+        let moved = r.pos.with_y(0.).distance(last.with_y(0.));
+        assert!(moved < 0.2, "the rider was dragged {moved:.2} m in a tick");
+        last = r.pos;
+        let bird = bird_of(&game, 2).pos;
+        assert!(
+            game.rules.map.can_mount(&r, bird),
+            "the bird stays within reach"
+        );
+        let gap = bird.with_y(0.).distance(r.pos.with_y(0.));
+        assert!(gap > 1.3, "beside, not on top: {gap:.2} m");
+        placed.get_or_insert(bird);
+    }
+}
+
+#[test]
+fn a_stranded_bird_lands_clear_of_other_riders() {
+    let mut game = game(ND);
+    throw(&mut game, 2);
+    while game.rider(2).unwrap().kit.foot_ticks < RUN_BACK_CAP_TICKS {
+        step(&mut game);
+    }
+    let r = game.rider(2).unwrap();
+    // A mounted rival stands where the bird would go first, on the right.
+    let ahead = Input {
+        yaw: r.yaw,
+        ..Default::default()
+    }
+    .direction()
+    .with_y(0.)
+    .normalize();
+    let right = Vec3::new(ahead.z, 0., -ahead.x);
+    place(&mut game, 3, r.pos + right * 1.6);
+    for _ in 0..STRANDED_TICKS - 1 {
+        place_bird(&mut game, 2, r.pos + Vec3::X * 40.);
+        place(&mut game, 3, r.pos + right * 1.6);
+        step(&mut game);
+    }
+    place(&mut game, 3, r.pos + right * 1.6);
+    step(&mut game);
+    let bird = bird_of(&game, 2).pos;
+    let rival = game.rider(3).unwrap().pos;
+    let r = game.rider(2).unwrap();
+    assert!(game.rules.map.can_mount(&r, bird), "within reach");
+    assert!(
+        bird.with_y(0.).distance(rival.with_y(0.)) > 1.7,
+        "clear of the rival: {:.2} m",
+        bird.with_y(0.).distance(rival.with_y(0.))
+    );
+}
