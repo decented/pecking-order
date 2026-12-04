@@ -1746,6 +1746,7 @@ impl Scene {
                             },
                         ));
                     }
+                    peck_session::ObjectKind::Bunting => combat_fx::bunting(&mut dyns, o, clock),
                     peck_session::ObjectKind::Explosion => {
                         let age = 1. - f32::from(o.life_left) / peck_session::BLAST_TICKS as f32;
                         combat_fx::egg_burst(

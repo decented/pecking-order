@@ -13,10 +13,15 @@ pub use predicted_blast::RiderPredictor;
 #[path = "companion.rs"]
 mod companion;
 pub use companion::RETURN_SPEED;
+#[path = "bunting.rs"]
+mod bunting;
 #[path = "cake.rs"]
 mod cake;
 #[path = "furthest.rs"]
 mod furthest;
+pub use bunting::{
+    BUNTING_VERSION, Crossing, FAIR_WARNING, HALF_SPAN, LINE_AHEAD, LINE_TICKS, ROPE_HEIGHT,
+};
 #[path = "joust.rs"]
 mod joust;
 #[path = "mischief.rs"]
@@ -39,7 +44,7 @@ pub use cake::{
     CAKE_TARGET_TICKS, CAKE_TOUCH, CAKE_VERSION, CakeEvent, CakeEventKind, CakeView,
     cake_reset_ticks, cake_spawns, cake_target_points, cake_target_ticks,
 };
-pub const VERSION: u8 = 48;
+pub const VERSION: u8 = 49;
 /// The first rules version where, under Nobody dies, a faster rider hits
 /// harder with every weapon: see [`hit_scale`].
 pub const SPEED_HITS_VERSION: u8 = 47;
@@ -61,12 +66,18 @@ impl Twists {
     /// Furthest run (from v46, with Nobody dies, free-for-all): the score is
     /// metres ridden, plus half the run of every rider you knock off.
     pub const FURTHEST_RUN: u16 = 4;
+    /// Bunting (from v49, with Nobody dies): pads hand out a kit that strings
+    /// a line across the lane ahead, throwing riders who meet it.
+    pub const BUNTING: u16 = 8;
     /// Every bit this build understands.
-    pub const KNOWN: u16 = Self::NOBODY_DIES | Self::ANY_SADDLE | Self::FURTHEST_RUN;
+    pub const KNOWN: u16 =
+        Self::NOBODY_DIES | Self::ANY_SADDLE | Self::FURTHEST_RUN | Self::BUNTING;
     /// The bits a recording of rules version `schema` may carry.
     pub fn known_at(schema: u8) -> u16 {
-        if schema >= FURTHEST_VERSION {
+        if schema >= BUNTING_VERSION {
             Self::KNOWN
+        } else if schema >= FURTHEST_VERSION {
+            Self::NOBODY_DIES | Self::ANY_SADDLE | Self::FURTHEST_RUN
         } else if schema >= MISCHIEF_VERSION {
             Self::NOBODY_DIES | Self::ANY_SADDLE
         } else {
@@ -83,6 +94,10 @@ impl Twists {
     /// Furthest run takes effect only under Nobody dies.
     pub fn furthest_run(self) -> bool {
         self.nobody_dies() && self.0 & Self::FURTHEST_RUN != 0
+    }
+    /// Bunting takes effect only under Nobody dies.
+    pub fn bunting(self) -> bool {
+        self.nobody_dies() && self.0 & Self::BUNTING != 0
     }
     pub fn with(self, bit: u16, on: bool) -> Self {
         Self(if on { self.0 | bit } else { self.0 & !bit })
@@ -573,6 +588,8 @@ pub struct Snapshot {
     pub honked: bool,
     /// This rider has the beak down for a joust (v48).
     pub couched: bool,
+    /// Bunting (v49): 0 without a kit, 1 carrying one.
+    pub bunting: u8,
     /// Furthest run (v46): this rider's run, the crown and the final furlong.
     pub furthest: Option<RunView>,
     /// Teammates of this rider in Team Frag. Not sent: an in-process frame
@@ -642,6 +659,9 @@ struct Seat {
     // From v48 in every mode: the beak, for the joust.
     #[serde(skip_serializing_if = "Option::is_none")]
     joust: Option<joust::Joust>,
+    // From v49 in every mode: the bunting kit.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    bunting: Option<bunting::Kit>,
     // Diagnostics only: a bot that never attacks. Outside the checkpoint.
     #[serde(skip)]
     holding_fire: bool,
@@ -704,6 +724,7 @@ impl Seat {
             mischief: Some(Default::default()),
             run: Some(Default::default()),
             joust: Some(Default::default()),
+            bunting: Some(Default::default()),
             holding_fire: false,
         }
     }
@@ -748,6 +769,15 @@ pub struct Game {
     // Set while a joust's throw is applied, so the hit is scored as one.
     #[serde(skip)]
     jousting: bool,
+    // From v49 in every mode: lines of bunting that are up.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    lines: Option<Vec<bunting::Line>>,
+    // Set while a line's catch is applied, so the hit is scored as a trap.
+    #[serde(skip)]
+    trapping: bool,
+    // Diagnostics only: line crossings for the design probe.
+    #[serde(skip)]
+    crossings: Vec<bunting::Crossing>,
     // Riders seated since the last tick, who are owed the current feed window.
     #[serde(skip)]
     joined: Vec<u64>,
@@ -847,6 +877,9 @@ impl Game {
             feed: Default::default(),
             team_audit: Default::default(),
             jousting: false,
+            lines: (schema >= BUNTING_VERSION).then(Vec::new),
+            trapping: false,
+            crossings: Vec::new(),
             joined: Vec::new(),
         };
         for n in 0..rules.bots {
@@ -982,6 +1015,7 @@ impl Game {
         seat.mischief = (self.schema >= MISCHIEF_VERSION).then(Default::default);
         seat.run = (self.schema >= FURTHEST_VERSION).then(Default::default);
         seat.joust = (self.schema >= JOUST_VERSION).then(Default::default);
+        seat.bunting = (self.schema >= BUNTING_VERSION).then(Default::default);
         if self.is_target_practice() {
             seat.r.pos = Vec3::new(-3., 0.004, -39.);
             seat.r.vel = Vec3::ZERO;
@@ -1239,6 +1273,7 @@ impl Game {
             twists: self.twists(),
             honked: self.honking(id),
             couched: self.couched(id),
+            bunting: u8::from(self.has_bunting(id)),
             furthest: self.run_view(id),
             allies: self
                 .seats
@@ -1750,6 +1785,7 @@ impl Game {
             self.mischief();
             self.interact(&jumps);
             self.joust();
+            self.string_bunting();
             self.ride_for_metres();
         }
         if self.schema >= 22 {
@@ -2062,6 +2098,9 @@ impl Authority for Game {
             .ok_or_else(|| AuthorityError::new(ErrorCode::InvalidCheckpoint, "checkpoint"))?;
         let mut game = game;
         game.rules.mode = game.mode();
+        // The checkpoint keeps the pre-v38 rules layout; the mode and, from
+        // v44, the twists travel in their own fields.
+        game.rules.twists = game.twists.unwrap_or_default();
         if game.schema != VERSION || encode(&game.rules) != config {
             return Err(AuthorityError::new(
                 ErrorCode::InvalidCheckpoint,
@@ -2072,6 +2111,9 @@ impl Authority for Game {
     }
 }
 
+#[cfg(test)]
+#[path = "bunting_tests.rs"]
+mod bunting_tests;
 #[cfg(test)]
 #[path = "cake_tests.rs"]
 mod cake_tests;

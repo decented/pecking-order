@@ -55,7 +55,7 @@ pub fn data_dir() -> PathBuf {
 }
 /// From v43 the header names the rules version. Versions 40 to 42 all wrote
 /// `PECKRE40`; only v40 was released with it, so that header replays as v40.
-const MAGIC: &[u8; 8] = b"PECKRE48";
+const MAGIC: &[u8; 8] = b"PECKRE49";
 const MAX_FRAME_BYTES: usize = 1024 * 1024;
 
 fn frame_size(bytes: [u8; 4]) -> Result<usize> {
@@ -453,6 +453,7 @@ impl Playback {
         let mut magic = [0; 8];
         file.read_exact(&mut magic)?;
         if &magic != MAGIC
+            && &magic != b"PECKRE48"
             && &magic != b"PECKRE47"
             && &magic != b"PECKRE46"
             && &magic != b"PECKRE45"
@@ -512,21 +513,29 @@ impl Playback {
             .into());
         }
         // v38 added the match mode to the header's rules; v40 added King of
-        // the Cake; v44 added the twists. v45 to v48 kept the v44 layout.
-        let (rules, seed): (Rules, u64) =
-            if [MAGIC, b"PECKRE47", b"PECKRE46", b"PECKRE45", b"PECKRE44"].contains(&&magic) {
-                bincode::deserialize_from(&mut file)?
-            } else if &magic == b"PECKRE43"
-                || &magic == b"PECKRE40"
-                || &magic == b"PECKRE39"
-                || &magic == b"PECKRE38"
-            {
-                let (rules, seed): (Rules43, u64) = bincode::deserialize_from(&mut file)?;
-                (rules.into(), seed)
-            } else {
-                let (rules, seed): (LegacyRules, u64) = bincode::deserialize_from(&mut file)?;
-                (rules.into(), seed)
-            };
+        // the Cake; v44 added the twists. v45 to v49 kept the v44 layout.
+        let (rules, seed): (Rules, u64) = if [
+            MAGIC,
+            b"PECKRE48",
+            b"PECKRE47",
+            b"PECKRE46",
+            b"PECKRE45",
+            b"PECKRE44",
+        ]
+        .contains(&&magic)
+        {
+            bincode::deserialize_from(&mut file)?
+        } else if &magic == b"PECKRE43"
+            || &magic == b"PECKRE40"
+            || &magic == b"PECKRE39"
+            || &magic == b"PECKRE38"
+        {
+            let (rules, seed): (Rules43, u64) = bincode::deserialize_from(&mut file)?;
+            (rules.into(), seed)
+        } else {
+            let (rules, seed): (LegacyRules, u64) = bincode::deserialize_from(&mut file)?;
+            (rules.into(), seed)
+        };
         let game = Game::from_recorded_rules(
             rules,
             seed,
@@ -569,6 +578,7 @@ impl Playback {
                 b"PECKRE45" => 45,
                 b"PECKRE46" => 46,
                 b"PECKRE47" => 47,
+                b"PECKRE48" => 48,
                 _ => VERSION,
             },
         )?;
