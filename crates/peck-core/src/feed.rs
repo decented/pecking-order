@@ -36,7 +36,9 @@ pub mod kill_flags {
     pub const CAKE: u8 = 32;
     /// A joust: a lowered beak threw the victim (v48).
     pub const JOUST: u8 = 64;
-    pub const ALL: u8 = UNSEAT | FAST_PECK | DIRECT_EGG | AIRBORNE | ON_FOOT | CAKE | JOUST;
+    /// A line of bunting threw the victim; the killer set it (v49).
+    pub const TRAP: u8 = 128;
+    pub const ALL: u8 = UNSEAT | FAST_PECK | DIRECT_EGG | AIRBORNE | ON_FOOT | CAKE | JOUST | TRAP;
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -149,7 +151,8 @@ impl KillFeed {
             && feed
                 .records
                 .iter()
-                .all(|r| r.flags & !kill_flags::ALL == 0 && r.killer != r.victim))
+                // From v49 every flag bit has a meaning, so any flags are valid.
+                .all(|r| r.killer != r.victim))
         .then_some(feed)
     }
 }

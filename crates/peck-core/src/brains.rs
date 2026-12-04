@@ -438,6 +438,12 @@ impl Game {
             && !carrying(Weapon::Zap)
             && self.field.pads[4].saturating_sub(t) <= 90)
             || zap_run;
+        // Bunting (v49): a bot without a kit or a line goes for a pad, and a
+        // health pad will do.
+        let wants_kit = self.bunting_on()
+            && r.kit.foot_ticks == 0
+            && s.bunting.is_some_and(|k| !k.held)
+            && self.line_of(id).is_none();
         if t >= mind.plan_until {
             let next = self
                 .rules
@@ -448,13 +454,15 @@ impl Game {
                 .filter(|(i, (item, pos))| {
                     self.field.pads[*i].saturating_sub(t) as f32
                         <= (r.pos.distance(*pos) * 4.5).max(28.)
-                        && (*item != Item::Health || r.hp < 80)
+                        && (*item != Item::Health || r.hp < 80 || wants_kit)
                 })
                 .map(|(i, &(item, pos))| {
                     let interest = match item {
                         Item::Health => {
                             if r.hp < 65 {
                                 4.
+                            } else if wants_kit {
+                                3.
                             } else {
                                 0.05
                             }
@@ -1146,6 +1154,18 @@ impl Game {
         }
         if jousting && mind.vitality != SHIELDED {
             buttons = (buttons & !FIRE) | MELEE;
+        }
+        // Bunting (v49): set a line for a chaser, slide under one ahead.
+        let pad = self.rules.map.pads()[mind.pad as usize].1;
+        let (set_line, keep_down, duck) = self.bot_bunting(id, &r, skill, phase, pad);
+        if set_line {
+            buttons |= USE;
+        }
+        if keep_down {
+            buttons &= !JUMP;
+        }
+        if duck {
+            buttons |= SLIDE;
         }
         let lift = armed == Weapon::Egg
             && !chasing_cake
