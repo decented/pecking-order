@@ -846,6 +846,7 @@ dependencies = [
 [[package]]
 name = "character-render"
 version = "0.4.16"
+source = "git+https://github.com/decented/stampede?rev=3bf0c044b5def05607307e80b1d4f59d835c3df7#3bf0c044b5def05607307e80b1d4f59d835c3df7"
 dependencies = [
  "bytemuck",
  "glam",
@@ -3147,7 +3148,7 @@ dependencies = [
 
 [[package]]
 name = "peck-core"
-version = "0.9.42"
+version = "0.9.43"
 dependencies = [
  "bincode",
  "fray-session",
@@ -3159,7 +3160,7 @@ dependencies = [
 
 [[package]]
 name = "peck-session"
-version = "0.9.42"
+version = "0.9.43"
 dependencies = [
  "bincode",
  "ctrlc",
@@ -3173,7 +3174,7 @@ dependencies = [
 
 [[package]]
 name = "pecking-order"
-version = "0.9.42"
+version = "0.9.43"
 dependencies = [
  "bytemuck",
  "character-render",
