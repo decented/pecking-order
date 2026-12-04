@@ -17,11 +17,14 @@ pub use companion::RETURN_SPEED;
 mod cake;
 #[path = "furthest.rs"]
 mod furthest;
+#[path = "joust.rs"]
+mod joust;
 #[path = "mischief.rs"]
 mod mischief;
 pub use furthest::{
     FURLONG_CLOCK_TICKS, FURLONG_SHARE, FURTHEST_VERSION, RunView, TROT_SPEED, distance_target,
 };
+pub use joust::{COUCH_TICKS, JOUST_MARGIN, JOUST_REACH, JOUST_SPEED, JOUST_VERSION};
 pub use mischief::{HONK, HONK_RANGE, HONK_SHOWN_TICKS, MISCHIEF_VERSION, STRANDED_TICKS};
 #[path = "remount.rs"]
 mod remount;
@@ -36,7 +39,7 @@ pub use cake::{
     CAKE_TARGET_TICKS, CAKE_TOUCH, CAKE_VERSION, CakeEvent, CakeEventKind, CakeView,
     cake_reset_ticks, cake_spawns, cake_target_points, cake_target_ticks,
 };
-pub const VERSION: u8 = 47;
+pub const VERSION: u8 = 48;
 /// The first rules version where, under Nobody dies, a faster rider hits
 /// harder with every weapon: see [`hit_scale`].
 pub const SPEED_HITS_VERSION: u8 = 47;
@@ -568,6 +571,8 @@ pub struct Snapshot {
     pub twists: Twists,
     /// This rider honked or whistled just now (v45).
     pub honked: bool,
+    /// This rider has the beak down for a joust (v48).
+    pub couched: bool,
     /// Furthest run (v46): this rider's run, the crown and the final furlong.
     pub furthest: Option<RunView>,
     /// Teammates of this rider in Team Frag. Not sent: an in-process frame
@@ -634,6 +639,9 @@ struct Seat {
     // From v46 in every mode: metres ridden for Furthest run.
     #[serde(skip_serializing_if = "Option::is_none")]
     run: Option<furthest::Run>,
+    // From v48 in every mode: the beak, for the joust.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    joust: Option<joust::Joust>,
     // Diagnostics only: a bot that never attacks. Outside the checkpoint.
     #[serde(skip)]
     holding_fire: bool,
@@ -695,6 +703,7 @@ impl Seat {
             cake: Some(Default::default()),
             mischief: Some(Default::default()),
             run: Some(Default::default()),
+            joust: Some(Default::default()),
             holding_fire: false,
         }
     }
@@ -736,6 +745,9 @@ pub struct Game {
     // Diagnostics only, outside the checkpoint like the feed.
     #[serde(skip)]
     team_audit: TeamAudit,
+    // Set while a joust's throw is applied, so the hit is scored as one.
+    #[serde(skip)]
+    jousting: bool,
     // Riders seated since the last tick, who are owed the current feed window.
     #[serde(skip)]
     joined: Vec<u64>,
@@ -834,6 +846,7 @@ impl Game {
                 .filter(|_| !rules.practice),
             feed: Default::default(),
             team_audit: Default::default(),
+            jousting: false,
             joined: Vec::new(),
         };
         for n in 0..rules.bots {
@@ -968,6 +981,7 @@ impl Game {
         seat.cake = (self.schema >= CAKE_VERSION).then(cake::SeatCake::default);
         seat.mischief = (self.schema >= MISCHIEF_VERSION).then(Default::default);
         seat.run = (self.schema >= FURTHEST_VERSION).then(Default::default);
+        seat.joust = (self.schema >= JOUST_VERSION).then(Default::default);
         if self.is_target_practice() {
             seat.r.pos = Vec3::new(-3., 0.004, -39.);
             seat.r.vel = Vec3::ZERO;
@@ -1224,6 +1238,7 @@ impl Game {
             practice: self.rules.practice,
             twists: self.twists(),
             honked: self.honking(id),
+            couched: self.couched(id),
             furthest: self.run_view(id),
             allies: self
                 .seats
@@ -1367,6 +1382,9 @@ impl Game {
         }
         if self.honking(id) {
             remote.motion = remote.motion.with_honk();
+        }
+        if self.couched(id) {
+            remote.motion = remote.motion.with_couch();
         }
         if self.furthest_on() {
             remote.run = self.run_metres(id) as u16;
@@ -1658,11 +1676,13 @@ impl Game {
         }
         let mut jumps = Vec::new();
         let mut shots = Vec::new();
+        self.couch();
         for (id, input, edge) in triggers {
             if edge & JUMP != 0 && self.seats[&id].r.kit.foot_ticks > 0 {
                 jumps.push(id);
             }
             let (input, edge) = self.restrain_carrier(id, input, edge);
+            let input = self.beak_input(id, input);
             let seat = self.seats.get_mut(&id).unwrap();
             let view = input
                 .view
@@ -1729,6 +1749,7 @@ impl Game {
         if !self.rules.practice {
             self.mischief();
             self.interact(&jumps);
+            self.joust();
             self.ride_for_metres();
         }
         if self.schema >= 22 {
@@ -2060,6 +2081,9 @@ mod combat_tests;
 #[cfg(test)]
 #[path = "furthest_tests.rs"]
 mod furthest_tests;
+#[cfg(test)]
+#[path = "joust_tests.rs"]
+mod joust_tests;
 #[cfg(test)]
 #[path = "mischief_tests.rs"]
 mod mischief_tests;

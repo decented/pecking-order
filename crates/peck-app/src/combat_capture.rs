@@ -130,6 +130,8 @@ fn capture_combat_poses() -> Result<()> {
         // Last: it adds riders to the frame.
         ("speed-bands-10m", Weapon::Laser, false, false),
         ("speed-bands-40m", Weapon::Laser, false, false),
+        ("joust-beak-down", Weapon::Laser, false, false),
+        ("joust-own-beak", Weapon::Laser, false, false),
     ] {
         snap.tick += 24;
         snap.own.shot = if local && weapon == Weapon::Laser {
@@ -424,6 +426,39 @@ fn capture_combat_poses() -> Result<()> {
             snap.others[0].xyz = [0, -10000, 0];
             snap.others[0].last_shot = 0;
             settings.outlines = name.ends_with("-ink");
+        }
+        snap.couched = name == "joust-own-beak";
+        if name == "joust-beak-down" {
+            // Two riders crossing in profile 9 m ahead: the near one has the
+            // beak down, the far one doesn't.
+            snap.arena.map = ArenaId::Coop;
+            snap.own.pos = pos;
+            snap.own.yaw = 0;
+            snap.own.pitch = 0;
+            snap.own.shot = 0;
+            snap.own.kit.foot_ticks = 0;
+            let template = snap.others[0];
+            snap.others = [(-2.2, 8., true), (2.2, 11., false)]
+                .iter()
+                .enumerate()
+                .map(|(i, &(x, z, couched))| {
+                    let motion = RideMotion::new(false, true, false);
+                    Remote {
+                        id: 3000 + i as u64,
+                        xyz: (pos + Vec3::new(x, 0., z))
+                            .to_array()
+                            .map(|c| (c * 128.) as i16),
+                        yaw: 16384,
+                        speed: 24 * 7,
+                        mounted: true,
+                        hp: 100,
+                        hurt_age: u8::MAX,
+                        last_shot: 0,
+                        motion: if couched { motion.with_couch() } else { motion },
+                        ..template
+                    }
+                })
+                .collect();
         }
         if name.starts_with("speed-bands-") {
             let distance = if name.ends_with("10m") { 10. } else { 40. };

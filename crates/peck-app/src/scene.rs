@@ -414,6 +414,12 @@ fn peck_swing(yaw: i16, to_impact: Vec3, reach: f32) -> f32 {
     1.8 * side * forward * reach
 }
 
+/// The neck lowered for the joust: tipped forward toward level.
+fn couched_neck() -> glam::Quat {
+    glam::Quat::from_rotation_x(COUCH_NECK)
+}
+const COUCH_NECK: f32 = 0.9;
+
 fn peck_turn(swing: f32) -> glam::Quat {
     glam::Quat::from_axis_angle(Vec3::new(0., -0.5, 0.75_f32.sqrt()), swing)
 }
@@ -1906,6 +1912,9 @@ impl Scene {
                 if peck.is_some() {
                     local.rotate(mount.neck_base, peck_turn(swing));
                 }
+                if s.couched && s.own.kit.foot_ticks == 0 {
+                    local.rotate(mount.neck_base, couched_neck());
+                }
                 let mut nodes = Vec::new();
                 mount.asset.model_space(&local, &mut nodes);
                 if settings.shadows >= 2 {
@@ -2175,6 +2184,15 @@ impl Scene {
                 mount.neck_base,
                 glam::Quat::from_rotation_z(self.faceoffs.bend(id)),
             );
+            // The joust (v48): a rider with the beak down lowers the neck
+            // into a lance.
+            if f.is_some_and(|s| {
+                s.others
+                    .iter()
+                    .any(|r| r.id == id && r.mounted && r.motion.couched())
+            }) {
+                local_pose.rotate(mount.neck_base, couched_neck());
+            }
             if clip == "Strike"
                 && let Some(r) = f.and_then(|s| s.others.iter().find(|r| r.id == id))
             {

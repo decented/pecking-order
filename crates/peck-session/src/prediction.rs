@@ -566,6 +566,7 @@ mod tests {
             cake: None,
             twists: Default::default(),
             honked: false,
+            couched: false,
             furthest: None,
         };
         view.receive(&encode(&snapshot));
