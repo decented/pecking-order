@@ -181,3 +181,22 @@ fn the_classic_rules_keep_the_held_peck() {
     hold(&mut game, 1, COUCH_TICKS * 2);
     assert!(!game.couched(1));
 }
+
+#[test]
+fn with_the_beak_down_the_line_of_travel_swings_slowly() {
+    let mut r = Rider::spawn(1, 0);
+    let before = Vec3::Z * 20.;
+    r.vel = Vec3::X * 20.;
+    couched_carve(&mut r, before);
+    let swung = Vec3::Z.angle_between(r.vel.with_y(0.));
+    assert!((swung - COUCHED_TURN * DT).abs() < 1e-3, "{swung}");
+    assert!((r.vel.length() - 20.).abs() < 1e-3, "speed is kept");
+    // A small change passes untouched, and so does a slow rider.
+    let mut r = Rider::spawn(1, 0);
+    r.vel = Vec3::new(0.2, 0., 20.);
+    couched_carve(&mut r, before);
+    assert_eq!(r.vel, Vec3::new(0.2, 0., 20.));
+    r.vel = Vec3::X;
+    couched_carve(&mut r, Vec3::Z);
+    assert_eq!(r.vel, Vec3::X);
+}
