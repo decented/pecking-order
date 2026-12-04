@@ -258,33 +258,7 @@ pub(super) fn marker(
         }
         None => (cake.pos + glam::Vec3::Y * 1.6, "CAKE".to_owned()),
     };
-    let clip = matrix * crate::scene::graphics(world).extend(1.);
-    let margin = 34. * p.scale;
-    let inner = screen.shrink(margin);
-    let ahead = clip.w > 0.001;
-    let raw = if ahead {
-        screen.center() + vec2(clip.x * screen.width(), -clip.y * screen.height()) / (2. * clip.w)
-    } else {
-        // Behind the camera: push the projection out past the edge.
-        screen.center() - vec2(clip.x, -clip.y).normalized() * screen.width()
-    };
-    let on_screen = ahead && inner.contains(raw);
-    let point = if on_screen {
-        raw
-    } else {
-        let from = screen.center();
-        let direction = (raw - from).normalized();
-        let reach = |half: f32, d: f32| {
-            if d.abs() < 1e-4 {
-                f32::INFINITY
-            } else {
-                half / d.abs()
-            }
-        };
-        let t =
-            reach(inner.width() * 0.5, direction.x).min(reach(inner.height() * 0.5, direction.y));
-        from + direction * t
-    };
+    let point = edge_point(p, screen, matrix, world);
     let painter = p.ui.painter();
     let size = 16. * p.scale;
     let pin = [
@@ -310,6 +284,43 @@ pub(super) fn marker(
     );
     painter.rect_filled(plate, 2., INK.gamma_multiply(0.9));
     painter.galley(plate.center() - galley.size() * 0.5, galley, CAKE_PINK);
+}
+
+/// Where to mark `world` on screen: its projection, or the nearest point on
+/// the screen's edge when it is off screen or behind the camera.
+pub(super) fn edge_point(
+    p: &Panel<'_>,
+    screen: Rect,
+    matrix: glam::Mat4,
+    world: glam::Vec3,
+) -> Pos2 {
+    let clip = matrix * crate::scene::graphics(world).extend(1.);
+    let margin = 34. * p.scale;
+    let inner = screen.shrink(margin);
+    let ahead = clip.w > 0.001;
+    let raw = if ahead {
+        screen.center() + vec2(clip.x * screen.width(), -clip.y * screen.height()) / (2. * clip.w)
+    } else {
+        // Behind the camera: push the projection out past the edge.
+        screen.center() - vec2(clip.x, -clip.y).normalized() * screen.width()
+    };
+    let on_screen = ahead && inner.contains(raw);
+    if on_screen {
+        raw
+    } else {
+        let from = screen.center();
+        let direction = (raw - from).normalized();
+        let reach = |half: f32, d: f32| {
+            if d.abs() < 1e-4 {
+                f32::INFINITY
+            } else {
+                half / d.abs()
+            }
+        };
+        let t =
+            reach(inner.width() * 0.5, direction.x).min(reach(inner.height() * 0.5, direction.y));
+        from + direction * t
+    }
 }
 
 /// Recent cake events, oldest first, under the kill feed at `top`.

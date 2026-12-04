@@ -219,6 +219,10 @@ impl Game {
         let cake = self.cake_state();
         let carrier = self.cake_carrier();
         let carrying_cake = carrier == Some(id);
+        // Furthest run (v46): the crown, and a rider with a long run, are
+        // worth riding further for. Better riders weigh them more.
+        let crown = self.crown().filter(|&leader| leader != id);
+        let furthest = self.furthest_on();
         if (t + phase).is_multiple_of(interval) {
             let eye = r.eye();
             let facing = Input {
@@ -277,6 +281,18 @@ impl Game {
                 // Better riders single out the carrier from further away.
                 let d = if carrier == Some(key) {
                     d * [0.7, 0.55, 0.4][skill as usize]
+                } else {
+                    d
+                };
+                let d = if furthest {
+                    let keen = 1. + skill as f32;
+                    let run = self.run_metres(key);
+                    let d = d / (1. + keen * run / 600.);
+                    if crown == Some(key) {
+                        d * [0.7, 0.55, 0.4][skill as usize]
+                    } else {
+                        d
+                    }
                 } else {
                     d
                 };
@@ -598,6 +614,19 @@ impl Game {
         }
         if !knows && !power_run && mind.opponent != 0 && age < 180 && r.hp >= 65 && range > 8. {
             goal = mind.aim;
+        }
+        // Furthest run: the crown is marked for everyone. With nobody in
+        // sight, an armed bot in the saddle often rides for the leader.
+        if furthest
+            && !knows
+            && !power_run
+            && r.kit.foot_ticks == 0
+            && r.hp >= 40
+            && r.kit.slots.iter().any(|slot| slot.ammo > 0)
+            && (t / 300 + phase) % 10 < [4, 6, 8][skill as usize]
+            && let Some(leader) = crown.and_then(|leader| self.seats.get(&leader))
+        {
+            goal = leader.r.pos;
         }
         // The cake goal layer. The carrier rides for open space away from the
         // field. The riders nearest a loose cake ride for it, and the nearest

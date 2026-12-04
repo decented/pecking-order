@@ -336,6 +336,15 @@ impl Game {
             crate::KillRecord::between(self.tick_no, (owner, &k), (target, r), weapon, flags)
         });
         let nobody_dies = self.twists.is_some_and(Twists::nobody_dies);
+        if unseated && nobody_dies {
+            // Furthest run: the victim's run ends and pays its bonus.
+            self.run_bonus(owner, target);
+        }
+        let furthest = self.furthest_on();
+        let Some(seat) = self.seats.get_mut(&target) else {
+            return;
+        };
+        let r = &mut seat.r;
         if unseated {
             companion::eject(
                 &mut self.field,
@@ -358,7 +367,9 @@ impl Game {
                 self.feed.push(record);
             }
             if scored && let Some(s) = self.seats.get_mut(&owner) {
-                s.r.score += 1;
+                if !furthest {
+                    s.r.score += 1;
+                }
                 s.frags.award(self.tick_no);
                 self.kills[weapon as usize] += 1;
                 self.standings_changed = true;
