@@ -571,6 +571,7 @@ pub fn staged(base: &Snapshot, site: Site, stands: &[Stand]) -> Snapshot {
             motion: RideMotion::new(false, true, false),
             last_shot: 0,
             end: pack(pos),
+            heading: 0,
         });
     }
     if let (Some(lead), Some((pos, yaw))) = (stands.first(), slots.first()) {

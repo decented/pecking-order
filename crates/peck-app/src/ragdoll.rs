@@ -81,6 +81,9 @@ pub fn launch(weapon: Option<Weapon>) -> (f32, f32, f32) {
         Some(Weapon::Peck) => (5.0, 3.0, 4.0),
         Some(Weapon::Seed) => (4.2, 3.4, 5.0),
         Some(Weapon::Sling) => (2.0, 2.0, 2.5),
+        Some(Weapon::Lasso | Weapon::Hook) => (6.0, 4.0, 6.0),
+        Some(Weapon::HotEgg) => (7.5, 6.5, 7.0),
+        Some(Weapon::Rod) => (9.5, 7.0, 8.0),
         None => (4.0, 3.4, 4.0),
     }
 }

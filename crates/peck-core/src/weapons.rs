@@ -115,6 +115,7 @@ pub(super) fn prepare_attack(r: &mut Rider, input: Input, edge: u8, schema: u8) 
     schema >= 18 && r.kit.foot_ticks == 0 && r.recharge <= 1 && (primary || manual)
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) fn trigger(
     id: u64,
     r: &mut Rider,
@@ -123,12 +124,19 @@ pub(super) fn trigger(
     seen: u32,
     close: Option<Vec3>,
     schema: u8,
+    tier: LaserTier,
 ) -> Option<Shot> {
+    let breakaway = tier != LaserTier::Classic;
     if r.overheat > 0 {
         r.overheat -= 1;
         if r.overheat == 0 {
-            r.heat = 0.;
+            // Breakaway: an emptied laser comes back with one blink left,
+            // and only running refills it.
+            r.heat = if breakaway { 70. } else { 0. };
         }
+    } else if breakaway {
+        // Breakaway: the laser refills with running, even while firing.
+        r.heat = (r.heat - (2. + 2.2 * r.speed()) * DT).max(0.);
     } else if r.kit.last_laser > 0 && tick - r.kit.last_laser >= 30 {
         r.heat = (r.heat - (25. + 25. * r.laser_power()) * DT).max(0.);
     }
@@ -158,16 +166,22 @@ pub(super) fn trigger(
                 return None;
             }
             r.kit.last_laser = tick;
-            r.heat = (r.heat + 20.).min(100.);
+            let (heat, damage) = match tier {
+                LaserTier::Classic | LaserTier::Pulse => (20., r.laser_damage()),
+                LaserTier::Blink => (34., BLINK_DAMAGE),
+                LaserTier::Beam => (0., BEAM_DAMAGE),
+            };
+            r.heat = (r.heat + heat).min(100.);
             if r.heat >= 100. {
                 r.overheat = 90;
             }
-            r.laser_damage()
+            damage
         }
         Weapon::Peck => 25,
         Weapon::Sling => 15,
         Weapon::Egg => 80,
         Weapon::Seed => 9,
+        Weapon::Lasso | Weapon::Hook | Weapon::HotEgg | Weapon::Rod => return None,
     };
     r.kit.charge = 0;
     if weapon.uses_ammo() {
@@ -178,7 +192,11 @@ pub(super) fn trigger(
             r.kit.selected = 0;
         }
     }
-    r.recharge = weapon.refire_ticks();
+    r.recharge = if weapon == Weapon::Laser && tier == LaserTier::Beam {
+        BEAM_REFIRE
+    } else {
+        weapon.refire_ticks()
+    };
     r.shot = tick;
     r.kit.last_weapon = weapon;
     Some(Shot {
@@ -268,6 +286,7 @@ impl Game {
             && !self.rules.practice
             && self.twists.is_some_and(Twists::nobody_dies)
     }
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn damage(
         &mut self,
         owner: u64,
@@ -390,7 +409,9 @@ impl Game {
                     s.r.score += 1;
                 }
                 s.frags.award(self.tick_no);
-                self.kills[weapon as usize] += 1;
+                if let Some(n) = self.kills.get_mut(weapon as usize) {
+                    *n += 1;
+                }
                 self.standings_changed = true;
             }
         } else if r.hp == 0 {
@@ -425,7 +446,9 @@ impl Game {
             {
                 s.r.score += 1;
                 s.frags.award(self.tick_no);
-                self.kills[weapon as usize] += 1;
+                if let Some(n) = self.kills.get_mut(weapon as usize) {
+                    *n += 1;
+                }
                 if let Some(record) = record {
                     self.feed.push(record);
                 }
@@ -456,7 +479,9 @@ impl Game {
         }
     }
     pub(super) fn shoot(&mut self, shot: Shot) {
-        self.shots[shot.weapon as usize] += 1;
+        if let Some(n) = self.shots.get_mut(shot.weapon as usize) {
+            *n += 1;
+        }
         let Shot {
             id,
             eye,
@@ -832,6 +857,7 @@ impl Game {
         let nobody_dies = self.twists.is_some_and(Twists::nobody_dies);
         let any_saddle = self.mischief_on() && self.twists.is_some_and(Twists::any_saddle);
         let bunting = self.bunting_on();
+        let breakaway = self.breakaway_on();
         // From v51 a stranded bird is set down clear of every rider's body.
         let bodies: Vec<(u64, Vec3, f32)> = if self.schema >= STRANDED_BESIDE_VERSION {
             self.seats
@@ -859,6 +885,10 @@ impl Game {
             let held_swap = self.schema >= 15;
             for (i, &(item, p)) in self.rules.map.pads().iter().enumerate() {
                 if self.field.pads[i] > tick || !Balance::at(self.schema).on_pad(r.pos, p) {
+                    continue;
+                }
+                // Breakaway (v52): weapons come by airdrop, not from pads.
+                if breakaway && item.weapon().is_some() {
                     continue;
                 }
                 // Bunting (v49): any live pad hands a mounted rider a kit.
