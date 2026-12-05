@@ -375,9 +375,11 @@ fn towards(from: Vec3, to: Vec3) -> [i8; 3] {
 
 impl Game {
     pub(crate) fn breakaway_on(&self) -> bool {
-        self.schema >= BREAKAWAY_VERSION
-            && !self.rules.practice
-            && self.twists.is_some_and(Twists::breakaway)
+        // The Gallery rides and fires under Breakaway, with classic hits.
+        self.gallery()
+            || self.schema >= BREAKAWAY_VERSION
+                && !self.rules.practice
+                && self.twists.is_some_and(Twists::breakaway)
     }
 
     /// `id`'s Breakaway HUD state.
