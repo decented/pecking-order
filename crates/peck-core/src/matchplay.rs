@@ -16,9 +16,9 @@ pub use companion::RETURN_SPEED;
 #[path = "breakaway.rs"]
 mod breakaway;
 pub use breakaway::{
-    BEAM_DAMAGE, BEAM_REFIRE, BEAM_SPEED, BLINK_DAMAGE, BREAKAWAY_VERSION, BreakawayView,
-    CRATE_DROP_HEIGHT, CRATE_FALL_TICKS, EMP_BLAST_RADIUS, EMP_WARNING_TICKS, Gadget, LaserTier,
-    PULSE_SPEED, swing,
+    ARMED_VERSION, BEAM_DAMAGE, BEAM_REFIRE, BEAM_SPEED, BLINK_DAMAGE, BREAKAWAY_VERSION,
+    BreakawayView, CRATE_DROP_HEIGHT, CRATE_FALL_TICKS, EMP_BLAST_RADIUS, EMP_WARNING_TICKS,
+    Gadget, LaserTier, PULSE_SPEED, swing,
 };
 #[path = "bunting.rs"]
 mod bunting;
@@ -56,7 +56,7 @@ pub use cake::{
     CAKE_TARGET_TICKS, CAKE_TOUCH, CAKE_VERSION, CakeEvent, CakeEventKind, CakeView,
     cake_reset_ticks, cake_spawns, cake_target_points, cake_target_ticks,
 };
-pub const VERSION: u8 = 53;
+pub const VERSION: u8 = 54;
 /// The first rules version where, under Nobody dies, a faster rider hits
 /// harder with every weapon: see [`hit_scale`].
 pub const SPEED_HITS_VERSION: u8 = 47;
@@ -1829,7 +1829,9 @@ impl Game {
             // Nobody dies: a rider on foot has no weapon.
             let unarmed = self.twists.is_some_and(Twists::nobody_dies) && seat.r.kit.foot_ticks > 0;
             let tier = if breakaway {
-                seat.gear.get_or_insert_default().tier(&seat.r, tick)
+                seat.gear
+                    .get_or_insert_default()
+                    .tier(&seat.r, tick, self.schema)
             } else {
                 LaserTier::Classic
             };

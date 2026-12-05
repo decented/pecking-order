@@ -122,12 +122,7 @@ impl RiderPredictor {
             swing(r, anchor, length);
         }
         let tier = if self.breakaway {
-            let tier = breakaway::hold_beam(&mut self.beam_until, r.speed(), tick);
-            if r.kit.foot_ticks > 0 {
-                LaserTier::Blink
-            } else {
-                tier
-            }
+            breakaway::rider_tier(&mut self.beam_until, r, tick, VERSION)
         } else {
             LaserTier::Classic
         };
