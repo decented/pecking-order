@@ -141,6 +141,11 @@ pub(super) fn trigger(
         r.heat = (r.heat - (25. + 25. * r.laser_power()) * DT).max(0.);
     }
     r.recharge = r.recharge.saturating_sub(1);
+    if tier == LaserTier::Cold {
+        // Breakaway, below a trot: run to fire.
+        r.kit.charge = 0;
+        return None;
+    }
     let peck = (input.buttons & MELEE != 0 || close.is_some()) && r.kit.foot_ticks == 0;
     let weapon = if peck { Weapon::Peck } else { r.kit.handheld() };
     let fire = peck || input.buttons & FIRE != 0;
@@ -168,7 +173,7 @@ pub(super) fn trigger(
             r.kit.last_laser = tick;
             let (heat, damage) = match tier {
                 LaserTier::Classic | LaserTier::Pulse => (20., r.laser_damage()),
-                LaserTier::Blink => (34., BLINK_DAMAGE),
+                LaserTier::Blink | LaserTier::Cold => (34., BLINK_DAMAGE),
                 LaserTier::Beam => (0., BEAM_DAMAGE),
             };
             r.heat = (r.heat + heat).min(100.);
