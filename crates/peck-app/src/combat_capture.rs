@@ -141,6 +141,10 @@ fn capture_combat_poses() -> Result<()> {
         ("breakaway-lasso", Weapon::Laser, false, false),
         ("breakaway-hook", Weapon::Laser, false, false),
         ("breakaway-hot-egg", Weapon::Laser, false, false),
+        ("breakaway-look-ahead", Weapon::Laser, false, false),
+        ("breakaway-look-a", Weapon::Laser, false, false),
+        ("breakaway-look-b", Weapon::Laser, false, false),
+        ("breakaway-look-back", Weapon::Laser, false, false),
     ] {
         snap.tick += 24;
         snap.own.shot = if local && weapon == Weapon::Laser {
@@ -473,6 +477,20 @@ fn capture_combat_poses() -> Result<()> {
             snap.others[0].last_shot = 0;
             snap.others[0].hurt_age = u8::MAX;
             snap.others[0].hp = 100;
+            // Riding north at a canter, looking off the line: the bird and
+            // the reins keep to the line, the view and the head turn.
+            if let Some(look) = match name {
+                "breakaway-look-ahead" => Some(0.),
+                "breakaway-look-a" => Some(0.8),
+                "breakaway-look-b" => Some(-1.4),
+                "breakaway-look-back" => Some(2.6),
+                _ => None,
+            } {
+                snap.own.vel = Vec3::Z * 14.;
+                snap.own.grounded = true;
+                snap.own.yaw = (look * 10430.378_f32) as i16;
+                snap.own.pitch = -1200;
+            }
             let at = |v: Vec3| (pos + v).to_array().map(|c| (c * 128.) as i16);
             let object = |id, kind, xyz, life_left, yaw, velocity| ObjectView {
                 velocity,
