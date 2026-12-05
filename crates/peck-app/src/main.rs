@@ -57,13 +57,20 @@ pub(crate) fn remounted(frame: &Snapshot) -> bool {
     frame.twists.nobody_dies() && frame.own.kit.foot_ticks == 0 && frame.own.hp > 0
 }
 
-/// Under Breakaway the view rides with the bird, like a driver's: the
-/// side keys turn the bird and the camera turns with it, while the mouse or
-/// right stick only looks around. Returns the camera turn for this tick.
+/// Our rider, predicted where we can, in a Breakaway match: the steering
+/// schemes in [`steering`] work from its line and speed.
 pub(crate) fn breakaway_rider(view: Option<&peck_session::ClientView>) -> Option<Rider> {
     let v = view?;
     let s = v.latest.as_ref().filter(|s| s.twists.breakaway())?;
     Some(v.predicted.unwrap_or(s.own))
+}
+
+/// The weapon before the selected one that can fire (the beak always can),
+/// as a selection index, or None when there is nowhere else to go.
+pub(crate) fn previous_weapon(kit: &peck_session::Loadout) -> Option<u8> {
+    (1..3)
+        .map(|i| (kit.selected + 3 - i) % 3)
+        .find(|s| *s == 0 || kit.slots[usize::from(*s - 1)].ammo > 0)
 }
 
 pub(crate) fn respawn_yaw(frame: &Snapshot) -> f32 {
@@ -922,7 +929,9 @@ impl GameApp {
                 use steering::{Drift, Scheme};
                 let next = |n: usize, i: usize| (i + 1) % n;
                 if opt == Choice::SteeringScheme {
-                    let at = Scheme::ALL.iter().position(|s| *s == self.settings.steering);
+                    let at = Scheme::ALL
+                        .iter()
+                        .position(|s| *s == self.settings.steering);
                     self.settings.steering = Scheme::ALL[next(3, at.unwrap_or(0))];
                 } else {
                     let at = Drift::ALL.iter().position(|d| *d == self.settings.drift);
@@ -2849,11 +2858,20 @@ impl ApplicationHandler<AccessibilityEvent> for GameApp {
                     winit::event::MouseScrollDelta::PixelDelta(p) => p.y as f32 / 40.,
                 };
                 if self.wheel.abs() >= 1. {
+                    let back = self.wheel < 0.;
                     self.wheel = 0.;
-                    // Cycle weapon, whatever key it is bound to.
-                    if !self.controls.held(8) {
-                        self.controls.set(8, true);
-                        self.controls.set(8, false);
+                    // Up cycles forward, whatever key that is bound to; down
+                    // picks the previous loaded weapon by its slot key.
+                    let own = self
+                        .view()
+                        .and_then(|v| v.predicted.or(v.latest.as_ref().map(|s| s.own)));
+                    let action = match own {
+                        Some(r) if back => previous_weapon(&r.kit).map(|s| 12 + usize::from(s)),
+                        _ => Some(8),
+                    };
+                    if let Some(a) = action.filter(|a| !self.controls.held(*a)) {
+                        self.controls.set(a, true);
+                        self.controls.set(a, false);
                     }
                 }
             }
@@ -3264,6 +3282,18 @@ fn show_startup_error(error: &str) {
 #[cfg(test)]
 mod binding_edit_tests {
     use super::*;
+
+    #[test]
+    fn the_wheel_steps_back_past_empty_slots() {
+        let mut kit = peck_session::Loadout::default();
+        assert_eq!(previous_weapon(&kit), None, "only the beak");
+        kit.slots[1].ammo = 3;
+        assert_eq!(previous_weapon(&kit), Some(2));
+        kit.selected = 2;
+        assert_eq!(previous_weapon(&kit), Some(0));
+        kit.slots[0].ammo = 1;
+        assert_eq!(previous_weapon(&kit), Some(1));
+    }
 
     #[test]
     fn a_binding_conflict_changes_both_controls_only_after_confirmation() {
