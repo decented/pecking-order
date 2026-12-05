@@ -1982,7 +1982,6 @@ impl Scene {
                     0.
                 };
             let forward = graphics(aim.direction());
-            let side = forward.cross(Vec3::Y).normalize_or_zero();
             let local_shot = Shot::recent(
                 s.own.kit.last_weapon,
                 s.own.beam,
