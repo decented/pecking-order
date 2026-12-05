@@ -16,10 +16,10 @@ pub use companion::RETURN_SPEED;
 #[path = "breakaway.rs"]
 mod breakaway;
 pub use breakaway::{
-    ARMED_VERSION, BEAM_DAMAGE, CHARGED_VERSION, EGG_FULL, EGG_FULL_SPEED, charged_blast,
-    egg_charge_target, object_charge, BEAM_REFIRE, BEAM_SPEED, BLINK_DAMAGE, BREAKAWAY_VERSION,
-    BreakawayView, CRATE_DROP_HEIGHT, CRATE_FALL_TICKS, EMP_BLAST_RADIUS, EMP_WARNING_TICKS,
-    Gadget, LaserTier, PULSE_SPEED, swing,
+    ARMED_VERSION, BEAM_DAMAGE, BEAM_REFIRE, BEAM_SPEED, BLINK_DAMAGE, BREAKAWAY_VERSION,
+    BreakawayView, CHARGED_VERSION, CRATE_DROP_HEIGHT, CRATE_FALL_TICKS, EGG_FULL, EGG_FULL_SPEED,
+    EMP_BLAST_RADIUS, EMP_WARNING_TICKS, Gadget, LaserTier, PULSE_SPEED, charged_blast,
+    egg_charge_target, object_charge, swing,
 };
 #[path = "bunting.rs"]
 mod bunting;

@@ -11,7 +11,9 @@
 //! In every scheme, holding Look around frees the view (the bird keeps its
 //! line) and letting go snaps the view back to where it was; Recentre
 //! snaps it to the bird's line; and Drift back eases an idle view home.
-use peck_session::{ANALOG_MOVEMENT, Input, Rider, STEER_FROM, breakaway_steer, breakaway_turn_rate};
+use peck_session::{
+    ANALOG_MOVEMENT, Input, Rider, STEER_FROM, breakaway_steer, breakaway_turn_rate,
+};
 use std::f32::consts::{PI, TAU};
 
 /// Look around (held) and Recentre view, in [`crate::controls::KEYS`].
@@ -84,7 +86,6 @@ pub struct Steering {
     recentre_down: bool,
 }
 
-
 pub fn wrap(a: f32) -> f32 {
     (a + PI).rem_euclid(TAU) - PI
 }
@@ -152,7 +153,8 @@ impl Steering {
                 Some((o, ..)) => offset - o,
                 None => offset,
             };
-            let step = breakaway_turn_rate(own.speed()) * peck_session::DT
+            let step = breakaway_turn_rate(own.speed())
+                * peck_session::DT
                 * if own.grounded { 1. } else { 0.6 };
             if to_go.abs() > LOOK_DEADZONE && step > 0. {
                 let side = (to_go * LOOK_GAIN / step).clamp(-1., 1.);
@@ -221,24 +223,58 @@ mod tests {
         let s = frame(20.);
         let mut st = Steering::default();
         let mut yaw = 0.6;
-        let i = run(&mut st, Scheme::LookToSteer, &s, false, &mut yaw, Input::default());
+        let i = run(
+            &mut st,
+            Scheme::LookToSteer,
+            &s,
+            false,
+            &mut yaw,
+            Input::default(),
+        );
         assert!(i.side > 0 && i.analog_movement(), "{i:?}");
         assert!((yaw - 0.6).abs() < 1e-4, "the view stays on the crosshair");
-        let keys = Input { side: -127, ..Default::default() };
+        let keys = Input {
+            side: -127,
+            ..Default::default()
+        };
         let i = run(&mut st, Scheme::LookToSteer, &s, false, &mut yaw, keys);
         assert_eq!(i.side, -127);
         // Looking around leaves the bird on its line.
-        let i = run(&mut st, Scheme::LookToSteer, &s, true, &mut yaw, Input::default());
+        let i = run(
+            &mut st,
+            Scheme::LookToSteer,
+            &s,
+            true,
+            &mut yaw,
+            Input::default(),
+        );
         assert_eq!(i.side, 0);
     }
 
     #[test]
     fn steady_aim_holds_the_view_while_keys_ride_it_along() {
         let s = frame(20.);
-        let turn = Input { side: 127, ..Default::default() };
+        let turn = Input {
+            side: 127,
+            ..Default::default()
+        };
         let (mut a, mut b) = (0.2, 0.2);
-        run(&mut Steering::default(), Scheme::SteadyAim, &s, false, &mut a, turn);
-        run(&mut Steering::default(), Scheme::Keys, &s, false, &mut b, turn);
+        run(
+            &mut Steering::default(),
+            Scheme::SteadyAim,
+            &s,
+            false,
+            &mut a,
+            turn,
+        );
+        run(
+            &mut Steering::default(),
+            Scheme::Keys,
+            &s,
+            false,
+            &mut b,
+            turn,
+        );
         assert!((a - 0.2).abs() < 1e-4);
         assert!(b > 0.2);
     }

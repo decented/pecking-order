@@ -260,7 +260,22 @@ fn stick(value: Vec2, deadzone: f32, response: f32) -> Vec2 {
     value * (scale / length)
 }
 
-pub const ACTIONS: [usize; 12] = [PRIMARY_FIRE, 7, 4, 5, 6, 8, 12, 13, 14, 15, 11, 9];
+pub const ACTIONS: [usize; 14] = [
+    PRIMARY_FIRE,
+    7,
+    4,
+    5,
+    6,
+    8,
+    12,
+    13,
+    14,
+    15,
+    11,
+    9,
+    crate::steering::LOOK_AROUND,
+    crate::steering::RECENTRE,
+];
 pub const BUTTONS: [Button; 14] = [
     Button::South,
     Button::East,
@@ -297,22 +312,33 @@ impl Default for Bindings {
             Button::Select,
             Button::LeftTrigger2,
             Button::DPadDown,
+            Button::LeftTrigger,
+            Button::LeftThumb,
         ])
     }
 }
 
 impl<'de> serde::Deserialize<'de> for Bindings {
     fn deserialize<D: serde::Deserializer<'de>>(de: D) -> Result<Self, D::Error> {
-        let buttons: [Button; ACTIONS.len()] = serde::Deserialize::deserialize(de)?;
-        let valid = buttons
-            .iter()
-            .enumerate()
-            .all(|(i, button)| BUTTONS.contains(button) && !buttons[..i].contains(button));
-        Ok(if valid {
-            Self(buttons)
-        } else {
-            Self::default()
-        })
+        let mut buttons: Vec<Button> = serde::Deserialize::deserialize(de)?;
+        let valid = buttons.len() <= ACTIONS.len()
+            && buttons
+                .iter()
+                .enumerate()
+                .all(|(i, button)| BUTTONS.contains(button) && !buttons[..i].contains(button));
+        if !valid {
+            return Ok(Self::default());
+        }
+        // Settings from before Look around and Recentre: give each new
+        // action its default button, or the first one still free.
+        let defaults = Self::default().0;
+        for default in &defaults[buttons.len()..] {
+            let free = std::iter::once(*default)
+                .chain(BUTTONS)
+                .find(|b| !buttons.contains(b));
+            buttons.push(free.unwrap_or(*default));
+        }
+        Ok(buttons.try_into().map_or_else(|_| Self::default(), Self))
     }
 }
 
@@ -387,6 +413,19 @@ mod tests {
         let restored: Bindings = serde_json::from_str(&saved).unwrap();
         assert_eq!(restored.label(PRIMARY_FIRE), Some("LT"));
         assert_eq!(restored.action(Button::Start, true), None);
+    }
+
+    #[test]
+    fn older_settings_gain_look_around_and_recentre_on_free_buttons() {
+        let mut bindings = Bindings::default();
+        bindings.assign(PRIMARY_FIRE, Button::LeftTrigger);
+        let old: Vec<Button> = bindings.0[..12].to_vec();
+        let restored: Bindings =
+            serde_json::from_str(&serde_json::to_string(&old).unwrap()).unwrap();
+        assert_eq!(restored.label(PRIMARY_FIRE), Some("LB"));
+        let look = restored.button(crate::steering::LOOK_AROUND).unwrap();
+        assert!(!old.contains(&look), "{look:?}");
+        assert_eq!(restored.label(crate::steering::RECENTRE), Some("LS"));
     }
 
     #[test]

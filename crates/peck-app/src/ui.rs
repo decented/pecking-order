@@ -3814,7 +3814,8 @@ fn combat_tips(settings: &Settings) -> [CombatTip; 3] {
                         keys(crate::steering::LOOK_AROUND)
                     ),
                     _ => format!(
-                        "The mouse looks; hold {} to look freely, {} to recentre. Turns widen with speed.",
+                        "The {} looks; hold {} to look freely, {} to recentre. Turns widen with speed.",
+                        if settings.controller_active { "right stick" } else { "mouse" },
                         keys(crate::steering::LOOK_AROUND),
                         keys(crate::steering::RECENTRE)
                     ),

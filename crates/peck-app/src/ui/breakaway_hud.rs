@@ -121,9 +121,7 @@ pub(super) fn overlay(
         );
     }
     // The egg launcher (v55): a ring that fills as the egg grows.
-    if mounted
-        && s.own.kit.handheld() == Weapon::Egg
-        && s.version >= peck_session::CHARGED_VERSION
+    if mounted && s.own.kit.handheld() == Weapon::Egg && s.version >= peck_session::CHARGED_VERSION
     {
         let charge = f32::from(s.own.kit.charge) / f32::from(peck_session::EGG_FULL);
         let full = s.own.kit.charge >= peck_session::EGG_FULL;
@@ -189,18 +187,33 @@ pub(super) fn overlay(
             let tall = if k == 0 { 6. } else { 3. } * scale;
             painter.line_segment(
                 [pos2(x, y - tall), pos2(x, y + tall)],
-                Stroke::new(1.5 * scale, PAPER.gamma_multiply(if k == 0 { 0.95 } else { 0.4 })),
+                Stroke::new(
+                    1.5 * scale,
+                    PAPER.gamma_multiply(if k == 0 { 0.95 } else { 0.4 }),
+                ),
             );
         }
         let away = off.abs() > 0.35;
-        let colour = if away { Color32::from_rgb(255, 170, 60) } else { MINT };
+        let colour = if away {
+            Color32::from_rgb(255, 170, 60)
+        } else {
+            MINT
+        };
         let x = mid.x + half * (off / span).clamp(-1., 1.);
         let tip = if off.abs() > span {
             // Behind you: an arrow at the end it lies past.
             let d = off.signum() * 7. * scale;
-            vec![pos2(x + d, y), pos2(x - d * 0.4, y - 6. * scale), pos2(x - d * 0.4, y + 6. * scale)]
+            vec![
+                pos2(x + d, y),
+                pos2(x - d * 0.4, y - 6. * scale),
+                pos2(x - d * 0.4, y + 6. * scale),
+            ]
         } else {
-            vec![pos2(x, y - 7. * scale), pos2(x + 6. * scale, y + 5. * scale), pos2(x - 6. * scale, y + 5. * scale)]
+            vec![
+                pos2(x, y - 7. * scale),
+                pos2(x + 6. * scale, y + 5. * scale),
+                pos2(x - 6. * scale, y + 5. * scale),
+            ]
         };
         painter.add(egui::Shape::convex_polygon(tip, colour, Stroke::NONE));
         if away {

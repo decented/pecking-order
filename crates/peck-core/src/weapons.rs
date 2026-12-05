@@ -144,8 +144,7 @@ pub(super) fn trigger(
     }
     r.recharge = r.recharge.saturating_sub(1);
     // From v55 a Breakaway egg grows as its rider runs.
-    let charged_egg =
-        breakaway && schema >= CHARGED_VERSION && r.kit.handheld() == Weapon::Egg;
+    let charged_egg = breakaway && schema >= CHARGED_VERSION && r.kit.handheld() == Weapon::Egg;
     if charged_egg {
         r.kit.charge = breakaway::grow_egg(r.kit.charge, r.speed());
     }
@@ -653,9 +652,7 @@ impl Game {
                 // From v39 any direct egg hit knocks the jockey out of the saddle.
                 let buck = closing >= 15. || self.schema >= SADDLE_RESPAWN_VERSION;
                 self.damage(o.owner, id, direct_damage, buck, Weapon::Egg, o.pos, true);
-            } else if distance < radius
-                && !self.rules.map.occluded(o.pos, closest)
-            {
+            } else if distance < radius && !self.rules.map.occluded(o.pos, closest) {
                 // The egg jump keeps its two-metre reach in every version.
                 if id == o.owner && distance >= 2. {
                     continue;

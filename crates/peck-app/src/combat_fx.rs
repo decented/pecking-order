@@ -602,7 +602,11 @@ pub(super) fn egg_burst(
         let k = 1. - t / 0.56;
         flashes.push(Flash {
             centre: pos + Vec3::Y * 0.11,
-            color: if size > 1.5 { [1., 0.72, 0.18] } else { [1., 0.39, 0.026] },
+            color: if size > 1.5 {
+                [1., 0.72, 0.18]
+            } else {
+                [1., 0.39, 0.026]
+            },
             radius: (0.16 + 0.83 * (t * 7.).min(1.)) * size,
             strength: k * k,
             glow: 1.5 + 3.5 * k,
