@@ -40,7 +40,8 @@ pub struct RiderPredictor {
 impl RiderPredictor {
     pub fn observe_rivals(&mut self, current: &Snapshot, previous: Option<&Snapshot>) {
         self.couched = current.couched && current.version >= crate::COUCHED_TURN_VERSION;
-        self.breakaway = current.twists.breakaway() && !current.practice;
+        self.breakaway = current.twists.breakaway()
+            && (!current.practice || current.arena.map == ArenaId::Gallery);
         self.hook = current.breakaway.and_then(|b| b.hook());
         if let Some(forecast) = &mut self.contact_forecast {
             forecast.steps = 0;

@@ -7,6 +7,9 @@ pub enum ArenaId {
     Coop,
     RedGorge,
     Thornwatch,
+    /// The Gallop Gallery: a practice assault course of pop-up targets
+    /// (v55). Never in a match, a Cup or a LAN room.
+    Gallery,
 }
 impl std::str::FromStr for ArenaId {
     type Err = &'static str;
@@ -16,6 +19,7 @@ impl std::str::FromStr for ArenaId {
             "coop" => Ok(Self::Coop),
             "red-gorge" => Ok(Self::RedGorge),
             "thornwatch" => Ok(Self::Thornwatch),
+            "gallery" => Ok(Self::Gallery),
             _ => Err("Choose coop, red-gorge, or thornwatch."),
         }
     }
@@ -27,6 +31,7 @@ impl ArenaId {
             Self::Coop => "The Coop",
             Self::RedGorge => "Red Gorge",
             Self::Thornwatch => "Thornwatch",
+            Self::Gallery => "Gallop Gallery",
         }
     }
     pub fn description(self) -> &'static str {
@@ -38,6 +43,9 @@ impl ArenaId {
             Self::Thornwatch => {
                 "Race beneath acacias and through the hangars. The relay tower commands the yard."
             }
+            Self::Gallery => {
+                "A fairground assault course of pop-up targets. Ride it again and again to compare."
+            }
         }
     }
     pub fn hulls(self) -> &'static [arena::Hull] {
@@ -45,6 +53,7 @@ impl ArenaId {
             Self::Coop => arena::COURSE,
             Self::RedGorge => arena::GORGE,
             Self::Thornwatch => arena::OUTPOST,
+            Self::Gallery => arena::GALLERY,
         }
     }
     pub fn pads(self) -> &'static [(Item, Vec3); 9] {
@@ -74,6 +83,7 @@ impl ArenaId {
             Self::Coop => &PADS,
             Self::RedGorge => &G,
             Self::Thornwatch => &T,
+            Self::Gallery => &crate::gallery::PADS,
         }
     }
     pub fn signs(self) -> &'static [Vec3; 6] {
@@ -97,6 +107,7 @@ impl ArenaId {
             Self::Coop => &SIGNS,
             Self::RedGorge => &G,
             Self::Thornwatch => &T,
+            Self::Gallery => &crate::gallery::SIGNS,
         }
     }
 }
