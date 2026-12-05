@@ -635,6 +635,10 @@ pub struct Snapshot {
     /// from the game. LAN matches don't offer the mode.
     #[serde(skip)]
     pub cake: Option<CakeView>,
+    /// The Gallery's course. Not sent: an in-process frame fills it from
+    /// the game, as for the cake.
+    #[serde(skip)]
+    pub gallery: Option<GalleryView>,
 }
 impl Snapshot {
     pub fn read(bytes: &[u8]) -> Option<Self> {
@@ -1342,6 +1346,7 @@ impl Game {
                 .filter(|&other| self.allies(id, other))
                 .collect(),
             cake: self.cake_view(),
+            gallery: self.gallery_view(),
         }
     }
     pub fn snapshot(&self, id: u64) -> Option<Snapshot> {

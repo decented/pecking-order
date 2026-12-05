@@ -38,8 +38,20 @@ fn glyph(c: char) -> [u8; 7] {
         'V' => [17, 17, 17, 17, 17, 10, 4],
         'W' => [17, 17, 17, 21, 21, 27, 17],
         'Y' => [17, 17, 10, 4, 4, 4, 4],
+        'J' => [7, 2, 2, 2, 2, 18, 12],
         _ => [0; 7],
     }
+}
+/// Block letters for other dressings: see [`lettering`].
+pub(super) fn letters(
+    v: &mut Vec<Vertex>,
+    center: Vec3,
+    advance: Vec3,
+    unit: f32,
+    title: &str,
+    col: [f32; 3],
+) {
+    lettering(v, center, advance, unit, title, col);
 }
 fn lettering(
     v: &mut Vec<Vertex>,
@@ -2796,6 +2808,10 @@ fn thornwatch_route_paint_stays_on_the_collision_surfaces() {
 }
 
 pub(super) fn landscape(v: &mut Vec<Vertex>, map: peck_session::ArenaId) {
+    if map == peck_session::ArenaId::Gallery {
+        // The painted track is the course: every detail level needs it.
+        super::fairground::dress(v);
+    }
     let savanna = map == peck_session::ArenaId::Thornwatch;
     quad(
         v,
@@ -4847,6 +4863,8 @@ pub(super) fn dressing(v: &mut Vec<Vertex>, map: peck_session::ArenaId) {
             savanna_floor(v);
             savanna_outside(v);
         }
+        // Every detail level draws the fairground: see `landscape`.
+        ArenaId::Gallery => {}
         ArenaId::Coop => {}
     }
 }

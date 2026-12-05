@@ -734,7 +734,7 @@ pub struct Finale {
     reduced: bool,
     changed: bool,
     queued_skip: bool,
-    sites: [Option<Site>; 3],
+    sites: [Option<Site>; 4],
     lounge: Option<Snapshot>,
 }
 
