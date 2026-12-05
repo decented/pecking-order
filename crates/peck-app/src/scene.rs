@@ -112,6 +112,7 @@ struct Mount {
     pupils: [usize; 2],
     eye_node: usize,
     neck_base: usize,
+    head: usize,
     eye_rest_inverse: Mat4,
     saddle_view: SaddleView,
     asset: CharacterAsset,
@@ -430,6 +431,24 @@ fn couched_neck() -> glam::Quat {
     glam::Quat::from_rotation_x(COUCH_NECK)
 }
 const COUCH_NECK: f32 = 0.9;
+
+/// The furthest a Breakaway bird's head turns after the look, either way.
+const HEAD_TURN: f32 = 1.75;
+
+/// How far, in radians, the look is turned off a Breakaway bird's line:
+/// zero elsewhere, and eased in from a walk, where the bird still runs
+/// where it looks.
+fn breakaway_look(s: &Snapshot, aim: Input) -> f32 {
+    let speed = s.own.vel.with_y(0.).length();
+    if !s.twists.breakaway() || s.own.kit.foot_ticks > 0 || speed < 1. {
+        return 0.;
+    }
+    let line = s.own.vel.x.atan2(s.own.vel.z);
+    let off = (aim.yaw_rad() - line + std::f32::consts::PI).rem_euclid(std::f32::consts::TAU)
+        - std::f32::consts::PI;
+    let k = ((speed - 1.) / (peck_session::STEER_FROM - 1.)).clamp(0., 1.);
+    off * k * k * (3. - 2. * k)
+}
 
 fn peck_turn(swing: f32) -> glam::Quat {
     glam::Quat::from_axis_angle(Vec3::new(0., -0.5, 0.75_f32.sqrt()), swing)
@@ -1368,6 +1387,7 @@ impl Scene {
                 ],
                 eye_node,
                 neck_base: asset.node_index("neck_1").ok_or("Missing neck joint")?,
+                head: asset.node_index("head").ok_or("Missing head joint")?,
                 eye_rest_inverse,
                 saddle_view,
                 clips: crate::gait::MountClips::new(&asset)?,
@@ -1976,7 +1996,19 @@ impl Scene {
                 s.own.shot,
                 s.tick,
             );
-            let up = side.cross(forward).normalize_or_zero();
+            // Under Breakaway the bird, its neck and the reins keep to its line
+            // like a car's bonnet and wheel; the view and the bird's head look
+            // round. Elsewhere the look is the line.
+            let look = breakaway_look(s, aim);
+            let body = Input {
+                yaw: aim.yaw.wrapping_sub((look * 10430.378) as i32 as i16),
+                ..aim
+            };
+            let (forward, side, up, view_forward) = {
+                let f = graphics(body.direction());
+                let sd = f.cross(Vec3::Y).normalize_or_zero();
+                (f, sd, sd.cross(f).normalize_or_zero(), forward)
+            };
             let peck = peck_extension(s.own.kit.last_weapon, s.own.shot, s.tick)
                 .filter(|_| s.own.kit.foot_ticks == 0);
             let mut grip_bob = 0.;
@@ -2038,13 +2070,19 @@ impl Scene {
                 }
                 let mut nodes = Vec::new();
                 mount.asset.model_space(&local, &mut nodes);
+                if look != 0. {
+                    // Turn the head alone, about the bird's up, toward the look.
+                    let turn = look.clamp(-HEAD_TURN, HEAD_TURN);
+                    let held = glam::Quat::from_mat4(&nodes[mount.head]).normalize();
+                    let q = held.inverse() * glam::Quat::from_rotation_y(-turn) * held;
+                    local.rotate(mount.head, q.normalize());
+                    mount.asset.model_space(&local, &mut nodes);
+                }
                 if settings.shadows >= 2 {
                     // The first-person bird follows the camera pitch. Cast from the
                     // actual riding position and heading, as in the chase view.
                     let model = Mat4::from_translation(graphics(s.own.pos))
-                        * Mat4::from_rotation_y(
-                            std::f32::consts::PI - f32::from(s.own.yaw) / 10430.378,
-                        )
+                        * Mat4::from_rotation_y(std::f32::consts::PI - body.yaw_rad())
                         * Mat4::from_scale(Vec3::splat(2.12))
                         * mount.asset.fit;
                     casters.add(mount, &nodes, model, true);
@@ -2133,6 +2171,10 @@ impl Scene {
                 };
                 // Give the striking bill room, then bring the loaded weapon back with the reins.
                 let tuck = peck.unwrap_or_default();
+                // The weapon hand aims with the view, not the bird.
+                let forward = view_forward;
+                let side = forward.cross(Vec3::Y).normalize_or_zero();
+                let up = side.cross(forward).normalize_or_zero();
                 let grip = eye
                     + forward * (0.51 - 0.075 * kick - 0.04 * tuck)
                     + side * (0.285 + 0.045 * tuck + jockey_grip.x)
