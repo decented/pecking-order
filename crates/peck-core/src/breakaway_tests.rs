@@ -630,3 +630,42 @@ fn letting_go_coasts_then_stops() {
     }
     assert!(r.speed() < 0.5, "{} m/s after four seconds", r.speed());
 }
+
+#[test]
+fn the_view_rides_with_the_bird_like_a_driver() {
+    // The client turns its view by `breakaway_steer` each tick, so a rider
+    // looking off to one side keeps looking that far off the bird's line
+    // while the keys turn it, and the look never steers the bird.
+    let mut r = game().rider(1).unwrap();
+    r.pos = FIELD - Vec3::Z * 30.;
+    r.vel = Vec3::Z * 14.;
+    r.grounded = true;
+    let offset = 0.9_f32;
+    let mut yaw = offset;
+    let heading = |r: &Rider| r.vel.x.atan2(r.vel.z);
+    for tick in 0..HZ {
+        let i = Input {
+            forward: 127,
+            side: if tick < HZ / 2 { 127 } else { -127 },
+            yaw: (yaw * 10430.378) as i32 as i16,
+            ..Default::default()
+        };
+        yaw += breakaway_steer(&r, i);
+        move_breakaway(ArenaId::Coop, &mut r, i, false, VERSION, None);
+        let off = (yaw - heading(&r) + std::f32::consts::PI).rem_euclid(std::f32::consts::TAU)
+            - std::f32::consts::PI;
+        assert!((off - offset).abs() < 1e-3, "tick {tick}: view {off} off the line");
+    }
+    // Looking around alone leaves the line alone.
+    let before = heading(&r);
+    for tick in 0..HZ / 2 {
+        let i = Input {
+            forward: 127,
+            yaw: (tick as f32 * 0.1 * 10430.378) as i32 as i16,
+            ..Default::default()
+        };
+        assert_eq!(breakaway_steer(&r, i), 0.);
+        move_breakaway(ArenaId::Coop, &mut r, i, false, VERSION, None);
+    }
+    assert!((heading(&r) - before).abs() < 1e-3);
+}
