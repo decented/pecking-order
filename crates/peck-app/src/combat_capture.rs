@@ -145,6 +145,10 @@ fn capture_combat_poses() -> Result<()> {
         ("breakaway-look-a", Weapon::Laser, false, false),
         ("breakaway-look-b", Weapon::Laser, false, false),
         ("breakaway-look-back", Weapon::Laser, false, false),
+        ("breakaway-egg-half", Weapon::Egg, true, false),
+        ("breakaway-egg-full", Weapon::Egg, true, false),
+        ("breakaway-egg-flight", Weapon::Egg, true, false),
+        ("breakaway-egg-blast", Weapon::Egg, true, false),
         ("eyewear-0", Weapon::Laser, false, false),
         ("eyewear-1", Weapon::Laser, false, false),
         ("eyewear-2", Weapon::Laser, false, false),
@@ -495,6 +499,42 @@ fn capture_combat_poses() -> Result<()> {
                 snap.own.grounded = true;
                 snap.own.yaw = (look * 10430.378_f32) as i16;
                 snap.own.pitch = -1200;
+            }
+            // Galloping with the egg launcher (v55): the egg grows, a full
+            // one glows, flies big and bursts wide.
+            if let Some(egg) = name.strip_prefix("breakaway-egg-") {
+                snap.own.vel = Vec3::Z * 22.;
+                snap.own.grounded = true;
+                snap.own.kit.charge = if egg == "half" { 50 } else { 100 };
+                let full = 1 + i16::from(peck_session::EGG_FULL);
+                if egg == "flight" {
+                    snap.own.kit.charge = 0;
+                    snap.arena.objects.push(ObjectView {
+                        id: 14,
+                        kind: ObjectKind::Egg,
+                        life_left: 168,
+                        livery: 0,
+                        yaw: full,
+                        xyz: (snap.own.eye() + Vec3::new(-1.25, 0.23, 5.6))
+                            .to_array()
+                            .map(|v| (v * 128.) as i16),
+                        velocity: [26, 4, 23],
+                    });
+                }
+                if egg == "blast" {
+                    snap.own.kit.charge = 0;
+                    snap.arena.objects.push(ObjectView {
+                        velocity: [0; 3],
+                        id: 3,
+                        kind: ObjectKind::Explosion,
+                        life_left: 13,
+                        livery: 0,
+                        xyz: (pos + Vec3::new(-1., 0.45, 7.5))
+                            .to_array()
+                            .map(|c| (c * 128.) as i16),
+                        yaw: full,
+                    });
+                }
             }
             let at = |v: Vec3| (pos + v).to_array().map(|c| (c * 128.) as i16);
             let object = |id, kind, xyz, life_left, yaw, velocity| ObjectView {
