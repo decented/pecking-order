@@ -1,0 +1,16 @@
+Package: pecking-order
+Architecture: amd64
+Version: 0.9.45
+Priority: optional
+Section: games
+Maintainer: Pecking Order Project <maintainers@localhost>
+Depends: libc6 (>= 2.39), libgcc-s1, libasound2t64 | libasound2, libudev1, libxkbcommon0, libvulkan1 | libegl1, libwayland-client0, libx11-6, libx11-xcb1, libxcursor1, libxi6, libxkbcommon-x11-0
+Filename: pool/main/pecking-order_0.9.45_amd64.deb
+Size: 47413452
+MD5sum: a4b14dceaa653dd0c536bbfa3be49405
+SHA1: 03f07df94ccf4c37a9ed3afc95a9fb5c47b9be26
+SHA256: a9e31a83ab2206c48fa17d4d8d4c1e51fa6c541efa2944990251b1ad0b22abc1
+SHA512: 33da526ae403e4dcdf8b9858ac80f5ca050f13ee536d33f40c63b130074a4b5adc1d8dad47796f57f2d6853eb2b6af67fa26eff780e98e7d8e5011fbb9fd41a6
+Description: Mounted momentum arena shooter
+ Race the movement course, spar against bots or host a match over a LAN.
+
