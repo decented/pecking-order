@@ -145,6 +145,11 @@ fn capture_combat_poses() -> Result<()> {
         ("breakaway-look-a", Weapon::Laser, false, false),
         ("breakaway-look-b", Weapon::Laser, false, false),
         ("breakaway-look-back", Weapon::Laser, false, false),
+        ("eyewear-0", Weapon::Laser, false, false),
+        ("eyewear-1", Weapon::Laser, false, false),
+        ("eyewear-2", Weapon::Laser, false, false),
+        ("eyewear-1-side", Weapon::Laser, false, false),
+        ("eyewear-2-side", Weapon::Laser, false, false),
     ] {
         snap.tick += 24;
         snap.own.shot = if local && weapon == Weapon::Laser {
@@ -661,6 +666,37 @@ fn capture_combat_poses() -> Result<()> {
                 .collect();
         }
         let mut camera = Camera::Rider(None);
+        if let Some(kit) = name.strip_prefix("eyewear-") {
+            // Close on a standing bird's head in each pair of eyewear.
+            let side = kit.ends_with("-side");
+            let eyewear = usize::from(kit.as_bytes()[0] - b'0');
+            let at = snap.own.pos + Vec3::new(0., 0., 30.);
+            snap.others.truncate(1);
+            let other = &mut snap.others[0];
+            other.xyz = at.to_array().map(|c| (c * 128.) as i16);
+            other.yaw = 0;
+            other.heading = 0;
+            other.speed = 0;
+            other.hp = 100;
+            other.mounted = true;
+            other.livery = Appearance {
+                eyewear,
+                ..Appearance::unpack(other.livery)
+            }
+            .pack();
+            other.last_shot = 0;
+            let head = crate::scene::graphics(at) + Vec3::new(0., 1.45, -1.3);
+            let from = if side {
+                Vec3::new(1.2, 0.1, 0.)
+            } else {
+                Vec3::new(0.55, 0.12, -1.0)
+            };
+            camera = Camera::Vantage {
+                eye: head + from,
+                target: head,
+                fov: 28.,
+            };
+        }
         if name == "finish-near-cover" {
             scene.clear_motion_history();
             snap.arena.map = ArenaId::Thornwatch;

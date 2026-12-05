@@ -654,7 +654,10 @@ fn the_view_rides_with_the_bird_like_a_driver() {
         move_breakaway(ArenaId::Coop, &mut r, i, false, VERSION, None);
         let off = (yaw - heading(&r) + std::f32::consts::PI).rem_euclid(std::f32::consts::TAU)
             - std::f32::consts::PI;
-        assert!((off - offset).abs() < 1e-3, "tick {tick}: view {off} off the line");
+        assert!(
+            (off - offset).abs() < 1e-3,
+            "tick {tick}: view {off} off the line"
+        );
     }
     // Looking around alone leaves the line alone.
     let before = heading(&r);
@@ -668,4 +671,56 @@ fn the_view_rides_with_the_bird_like_a_driver() {
         move_breakaway(ArenaId::Coop, &mut r, i, false, VERSION, None);
     }
     assert!((heading(&r) - before).abs() < 1e-3);
+}
+
+#[test]
+fn nothing_fires_below_a_trot() {
+    let game = game();
+    let mut r = game.rider(1).unwrap();
+    r.vel = Vec3::Z * 4.;
+    let mut until = 0;
+    assert_eq!(
+        breakaway::rider_tier(&mut until, &r, 50, VERSION),
+        LaserTier::Cold
+    );
+    assert_eq!(
+        breakaway::rider_tier(&mut until, &r, 50, 53),
+        LaserTier::Blink,
+        "v53 replays still blink"
+    );
+    for buttons in [FIRE, MELEE] {
+        let input = Input {
+            buttons,
+            ..Default::default()
+        };
+        let mut slow = r;
+        slow.recharge = 0;
+        let shot =
+            super::weapons::trigger(1, &mut slow, input, 60, 0, None, VERSION, LaserTier::Cold);
+        assert!(shot.is_none(), "{buttons:#x} fired at a walk");
+        // A rival alongside is no excuse for a peck either.
+        let shot = super::weapons::trigger(
+            1,
+            &mut slow,
+            input,
+            61,
+            0,
+            Some(r.pos),
+            VERSION,
+            LaserTier::Cold,
+        );
+        assert!(shot.is_none());
+    }
+    r.vel = Vec3::Z * 12.;
+    r.recharge = 0;
+    let tier = breakaway::rider_tier(&mut until, &r, 70, VERSION);
+    assert_eq!(tier, LaserTier::Pulse);
+    let input = Input {
+        buttons: FIRE,
+        ..Default::default()
+    };
+    assert!(
+        super::weapons::trigger(1, &mut r, input, 70, 0, None, VERSION, tier).is_some(),
+        "a trot fires"
+    );
 }

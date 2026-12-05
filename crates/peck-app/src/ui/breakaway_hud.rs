@@ -66,14 +66,18 @@ pub(super) fn overlay(
     let mounted = s.own.kit.foot_ticks == 0 && s.own.hp > 0;
     // Laser Eyes: a ring round the sight, its level and what's left.
     if mounted && s.own.kit.handheld() == Weapon::Laser {
-        let tier = if b.beam {
-            peck_session::LaserTier::Beam
-        } else {
-            peck_session::LaserTier::at(s.own.speed())
+        let tier = match peck_session::LaserTier::at(s.own.speed()) {
+            _ if b.beam => peck_session::LaserTier::Beam,
+            peck_session::LaserTier::Blink if s.version >= peck_session::ARMED_VERSION => {
+                peck_session::LaserTier::Cold
+            }
+            tier => tier,
         };
         let (colour, word) = match tier {
             peck_session::LaserTier::Beam => (Color32::from_rgb(255, 236, 170), "BEAM"),
             peck_session::LaserTier::Pulse => (Color32::from_rgb(255, 170, 60), "PULSE"),
+            // Below a trot nothing fires: the ring goes grey and says why.
+            peck_session::LaserTier::Cold => (Color32::from_gray(205), "RUN TO FIRE"),
             _ => (Color32::from_rgb(230, 80, 50), "BLINK"),
         };
         let left = if s.own.overheat > 0 {

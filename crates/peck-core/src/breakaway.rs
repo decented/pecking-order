@@ -3,7 +3,7 @@
 //! - **Split steering.** The mouse or right stick aims the rider; the keys or
 //!   left stick steer the bird, which turns more slowly the faster it runs
 //!   and never loses speed by turning. See [`crate::breakaway_input`].
-//! - **Laser Eyes run on speed.** A walk gives a few blinks, a trot steady
+//! - **Laser Eyes run on speed.** Below a trot nothing fires (a few blinks before v54), a trot steady
 //!   pulses, a gallop a beam you can hold. Only running refills the laser.
 //! - **The EMP.** Riders bunched up and slow for a few seconds bring a siren
 //!   and, [`EMP_WARNING_TICKS`] later, a blast that flings everyone near its
@@ -16,6 +16,9 @@ use super::*;
 
 /// The first rules version with [`Twists::BREAKAWAY`].
 pub const BREAKAWAY_VERSION: u8 = 52;
+/// From rules v54 a Breakaway rider below a trot can't fire at all: no
+/// blinks and no peck. Running is the price of a shot.
+pub const ARMED_VERSION: u8 = 54;
 /// A gallop: from here Laser Eyes are a beam.
 pub const BEAM_SPEED: f32 = 20.;
 /// A trot: from here Laser Eyes pulse.
@@ -129,8 +132,10 @@ impl Gadget {
 pub enum LaserTier {
     /// Every mode but Breakaway.
     Classic,
-    /// Below a trot: a few short blinks before the laser is empty.
+    /// Below a trot, before rules v54: a few short blinks before the laser is empty.
     Blink,
+    /// Below a trot, from rules v54: nothing fires.
+    Cold,
     /// A trot: steady pulses.
     Pulse,
     /// A gallop: a beam that holds as long as the speed does.
@@ -151,6 +156,7 @@ impl LaserTier {
         match self {
             Self::Classic => "LASER",
             Self::Blink => "BLINK",
+            Self::Cold => "RUN",
             Self::Pulse => "PULSE",
             Self::Beam => "BEAM",
         }
@@ -181,17 +187,25 @@ pub(crate) struct Gear {
 }
 impl Gear {
     /// This tick's laser tier, holding the beam for a moment after a gallop.
-    pub fn tier(&mut self, r: &Rider, tick: u32) -> LaserTier {
-        let tier = hold_beam(&mut self.beam_until, r.speed(), tick);
-        if r.kit.foot_ticks > 0 {
-            LaserTier::Blink
-        } else {
-            tier
-        }
+    pub fn tier(&mut self, r: &Rider, tick: u32, schema: u8) -> LaserTier {
+        rider_tier(&mut self.beam_until, r, tick, schema)
     }
 }
 
-/// [`Gear::tier`], shared with the client's prediction.
+/// [`Gear::tier`], shared with the client's prediction: the beam's hold,
+/// and from rules v54 no weapon at all below a trot.
+pub fn rider_tier(beam_until: &mut u32, r: &Rider, tick: u32, schema: u8) -> LaserTier {
+    let tier = hold_beam(beam_until, r.speed(), tick);
+    if r.kit.foot_ticks > 0 {
+        LaserTier::Blink
+    } else if tier == LaserTier::Blink && schema >= ARMED_VERSION {
+        LaserTier::Cold
+    } else {
+        tier
+    }
+}
+
+/// The beam's hold at `speed`.
 pub fn hold_beam(beam_until: &mut u32, speed: f32, tick: u32) -> LaserTier {
     if speed >= BEAM_SPEED {
         *beam_until = tick + BEAM_HOLD;
