@@ -32,6 +32,7 @@ pub struct Guest {
     pub livery: u64,
     link: Link,
     yaw: f32,
+    steering: crate::steering::Steering,
     pitch: f32,
     aligned: bool,
     spawn_tick: u32,
@@ -73,6 +74,7 @@ impl Guest {
             livery,
             link,
             yaw: 0.,
+            steering: Default::default(),
             pitch: 0.,
             aligned: false,
             spawn_tick: 0,
@@ -186,8 +188,22 @@ impl Guest {
             self.controls.settle();
             aim
         };
-        let follow = crate::steer_follow(c.view.latest.as_ref(), input);
-        self.yaw = (self.yaw + follow).rem_euclid(std::f32::consts::TAU);
+        if self.look != Vec2::ZERO {
+            self.steering.looked();
+        }
+        let own = crate::breakaway_rider(Some(&c.view)).filter(|_| riding);
+        let look = self.controls.held(crate::steering::LOOK_AROUND);
+        let recentre = self.controls.held(crate::steering::RECENTRE);
+        let input = self.steering.tick(
+            settings.steering,
+            settings.drift,
+            own.as_ref(),
+            look,
+            recentre,
+            &mut self.yaw,
+            &mut self.pitch,
+            input,
+        );
         c.step(input);
         align(
             c,

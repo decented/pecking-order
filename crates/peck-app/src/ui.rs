@@ -99,6 +99,9 @@ pub enum Choice {
     /// Save a clip around the current replay frame.
     ReplayClip,
     RideCamera,
+    /// Breakaway: the next steering scheme, and the next drift back.
+    SteeringScheme,
+    DriftBack,
     ReconnectAudio,
     Garage,
     Advanced,
@@ -341,6 +344,10 @@ pub struct Settings {
     pub training: crate::basic_training::Record,
     /// Experimental rules for skirmishes and hosted LAN rooms (v44).
     pub twists: peck_session::Twists,
+    /// Breakaway steering, on this machine only.
+    pub steering: crate::steering::Scheme,
+    /// How firmly an idle Breakaway view drifts back to the bird's line.
+    pub drift: crate::steering::Drift,
 }
 impl Default for Settings {
     fn default() -> Self {
@@ -403,6 +410,8 @@ impl Default for Settings {
             lan_mode: peck_session::Mode::FreeForAll,
             training: Default::default(),
             twists: Default::default(),
+            steering: Default::default(),
+            drift: Default::default(),
         }
     }
 }
@@ -1500,6 +1509,17 @@ pub fn paint(ui: &mut Ui, m: Menu<'_>) -> Option<Choice> {
                         selected = Some(Choice::RideCamera);
                     }
                     let mut controls_top = base + 386.;
+                    if m.frame.is_some_and(|s| s.twists.breakaway()) {
+                        let half = (bw - 8.) * 0.5;
+                        if p.button(40., controls_top, half, m.settings.steering.label(), false) {
+                            selected = Some(Choice::SteeringScheme);
+                        }
+                        let drift = format!("Drift back  {}", m.settings.drift.label());
+                        if p.button(48. + half, controls_top, half, &drift, false) {
+                            selected = Some(Choice::DriftBack);
+                        }
+                        controls_top += 52.;
+                    }
                     if m.training.objective.is_some_and(|o| o.can_skip) {
                         if p.button(40., base + 386., bw, "Skip this step", false) {
                             selected = Some(Choice::SkipTrainingStep);
@@ -1666,8 +1686,8 @@ pub fn paint(ui: &mut Ui, m: Menu<'_>) -> Option<Choice> {
                         hint,
                     );
                     for (i, (action, _)) in KEYS.iter().enumerate() {
-                        let y = base + 172. + i as f32 * 23.;
-                        let rect = p.rect(40., y, 346., 23.);
+                        let y = base + 172. + i as f32 * 21.;
+                        let rect = p.rect(40., y, 346., 21.);
                         let response = p.ui.interact(
                             rect,
                             egui::Id::new(("binding", i)),
