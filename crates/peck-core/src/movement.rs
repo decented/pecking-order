@@ -710,6 +710,24 @@ fn wrap_angle(a: f32) -> f32 {
     }
 }
 
+/// How far, in radians, a Breakaway bird's line turns this tick for the
+/// side input in `i`: zero when it is too slow to steer, on foot or down.
+/// The client turns its camera by the same amount, so the view follows
+/// the bird the way a driver's view follows the car.
+pub fn breakaway_steer(r: &Rider, i: Input) -> f32 {
+    let speed = r.speed();
+    if r.kit.foot_ticks > 0 || r.hp <= 0 || speed < STEER_FROM {
+        return 0.;
+    }
+    let side = if i.analog_movement() {
+        (f32::from(i.side) / 127.).clamp(-1., 1.)
+    } else {
+        f32::from(i.side.signum())
+    };
+    let air = if r.grounded { 1. } else { 0.6 };
+    side * breakaway_turn_rate(speed) * DT * air
+}
+
 /// Breakaway steering: turn the bird's line by the side input, at the rate
 /// its speed allows, without losing speed, and return the input the usual
 /// riding rules should see: straight along the new line. Forward drives,
@@ -723,14 +741,7 @@ pub fn breakaway_input(r: &mut Rider, mut i: Input, schema: u8) -> Input {
     if speed < STEER_FROM {
         return i;
     }
-    let analog = i.analog_movement();
-    let side = if analog {
-        (f32::from(i.side) / 127.).clamp(-1., 1.)
-    } else {
-        f32::from(i.side.signum())
-    };
-    let air = if r.grounded { 1. } else { 0.6 };
-    let turn = side * breakaway_turn_rate(speed) * DT * air;
+    let turn = breakaway_steer(r, i);
     let heading = heading_of(r.vel) + turn;
     let (s, c) = (libm::sinf(turn), libm::cosf(turn));
     let (x, z) = (r.vel.x, r.vel.z);
