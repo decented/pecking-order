@@ -1552,11 +1552,16 @@ pub fn paint(ui: &mut Ui, m: Menu<'_>) -> Option<Choice> {
                     } else {
                         [
                             format!(
-                                "{} {} {} {}  •  Move and strafe",
+                                "{} {} {} {}  •  {}",
                                 m.settings.key(0),
                                 m.settings.key(2),
                                 m.settings.key(1),
-                                m.settings.key(3)
+                                m.settings.key(3),
+                                if m.frame.is_some_and(|s| s.twists.breakaway()) {
+                                    "Run and steer"
+                                } else {
+                                    "Move and strafe"
+                                }
                             ),
                             format!(
                                 "Mouse  •  Aim       {}  •  Fire / charge",

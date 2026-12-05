@@ -9,6 +9,8 @@ pub struct GuestHud {
     pub number: usize,
     pub frame: Option<Snapshot>,
     pub scores: Vec<peck_session::ScoreEntry>,
+    /// What the guest's controller calls Use, for the Breakaway gadget.
+    pub use_key: &'static str,
 }
 
 /// The parts of the window for `players` local players, as x, y, width and
@@ -154,6 +156,16 @@ fn guest_hud(p: &egui::Painter, rect: Rect, hud: &GuestHud, scale: f32) {
                 ORANGE,
             );
         }
+    }
+    // Breakaway: the laser's level, the gadget, the EMP and the crates.
+    if s.own.dead == 0 {
+        let aim = peck_session::Input {
+            yaw: s.own.yaw,
+            pitch: s.own.pitch,
+            ..Default::default()
+        }
+        .direction();
+        super::breakaway_hud::overlay(p, rect, scale / 1.4, centre, None, s, aim, hud.use_key);
     }
     // Bottom left: grip or health, and speed.
     let bottom = rect.bottom() - pad;

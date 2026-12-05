@@ -418,6 +418,15 @@ impl Field {
                     -1
                 }
                 ObjectKind::Egg | ObjectKind::Explosion | ObjectKind::Bunting => 0,
+                // Breakaway (v52): the EMP ring and blast, gadgets in flight and
+                // the crates riders are racing to must never lose their place
+                // to a loose bird. Only v52 matches have them.
+                ObjectKind::EmpWarning
+                | ObjectKind::EmpBlast
+                | ObjectKind::HotEgg
+                | ObjectKind::Lasso
+                | ObjectKind::Hook
+                | ObjectKind::Crate => 0,
                 ObjectKind::Bird | ObjectKind::ReturningBird => 1,
                 ObjectKind::Scorch => 3,
                 _ => 2,

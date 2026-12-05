@@ -667,6 +667,12 @@ fn step_up(map: ArenaId, origin: Vec3, delta: Vec3, height: f32) -> Option<Vec3>
 /// Breakaway (v52): below this speed the bird runs where the rider looks,
 /// as it always has; above it, it holds its own line and is steered.
 pub const STEER_FROM: f32 = 2.5;
+/// From rules v53, Breakaway coasting eases off and needs a trot.
+pub const COAST_VERSION: u8 = 53;
+/// The slowest speed a Breakaway bird coasts at with no forward input.
+pub const COAST_FROM: f32 = 10.;
+/// How far short of the speed a coasting drive falls.
+const COAST_SHORT: f32 = 0.035;
 
 /// How fast a Breakaway bird can swing its line, in radians a second: about
 /// 180 degrees at a walk, 90 at 20 m/s and 50 from 30 m/s.
@@ -709,7 +715,7 @@ fn wrap_angle(a: f32) -> f32 {
 /// riding rules should see: straight along the new line. Forward drives,
 /// back brakes and neither coasts. The aim in `i` is untouched by the
 /// caller, who restores it after the move.
-pub fn breakaway_input(r: &mut Rider, mut i: Input) -> Input {
+pub fn breakaway_input(r: &mut Rider, mut i: Input, schema: u8) -> Input {
     if r.kit.foot_ticks > 0 || r.hp <= 0 {
         return i;
     }
@@ -732,8 +738,19 @@ pub fn breakaway_input(r: &mut Rider, mut i: Input) -> Input {
     r.vel.z = z * c - x * s;
     i.yaw = (heading * 10430.378) as i32 as i16;
     i.side = 0;
-    if i.forward == 0 {
-        // Coast: hold most of the speed, easing off slowly.
+    if i.forward == 0 && schema >= COAST_VERSION {
+        // Coast from a trot: ground drag only takes the gap between the
+        // speed and the drive, so a drive a few percent short eases the
+        // bird off evenly, about a fifth of its speed a second, until it
+        // drops below a trot and stops as usual. Slower, it just stops: a
+        // grid start or a nudge never sets a bird rolling.
+        if speed >= COAST_FROM {
+            let keep = (speed.min(GALLOP_SPEED) * (1. - COAST_SHORT) / GALLOP_SPEED * 127.).floor();
+            i.forward = keep.clamp(1., 127.) as i8;
+            i.slot |= ANALOG_MOVEMENT;
+        }
+    } else if i.forward == 0 {
+        // Rules v52: hold most of the speed, whatever it is.
         let keep = (speed.min(GALLOP_SPEED) / GALLOP_SPEED * 0.985 * 127.).round();
         i.forward = keep.clamp(1., 127.) as i8;
         i.slot |= ANALOG_MOVEMENT;
@@ -750,7 +767,7 @@ pub(crate) fn move_breakaway(
     schema: u8,
     cap: Option<f32>,
 ) -> bool {
-    let steered = breakaway_input(r, i);
+    let steered = breakaway_input(r, i, schema);
     let jumped = move_capped(map, r, steered, practice, schema, cap);
     r.yaw = i.yaw;
     r.pitch = i.pitch;

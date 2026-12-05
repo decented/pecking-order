@@ -2405,6 +2405,7 @@ impl GameApp {
                 .map(|(i, (g, frame))| ui::GuestHud {
                     number: i + 2,
                     frame,
+                    use_key: self.settings.controller_bindings.label(6).unwrap_or("Use"),
                     scores: g
                         .client()
                         .map(|c| c.view.scores.values().copied().collect())
