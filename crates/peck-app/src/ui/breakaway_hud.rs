@@ -35,10 +35,34 @@ pub(super) fn breakaway_hud(
     s: &peck_session::Snapshot,
     m: &Menu<'_>,
 ) {
+    overlay(
+        p.ui.painter(),
+        screen,
+        scale,
+        centre,
+        Some(project),
+        s,
+        m.aim,
+        m.settings.key(6),
+    );
+}
+
+/// The Breakaway HUD inside `screen`, for the main player or a split-screen
+/// guest. Without `project`, crates show as arrows at the edge.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn overlay(
+    painter: &egui::Painter,
+    screen: Rect,
+    scale: f32,
+    centre: Pos2,
+    project: Option<&dyn Fn(glam::Vec3) -> Option<Pos2>>,
+    s: &peck_session::Snapshot,
+    aim: glam::Vec3,
+    use_key: &str,
+) {
     let Some(b) = s.breakaway else {
         return;
     };
-    let painter = p.ui.painter();
     let mounted = s.own.kit.foot_ticks == 0 && s.own.hp > 0;
     // Laser Eyes: a ring round the sight, its level and what's left.
     if mounted && s.own.kit.handheld() == Weapon::Laser {
@@ -103,11 +127,7 @@ pub(super) fn breakaway_hud(
         let rect = plate(
             painter,
             centre + vec2(0., 72. * scale),
-            format!(
-                "{}  ·  {}{uses}",
-                m.settings.key(6),
-                gadget.name().to_uppercase()
-            ),
+            format!("{use_key}  ·  {}{uses}", gadget.name().to_uppercase()),
             14. * scale,
             gadget_colour(gadget),
             INK,
@@ -164,8 +184,14 @@ pub(super) fn breakaway_hud(
         let at = peck_session::unpack(o.xyz) + glam::Vec3::Y * 3.;
         let distance = (at - s.own.pos).with_y(0.).length();
         let colour = gadget_colour(gadget);
-        let edge = screen.shrink(40. * scale);
-        let point = project(at).filter(|pt| edge.contains(*pt));
+        // Keep clear of the speed and grip panels along the bottom.
+        let edge = Rect::from_min_max(
+            screen.min + vec2(90., 40.) * scale,
+            screen.max - vec2(90., 110.) * scale,
+        );
+        let point = project
+            .and_then(|project| project(at))
+            .filter(|pt| edge.contains(*pt));
         let text = format!("{}  {distance:.0} m", gadget.name().to_uppercase());
         match point {
             Some(point) => {
@@ -173,7 +199,7 @@ pub(super) fn breakaway_hud(
             }
             None => {
                 // Off screen: an arrow at the edge, pointing the way.
-                let look = m.aim.with_y(0.).normalize_or_zero();
+                let look = aim.with_y(0.).normalize_or_zero();
                 let to = (at - s.own.pos).with_y(0.).normalize_or_zero();
                 let right = glam::Vec3::new(look.z, 0., -look.x);
                 let (x, y) = (to.dot(right), -to.dot(look));

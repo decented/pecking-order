@@ -366,3 +366,267 @@ fn bot_trace() {
         }
     }
 }
+
+/// The client's predictor must agree with the authority tick by tick, or a
+/// LAN rider sees their bird snap back: steering, coasting, the laser tiers
+/// and the hook swing all run on both sides.
+#[test]
+fn the_client_predicts_steering_lasers_and_the_hook_exactly() {
+    let mut game = game();
+    // A long run on the Coop's back straight, clear of the other riders.
+    place(&mut game, 1, Vec3::new(46., 0.16, -56.), Vec3::ZERO);
+    place(&mut game, 2, Vec3::new(-46., 0.16, 56.), Vec3::ZERO);
+    place(&mut game, 3, Vec3::new(-46., 0.16, -56.), Vec3::ZERO);
+    let script = |seq: u32| -> Input {
+        let t = seq;
+        let mut buttons = 0;
+        // Fire in bursts: blinks when slow, the beam once galloping.
+        if t % 40 < 12 {
+            buttons |= FIRE;
+        }
+        if (300..420).contains(&t) {
+            buttons |= USE;
+        }
+        Input {
+            seq,
+            forward: if (500..560).contains(&t) { 0 } else { 127 },
+            side: match t {
+                120..150 => 127,
+                200..260 => -127,
+                330..400 => 90,
+                _ => 0,
+            },
+            yaw: (t as i32 * 40 % 65536 - 32768) as i16,
+            pitch: -800,
+            buttons,
+            ..Default::default()
+        }
+    };
+    let mut motion = RiderPredictor::default();
+    let mut rider = game.rider(1).unwrap();
+    let mut worst = (0_f32, 0);
+    // A LAN client runs about six ticks ahead of its last snapshot.
+    let lead = 6;
+    let mut hooked = 0;
+    let mut beamed = 0;
+    for seq in 1..=600 {
+        if seq == 280 {
+            give(&mut game, 1, Gadget::Hook);
+        }
+        let snap = game.snapshot(1).unwrap();
+        motion.observe_rivals(&snap, None);
+        // The client restarts from the authority's state at each
+        // acknowledgement and predicts on its own in between.
+        if seq % lead == 1 {
+            rider = game.rider(1).unwrap();
+            motion.reconcile(seq - 1, true);
+        }
+        let input = script(seq);
+        let tick = game.tick_no + 1;
+        let others = snap.others.clone();
+        motion.step_with_rivals(&mut rider, input, false, tick, &snap.arena, &others, &[]);
+        game.seats.get_mut(&1).unwrap().last = input;
+        let time = Time::at_tick(u64::from(game.tick_no) + 1, HZ).unwrap();
+        game.tick(time).unwrap();
+        let truth = game.rider(1).unwrap();
+        let error = rider.pos.distance(truth.pos) + rider.vel.distance(truth.vel) / HZ as f32;
+        if error > worst.0 {
+            worst = (error, seq);
+        }
+        if !(300..430).contains(&seq) {
+            assert!(error < 1e-4, "{error} m off at {seq}, away from the hook");
+        }
+        let view = game.breakaway_view(1).unwrap();
+        hooked += u32::from(view.hook().is_some());
+        beamed += u32::from(view.beam);
+        assert_eq!(rider.kit.slots, truth.kit.slots, "laser kit at {seq}");
+    }
+    assert!(hooked > 10, "the hook never caught ({hooked})");
+    assert!(beamed > 10, "never galloped into the beam ({beamed})");
+    // The hook's length is read from snapshots, so a swing can drift by
+    // millimetres between acknowledgements: nobody sees that.
+    assert!(
+        worst.0 < 0.02,
+        "worst disagreement {} m at tick {}",
+        worst.0,
+        worst.1
+    );
+}
+
+/// A full LAN room under Breakaway, with crates, sirens and gadgets in
+/// play, must still fit every snapshot in one packet.
+#[test]
+fn a_full_breakaway_room_fits_every_snapshot_in_a_packet() {
+    let rules = Rules {
+        twists: Twists(TWISTS),
+        bots: 16,
+        seats: 16,
+        difficulty: 2,
+        ..Rules::default()
+    };
+    let mut game = Game::new(rules, 11);
+    let mut largest = 0;
+    let (mut checked, mut missing) = (0, 0);
+    for _ in 0..3 * 60 * HZ {
+        let time = Time::at_tick(game.tick_no as u64 + 1, HZ).unwrap();
+        game.tick(time).unwrap();
+        if game.tick_no.is_multiple_of(7) {
+            for &id in game.seats.keys() {
+                let snap = game.snapshot(id).unwrap();
+                largest = largest.max(encode(&snap).len());
+                let me = game.rider(id).unwrap().pos;
+                for o in &game.field.objects {
+                    let wanted = match o.kind {
+                        ObjectKind::EmpWarning | ObjectKind::EmpBlast | ObjectKind::HotEgg => {
+                            o.pos.distance(me) < 40.
+                        }
+                        ObjectKind::Crate => true,
+                        _ => false,
+                    };
+                    if wanted {
+                        checked += 1;
+                        if !snap.arena.objects.iter().any(|v| v.id == o.id) {
+                            missing += 1;
+                        }
+                    }
+                }
+            }
+        }
+        if game.outcome.is_some() {
+            break;
+        }
+    }
+    eprintln!(
+        "largest breakaway snapshot {largest} bytes, {missing} of {checked} key objects missing"
+    );
+    assert!(largest <= 1023, "{largest} bytes");
+    // Only a packet already full of riders, down to its last four objects,
+    // may leave one out (the EMP banner travels in the seat's own view).
+    assert!(
+        missing * 200 < checked,
+        "{missing} of {checked} EMPs, eggs and crates left out"
+    );
+}
+
+#[test]
+#[ignore = "diagnostic"]
+fn spawn_facing() {
+    for twists in [Twists::NOBODY_DIES, TWISTS] {
+        let rules = Rules {
+            twists: Twists(twists),
+            ..Rules::default()
+        };
+        let mut game = Game::new(rules, 3);
+        for id in [1, 2] {
+            let seat = game.start_seat(id, false);
+            game.seats.insert(id, seat);
+        }
+        let r = game.rider(1).unwrap();
+        eprintln!(
+            "twists {twists}: start yaw {} spawn_yaw {} pos {:?}",
+            r.yaw, r.spawn_yaw, r.pos
+        );
+        for t in 0..240 {
+            let time = Time::at_tick(game.tick_no as u64 + 1, HZ).unwrap();
+            game.tick(time).unwrap();
+            if t % 20 == 0 {
+                eprint!("{:.1} ", game.rider(1).unwrap().speed());
+            }
+        }
+        eprintln!();
+        let r = game.rider(1).unwrap();
+        eprintln!("  after: yaw {} pos {:?} speed {}", r.yaw, r.pos, r.speed());
+    }
+}
+
+#[test]
+#[ignore = "diagnostic"]
+fn coast_decay() {
+    for start in [4., 8., 14., 20., 28.] {
+        let mut r = game().rider(1).unwrap();
+        r.pos = FIELD - Vec3::Z * 40.;
+        r.vel = Vec3::Z * start;
+        r.grounded = true;
+        eprint!("from {start}: ");
+        for t in 0..300 {
+            move_breakaway(
+                ArenaId::Coop,
+                &mut r,
+                Input::default(),
+                false,
+                VERSION,
+                None,
+            );
+            if t % 30 == 0 {
+                eprint!("{:.1}@{:.0} ", r.speed(), r.pos.z);
+            }
+        }
+        eprintln!();
+    }
+}
+
+/// A Breakaway bird left alone on the grid settles where it stands, as in
+/// the classic rules: it doesn't coast off into a wall before its rider
+/// touches a key.
+#[test]
+fn an_untouched_bird_stays_on_the_grid() {
+    for twists in [Twists::NOBODY_DIES, TWISTS] {
+        let rules = Rules {
+            twists: Twists(twists),
+            ..Rules::default()
+        };
+        let mut game = Game::new(rules, 3);
+        for id in [1, 2] {
+            let seat = game.start_seat(id, false);
+            game.seats.insert(id, seat);
+        }
+        let start = game.rider(1).unwrap().pos;
+        for _ in 0..240 {
+            let time = Time::at_tick(game.tick_no as u64 + 1, HZ).unwrap();
+            game.tick(time).unwrap();
+        }
+        let r = game.rider(1).unwrap();
+        assert!(r.speed() < 0.5, "still rolling at {} m/s", r.speed());
+        assert!(
+            r.pos.distance(start) < 3.,
+            "drifted {} m",
+            r.pos.distance(start)
+        );
+    }
+}
+
+/// Let go of forward at a gallop and the bird coasts on, easing off, then
+/// stops once it drops below a trot.
+#[test]
+fn letting_go_coasts_then_stops() {
+    let mut r = game().rider(1).unwrap();
+    r.pos = FIELD - Vec3::Z * 40.;
+    r.vel = Vec3::Z * 20.;
+    r.grounded = true;
+    for _ in 0..HZ {
+        move_breakaway(
+            ArenaId::Coop,
+            &mut r,
+            Input::default(),
+            false,
+            VERSION,
+            None,
+        );
+    }
+    assert!(
+        (12.0..17.0).contains(&r.speed()),
+        "{} m/s after a second",
+        r.speed()
+    );
+    for _ in 0..3 * HZ {
+        move_breakaway(
+            ArenaId::Coop,
+            &mut r,
+            Input::default(),
+            false,
+            VERSION,
+            None,
+        );
+    }
+    assert!(r.speed() < 0.5, "{} m/s after four seconds", r.speed());
+}
