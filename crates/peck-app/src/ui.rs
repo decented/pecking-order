@@ -13,6 +13,7 @@ const COPPER: Color32 = Color32::from_rgb(232, 133, 74);
 const LOW_HEALTH: i16 = 30;
 mod breakaway_hud;
 mod cake_hud;
+mod gallery_hud;
 mod hurt;
 mod options;
 mod play_hud;
@@ -124,6 +125,8 @@ pub enum Choice {
     RetryCourse,
     TargetPractice,
     LeaveTargetPractice,
+    /// The Gallop Gallery assault course.
+    Gallery,
     Bots,
     Host,
     StartGrid,
@@ -278,6 +281,8 @@ pub struct Settings {
     pub frags: u32,
     pub best_lap: u32,
     pub best_range_ticks: u32,
+    /// Finished Gallop Gallery runs, newest last.
+    pub gallery_runs: Vec<crate::gallery_runs::Run>,
     /// Rider XP, titles and the week's challenges.
     pub progress: crate::progression::Progress,
     pub best_lap_recording: Option<String>,
@@ -359,6 +364,7 @@ impl Default for Settings {
             frags: 0,
             best_lap: 0,
             best_range_ticks: 0,
+            gallery_runs: Vec::new(),
             progress: Default::default(),
             best_lap_recording: None,
             show_practice_pace: true,
@@ -1409,6 +1415,7 @@ pub fn paint(ui: &mut Ui, m: Menu<'_>) -> Option<Choice> {
                 Page::Pause => {
                     let mut selected = None;
                     let practice = m.frame.is_some_and(|s| s.practice) && !m.target_practice;
+                    let gallery = m.frame.is_some_and(|s| s.gallery.is_some());
                     if m.lan_role.is_some() {
                         let seconds = m.frame.and_then(|s| match_seconds(s.tick, m.started, None));
                         let message = match (m.connection_stalled, seconds) {
@@ -1454,7 +1461,7 @@ pub fn paint(ui: &mut Ui, m: Menu<'_>) -> Option<Choice> {
                         (
                             if m.training.active {
                                 "Leave training"
-                            } else if m.target_practice {
+                            } else if m.target_practice || gallery {
                                 "Field guide"
                             } else if m.heat || m.from_cup {
                                 "Return to Cup"
@@ -1467,7 +1474,7 @@ pub fn paint(ui: &mut Ui, m: Menu<'_>) -> Option<Choice> {
                             },
                             if m.training.active {
                                 Choice::LeaveTraining
-                            } else if m.target_practice {
+                            } else if m.target_practice || gallery {
                                 Choice::LeaveTargetPractice
                             } else if m.heat || m.from_cup {
                                 Choice::CupCard
@@ -1514,14 +1521,14 @@ pub fn paint(ui: &mut Ui, m: Menu<'_>) -> Option<Choice> {
                         if p.button(40., controls_top, half, m.settings.steering.label(), false) {
                             selected = Some(Choice::SteeringScheme);
                         }
-                        let drift = format!("Drift back  {}", m.settings.drift.label());
+                        let drift = format!("Drift  {}", m.settings.drift.label());
                         if p.button(48. + half, controls_top, half, &drift, false) {
                             selected = Some(Choice::DriftBack);
                         }
                         controls_top += 52.;
                     }
                     if m.training.objective.is_some_and(|o| o.can_skip) {
-                        if p.button(40., base + 386., bw, "Skip this step", false) {
+                        if p.button(40., controls_top, bw, "Skip this step", false) {
                             selected = Some(Choice::SkipTrainingStep);
                         }
                         controls_top += 52.;
@@ -1532,7 +1539,7 @@ pub fn paint(ui: &mut Ui, m: Menu<'_>) -> Option<Choice> {
                         } else {
                             ("Restart range", Choice::Rematch)
                         };
-                        if p.button(40., base + 386., bw, label, false) {
+                        if p.button(40., controls_top, bw, label, false) {
                             selected = Some(action);
                         }
                         controls_top += 52.;
@@ -2992,6 +2999,17 @@ fn field_guide(p: &mut Panel<'_>, screen: Rect, base: f32, settings: &Settings) 
     if p.button(inset + 626., base + 531., 186., "Basic training", false) {
         return Some(Choice::BasicTraining);
     }
+    if p.button(inset, base + 583., 284., "Assault course", false) {
+        return Some(Choice::Gallery);
+    }
+    p.text(
+        inset + 300.,
+        base + 591.,
+        17.,
+        "Compare steering setups: the same pop-up targets every run.",
+        carbon,
+        false,
+    );
     p.button(inset + 491., base + 531., 121., "Back", false)
         .then_some(Choice::LeaveFieldGuide)
 }

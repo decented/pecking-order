@@ -253,16 +253,42 @@ fn track_texture(
 pub fn check_arena() -> Result<(), String> {
     ArenaId::ALL
         .into_iter()
+        .chain([ArenaId::Gallery])
         .try_for_each(|id| arena_vertices(id).map(|_| ()))
 }
-fn arena_vertices(map: ArenaId) -> Result<Vec<Vertex>, String> {
+/// One arena piece: its collision hull, material, render-space corners and triangles.
+type Piece = (
+    &'static peck_session::arena::Hull,
+    Option<String>,
+    Vec<Vec3>,
+    Vec<u32>,
+);
+/// The Gallery has no model: it is drawn straight from its hulls.
+fn hull_pieces(map: ArenaId) -> Vec<Piece> {
+    map.hulls()
+        .iter()
+        .map(|hull| {
+            (
+                hull,
+                Some(hull.kind.to_owned()),
+                hull.vertices.iter().map(|p| graphics(*p)).collect(),
+                hull.triangles
+                    .iter()
+                    .flat_map(|t| t.map(|i| i as u32))
+                    .collect(),
+            )
+        })
+        .collect()
+}
+fn model_pieces(map: ArenaId) -> Result<Vec<Piece>, String> {
     let doc = crate::assets::document(match map {
         ArenaId::Coop => ARENA,
         ArenaId::RedGorge => include_bytes!("../../../assets/runtime/red-gorge.glb"),
         ArenaId::Thornwatch => include_bytes!("../../../assets/runtime/thornwatch.glb"),
+        ArenaId::Gallery => return Ok(hull_pieces(map)),
     })?;
     let blob = doc.blob.as_deref().ok_or("Empty arena GLB")?;
-    let mut v = Vec::new();
+    let mut pieces = Vec::new();
     for node in doc.nodes() {
         let Some(mesh) = node.mesh() else { continue };
         let hull = map
@@ -274,26 +300,6 @@ fn arena_vertices(map: ArenaId) -> Result<Vec<Vertex>, String> {
             return Err("Bake static arena transforms before export".into());
         }
         for primitive in mesh.primitives() {
-            let (kind, color) = match primitive.material().name() {
-                Some("canyon_floor") => (11., [0.78, 0.57, 0.41]),
-                Some("savanna_floor") => (12., [0.69, 0.64, 0.39]),
-                Some("sandstone") => (13., [0.73, 0.46, 0.31]),
-                Some("shale") => (13., [0.51, 0.34, 0.30]),
-                Some("dune") => (14., [0.77, 0.59, 0.41]),
-                Some("timber" | "crash") => (15., [0.56, 0.38, 0.22]),
-                Some("tin") => (16., [0.59, 0.29, 0.17]),
-                Some("masonry") => (17., [0.70, 0.62, 0.47]),
-                Some("walkway") => (18., [0.27, 0.45, 0.43]),
-                Some("oval") => (6., [0.58, 0.28, 0.16]),
-                Some("enamel") => (7., [0.11, 0.39, 0.37]),
-                Some("net") => (5., [0.30, 0.38, 0.39]),
-                Some("floor") => (0., [0.39, 0.48, 0.47]),
-                Some("rail") => (1., [0.32, 0.40, 0.45]),
-                Some("bank") => (2., [0.82, 0.60, 0.37]),
-                Some("cover") => (3., [0.24, 0.56, 0.57]),
-                Some("launch" | "deck") => (3., [0.61, 0.65, 0.60]),
-                name => return Err(format!("Unmapped arena material {name:?}")),
-            };
             let reader = primitive.reader(|b| (b.index() == 0).then_some(blob));
             let positions: Vec<_> = reader
                 .read_positions()
@@ -315,6 +321,40 @@ fn arena_vertices(map: ArenaId) -> Result<Vec<Vertex>, String> {
                 .ok_or("Missing arena indices")?
                 .into_u32()
                 .collect();
+            pieces.push((
+                hull,
+                primitive.material().name().map(str::to_owned),
+                positions,
+                indices,
+            ));
+        }
+    }
+    Ok(pieces)
+}
+fn arena_vertices(map: ArenaId) -> Result<Vec<Vertex>, String> {
+    let mut v = Vec::new();
+    for (hull, material, positions, indices) in model_pieces(map)? {
+        {
+            let (kind, color) = match material.as_deref() {
+                Some("canyon_floor") => (11., [0.78, 0.57, 0.41]),
+                Some("savanna_floor") => (12., [0.69, 0.64, 0.39]),
+                Some("sandstone") => (13., [0.73, 0.46, 0.31]),
+                Some("shale") => (13., [0.51, 0.34, 0.30]),
+                Some("dune") => (14., [0.77, 0.59, 0.41]),
+                Some("timber" | "crash") => (15., [0.56, 0.38, 0.22]),
+                Some("tin") => (16., [0.59, 0.29, 0.17]),
+                Some("masonry") => (17., [0.70, 0.62, 0.47]),
+                Some("walkway") => (18., [0.27, 0.45, 0.43]),
+                Some("oval") => (6., [0.58, 0.28, 0.16]),
+                Some("enamel") => (7., [0.11, 0.39, 0.37]),
+                Some("net") => (5., [0.30, 0.38, 0.39]),
+                Some("floor") => (0., [0.39, 0.48, 0.47]),
+                Some("rail") => (1., [0.32, 0.40, 0.45]),
+                Some("bank") => (2., [0.82, 0.60, 0.37]),
+                Some("cover") => (3., [0.24, 0.56, 0.57]),
+                Some("launch" | "deck") => (3., [0.61, 0.65, 0.60]),
+                name => return Err(format!("Unmapped arena material {name:?}")),
+            };
             if indices.len() % 3 != 0 || indices.iter().any(|&i| i as usize >= positions.len()) {
                 return Err("Invalid triangle indices".into());
             }
@@ -368,6 +408,8 @@ fn arena_vertices(map: ArenaId) -> Result<Vec<Vertex>, String> {
     }
     Ok(v)
 }
+#[path = "fairground.rs"]
+pub(crate) mod fairground;
 #[path = "rider_shadow.rs"]
 mod rider_shadow;
 #[path = "stadium.rs"]
@@ -1251,7 +1293,8 @@ impl Scene {
         });
         let sun = track_shadow::Sunlight::new(d);
         let mut maps = Vec::new();
-        for map in ArenaId::ALL {
+        // In ArenaId order: the three arenas, then the Gallery.
+        for map in ArenaId::ALL.into_iter().chain([ArenaId::Gallery]) {
             // Share the course between both recordings' spring layouts in one draw.
             let mut v = Vec::new();
             if map == ArenaId::Coop {
@@ -2307,6 +2350,7 @@ impl Scene {
                 ArenaId::Coop => (Vec3::new(75., 38., 85.), Vec3::new(4., 4., 0.)),
                 ArenaId::RedGorge => (Vec3::new(-59., 34., 87.), Vec3::new(1., 4., -4.)),
                 ArenaId::Thornwatch => (Vec3::new(55., 29., 74.), Vec3::new(-3., 5., -5.)),
+                ArenaId::Gallery => (Vec3::new(70., 40., 100.), Vec3::new(0., 2., 0.)),
             };
             let drift = Vec3::X * (clock * 0.09).sin() * 2.;
             let side = (target - eye).cross(Vec3::Y).normalize();
@@ -2509,7 +2553,7 @@ impl Scene {
             let t = (clock - foot.birth) / 0.30;
             let lateral = foot.back.cross(Vec3::Y) * foot.side;
             let dust = match self.map {
-                ArenaId::Thornwatch => [0.63, 0.57, 0.37],
+                ArenaId::Thornwatch | ArenaId::Gallery => [0.63, 0.57, 0.37],
                 ArenaId::RedGorge => [0.84, 0.62, 0.45],
                 ArenaId::Coop => [0.89, 0.72, 0.52],
             };
@@ -2719,6 +2763,9 @@ impl Scene {
                 reduce_motion,
             };
             cake_mesh::draw(s, &view, &mut dyns, &mut shadows, &mut cake_light);
+            if let Some(gallery) = &s.gallery {
+                fairground::targets(gallery, &mut dyns, eye);
+            }
         }
         self.dyn_count = dyns.len() as u32;
         dyns.append(&mut shadows);

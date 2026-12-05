@@ -76,7 +76,7 @@ pub struct Target {
     pub pop: f32,
     /// Ticks it stays up.
     pub up: u16,
-    /// Behind a wall: only an egg's blast reaches it.
+    /// Only an egg knocks it down: lasers pass it by.
     pub egg: bool,
 }
 impl Target {
@@ -357,6 +357,36 @@ impl Game {
             .map(|c| c.view(self.tick_no))
     }
 
+    /// Captures and tools: seat rider `id` without a connection. Never
+    /// part of a recorded match.
+    pub fn seat_for_capture(&mut self, id: u64) {
+        let seat = self.start_seat(id, false);
+        self.seats.insert(id, seat);
+    }
+    /// Captures and tools: put rider `id` at `pos` moving at `vel`.
+    pub fn place_for_capture(&mut self, id: u64, pos: Vec3, vel: Vec3) {
+        if let Some(seat) = self.seats.get_mut(&id) {
+            seat.r.pos = pos;
+            seat.r.vel = vel;
+        }
+    }
+    /// Captures and tools: knock seat `id` down, as a hit would.
+    pub fn knock_down_for_capture(&mut self, id: u64) {
+        if let Some(seat) = self.seats.get_mut(&id) {
+            seat.r.hp = 0;
+        }
+    }
+    /// An egg target only falls to an egg: anything else passes it by.
+    pub(super) fn gallery_ignores(&self, target: u64, weapon: Weapon) -> bool {
+        let Some(Some(course)) = &self.gallery else {
+            return false;
+        };
+        weapon != Weapon::Egg
+            && target
+                .checked_sub(1001)
+                .and_then(|slot| course.slots.get(slot as usize).copied().flatten())
+                .is_some_and(|index| course::TARGETS[usize::from(index)].egg)
+    }
     /// Seat setup for the Gallery: the rider at the spawn, the pool parked.
     pub(super) fn gallery_seat(&self, seat: &mut Seat, bot: bool) {
         if bot {
@@ -646,6 +676,115 @@ mod tests {
         }
         assert!(hit, "target {index} in slot {slot} never fell");
         assert_eq!(g.gallery_view().unwrap().stats.hits, 1);
+    }
+
+    /// An egg from the line at speed can reach an egg target: some aim
+    /// knocks it down. A laser never does.
+    #[test]
+    fn an_egg_reaches_an_egg_target_and_a_laser_passes_it_by() {
+        let index = course::TARGETS.iter().position(|t| t.egg).unwrap();
+        let target = course::TARGETS[index];
+        let speed = 18.;
+        let mut reached = Vec::new();
+        for lead in [0., 6., 12., 18.] {
+            for pitch in [0f32, 3., 6., 10.] {
+                let mut g = Game::new(Rules::gallery(), 5);
+                let seat = g.start_seat(1, false);
+                g.seats.insert(1, seat);
+                let mut along = -course::RUN_UP;
+                // Ride until the pen's target is up.
+                loop {
+                    along += speed * DT;
+                    let (pos, dir) = on_line(along);
+                    let seat = g.seats.get_mut(&1).unwrap();
+                    seat.r.pos = pos;
+                    seat.r.vel = dir * speed;
+                    seat.last.forward = 1;
+                    step(&mut g);
+                    if matches!(
+                        g.gallery_view().unwrap().targets[index],
+                        TargetState::Up { .. }
+                    ) {
+                        break;
+                    }
+                }
+                {
+                    let seat = g.seats.get_mut(&1).unwrap();
+                    seat.r.kit.selected = 1;
+                }
+                let mut hit = false;
+                for tick in 0..150 {
+                    let seat = g.seats.get_mut(&1).unwrap();
+                    let (pos, dir) = on_line(along);
+                    seat.r.pos = pos;
+                    seat.r.vel = dir * speed;
+                    along += speed * DT;
+                    // Aim ahead of the target by `lead` metres against the run.
+                    let aim_at = target.at - dir * lead;
+                    let flat = (aim_at - seat.r.eye()).with_y(0.).normalize();
+                    seat.last = Input {
+                        seq: g.tick_no + 1,
+                        yaw: (flat.x.atan2(flat.z) * 10430.378) as i32 as i16,
+                        pitch: (pitch / 90. * 32768.) as i16,
+                        buttons: if tick == 30 { FIRE } else { 0 },
+                        forward: 1,
+                        slot: 2,
+                        ..Input::default()
+                    };
+                    step(&mut g);
+                    if matches!(
+                        g.gallery_view().unwrap().targets[index],
+                        TargetState::Hit { .. }
+                    ) {
+                        hit = true;
+                        break;
+                    }
+                }
+                if hit {
+                    reached.push((lead, pitch));
+                }
+            }
+        }
+        assert!(!reached.is_empty(), "no egg reached the target");
+        let mut g = Game::new(Rules::gallery(), 5);
+        let seat = g.start_seat(1, false);
+        g.seats.insert(1, seat);
+        g.seats.get_mut(&1).unwrap().r.pos = Vec3::new(0., 0.004, -98.);
+        let mut along = -course::RUN_UP;
+        while !matches!(
+            g.gallery_view().unwrap().targets[index],
+            TargetState::Up { .. }
+        ) {
+            along += speed * DT;
+            let (pos, dir) = on_line(along);
+            let seat = g.seats.get_mut(&1).unwrap();
+            seat.r.pos = pos;
+            seat.r.vel = dir * speed;
+            step(&mut g);
+        }
+        let TargetState::Up { seat: slot, .. } = g.gallery_view().unwrap().targets[index] else {
+            unreachable!()
+        };
+        g.damage(
+            1,
+            1001 + u64::from(slot),
+            50,
+            false,
+            Weapon::Laser,
+            Vec3::ZERO,
+            true,
+        );
+        assert_eq!(g.rider(1001 + u64::from(slot)).unwrap().hp, 1);
+        g.damage(
+            1,
+            1001 + u64::from(slot),
+            50,
+            false,
+            Weapon::Egg,
+            Vec3::ZERO,
+            true,
+        );
+        assert_eq!(g.rider(1001 + u64::from(slot)).unwrap().hp, 0);
     }
 
     #[test]

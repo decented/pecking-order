@@ -323,6 +323,9 @@ impl Game {
         if self.rider(target).is_some_and(|r| self.shielded(&r)) {
             return;
         }
+        if self.gallery_ignores(target, weapon) {
+            return;
+        }
         let killer = self.rider(owner).filter(|_| owner != target);
         // From v47 under Nobody dies, faster riders hit harder. Laser Eyes
         // already grow with speed.

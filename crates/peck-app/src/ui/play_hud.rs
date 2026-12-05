@@ -382,6 +382,8 @@ pub(super) fn play_hud(p: Panel<'_>, screen: Rect, scale: f32, m: Menu<'_>) -> O
             PAPER,
             false,
         );
+    } else if let Some(g) = &s.gallery {
+        gallery_hud::status(&p, g, &m);
     } else if s.practice {
         panel(&p, 20., 17., 275., 66.);
         p.text(32., 23., 14., "TRAINING   /   THE COOP", MINT, false);
@@ -562,7 +564,7 @@ pub(super) fn play_hud(p: Panel<'_>, screen: Rect, scale: f32, m: Menu<'_>) -> O
             PAPER,
             true,
         );
-        if m.debug.is_none() {
+        if m.debug.is_none() && s.arena.map != peck_session::ArenaId::Gallery {
             upper_panel = circuit_map(&p, w, s, &m, recovery_guide, companion);
         }
         let top = if upper_panel.is_finite() {
@@ -772,7 +774,7 @@ pub(super) fn play_hud(p: Panel<'_>, screen: Rect, scale: f32, m: Menu<'_>) -> O
     {
         markers[1] = Some((pad, PICKUP_MARKER_HEIGHT, "WEAPON PAD"));
     }
-    if s.practice && !m.target_practice {
+    if s.practice && !m.target_practice && s.gallery.is_none() {
         let elapsed = if s.trial.start == 0 {
             0
         } else {
@@ -1378,7 +1380,7 @@ pub(super) fn play_hud(p: Panel<'_>, screen: Rect, scale: f32, m: Menu<'_>) -> O
             frag && !m.target_practice,
         );
     }
-    if let Some(info) = m.debug {
+    if let Some(info) = &m.debug {
         let height = if info.contains('\n') { 41. } else { 26. };
         panel(&p, w - 444., 18., 424., height);
         p.text(w - 435., 23., 12., &info, PAPER, false);
@@ -1410,6 +1412,10 @@ pub(super) fn play_hud(p: Panel<'_>, screen: Rect, scale: f32, m: Menu<'_>) -> O
             INK.gamma_multiply(opacity),
         );
         painter.galley(bounds.min, text, PAPER.gamma_multiply(opacity));
+    }
+    // The Gallery's results go over everything else, the sight included.
+    if let Some(g) = s.gallery.as_ref().filter(|g| g.finished.is_some()) {
+        gallery_hud::results(&p, screen, scale, g, &m);
     }
     return None;
 }
