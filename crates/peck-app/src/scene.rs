@@ -186,6 +186,23 @@ fn beam(v: &mut Vec<Vertex>, a: Vec3, b: Vec3, width: f32, color: [f32; 3]) {
         quad(v, [a + x, a + y, b + y, b + x], color, 4.);
     }
 }
+/// A round tube from `a` to `b`: the rider's sleeve.
+fn tube(v: &mut Vec<Vertex>, a: Vec3, b: Vec3, radius: f32, color: [f32; 3]) {
+    let axis = (b - a).normalize_or_zero();
+    let u = axis.any_orthonormal_vector();
+    let w = axis.cross(u);
+    let ring = |i: usize| {
+        let t = i as f32 * std::f32::consts::TAU / 8.;
+        (u * t.cos() + w * t.sin()) * radius
+    };
+    for i in 0..8 {
+        let (x, y) = (ring(i), ring(i + 1));
+        quad(v, [a + x, a + y, b + y, b + x], color, 4.);
+    }
+}
+/// The glove's canvas cuff, where the sleeve carries on to the shoulder.
+const CUFF: Vec3 = Vec3::new(0.10, -0.111, 0.24);
+const SLEEVE: [f32; 3] = [0.27, 0.33, 0.31];
 fn track_texture(
     device: &wgpu::Device,
     queue: &wgpu::Queue,
@@ -2008,6 +2025,10 @@ impl Scene {
                 let sd = f.cross(Vec3::Y).normalize_or_zero();
                 (f, sd, sd.cross(f).normalize_or_zero(), forward)
             };
+            // The rider's shoulders sit on the bird's line, behind the eye.
+            let shoulder = |hand: Vec3| {
+                eye - up * 0.40 - forward * 0.06 + side * (side.dot(hand - eye) * 0.62)
+            };
             let peck = peck_extension(s.own.kit.last_weapon, s.own.shot, s.tick)
                 .filter(|_| s.own.kit.foot_ticks == 0);
             let mut grip_bob = 0.;
@@ -2141,6 +2162,8 @@ impl Scene {
                         hand.extend(1.),
                     );
                     props.push(self.gear.glove(right, hand_frame, livery));
+                    let cuff = hand_frame.transform_point3(CUFF * Vec3::new(-sign, 1., 1.));
+                    tube(&mut dyns, cuff, shoulder(hand), 0.046, SLEEVE);
                     let hand = hand + forward * 0.041 - up * 0.007;
                     let slack = bit.lerp(hand, 0.4) - up * 0.026;
                     beam(
@@ -2198,11 +2221,10 @@ impl Scene {
                         (-forward).extend(0.),
                         (grip - forward * 0.041 + up * 0.007).extend(1.),
                     );
-                    props.push(self.gear.glove(
-                        true,
-                        glove * Mat4::from_rotation_z(-0.95),
-                        s.own.livery,
-                    ));
+                    let glove = glove * Mat4::from_rotation_z(-0.95);
+                    props.push(self.gear.glove(true, glove, s.own.livery));
+                    let cuff = glove.transform_point3(CUFF);
+                    tube(&mut dyns, cuff, shoulder(grip), 0.046, SLEEVE);
                     if held == peck_session::Weapon::Zap {
                         combat_fx::zap_charge(
                             &mut rays,
