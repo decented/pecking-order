@@ -470,7 +470,7 @@ fn a_full_breakaway_room_fits_every_snapshot_in_a_packet() {
     for _ in 0..3 * 60 * HZ {
         let time = Time::at_tick(game.tick_no as u64 + 1, HZ).unwrap();
         game.tick(time).unwrap();
-        if game.tick_no % 7 == 0 {
+        if game.tick_no.is_multiple_of(7) {
             for &id in game.seats.keys() {
                 let snap = game.snapshot(id).unwrap();
                 largest = largest.max(encode(&snap).len());
