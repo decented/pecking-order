@@ -120,6 +120,47 @@ pub(super) fn overlay(
             colour,
         );
     }
+    // The heading strip: where the bird runs against where you look.
+    if mounted && let Some(line) = crate::steering::heading(&s.own) {
+        let look = aim.x.atan2(aim.z);
+        let off = crate::steering::wrap(line - look);
+        let span = 2.1_f32;
+        let half = 150. * scale;
+        let y = screen.bottom() - 128. * scale;
+        let mid = pos2(screen.center().x, y);
+        painter.rect_filled(
+            Rect::from_center_size(mid, vec2(half * 2. + 12. * scale, 14. * scale)),
+            3.,
+            INK.gamma_multiply(0.55),
+        );
+        for k in -4..=4 {
+            let x = mid.x + half * (k as f32 * 0.5) / span;
+            let tall = if k == 0 { 6. } else { 3. } * scale;
+            painter.line_segment(
+                [pos2(x, y - tall), pos2(x, y + tall)],
+                Stroke::new(1.5 * scale, PAPER.gamma_multiply(if k == 0 { 0.95 } else { 0.4 })),
+            );
+        }
+        let away = off.abs() > 0.35;
+        let colour = if away { Color32::from_rgb(255, 170, 60) } else { MINT };
+        let x = mid.x + half * (off / span).clamp(-1., 1.);
+        let tip = if off.abs() > span {
+            // Behind you: an arrow at the end it lies past.
+            let d = off.signum() * 7. * scale;
+            vec![pos2(x + d, y), pos2(x - d * 0.4, y - 6. * scale), pos2(x - d * 0.4, y + 6. * scale)]
+        } else {
+            vec![pos2(x, y - 7. * scale), pos2(x + 6. * scale, y + 5. * scale), pos2(x - 6. * scale, y + 5. * scale)]
+        };
+        painter.add(egui::Shape::convex_polygon(tip, colour, Stroke::NONE));
+        if away {
+            let text = painter.layout_no_wrap(
+                "BIRD".to_owned(),
+                FontId::new(10. * scale, FontFamily::Name("Display".into())),
+                colour,
+            );
+            painter.galley(pos2(x - text.size().x * 0.5, y + 8. * scale), text, colour);
+        }
+    }
     // The gadget in hand, and what Use does with it.
     let gadget = b.gadget();
     if mounted && gadget != peck_session::Gadget::None {

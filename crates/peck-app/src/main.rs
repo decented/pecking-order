@@ -28,6 +28,7 @@ mod rumble;
 mod scene;
 mod sound;
 mod spring_return;
+mod steering;
 mod ui;
 mod viewer;
 use controls::BindingEdit;
@@ -59,10 +60,10 @@ pub(crate) fn remounted(frame: &Snapshot) -> bool {
 /// Under Breakaway the view rides with the bird, like a driver's: the
 /// side keys turn the bird and the camera turns with it, while the mouse or
 /// right stick only looks around. Returns the camera turn for this tick.
-pub(crate) fn steer_follow(frame: Option<&Snapshot>, i: Input) -> f32 {
-    frame
-        .filter(|s| s.twists.breakaway())
-        .map_or(0., |s| breakaway_steer(&s.own, i))
+pub(crate) fn breakaway_rider(view: Option<&peck_session::ClientView>) -> Option<Rider> {
+    let v = view?;
+    let s = v.latest.as_ref().filter(|s| s.twists.breakaway())?;
+    Some(v.predicted.unwrap_or(s.own))
 }
 
 pub(crate) fn respawn_yaw(frame: &Snapshot) -> f32 {
@@ -170,6 +171,9 @@ struct GameApp {
     pad_drive: glam::Vec2,
     pad_look: glam::Vec2,
     aim_assist: aim_assist::Assist,
+    steering: steering::Steering,
+    /// Mouse wheel travel toward the next weapon cycle.
+    wheel: f32,
     pad_connected: bool,
     pad_navigation: Vec<egui::Event>,
     binding: Option<BindingEdit>,
@@ -289,6 +293,8 @@ impl GameApp {
             pad_drive: glam::Vec2::ZERO,
             pad_look: glam::Vec2::ZERO,
             aim_assist: Default::default(),
+            steering: Default::default(),
+            wheel: 0.,
             pad_connected: false,
             pad_navigation: Vec::new(),
             binding: None,
@@ -911,6 +917,18 @@ impl GameApp {
                     viewer.toggle()?;
                     self.accum = 0.;
                 }
+            }
+            Choice::SteeringScheme | Choice::DriftBack => {
+                use steering::{Drift, Scheme};
+                let next = |n: usize, i: usize| (i + 1) % n;
+                if opt == Choice::SteeringScheme {
+                    let at = Scheme::ALL.iter().position(|s| *s == self.settings.steering);
+                    self.settings.steering = Scheme::ALL[next(3, at.unwrap_or(0))];
+                } else {
+                    let at = Drift::ALL.iter().position(|d| *d == self.settings.drift);
+                    self.settings.drift = Drift::ALL[next(3, at.unwrap_or(0))];
+                }
+                self.save();
             }
             Choice::RideCamera => {
                 self.settings.ride_camera = self.settings.ride_camera.next();
@@ -1662,8 +1680,24 @@ impl GameApp {
                 continue;
             }
             let i = self.tick_input();
-            let follow = steer_follow(self.view().and_then(|v| v.latest.as_ref()), i);
-            self.yaw = (self.yaw + follow).rem_euclid(std::f32::consts::TAU);
+            let own = breakaway_rider(self.view()).filter(|_| riding);
+            if self.pad_look != glam::Vec2::ZERO {
+                self.steering.looked();
+            }
+            let held = |a| self.controls.held(a) || self.pad_controls.held(a);
+            let (look, recentre) = (held(steering::LOOK_AROUND), held(steering::RECENTRE));
+            let (mut yaw, mut pitch) = (self.yaw, self.pitch);
+            let i = self.steering.tick(
+                self.settings.steering,
+                self.settings.drift,
+                own.as_ref(),
+                look,
+                recentre,
+                &mut yaw,
+                &mut pitch,
+                i,
+            );
+            (self.yaw, self.pitch) = (yaw, pitch);
             match &mut self.link {
                 Some(Link::Playback(play)) if !seeking => play.advance()?,
                 Some(Link::Exhibition(demo)) => {
@@ -2808,6 +2842,21 @@ impl ApplicationHandler<AccessibilityEvent> for GameApp {
             WindowEvent::Focused(focused) => {
                 self.change_focus(focused, Instant::now());
             }
+            WindowEvent::MouseWheel { delta, .. } if self.riding_input() => {
+                // Each notch of the wheel, either way, cycles the weapon.
+                self.wheel += match delta {
+                    winit::event::MouseScrollDelta::LineDelta(_, y) => y,
+                    winit::event::MouseScrollDelta::PixelDelta(p) => p.y as f32 / 40.,
+                };
+                if self.wheel.abs() >= 1. {
+                    self.wheel = 0.;
+                    // Cycle weapon, whatever key it is bound to.
+                    if !self.controls.held(8) {
+                        self.controls.set(8, true);
+                        self.controls.set(8, false);
+                    }
+                }
+            }
             WindowEvent::MouseInput { button, state, .. } if self.riding_input() => {
                 if let Some(binding) = mouse_binding(button) {
                     self.ride_button(binding, state.is_pressed());
@@ -2961,6 +3010,7 @@ impl ApplicationHandler<AccessibilityEvent> for GameApp {
             if x.abs() + y.abs() > 0.2 {
                 self.settings.controller_active = false;
             }
+            self.steering.looked();
             self.yaw = (self.yaw + x as f32 * 0.0023 * self.settings.sensitivity)
                 .rem_euclid(std::f32::consts::TAU);
             self.pitch = (self.pitch
