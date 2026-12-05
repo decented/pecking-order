@@ -3808,12 +3808,22 @@ fn combat_tips(settings: &Settings) -> [CombatTip; 3] {
                 } else {
                     format!("{} {} {} {}", keys(0), keys(2), keys(1), keys(3))
                 },
-                detail: "The mouse only aims. Turns widen as you speed up, but never cost you speed.".into(),
+                detail: match settings.steering {
+                    crate::steering::Scheme::LookToSteer => format!(
+                        "The bird runs where you look. Hold {} to look around without turning.",
+                        keys(crate::steering::LOOK_AROUND)
+                    ),
+                    _ => format!(
+                        "The mouse looks; hold {} to look freely, {} to recentre. Turns widen with speed.",
+                        keys(crate::steering::LOOK_AROUND),
+                        keys(crate::steering::RECENTRE)
+                    ),
+                },
             },
             CombatTip {
                 title: "Laser Eyes run on speed",
                 control: fire.map_or_else(|| "Bind Fire in Controls".into(), str::to_owned),
-                detail: "Slow, they blink; at a trot, pulse; at a gallop, hold a beam. Running refills them.".into(),
+                detail: "Below a trot nothing fires. A trot pulses, a gallop holds a beam, and running grows an egg until it glows.".into(),
             },
             CombatTip {
                 title: "Crates and the EMP",

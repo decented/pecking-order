@@ -1609,10 +1609,12 @@ impl Scene {
                 }
                 for o in &s.arena.objects {
                     if o.kind == peck_session::ObjectKind::Explosion {
+                        let size = peck_session::object_charge(o.yaw)
+                            .map_or(1., |c| peck_session::charged_blast(c).0);
                         lights.push((
                             graphics(peck_session::unpack(o.xyz)) + Vec3::Y * 0.35,
                             [1., 0.60, 0.15],
-                            6.,
+                            6. * size,
                         ));
                     }
                 }
@@ -1866,7 +1868,13 @@ impl Scene {
                 let pos = graphics(unpack(o.xyz));
                 match o.kind {
                     peck_session::ObjectKind::Seed | peck_session::ObjectKind::Egg => {
-                        combat_fx::projectile(&mut dyns, &mut rays, o, eye)
+                        combat_fx::projectile(&mut dyns, &mut rays, o, eye);
+                        if o.kind == peck_session::ObjectKind::Egg
+                            && peck_session::object_charge(o.yaw)
+                                .is_some_and(|c| c >= peck_session::EGG_FULL)
+                        {
+                            combat_fx::egg_glow(&mut flashes, pos, s.tick);
+                        }
                     }
                     peck_session::ObjectKind::Bird | peck_session::ObjectKind::ReturningBird => {
                         loose_birds.push((birds.len(), o.id));
@@ -1914,6 +1922,8 @@ impl Scene {
                             age,
                             o.id,
                             settings.effects,
+                            peck_session::object_charge(o.yaw)
+                                .map_or(1., |c| peck_session::charged_blast(c).0),
                         );
                     }
                     _ => {}
@@ -2204,6 +2214,11 @@ impl Scene {
                 let direction = (forward + up * 0.075 * kick).normalize();
                 // Thrown under Nobody dies: empty hands (the peck has no model).
                 let unarmed = s.twists.nobody_dies() && s.own.kit.foot_ticks > 0;
+                let held_charge = (!unarmed
+                    && held == peck_session::Weapon::Egg
+                    && s.twists.breakaway()
+                    && s.version >= peck_session::CHARGED_VERSION)
+                    .then_some(s.own.kit.charge);
                 if let Some((item, muzzle)) = self.gear.held(
                     if unarmed {
                         peck_session::Weapon::Peck
@@ -2213,8 +2228,24 @@ impl Scene {
                     grip,
                     direction,
                     0.44,
-                    spent_egg(s.own.kit.last_weapon, s.own.shot, s.tick),
+                    spent_egg(s.own.kit.last_weapon, s.own.shot, s.tick) || held_charge.is_some(),
                 ) {
+                    if let Some(c) = held_charge
+                        && !spent_egg(s.own.kit.last_weapon, s.own.shot, s.tick)
+                    {
+                        // Breakaway (v55): the egg in the launcher's mouth
+                        // grows with the running, and a full one glows.
+                        let grown = f32::from(c) / f32::from(peck_session::EGG_FULL);
+                        let height = 0.09 + 0.13 * grown;
+                        // In the cradle, where the loaded shell sits.
+                        let cradle = item.model.transform_point3(Vec3::new(0., 0.36, 0.16));
+                        let upright = item.model.transform_vector3(Vec3::Y);
+                        let centre = cradle + upright.normalize_or_zero() * height * 0.3;
+                        props.push(self.gear.egg_at(centre, upright, height));
+                        if c >= peck_session::EGG_FULL {
+                            combat_fx::egg_glow(&mut flashes, centre, s.tick);
+                        }
+                    }
                     let glove = Mat4::from_cols(
                         side.extend(0.),
                         up.extend(0.),

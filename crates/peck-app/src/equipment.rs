@@ -307,6 +307,16 @@ impl Equipment {
         }
         Some((draw, model.transform_point3(bore)))
     }
+    /// An egg `height` tall centred on `centre`, its long axis along `along`.
+    pub fn egg_at(&self, centre: Vec3, along: Vec3, height: f32) -> CharDraw<'_> {
+        let item = &self.0[4];
+        let spin = glam::Quat::from_rotation_arc(Vec3::Y, along.try_normalize().unwrap_or(Vec3::Y));
+        let model = Mat4::from_translation(centre)
+            * Mat4::from_quat(spin)
+            * Mat4::from_scale(Vec3::splat(height))
+            * Mat4::from_translation(Vec3::NEG_Y * 0.5);
+        CharDraw::new(item.id, model * item.asset.fit, &item.palette)
+    }
     pub fn place(&self, index: usize, pos: Vec3, yaw: f32, height: f32) -> CharDraw<'_> {
         let m = &self.0[index];
         CharDraw::new(
@@ -457,10 +467,14 @@ impl Equipment {
                     Vec3::Y,
                     direction.try_normalize().unwrap_or(Vec3::Y),
                 );
+                // A charged Breakaway egg (v55) flies as big as it grew.
+                let size = peck_session::object_charge(o.yaw).map_or(0.45, |c| {
+                    0.36 + 0.24 * f32::from(c) / f32::from(peck_session::EGG_FULL)
+                });
                 let centre = Mat4::from_translation(graphics(unpack(o.xyz)))
                     * Mat4::from_quat(spin)
                     * Mat4::from_rotation_y((180_u8.saturating_sub(o.life_left)) as f32 * 0.19)
-                    * Mat4::from_scale(Vec3::splat(0.45))
+                    * Mat4::from_scale(Vec3::splat(size))
                     * Mat4::from_translation(Vec3::NEG_Y * 0.5);
                 submit(
                     4,

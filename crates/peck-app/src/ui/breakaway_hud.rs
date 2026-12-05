@@ -120,6 +120,57 @@ pub(super) fn overlay(
             colour,
         );
     }
+    // The egg launcher (v55): a ring that fills as the egg grows.
+    if mounted
+        && s.own.kit.handheld() == Weapon::Egg
+        && s.version >= peck_session::CHARGED_VERSION
+    {
+        let charge = f32::from(s.own.kit.charge) / f32::from(peck_session::EGG_FULL);
+        let full = s.own.kit.charge >= peck_session::EGG_FULL;
+        let cold = s.own.speed() < peck_session::PULSE_SPEED;
+        let pulse = 0.75 + 0.25 * (s.tick as f32 * 0.35).sin();
+        let colour = if full {
+            Color32::from_rgb(255, 214, 90).gamma_multiply(pulse)
+        } else if cold {
+            Color32::from_gray(205)
+        } else {
+            Color32::from_rgb(255, 150, 50)
+        };
+        let radius = 22. * scale;
+        let n = 40;
+        let arc = |fraction: f32, colour: Color32, width: f32| {
+            let steps = ((n as f32 * fraction).ceil() as usize).max(1);
+            let points: Vec<Pos2> = (0..=steps)
+                .map(|i| {
+                    let a = -std::f32::consts::FRAC_PI_2
+                        + std::f32::consts::TAU * fraction * i as f32 / steps as f32;
+                    centre + vec2(a.cos(), a.sin()) * radius
+                })
+                .collect();
+            painter.add(egui::Shape::line(points, Stroke::new(width, colour)));
+        };
+        arc(1., INK.gamma_multiply(0.45), 3. * scale);
+        if charge > 0. {
+            arc(charge, colour, if full { 5. } else { 3. } * scale);
+        }
+        let label = if cold {
+            "RUN TO FIRE".to_owned()
+        } else if full {
+            "FULL EGG · BIG BLAST".to_owned()
+        } else {
+            format!("EGG {:.0}%", charge * 100.)
+        };
+        let text = painter.layout_no_wrap(
+            label,
+            FontId::new(11. * scale, FontFamily::Name("Display".into())),
+            colour,
+        );
+        painter.galley(
+            centre + vec2(-text.size().x * 0.5, radius + 6. * scale),
+            text,
+            colour,
+        );
+    }
     // The heading strip: where the bird runs against where you look.
     if mounted && let Some(line) = crate::steering::heading(&s.own) {
         let look = aim.x.atan2(aim.z);

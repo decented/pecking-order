@@ -16,7 +16,8 @@ pub use companion::RETURN_SPEED;
 #[path = "breakaway.rs"]
 mod breakaway;
 pub use breakaway::{
-    ARMED_VERSION, BEAM_DAMAGE, BEAM_REFIRE, BEAM_SPEED, BLINK_DAMAGE, BREAKAWAY_VERSION,
+    ARMED_VERSION, BEAM_DAMAGE, CHARGED_VERSION, EGG_FULL, EGG_FULL_SPEED, charged_blast,
+    egg_charge_target, object_charge, BEAM_REFIRE, BEAM_SPEED, BLINK_DAMAGE, BREAKAWAY_VERSION,
     BreakawayView, CRATE_DROP_HEIGHT, CRATE_FALL_TICKS, EMP_BLAST_RADIUS, EMP_WARNING_TICKS,
     Gadget, LaserTier, PULSE_SPEED, swing,
 };
@@ -56,7 +57,7 @@ pub use cake::{
     CAKE_TARGET_TICKS, CAKE_TOUCH, CAKE_VERSION, CakeEvent, CakeEventKind, CakeView,
     cake_reset_ticks, cake_spawns, cake_target_points, cake_target_ticks,
 };
-pub const VERSION: u8 = 54;
+pub const VERSION: u8 = 55;
 /// The first rules version where, under Nobody dies, a faster rider hits
 /// harder with every weapon: see [`hit_scale`].
 pub const SPEED_HITS_VERSION: u8 = 47;
