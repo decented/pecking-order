@@ -186,6 +186,8 @@ impl Guest {
             self.controls.settle();
             aim
         };
+        let follow = crate::steer_follow(c.view.latest.as_ref(), input);
+        self.yaw = (self.yaw + follow).rem_euclid(std::f32::consts::TAU);
         c.step(input);
         align(
             c,

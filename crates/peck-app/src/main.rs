@@ -56,6 +56,15 @@ pub(crate) fn remounted(frame: &Snapshot) -> bool {
     frame.twists.nobody_dies() && frame.own.kit.foot_ticks == 0 && frame.own.hp > 0
 }
 
+/// Under Breakaway the view rides with the bird, like a driver's: the
+/// side keys turn the bird and the camera turns with it, while the mouse or
+/// right stick only looks around. Returns the camera turn for this tick.
+pub(crate) fn steer_follow(frame: Option<&Snapshot>, i: Input) -> f32 {
+    frame
+        .filter(|s| s.twists.breakaway())
+        .map_or(0., |s| breakaway_steer(&s.own, i))
+}
+
 pub(crate) fn respawn_yaw(frame: &Snapshot) -> f32 {
     let rider = &frame.own;
     let fallback = f32::from(rider.spawn_yaw) / 10430.378;
@@ -1653,6 +1662,8 @@ impl GameApp {
                 continue;
             }
             let i = self.tick_input();
+            let follow = steer_follow(self.view().and_then(|v| v.latest.as_ref()), i);
+            self.yaw = (self.yaw + follow).rem_euclid(std::f32::consts::TAU);
             match &mut self.link {
                 Some(Link::Playback(play)) if !seeking => play.advance()?,
                 Some(Link::Exhibition(demo)) => {
