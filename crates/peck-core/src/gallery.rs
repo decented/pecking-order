@@ -837,6 +837,28 @@ impl Game {
             seat.r.pos = Vec3::new(back.x, seat.r.pos.y.max(boulder.at.y + 0.004), back.z);
             seat.r.vel = Vec3::ZERO;
         }
+        // A blocked pile is a wall: the rider can turn about but not pass.
+        if let Some(seat) = self.seats.get_mut(&rider_id) {
+            for (index, boulder) in l.boulders.iter().enumerate() {
+                if !matches!(course.boulders[index], BoulderState::Blocked { .. }) {
+                    continue;
+                }
+                let off = (seat.r.pos - boulder.at).with_y(0.);
+                let ahead = off.dot(boulder.dir);
+                let face = -(Boulder::DEPTH + 1.);
+                let across = boulder.dir.cross(Vec3::Y);
+                if ahead > face
+                    && ahead < Boulder::DEPTH
+                    && off.dot(across).abs() < boulder.half + 2.
+                {
+                    seat.r.pos += boulder.dir * (face - ahead);
+                    let into = seat.r.vel.dot(boulder.dir);
+                    if into > 0. {
+                        seat.r.vel -= boulder.dir * into;
+                    }
+                }
+            }
+        }
         let pool: Vec<u64> = self
             .seats
             .iter()
@@ -1214,6 +1236,35 @@ mod tests {
     }
 
     #[test]
+    fn a_blocked_pile_cannot_be_ridden_through() {
+        let mut g = Game::new(Rules::course(ArenaId::GorgeRun), 5);
+        let seat = g.start_seat(1, false);
+        g.seats.insert(1, seat);
+        let mut along = -GORGE.run_up;
+        while g.gallery_view().unwrap().blocked_by.is_none() {
+            along += 15. * DT;
+            let (pos, dir) = GORGE.on_line(along);
+            let seat = g.seats.get_mut(&1).unwrap();
+            seat.r.pos = pos + Vec3::Y * 0.004;
+            seat.r.vel = dir * 15.;
+            step(&mut g);
+            assert!(along < 600., "never blocked");
+        }
+        // Keep galloping at the rocks for two seconds.
+        let b = GORGE.boulders[0];
+        for _ in 0..120 {
+            let seat = g.seats.get_mut(&1).unwrap();
+            seat.r.vel = b.dir * 15.;
+            step(&mut g);
+        }
+        let pos = g.seats[&1].r.pos;
+        assert!(
+            (pos - b.at).with_y(0.).dot(b.dir) < -Boulder::DEPTH,
+            "{pos:?} got past"
+        );
+    }
+
+    #[test]
     fn the_gorge_line_runs_one_way_clear_of_the_walls() {
         assert!(!GORGE.closed());
         assert!(
@@ -1270,6 +1321,7 @@ mod tests {
             let hit = ArenaId::GorgeRun.first_hull(top, Vec3::Y * -6., 0.3, 0.3);
             assert!(
                 hit.is_some_and(|(t, _, hull)| hull.name.starts_with("COL_Rock")
+                    || hull.name.starts_with("COL_Log")
                     || (top.y - 6. * t - p[1]).abs() < 0.8),
                 "{p:?}"
             );

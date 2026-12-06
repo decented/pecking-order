@@ -1396,6 +1396,10 @@ impl Sound {
     pub fn click(&self, volume: f32) {
         self.effect(&self.effects[BELL], volume, 1.);
     }
+    /// A target hit on a practice course: a high ding.
+    pub fn hit_bell(&self, volume: f32) {
+        self.effect(&self.effects[BELL], volume * 0.8, 1.45);
+    }
     pub fn grid_signal(&self, volume: f32) {
         self.effect(&self.effects[BELL], volume, 0.76);
     }
