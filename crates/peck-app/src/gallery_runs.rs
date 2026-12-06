@@ -41,6 +41,16 @@ pub struct Run {
     pub drill_hits: [u8; 4],
     #[serde(default)]
     pub drill_targets: [u8; 4],
+    /// Speed gates made, crashes, prospectors hit, and the share of the run
+    /// at a gallop.
+    #[serde(default)]
+    pub gates_made: u8,
+    #[serde(default)]
+    pub crashes: u8,
+    #[serde(default)]
+    pub innocents: u8,
+    #[serde(default)]
+    pub momentum: f32,
 }
 fn gallery() -> ArenaId {
     ArenaId::Gallery
@@ -76,15 +86,19 @@ impl Run {
             cleared: view.cleared(),
             drill_hits: s.drill_hits,
             drill_targets: s.drill_targets,
+            gates_made: s.gates_made,
+            crashes: s.crashes,
+            innocents: s.innocents,
+            momentum: s.momentum(),
         }
     }
     fn csv_header() -> &'static str {
-        "when,scheme,drift,pad,seconds,hits,targets,score,time_to_hit,average_speed,slow_seconds,fast_seconds,off_seconds,line_error,bumps,s1,s2,s3,s4,s5,s6,s7,s8,s9,s10,s11,s12,course,cleared,rockfalls,ahead,off_line,turn_hold,high\n"
+        "when,scheme,drift,pad,seconds,hits,targets,score,time_to_hit,average_speed,slow_seconds,fast_seconds,off_seconds,line_error,bumps,s1,s2,s3,s4,s5,s6,s7,s8,s9,s10,s11,s12,course,cleared,rockfalls,ahead,off_line,turn_hold,high,gates,crashes,prospectors,momentum\n"
     }
     fn csv(&self) -> String {
         let sections: Vec<String> = self.section_hits.iter().map(u8::to_string).collect();
         format!(
-            "{},\"{}\",{},{},{:.2},{},{},{},{:.2},{:.1},{:.2},{:.2},{:.2},{:.2},{},{},\"{}\",{},{},{}\n",
+            "{},\"{}\",{},{},{:.2},{},{},{},{:.2},{:.1},{:.2},{:.2},{:.2},{:.2},{},{},\"{}\",{},{},{},{},{},{},{:.2}\n",
             self.when,
             self.scheme.label(),
             self.drift.label(),
@@ -107,7 +121,11 @@ impl Run {
             (0..4)
                 .map(|i| format!("{}/{}", self.drill_hits[i], self.drill_targets[i]))
                 .collect::<Vec<_>>()
-                .join(",")
+                .join(","),
+            self.gates_made,
+            self.crashes,
+            self.innocents,
+            self.momentum
         )
     }
 }
@@ -234,6 +252,10 @@ mod tests {
             cleared: true,
             drill_hits: [0; 4],
             drill_targets: [0; 4],
+            gates_made: 0,
+            crashes: 0,
+            innocents: 0,
+            momentum: 0.,
         }
     }
 

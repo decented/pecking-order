@@ -4,8 +4,8 @@
 //! the same course.
 use super::*;
 use crate::gallery_runs::summaries;
-use peck_session::gallery::{BoulderState, Drill, FALL_TICKS, charge_speed};
-use peck_session::{ArenaId, EGG_FULL, GalleryView};
+use peck_session::gallery::{BoulderState, Drill, FALL_TICKS, GateState, charge_speed};
+use peck_session::{ArenaId, EGG_FULL, GalleryView, TargetState};
 
 const BACKING: Color32 = Color32::from_rgba_premultiplied(20, 30, 35, 224);
 const CARD: Color32 = Color32::from_rgb(20, 30, 35);
@@ -118,16 +118,118 @@ pub(super) fn status(p: &Panel<'_>, g: &GalleryView, s: &Snapshot, m: &Menu<'_>)
         };
         painter.circle_filled(Pos2::new(x, bar.center().y), 5., colour);
     }
-    if g.finished.is_none() {
-        rockfall_banner(p, g, s, m);
+    if g.finished.is_none() && !rockfall_banner(p, g, s, m) {
+        course_banner(p, g, s);
+    }
+}
+
+/// A banner above the sight.
+fn banner(p: &Panel<'_>, title: &str, colour: Color32, line: &str, line_colour: Color32) {
+    let w = p.ui.max_rect().width() / p.scale;
+    let x = w * 0.5 - 250.;
+    let y = 150.;
+    p.ui.painter()
+        .rect_filled(p.rect(x, y, 500., 60.), 3., BACKING);
+    p.text(x + 14., y + 6., 22., title, colour, true);
+    p.text(x + 14., y + 36., 15., line, line_colour, false);
+}
+
+/// When no rockfall is up: a crash, a prospector hit, a gate just ridden or
+/// coming, or mud ahead.
+fn course_banner(p: &Panel<'_>, g: &GalleryView, s: &Snapshot) {
+    let l = g.layout();
+    let recent = |at: u32, ticks: u32| g.tick.saturating_sub(at) < ticks;
+    if let Some(at) = g.crashed_at
+        && recent(at, 120)
+    {
+        banner(
+            p,
+            "CRASH  -150",
+            POOR,
+            "Too fast into the rock: the bird stumbled and the egg lost its charge",
+            PAPER,
+        );
+        return;
+    }
+    let shot_innocent = l.targets.iter().zip(&g.targets).any(|(t, state)| {
+        t.kind.innocent() && matches!(state, TargetState::Hit { at, .. } if recent(*at, 120))
+    });
+    if shot_innocent {
+        banner(
+            p,
+            "PROSPECTOR HIT  -200",
+            POOR,
+            "Blue overalls, white beard: hold your fire",
+            PAPER,
+        );
+        return;
+    }
+    for (gate, state) in l.gates.iter().zip(&g.gates) {
+        match *state {
+            GateState::Made { at, tenths } if recent(at, 100) => {
+                banner(
+                    p,
+                    "GATE MADE  +150",
+                    GOOD,
+                    &format!(
+                        "{:.1} m/s through it: it asked {:.0}",
+                        f32::from(tenths) / 10.,
+                        gate.speed
+                    ),
+                    PAPER,
+                );
+                return;
+            }
+            GateState::Slow { at, tenths } if recent(at, 150) => {
+                banner(
+                    p,
+                    "GATE MISSED: TOO SLOW",
+                    POOR,
+                    &format!(
+                        "{:.1} m/s through it: it asks {:.0}. Carry speed out of the corner",
+                        f32::from(tenths) / 10.,
+                        gate.speed
+                    ),
+                    PAPER,
+                );
+                return;
+            }
+            GateState::Waiting if (0. ..70.).contains(&(gate.along - g.along)) => {
+                let speed = s.own.speed();
+                banner(
+                    p,
+                    &format!("SPEED GATE  {:.0} m", gate.along - g.along),
+                    FAIR,
+                    &format!(
+                        "Through it at {:.0} m/s or faster  ·  you: {speed:.1}",
+                        gate.speed
+                    ),
+                    if speed >= gate.speed { GOOD } else { PAPER },
+                );
+                return;
+            }
+            _ => {}
+        }
+    }
+    for m in l.mud {
+        let ahead = m[0] - g.along;
+        if (-(m[1] - m[0])..60.).contains(&ahead) {
+            let line = if ahead > 0. {
+                format!("{ahead:.0} m: hit it at a gallop or bog down below a trot")
+            } else {
+                "Keep forward: it drags at the bird".to_owned()
+            };
+            banner(p, "MUD", FAIR, &line, PAPER);
+            return;
+        }
     }
 }
 
 /// Above the sight while a rockfall stands ahead: how far, what it takes,
 /// and the egg in hand; and after a weak egg, by how much it fell short.
-fn rockfall_banner(p: &Panel<'_>, g: &GalleryView, s: &Snapshot, m: &Menu<'_>) {
+fn rockfall_banner(p: &Panel<'_>, g: &GalleryView, s: &Snapshot, m: &Menu<'_>) -> bool {
     let Some((_, b, state)) = g.next_boulder() else {
-        return;
+        return false;
     };
     let BoulderState::Down {
         since,
@@ -135,11 +237,11 @@ fn rockfall_banner(p: &Panel<'_>, g: &GalleryView, s: &Snapshot, m: &Menu<'_>) {
         weak_charge,
     } = state
     else {
-        return;
+        return false;
     };
     let ahead = b.along - g.along;
     if ahead > 140. {
-        return;
+        return false;
     }
     let w = p.ui.max_rect().width() / p.scale;
     let painter = p.ui.painter();
@@ -202,6 +304,7 @@ fn rockfall_banner(p: &Panel<'_>, g: &GalleryView, s: &Snapshot, m: &Menu<'_>) {
             egui::Stroke::new(2_f32, PAPER),
         );
     }
+    true
 }
 
 fn ratio_colour(hits: u8, targets: u8) -> Color32 {
@@ -267,14 +370,18 @@ pub(super) fn results(p: &Panel<'_>, screen: Rect, scale: f32, g: &GalleryView, 
             s.average_speed(),
             g.elapsed()
         ),
-        format!(
-            "Below a trot {:.1} s   ·   galloping {:.1} s   ·   off the track {:.1} s   ·   {:.1} m off the line   ·   bumps {}",
-            s.slow_ticks as f32 / 60.,
-            s.fast_ticks as f32 / 60.,
-            s.off_ticks as f32 / 60.,
-            s.line_error_m(),
-            s.bumps
-        ),
+        {
+            let mut parts = vec![format!("Momentum {:.0}% at a gallop", s.momentum() * 100.)];
+            if !l.gates.is_empty() {
+                parts.push(format!("gates {} of {}", s.gates_made, l.gates.len()));
+            }
+            parts.push(format!("bumps {}", s.bumps));
+            parts.push(format!("crashes {}", s.crashes));
+            if l.targets.iter().any(|t| t.kind.innocent()) {
+                parts.push(format!("prospectors hit {}", s.innocents));
+            }
+            parts.join("   ·   ")
+        },
     ];
     for (i, line) in lines.iter().enumerate() {
         p.text(x + 20., y + 76. + i as f32 * 20., 14., line, PAPER, false);

@@ -55,6 +55,9 @@ pub struct Layout {
     pub sections: &'static [&'static str],
     pub targets: &'static [Target],
     pub boulders: &'static [Boulder],
+    pub gates: &'static [Gate],
+    /// Slow ground: stretches of the line, (from, to) metres from the gate.
+    pub mud: &'static [[f32; 2]],
     /// Seconds a finish earns a time bonus under; `None` for no bonus.
     pub par: Option<f32>,
     /// Off the track from this far from the line.
@@ -70,6 +73,8 @@ pub static GALLERY: Layout = Layout {
     sections: &course::SECTIONS,
     targets: course::TARGETS,
     boulders: course::BOULDERS,
+    gates: course::GATES,
+    mud: course::MUD,
     par: Some(75.),
     track_half: TRACK_HALF,
 };
@@ -83,6 +88,8 @@ pub static GORGE: Layout = Layout {
     sections: &gorge::SECTIONS,
     targets: gorge::TARGETS,
     boulders: gorge::BOULDERS,
+    gates: gorge::GATES,
+    mud: gorge::MUD,
     par: None,
     track_half: 11.,
 };
@@ -198,7 +205,45 @@ pub enum TargetKind {
     Coyote,
     /// A fed cut-out, standing.
     Fed,
+    /// A prospector who wandered in: don't shoot him.
+    Miner,
 }
+impl TargetKind {
+    /// Shooting it costs points instead of scoring.
+    pub fn innocent(self) -> bool {
+        self == Self::Miner
+    }
+}
+/// A speed gate: an arch that counts only when ridden through at `speed`
+/// or faster.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Gate {
+    pub section: u8,
+    /// The middle of the arch's foot, on the line.
+    pub at: Vec3,
+    pub dir: Vec3,
+    /// Half its span.
+    pub half: f32,
+    pub along: f32,
+    pub speed: f32,
+}
+/// A gate as the run has met it, with the speed in tenths of a m/s.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum GateState {
+    Waiting,
+    Made { at: u32, tenths: u16 },
+    Slow { at: u32, tenths: u16 },
+}
+/// How much of its speed a bird keeps each tick on slow ground. With
+/// forward held a galloping bird ploughs through still over a trot; a slow
+/// one bogs down to a walk.
+pub const MUD_KEEP: f32 = 0.9925;
+/// Speed lost in one tick that makes a bump a crash: the bird stumbles to
+/// [`CRASH_KEEP`] of its speed and the egg in hand loses its charge.
+pub const CRASH_LOSS: f32 = 6.;
+pub const CRASH_KEEP: f32 = 0.3;
+/// Ticks of scraping along rock that count as a bump.
+pub const SCRAPE_TICKS: u8 = 15;
 /// The skill a target asks for, scored apart so setups can be compared on
 /// each.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -342,8 +387,25 @@ pub struct GalleryStats {
     /// Hits and targets by [`Drill`], in [`Drill::ALL`] order.
     pub drill_hits: [u8; 4],
     pub drill_targets: [u8; 4],
+    /// Speed gates made, of the gates met.
+    pub gates_made: u8,
+    pub gates: u8,
+    /// Prospectors shot.
+    pub innocents: u8,
+    /// Hard hits: walls or rocks met near a gallop.
+    pub crashes: u8,
+    /// Bumps that were rubbing along rock.
+    pub scrapes: u8,
 }
 impl GalleryStats {
+    /// The share of the run at a gallop (beam speed or faster).
+    pub fn momentum(&self) -> f32 {
+        self.fast_ticks as f32 / self.ticks.max(1) as f32
+    }
+    /// The targets there are to hit: prospectors aren't.
+    pub fn scoring_targets(&self) -> u16 {
+        self.section_targets.iter().map(|&n| u16::from(n)).sum()
+    }
     pub fn average_speed(&self) -> f32 {
         self.speed_sum / self.ticks.max(1) as f32
     }
@@ -372,6 +434,7 @@ pub(crate) struct Course {
     finished: u32,
     targets: Vec<TargetState>,
     boulders: Vec<BoulderState>,
+    gates: Vec<GateState>,
     /// The rockfall that ended the run, if one did.
     blocked_by: Option<u8>,
     /// The newest field object already looked at for rockfall hits.
@@ -381,6 +444,10 @@ pub(crate) struct Course {
     stats: GalleryStats,
     last_speed: f32,
     bump_cooldown: u8,
+    /// Ticks of rubbing along rock with forward held.
+    scrape_ticks: u8,
+    /// The tick of the last crash; 0 for none.
+    crashed_at: u32,
     /// Runs started since the course was set up.
     runs: u16,
 }
@@ -388,7 +455,7 @@ impl Course {
     pub(crate) fn new(map: ArenaId) -> Self {
         let l = layout(map);
         let mut stats = GalleryStats::default();
-        for t in l.targets {
+        for t in l.targets.iter().filter(|t| !t.kind.innocent()) {
             stats.section_targets[usize::from(t.section - 1)] += 1;
             stats.drill_targets[t.drill as usize] += 1;
         }
@@ -402,12 +469,15 @@ impl Course {
             finished: 0,
             targets: vec![TargetState::Waiting; l.targets.len()],
             boulders: vec![BoulderState::Waiting; l.boulders.len()],
+            gates: vec![GateState::Waiting; l.gates.len()],
             blocked_by: None,
             seen: 0,
             slots: [None; POOL as usize],
             stats,
             last_speed: 0.,
             bump_cooldown: 0,
+            scrape_ticks: 0,
+            crashed_at: 0,
             runs: 0,
         }
     }
@@ -470,7 +540,9 @@ impl Course {
             finished: (self.finished != 0).then_some(self.finished),
             targets: self.targets.clone(),
             boulders: self.boulders.clone(),
+            gates: self.gates.clone(),
             blocked_by: self.blocked_by,
+            crashed_at: (self.crashed_at != 0).then_some(self.crashed_at),
             stats: self.stats,
             runs: self.runs,
         }
@@ -489,8 +561,11 @@ pub struct GalleryView {
     pub finished: Option<u32>,
     pub targets: Vec<TargetState>,
     pub boulders: Vec<BoulderState>,
+    pub gates: Vec<GateState>,
     /// The rockfall that ended the run, if one did.
     pub blocked_by: Option<u8>,
+    /// The tick of the last crash, if there was one.
+    pub crashed_at: Option<u32>,
     pub stats: GalleryStats,
     /// Counts up with each retry, so a presentation can tell runs apart.
     pub runs: u16,
@@ -528,9 +603,10 @@ impl GalleryView {
         self.next_boulder()
             .map_or(target, |(_, b, _)| target.min(b.section))
     }
-    /// Headline score: 100 a hit, 300 a rockfall broken, 1000 for getting
-    /// down a course with rockfalls, a time bonus on a course with a par,
-    /// less 25 a bump.
+    /// Headline score: 100 a hit, 300 a rockfall broken, 150 a speed gate
+    /// made, 1000 for getting down a course with rockfalls, a time bonus on
+    /// a course with a par, less 25 a bump, 150 a crash and 200 a
+    /// prospector shot.
     pub fn score(&self) -> i32 {
         let l = self.layout();
         let time = match l.par {
@@ -542,8 +618,14 @@ impl GalleryView {
         } else {
             0
         };
-        i32::from(self.stats.hits) * 100 + i32::from(self.stats.smashed) * 300 + cleared + time
+        i32::from(self.stats.hits) * 100
+            + i32::from(self.stats.smashed) * 300
+            + i32::from(self.stats.gates_made) * 150
+            + cleared
+            + time
             - i32::from(self.stats.bumps) * 25
+            - i32::from(self.stats.crashes) * 150
+            - i32::from(self.stats.innocents) * 200
     }
     /// The next rockfall still standing ahead, with its index.
     pub fn next_boulder(&self) -> Option<(usize, &'static Boulder, BoulderState)> {
@@ -727,6 +809,7 @@ impl Game {
             return;
         };
         let r = rider.r;
+        let mut crashed = false;
         if r.hp > 0 && r.dead == 0 {
             let distance = course.track(r.pos);
             let running = course.started != 0 && course.finished == 0;
@@ -745,15 +828,69 @@ impl Game {
                 }
                 s.line_error += distance.min(25.);
                 course.bump_cooldown = course.bump_cooldown.saturating_sub(1);
-                if course.last_speed - speed > 2.5 && course.bump_cooldown == 0 {
-                    s.bumps += 1;
+                let lost = course.last_speed - speed;
+                // Rubbing along the rock: speed bleeding away with forward
+                // held, on firm ground. Every quarter second of it is a bump.
+                let in_mud = l.mud.iter().any(|m| (m[0]..m[1]).contains(&course.along));
+                if speed > 12.
+                    && (0.25..=2.5).contains(&lost)
+                    && rider.last.forward > 0
+                    && r.grounded
+                    && !in_mud
+                {
+                    course.scrape_ticks += 1;
+                    if course.scrape_ticks >= SCRAPE_TICKS {
+                        course.scrape_ticks = 0;
+                        s.bumps += 1;
+                        s.scrapes += 1;
+                    }
+                }
+                if lost > 2.5 && course.bump_cooldown == 0 {
+                    if lost >= CRASH_LOSS {
+                        s.crashes += 1;
+                        crashed = true;
+                    } else {
+                        s.bumps += 1;
+                    }
                     course.bump_cooldown = 30;
                 }
                 if course.best >= l.length {
                     course.finished = tick;
                 }
+                // Speed gates count the speed they are ridden through at.
+                for (gate, state) in l.gates.iter().zip(course.gates.iter_mut()) {
+                    if *state == GateState::Waiting && course.best >= gate.along {
+                        let tenths = (speed * 10.).round() as u16;
+                        s.gates += 1;
+                        *state = if speed >= gate.speed && distance <= gate.half {
+                            s.gates_made += 1;
+                            GateState::Made { at: tick, tenths }
+                        } else {
+                            GateState::Slow { at: tick, tenths }
+                        };
+                    }
+                }
             }
             course.last_speed = r.vel.with_y(0.).length();
+            if crashed {
+                course.crashed_at = tick;
+            }
+            if crashed && let Some(seat) = self.seats.get_mut(&rider_id) {
+                seat.r.vel.x *= CRASH_KEEP;
+                seat.r.vel.z *= CRASH_KEEP;
+                seat.r.kit.charge = 0;
+                course.last_speed *= CRASH_KEEP;
+            }
+            // Slow ground drags at the bird.
+            if running
+                && distance <= l.track_half
+                && l.mud.iter().any(|m| (m[0]..m[1]).contains(&course.along))
+                && let Some(seat) = self.seats.get_mut(&rider_id)
+                && seat.r.grounded
+            {
+                seat.r.vel.x *= MUD_KEEP;
+                seat.r.vel.z *= MUD_KEEP;
+            }
         }
         // Rockfalls: down as the rider comes, broken by a strong enough egg,
         // and the end of the run if reached standing.
@@ -903,15 +1040,19 @@ impl Game {
                             after: tick - since,
                         };
                         course.slots[usize::from(slot)] = None;
-                        course.stats.hits += 1;
-                        course.stats.hit_ticks += tick - since;
-                        course.stats.section_hits[section] += 1;
-                        course.stats.drill_hits[target.drill as usize] += 1;
+                        if target.kind.innocent() {
+                            course.stats.innocents += 1;
+                        } else {
+                            course.stats.hits += 1;
+                            course.stats.hit_ticks += tick - since;
+                            course.stats.section_hits[section] += 1;
+                            course.stats.drill_hits[target.drill as usize] += 1;
+                        }
                         park(&mut seat.r);
                     } else if tick - since >= u32::from(target.up) || course.finished != 0 {
                         course.targets[index] = TargetState::Missed { at: tick };
                         course.slots[usize::from(slot)] = None;
-                        course.stats.missed += 1;
+                        course.stats.missed += u16::from(!target.kind.innocent());
                         park(&mut seat.r);
                     } else {
                         let now = target.place(tick - since);
@@ -1187,6 +1328,178 @@ mod tests {
         let ticks = (span / t.speed * HZ as f32) as u32;
         assert!(t.place(ticks).distance(t.to) < 0.2);
         assert!(t.place(ticks * 2).distance(t.at) < 0.2);
+    }
+
+    /// How a test rider rides the gorge with real inputs.
+    #[derive(Clone, Copy, PartialEq, Debug)]
+    enum Riding {
+        /// Forward held from start to finish.
+        NeverLift,
+        /// Eases off for corners the bird can't take at its speed.
+        Careful,
+    }
+
+    fn wrap(a: f32) -> f32 {
+        (a + std::f32::consts::PI).rem_euclid(std::f32::consts::TAU) - std::f32::consts::PI
+    }
+
+    /// A rider steering down the Gorge Run with real inputs: aiming at the
+    /// nearest target up (never a prospector) with the laser, and lobbing
+    /// full eggs at a landed rockfall. Logs are hopped.
+    fn drive_gorge(riding: Riding) -> GalleryView {
+        use crate::movement::{ANALOG_MOVEMENT, JUMP, breakaway_turn_rate};
+        let mut g = Game::new(Rules::course(ArenaId::GorgeRun), 5);
+        let seat = g.start_seat(1, false);
+        g.seats.insert(1, seat);
+        let heading = |v: Vec3| v.x.atan2(v.z);
+        for _ in 0..9000 {
+            let view = g.gallery_view().unwrap();
+            if view.finished.is_some() {
+                return view;
+            }
+            let r = g.seats[&1].r;
+            let speed = r.vel.with_y(0.).length();
+            let along = view.along;
+            // Steer for a point a little way down the line, or the nearest
+            // clear one beside it when a rock is in the way.
+            let (ahead, dir) = GORGE.on_line(along + 5. + speed * 0.5);
+            let across = Vec3::new(dir.z, 0., -dir.x);
+            let from = r.pos + Vec3::Y * 0.6;
+            let mut weaving = false;
+            let ahead = [0., 2.5, -2.5, 5., -5., 7.5, -7.5]
+                .iter()
+                .map(|o| ahead + across * *o + Vec3::Y * 0.6)
+                .enumerate()
+                .find(|(_, p)| {
+                    ArenaId::GorgeRun
+                        .first_hull(from, *p - from, 0.8, 0.5)
+                        .is_none_or(|(_, _, h)| {
+                            !h.name.starts_with("COL_Rock") && !h.name.starts_with("COL_Stone")
+                        })
+                })
+                .map_or(ahead, |(k, p)| {
+                    weaving = k > 0;
+                    p
+                });
+            let want = heading(ahead - r.pos);
+            let have = if speed > 1. { heading(r.vel) } else { want };
+            let error = wrap(want - have);
+            let side = (error * 3.).clamp(-1., 1.);
+            // The tightest corner in the next stretch, as radians a metre.
+            let bend = (0..8)
+                .map(|k| {
+                    let a = along + 4. + k as f32 * 4.;
+                    let (_, d0) = GORGE.on_line(a);
+                    let (_, d1) = GORGE.on_line(a + 4.);
+                    wrap(heading(d1) - heading(d0)).abs() / 4.
+                })
+                .fold(0., f32::max);
+            let too_fast =
+                speed * bend > breakaway_turn_rate(speed) * 0.92 || (weaving && speed > 16.);
+            let forward: i8 = match riding {
+                Riding::NeverLift => 127,
+                Riding::Careful if too_fast => -127,
+                Riding::Careful => 127,
+            };
+            let eye = r.eye();
+            let rock = view.next_boulder().and_then(|(_, b, state)| match state {
+                BoulderState::Down { since, .. } if b.along - along < 140. => Some((
+                    b,
+                    g.tick_no >= since + FALL_TICKS && b.at.distance(eye) < 30.,
+                )),
+                BoulderState::Waiting if b.along - along < 140. => Some((b, false)),
+                _ => None,
+            });
+            let target = GORGE
+                .targets
+                .iter()
+                .zip(&view.targets)
+                .filter(|(t, s)| {
+                    !t.egg && !t.kind.innocent() && matches!(s, TargetState::Up { .. })
+                })
+                .map(|(t, s)| match s {
+                    TargetState::Up { since, .. } => t.place(g.tick_no - since) + Vec3::Y * 0.9,
+                    _ => unreachable!(),
+                })
+                .filter(|at| at.distance(eye) < 45.)
+                .min_by(|a, b| a.distance(eye).total_cmp(&b.distance(eye)));
+            let (aim, fire, slot) = match rock {
+                Some((b, reach)) => (
+                    b.at + Vec3::Y * 5.,
+                    reach && r.kit.charge >= b.charge && g.tick_no.is_multiple_of(10),
+                    2,
+                ),
+                None => (target.unwrap_or(eye + r.vel), target.is_some(), 1),
+            };
+            let aim = (aim - eye).normalize_or_zero();
+            // Hold fire with a prospector in the line of it.
+            let clear = GORGE
+                .targets
+                .iter()
+                .zip(&view.targets)
+                .filter(|(t, _)| t.kind.innocent())
+                .filter_map(|(t, s)| match s {
+                    TargetState::Up { since, .. } => {
+                        Some(t.place(g.tick_no - since) + Vec3::Y * 0.9)
+                    }
+                    _ => None,
+                })
+                .all(|m| {
+                    let to = m - eye;
+                    let along_ray = to.dot(aim);
+                    along_ray < 0. || (to - aim * along_ray).length() > 2.5
+                });
+            let fire = fire && (riding == Riding::NeverLift || clear);
+            let log = [694., 716.]
+                .iter()
+                .any(|l| (l - along - 2.5..l - along).contains(&(speed * 0.24)));
+            let seat = g.seats.get_mut(&1).unwrap();
+            seat.last = Input {
+                seq: g.tick_no + 1,
+                yaw: (aim.x.atan2(aim.z) * 10430.378) as i32 as i16,
+                pitch: (aim.y.asin() / std::f32::consts::FRAC_PI_2 * 32768.) as i16,
+                buttons: (u8::from(fire) * FIRE) | (u8::from(log) * JUMP),
+                forward,
+                side: (side * 127.) as i8,
+                slot: slot | ANALOG_MOVEMENT,
+                ..Input::default()
+            };
+            step(&mut g);
+        }
+        panic!("the run never ended: {:?}", g.gallery_view().unwrap().along);
+    }
+
+    #[test]
+    fn holding_forward_all_the_way_loses_to_riding_the_corners() {
+        let reckless = drive_gorge(Riding::NeverLift);
+        let careful = drive_gorge(Riding::Careful);
+        let line = |v: &GalleryView| {
+            format!(
+                "score {} cleared {} hits {} gates {}/{} bumps {} crashes {} momentum {:.0}% blocked {:?}",
+                v.score(),
+                v.cleared(),
+                v.stats.hits,
+                v.stats.gates_made,
+                v.stats.gates,
+                v.stats.bumps,
+                v.stats.crashes,
+                v.stats.momentum() * 100.,
+                v.blocked_by
+            )
+        };
+        eprintln!(
+            "never lift: {}\ncareful:    {}",
+            line(&reckless),
+            line(&careful)
+        );
+        assert!(careful.cleared(), "{}", line(&careful));
+        assert_eq!(careful.stats.innocents, 0);
+        assert!(
+            careful.score() > reckless.score() + 200,
+            "{}\n{}",
+            line(&reckless),
+            line(&careful)
+        );
     }
 
     /// A rider carried down the Gorge Run at `speed`, egg in hand, lobbing
