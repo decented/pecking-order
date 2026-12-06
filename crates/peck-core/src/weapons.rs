@@ -323,7 +323,7 @@ impl Game {
         if self.rider(target).is_some_and(|r| self.shielded(&r)) {
             return;
         }
-        if self.gallery_ignores(target, weapon) {
+        if self.gallery_ignores(target, weapon) || !self.gallery_hit(owner, target) {
             return;
         }
         let killer = self.rider(owner).filter(|_| owner != target);

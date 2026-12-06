@@ -1350,7 +1350,7 @@ impl Game {
                 .filter(|&other| self.allies(id, other))
                 .collect(),
             cake: self.cake_view(),
-            gallery: self.gallery_view(),
+            gallery: self.gallery_view_for(id),
         }
     }
     pub fn snapshot(&self, id: u64) -> Option<Snapshot> {

@@ -398,22 +398,46 @@ impl RunTwist {
         }
     }
 }
-/// A course run's level and twist, carried in [`Rules::difficulty`] on a
-/// course map: the level in the low two bits, the twist above.
+/// How two or more riders share a course.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Pair {
+    /// One team: each target is keyed to one rider, a rockfall wants eggs
+    /// from two, and the score is shared.
+    #[default]
+    Coop,
+    /// Each for themselves: any rider may shoot any target, and one keyed
+    /// to a rival is a steal.
+    Versus,
+}
+impl Pair {
+    pub const ALL: [Self; 2] = [Self::Coop, Self::Versus];
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Coop => "Co-op",
+            Self::Versus => "Versus",
+        }
+    }
+}
+/// A course run's level, twist and pair mode, carried in
+/// [`Rules::difficulty`] on a course map: the level in the low two bits,
+/// the twist in the next two, and versus in bit four.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Setup {
     pub level: Level,
     pub twist: RunTwist,
+    #[serde(default)]
+    pub pair: Pair,
 }
 impl Setup {
     pub fn from_byte(b: u8) -> Self {
         Self {
             level: Level::ALL[usize::from(b & 3).min(2)],
-            twist: RunTwist::ALL[usize::from(b >> 2).min(3)],
+            twist: RunTwist::ALL[usize::from((b >> 2) & 3)],
+            pair: Pair::ALL[usize::from((b >> 4) & 1)],
         }
     }
     pub fn byte(self) -> u8 {
-        self.level as u8 | (self.twist as u8) << 2
+        self.level as u8 | (self.twist as u8) << 2 | (self.pair as u8) << 4
     }
     /// The egg charge, out of [`EGG_FULL`], that breaks `b`.
     pub fn need(self, b: &Boulder) -> u8 {
@@ -640,10 +664,11 @@ impl GalleryStats {
     }
 }
 
-/// The course state, in the checkpoint.
+/// One rider's run on a course: their progress, measures and fate. A solo
+/// run has one; couch riders have one each.
 #[derive(Clone, Debug, Serialize, Deserialize)]
-pub(crate) struct Course {
-    map: ArenaId,
+pub(crate) struct Lane {
+    id: u64,
     /// Furthest progress this run, metres from the gate (negative on the run-up).
     best: f32,
     /// Progress now.
@@ -654,15 +679,9 @@ pub(crate) struct Course {
     near: u16,
     started: u32,
     finished: u32,
-    targets: Vec<TargetState>,
-    boulders: Vec<BoulderState>,
     gates: Vec<GateState>,
     /// The rockfall that ended the run, if one did.
     blocked_by: Option<u8>,
-    /// The newest field object already looked at for rockfall hits.
-    seen: u32,
-    /// The target each pool seat shows.
-    slots: [Option<u16>; POOL as usize],
     stats: GalleryStats,
     last_speed: f32,
     bump_cooldown: u8,
@@ -670,66 +689,54 @@ pub(crate) struct Course {
     scrape_ticks: u8,
     /// The tick of the last crash; 0 for none.
     crashed_at: u32,
-    setup: Setup,
     /// A glass bird broke: the run is over.
     shattered: bool,
-    shots: Vec<Shot>,
-    /// Beam hits in a row on each target, and ticks since the last.
-    burns: Vec<u8>,
-    gaps: Vec<u8>,
-    /// The dust storm's place on the line, once it has risen.
-    chase_at: Option<f32>,
     /// The storm caught the rider.
     caught: bool,
     /// The tick a shot last hit the rider; 0 for none.
     stung_at: u32,
-    /// Runs started since the course was set up.
-    runs: u16,
+    /// Targets keyed to a rival that this rider shot first (versus).
+    steals: u8,
+    /// Ticks riding in another rider's slipstream.
+    draft_ticks: u32,
+    /// Riding in a slipstream this tick.
+    drafting: bool,
 }
-impl Course {
-    pub(crate) fn new(map: ArenaId, setup: Setup) -> Self {
-        let l = layout(map);
+impl Lane {
+    fn new(l: &Layout, id: u64) -> Self {
         let mut stats = GalleryStats::default();
         for t in l.targets.iter().filter(|t| !t.kind.innocent()) {
             stats.section_targets[usize::from(t.section - 1)] += 1;
             stats.drill_targets[t.drill as usize] += 1;
         }
         Self {
-            map: l.map,
+            id,
             best: -l.run_up,
             along: -l.run_up,
             lap: if l.closed() { -1 } else { 0 },
             near: spawn_point(l) as u16,
             started: 0,
             finished: 0,
-            targets: vec![TargetState::Waiting; l.targets.len()],
-            boulders: vec![BoulderState::Waiting; l.boulders.len()],
             gates: vec![GateState::Waiting; l.gates.len()],
             blocked_by: None,
-            seen: 0,
-            slots: [None; POOL as usize],
             stats,
             last_speed: 0.,
             bump_cooldown: 0,
             scrape_ticks: 0,
             crashed_at: 0,
-            setup,
             shattered: false,
-            shots: Vec::new(),
-            burns: vec![0; l.targets.len()],
-            gaps: vec![0; l.targets.len()],
-            chase_at: None,
             caught: false,
             stung_at: 0,
-            runs: 0,
+            steals: 0,
+            draft_ticks: 0,
+            drafting: false,
         }
     }
 
     /// Follow the rider along the line. Only points near the last one are
     /// searched, so the crossing of the eight can't swap diagonals, and a
     /// rider far off the line keeps the progress they had.
-    fn track(&mut self, pos: Vec3) -> f32 {
-        let l = layout(self.map);
+    fn track(&mut self, l: &Layout, pos: Vec3) -> f32 {
         let n = l.line.len() as i32;
         let closed = l.closed();
         let mut best: Option<(f32, f32, i32)> = None;
@@ -773,31 +780,183 @@ impl Course {
         distance
     }
 
-    pub(crate) fn view(&self, tick: u32) -> GalleryView {
-        GalleryView {
+    fn running(&self) -> bool {
+        self.started != 0 && self.finished == 0
+    }
+}
+
+/// The course state, in the checkpoint: the world every rider shares, and a
+/// lane for each rider.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub(crate) struct Course {
+    map: ArenaId,
+    targets: Vec<TargetState>,
+    boulders: Vec<BoulderState>,
+    /// The newest field object already looked at for rockfall hits.
+    seen: u32,
+    /// The target each pool seat shows.
+    slots: [Option<u16>; POOL as usize],
+    setup: Setup,
+    shots: Vec<Shot>,
+    /// Beam hits in a row on each target, and ticks since the last.
+    burns: Vec<u8>,
+    gaps: Vec<u8>,
+    /// The dust storm's place on the line, once it has risen.
+    chase_at: Option<f32>,
+    /// Runs started since the course was set up.
+    runs: u16,
+    /// The riders' lanes, in seat order.
+    lanes: Vec<Lane>,
+    /// The rider whose shot last landed on each target.
+    hit_by: Vec<u64>,
+    /// Co-op: the first egg on each rockfall from a rider, waiting for a
+    /// second rider's.
+    first_egg: Vec<Option<(u64, u32)>>,
+}
+impl Course {
+    pub(crate) fn new(map: ArenaId, setup: Setup) -> Self {
+        let l = layout(map);
+        Self {
+            map: l.map,
+            targets: vec![TargetState::Waiting; l.targets.len()],
+            boulders: vec![BoulderState::Waiting; l.boulders.len()],
+            seen: 0,
+            slots: [None; POOL as usize],
+            setup,
+            shots: Vec::new(),
+            burns: vec![0; l.targets.len()],
+            gaps: vec![0; l.targets.len()],
+            chase_at: None,
+            runs: 0,
+            lanes: Vec::new(),
+            hit_by: vec![0; l.targets.len()],
+            first_egg: vec![None; l.boulders.len()],
+        }
+    }
+
+    fn lane_index(&self, id: u64) -> Option<usize> {
+        self.lanes.iter().position(|lane| lane.id == id)
+    }
+
+    /// The lane target `index` is keyed to, when riders share the course.
+    fn owner(&self, index: usize) -> Option<usize> {
+        key_of(layout(self.map), index, self.lanes.len())
+    }
+
+    /// The furthest any rider has come, and whether any run is under way.
+    fn leader(&self) -> (f32, bool) {
+        let best = self
+            .lanes
+            .iter()
+            .map(|lane| lane.best)
+            .fold(f32::MIN, f32::max);
+        (best, self.lanes.iter().any(Lane::running))
+    }
+
+    /// Every rider's run is over (and there is one).
+    fn all_finished(&self) -> bool {
+        !self.lanes.is_empty() && self.lanes.iter().all(|lane| lane.finished != 0)
+    }
+
+    pub(crate) fn view(&self, tick: u32, id: Option<u64>) -> GalleryView {
+        let l = layout(self.map);
+        let you = id.and_then(|id| self.lane_index(id)).unwrap_or(0);
+        let fresh = Lane::new(l, id.unwrap_or(0));
+        let lane = self.lanes.get(you).unwrap_or(&fresh);
+        let mut view = GalleryView {
             map: self.map,
             tick,
-            along: self.along,
-            best: self.best,
-            started: (self.started != 0).then_some(self.started),
-            finished: (self.finished != 0).then_some(self.finished),
+            along: lane.along,
+            best: lane.best,
+            started: (lane.started != 0).then_some(lane.started),
+            finished: (lane.finished != 0).then_some(lane.finished),
             targets: self.targets.clone(),
             boulders: self.boulders.clone(),
-            gates: self.gates.clone(),
-            blocked_by: self.blocked_by,
-            crashed_at: (self.crashed_at != 0).then_some(self.crashed_at),
+            gates: lane.gates.clone(),
+            blocked_by: lane.blocked_by,
+            crashed_at: (lane.crashed_at != 0).then_some(lane.crashed_at),
             setup: self.setup,
-            shattered: self.shattered,
+            shattered: lane.shattered,
             shots: self.shots.clone(),
             burns: self.burns.clone(),
             chase_at: self.chase_at,
-            caught: self.caught,
-            stung_at: (self.stung_at != 0).then_some(self.stung_at),
-            stats: self.stats,
+            caught: lane.caught,
+            stung_at: (lane.stung_at != 0).then_some(lane.stung_at),
+            stats: lane.stats,
             runs: self.runs,
+            you: you as u8,
+            riders: Vec::new(),
+            steals: lane.steals,
+            drafting: lane.drafting,
+            draft_ticks: lane.draft_ticks,
+        };
+        if self.lanes.len() > 1 {
+            view.riders = self
+                .lanes
+                .iter()
+                .map(|other| {
+                    let mut v = view.clone();
+                    v.riders.clear();
+                    v.along = other.along;
+                    v.best = other.best;
+                    v.started = (other.started != 0).then_some(other.started);
+                    v.finished = (other.finished != 0).then_some(other.finished);
+                    v.blocked_by = other.blocked_by;
+                    v.shattered = other.shattered;
+                    v.caught = other.caught;
+                    v.stats = other.stats;
+                    v.steals = other.steals;
+                    RiderLine {
+                        id: other.id,
+                        along: other.along,
+                        score: v.own_score(),
+                        finished: other.finished != 0,
+                        cleared: v.cleared(),
+                    }
+                })
+                .collect();
         }
+        view
     }
 }
+
+/// The lane target `index` is keyed to with `lanes` riders: none alone, and
+/// prospectors and fuses belong to everyone.
+pub fn key_of(l: &Layout, index: usize, lanes: usize) -> Option<usize> {
+    let t = l.targets.get(index)?;
+    if lanes < 2 || t.kind.innocent() || t.kind == TargetKind::Fuse {
+        return None;
+    }
+    // Alternate down the course, counting only keyed targets.
+    let n = l.targets[..index]
+        .iter()
+        .filter(|t| !t.kind.innocent() && t.kind != TargetKind::Fuse)
+        .count();
+    Some(n % lanes)
+}
+
+/// Another rider on the course, as the scoreboard sees them.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct RiderLine {
+    pub id: u64,
+    pub along: f32,
+    pub score: i32,
+    pub finished: bool,
+    pub cleared: bool,
+}
+
+/// Points for a steal in versus.
+pub const STEAL_POINTS: i32 = 50;
+/// A slipstream: up to this far behind another rider, and this far to the
+/// side of their track.
+pub const DRAFT_BEHIND: f32 = 12.;
+pub const DRAFT_SIDE: f32 = 2.5;
+/// Extra pull in a slipstream, m/s², up to a gallop.
+pub const DRAFT_PULL: f32 = 4.;
+/// Co-op: the second rider's egg must land within this many ticks of the
+/// first, and each needs this share of a lone rider's charge.
+pub const PAIR_WINDOW: u32 = 180;
+pub const PAIR_SHARE: u32 = 70;
 
 /// The course as a presentation sees it. Not sent: an in-process frame
 /// fills it from the game; the courses are single-player practice.
@@ -832,6 +991,15 @@ pub struct GalleryView {
     pub stats: GalleryStats,
     /// Counts up with each retry, so a presentation can tell runs apart.
     pub runs: u16,
+    /// This rider's lane, when riders share the course.
+    pub you: u8,
+    /// Every rider on a shared course, in lane order; empty alone.
+    pub riders: Vec<RiderLine>,
+    /// Targets keyed to a rival this rider shot first (versus).
+    pub steals: u8,
+    /// Riding in another's slipstream now, and ticks of it this run.
+    pub drafting: bool,
+    pub draft_ticks: u32,
 }
 impl GalleryView {
     pub fn layout(&self) -> &'static Layout {
@@ -895,7 +1063,23 @@ impl GalleryView {
     /// made, 1000 for getting down a course with rockfalls, a time bonus on
     /// a course with a par, less 25 a bump, 150 a crash and 200 a
     /// prospector shot.
+    /// The score to show: this rider's own, or in co-op the team's.
     pub fn score(&self) -> i32 {
+        if self.riders.len() > 1 && self.setup.pair == Pair::Coop {
+            return self.riders.iter().map(|r| r.score).sum();
+        }
+        self.own_score()
+    }
+    /// Riders sharing the course.
+    pub fn shared(&self) -> bool {
+        self.riders.len() > 1
+    }
+    /// The lane target `index` is keyed to on a shared course.
+    pub fn key(&self, index: usize) -> Option<usize> {
+        key_of(self.layout(), index, self.riders.len())
+    }
+    /// This rider's own points.
+    pub fn own_score(&self) -> i32 {
         let l = self.layout();
         let time = match l.par {
             Some(par) if self.cleared() => ((par - self.elapsed()).max(0.) * 10.) as i32,
@@ -916,6 +1100,7 @@ impl GalleryView {
             - i32::from(self.stats.bumps) * 25
             - i32::from(self.stats.crashes) * 150
             - i32::from(self.stats.innocents) * 200
+            + i32::from(self.steals) * STEAL_POINTS
     }
     /// The next rockfall still standing ahead, with its index.
     pub fn next_boulder(&self) -> Option<(usize, &'static Boulder, BoulderState)> {
@@ -988,6 +1173,16 @@ pub(crate) fn start_rider(map: ArenaId, mut r: Rider) -> Rider {
 }
 
 /// A pool seat waiting out of sight.
+/// Where rider `place` of `count` starts, across the line from the spawn.
+fn side_by_side(map: ArenaId, place: usize, count: usize) -> Vec3 {
+    if count < 2 {
+        return Vec3::ZERO;
+    }
+    let (_, dir) = layout(map).on_line(-layout(map).run_up);
+    let across = Vec3::new(dir.z, 0., -dir.x);
+    across * ((place as f32 - (count - 1) as f32 / 2.) * 3.)
+}
+
 fn park(r: &mut Rider) {
     r.pos = PARK;
     r.vel = Vec3::ZERO;
@@ -1000,11 +1195,19 @@ impl Game {
     pub(crate) fn gallery(&self) -> bool {
         self.gallery.as_ref().is_some_and(Option::is_some)
     }
+    /// The course as the first rider sees it.
     pub fn gallery_view(&self) -> Option<GalleryView> {
         self.gallery
             .as_ref()?
             .as_ref()
-            .map(|c| c.view(self.tick_no))
+            .map(|c| c.view(self.tick_no, None))
+    }
+    /// The course as rider `id` sees it.
+    pub fn gallery_view_for(&self, id: u64) -> Option<GalleryView> {
+        self.gallery
+            .as_ref()?
+            .as_ref()
+            .map(|c| c.view(self.tick_no, Some(id)))
     }
 
     /// Captures and tools: seat rider `id` without a connection. Never
@@ -1052,6 +1255,28 @@ impl Game {
         weapon != Weapon::Egg
             && (t.egg || (course.setup.twist == RunTwist::EggsOnly && t.kind != TargetKind::Fuse))
     }
+    /// Co-op keys: a target keyed to one rider takes no hits from another.
+    /// Otherwise the shot counts, and the course notes whose it was.
+    pub(super) fn gallery_hit(&mut self, owner: u64, target: u64) -> bool {
+        let Some(Some(course)) = &mut self.gallery else {
+            return true;
+        };
+        let Some(index) = target
+            .checked_sub(1001)
+            .and_then(|slot| course.slots.get(slot as usize).copied().flatten())
+            .map(usize::from)
+        else {
+            return true;
+        };
+        if course.setup.pair == Pair::Coop
+            && let Some(key) = course.owner(index)
+            && course.lane_index(owner) != Some(key)
+        {
+            return false;
+        }
+        course.hit_by[index] = owner;
+        true
+    }
     /// Seat setup for a course: the rider at the spawn, the pool parked.
     pub(super) fn gallery_seat(&self, seat: &mut Seat, bot: bool) {
         if bot {
@@ -1071,14 +1296,26 @@ impl Game {
         let runs = course.runs + 1;
         *course = Course::new(course.map, course.setup);
         course.runs = runs;
+        // Everyone on the course goes back to the start, side by side.
+        let riders: Vec<u64> = self
+            .seats
+            .iter()
+            .filter(|(_, s)| !s.bot)
+            .map(|(&rider, _)| rider)
+            .collect();
+        let _ = id;
         for seat in self.seats.values_mut() {
             if seat.bot {
                 park(&mut seat.r);
             }
         }
-        if let Some(seat) = self.seats.get_mut(&id) {
+        for (place, &rider) in riders.iter().enumerate() {
+            let Some(seat) = self.seats.get_mut(&rider) else {
+                continue;
+            };
             let (livery, prev, ack, score) = (seat.r.livery, seat.r.prev, seat.r.ack, seat.r.score);
-            seat.r = start_rider(self.rules.map, Rider::spawn(id, 0));
+            seat.r = start_rider(self.rules.map, Rider::spawn(rider, 0));
+            seat.r.pos += side_by_side(self.rules.map, place, riders.len());
             // Keep the held buttons, so a held Retry fires once.
             (seat.r.livery, seat.r.prev, seat.r.ack, seat.r.score) = (livery, prev, ack, score);
             seat.r.spawn_tick = self.tick_no;
@@ -1086,33 +1323,66 @@ impl Game {
         }
         self.field
             .objects
-            .retain(|o| !o.kind.is_bird() || o.owner != id);
+            .retain(|o| !o.kind.is_bird() || !riders.contains(&o.owner));
         self.field
             .objects
             .retain(|o| !matches!(o.kind, ObjectKind::Egg | ObjectKind::Explosion));
     }
 
-    /// One tick of the course: follow the rider, keep the measures, raise,
-    /// move and drop the targets, and bring down and break the rockfalls.
+    /// One tick of the course: follow each rider, keep their measures,
+    /// raise, move and drop the targets, and bring down and break the
+    /// rockfalls.
     pub(super) fn step_gallery(&mut self, tick: u32) {
         let Some(Some(course)) = &mut self.gallery else {
             return;
         };
         let l = layout(course.map);
-        let Some((&rider_id, rider)) = self.seats.iter().find(|(_, s)| !s.bot) else {
-            return;
-        };
-        let r = rider.r;
-        let mut crashed = false;
-        if r.hp > 0 && r.dead == 0 {
-            let distance = course.track(r.pos);
-            let running = course.started != 0 && course.finished == 0;
-            if course.started == 0 && course.best >= 0. {
-                course.started = tick;
+        // A lane for each rider, in seat order; riders who left lose theirs.
+        let riders: Vec<u64> = self
+            .seats
+            .iter()
+            .filter(|(_, s)| !s.bot)
+            .map(|(&id, _)| id)
+            .collect();
+        course.lanes.retain(|lane| riders.contains(&lane.id));
+        for &id in &riders {
+            if course.lane_index(id).is_none() {
+                course.lanes.push(Lane::new(l, id));
             }
+        }
+        course.lanes.sort_by_key(|lane| lane.id);
+        if course.lanes.is_empty() {
+            return;
+        }
+        let setup = course.setup;
+        let shared = course.lanes.len() > 1;
+        // Where everyone is, for slipstreams and the feds' aim.
+        let places: Vec<(u64, Vec3, Vec3, bool)> = course
+            .lanes
+            .iter()
+            .filter_map(|lane| {
+                let r = &self.seats.get(&lane.id)?.r;
+                Some((lane.id, r.pos, r.vel, r.hp > 0 && r.dead == 0))
+            })
+            .collect();
+        for lane in &mut course.lanes {
+            let Some(seat) = self.seats.get_mut(&lane.id) else {
+                continue;
+            };
+            let r = seat.r;
+            lane.drafting = false;
+            if r.hp <= 0 || r.dead != 0 {
+                continue;
+            }
+            let distance = lane.track(l, r.pos);
+            let running = lane.running();
+            if lane.started == 0 && lane.best >= 0. {
+                lane.started = tick;
+            }
+            let mut crashed = false;
             if running {
                 let speed = r.vel.with_y(0.).length();
-                let s = &mut course.stats;
+                let s = &mut lane.stats;
                 s.ticks += 1;
                 s.speed_sum += speed;
                 s.slow_ticks += u32::from(speed < PULSE_SPEED);
@@ -1121,53 +1391,52 @@ impl Game {
                     s.off_ticks += 1;
                 }
                 s.line_error += distance.min(25.);
-                course.bump_cooldown = course.bump_cooldown.saturating_sub(1);
-                let lost = course.last_speed - speed;
+                lane.bump_cooldown = lane.bump_cooldown.saturating_sub(1);
+                let lost = lane.last_speed - speed;
                 // Rubbing along the rock: speed bleeding away with forward
                 // held, on firm ground. Every quarter second of it is a bump.
-                let in_mud = l.mud.iter().any(|m| (m[0]..m[1]).contains(&course.along));
+                let in_mud = l.mud.iter().any(|m| (m[0]..m[1]).contains(&lane.along));
                 if speed > 12.
                     && (0.25..=2.5).contains(&lost)
-                    && rider.last.forward > 0
+                    && seat.last.forward > 0
                     && r.grounded
                     && !in_mud
                 {
-                    course.scrape_ticks += 1;
-                    if course.scrape_ticks >= SCRAPE_TICKS {
-                        course.scrape_ticks = 0;
+                    lane.scrape_ticks += 1;
+                    if lane.scrape_ticks >= SCRAPE_TICKS {
+                        lane.scrape_ticks = 0;
                         s.bumps += 1;
                         s.scrapes += 1;
-                        if course.setup.twist == RunTwist::Glass {
-                            course.shattered = true;
-                            course.finished = tick;
+                        if setup.twist == RunTwist::Glass {
+                            lane.shattered = true;
+                            lane.finished = tick;
                         }
                     }
                 }
                 // A fed's shot has its own cost: the speed it took is no bump.
-                let stung = course.stung_at != 0 && tick - course.stung_at <= 2;
-                if lost > 2.5 && course.bump_cooldown == 0 && !stung {
-                    if lost >= course.setup.crash_loss() {
+                let stung = lane.stung_at != 0 && tick - lane.stung_at <= 2;
+                if lost > 2.5 && lane.bump_cooldown == 0 && !stung {
+                    if lost >= setup.crash_loss() {
                         s.crashes += 1;
                         crashed = true;
                     } else {
                         s.bumps += 1;
                     }
-                    course.bump_cooldown = 30;
-                    if course.setup.twist == RunTwist::Glass {
-                        course.shattered = true;
-                        course.finished = tick;
+                    lane.bump_cooldown = 30;
+                    if setup.twist == RunTwist::Glass {
+                        lane.shattered = true;
+                        lane.finished = tick;
                     }
                 }
-                if course.best >= l.length {
-                    course.finished = tick;
+                if lane.best >= l.length {
+                    lane.finished = tick;
                 }
                 // Speed gates count the speed they are ridden through at.
-                for (gate, state) in l.gates.iter().zip(course.gates.iter_mut()) {
-                    if *state == GateState::Waiting && course.best >= gate.along {
+                for (gate, state) in l.gates.iter().zip(lane.gates.iter_mut()) {
+                    if *state == GateState::Waiting && lane.best >= gate.along {
                         let tenths = (speed * 10.).round() as u16;
                         s.gates += 1;
-                        *state = if speed >= course.setup.gate_speed(gate) && distance <= gate.half
-                        {
+                        *state = if speed >= setup.gate_speed(gate) && distance <= gate.half {
                             s.gates_made += 1;
                             GateState::Made { at: tick, tenths }
                         } else {
@@ -1175,52 +1444,75 @@ impl Game {
                         };
                     }
                 }
-                // The dust storm rises behind and rolls down the line.
-                if let Some(c) = l.chase {
-                    match course.chase_at {
-                        None if course.best >= c.from => {
-                            course.chase_at = Some(c.from - Chase::BEHIND);
+                // The storm takes whoever it reaches.
+                if let (Some(at), Some(c)) = (course.chase_at, l.chase)
+                    && at < c.to
+                    && at >= lane.along - 1.
+                {
+                    lane.caught = true;
+                    lane.finished = tick;
+                }
+                // A slipstream: close behind another rider, on their track.
+                if shared && seat.last.forward > 0 && speed > 8. {
+                    let ahead = r.vel.with_y(0.).normalize_or_zero();
+                    lane.drafting = places.iter().any(|&(other, pos, vel, up)| {
+                        let off = (pos - r.pos).with_y(0.);
+                        let along = off.dot(ahead);
+                        other != lane.id
+                            && up
+                            && vel.with_y(0.).dot(ahead) > 8.
+                            && (1.5..DRAFT_BEHIND).contains(&along)
+                            && (off - ahead * along).length() < DRAFT_SIDE
+                    });
+                    if lane.drafting {
+                        lane.draft_ticks += 1;
+                        if speed < crate::GALLOP_SPEED {
+                            let pull = (DRAFT_PULL * DT).min(crate::GALLOP_SPEED - speed);
+                            seat.r.vel += ahead * pull;
                         }
-                        Some(at) if at < c.to => {
-                            let at = (at + c.speed_on(course.setup.level) * DT).min(c.to);
-                            course.chase_at = Some(at);
-                            if at < c.to && at >= course.along - 1. {
-                                course.caught = true;
-                                course.finished = tick;
-                            }
-                        }
-                        _ => {}
                     }
                 }
             }
-            course.last_speed = r.vel.with_y(0.).length();
+            lane.last_speed = seat.r.vel.with_y(0.).length();
             if crashed {
-                course.crashed_at = tick;
-            }
-            if crashed && let Some(seat) = self.seats.get_mut(&rider_id) {
+                lane.crashed_at = tick;
                 seat.r.vel.x *= CRASH_KEEP;
                 seat.r.vel.z *= CRASH_KEEP;
                 seat.r.kit.charge = 0;
-                course.last_speed *= CRASH_KEEP;
+                lane.last_speed *= CRASH_KEEP;
             }
             // Slow ground drags at the bird.
             if running
                 && distance <= l.track_half
-                && l.mud.iter().any(|m| (m[0]..m[1]).contains(&course.along))
-                && let Some(seat) = self.seats.get_mut(&rider_id)
+                && l.mud.iter().any(|m| (m[0]..m[1]).contains(&lane.along))
                 && seat.r.grounded
             {
                 seat.r.vel.x *= MUD_KEEP;
                 seat.r.vel.z *= MUD_KEEP;
             }
         }
-        // Rockfalls: down as the rider comes, broken by a strong enough egg,
-        // and the end of the run if reached standing.
-        let mut stop_at = None;
+        let (best, live) = course.leader();
+        // The dust storm rises behind the leader and rolls down the line.
+        if let Some(c) = l.chase {
+            match course.chase_at {
+                None if live && best >= c.from => {
+                    course.chase_at = Some(c.from - Chase::BEHIND);
+                }
+                Some(at) if at < c.to && live => {
+                    course.chase_at = Some((at + c.speed_on(setup.level) * DT).min(c.to));
+                }
+                _ => {}
+            }
+        }
+        // Rockfalls: down as the leader comes, broken by a strong enough egg
+        // (in co-op, eggs from two riders), and the end of a run that reaches
+        // one standing.
+        let mut stops = Vec::new();
+        let pairing = shared && setup.pair == Pair::Coop;
         for (index, boulder) in l.boulders.iter().enumerate() {
             match course.boulders[index] {
                 BoulderState::Waiting => {
-                    if course.started != 0 && course.finished == 0 && course.best >= boulder.fall {
+                    if live && best >= boulder.fall {
                         course.boulders[index] = BoulderState::Down {
                             since: tick,
                             weak_at: 0,
@@ -1230,7 +1522,7 @@ impl Game {
                 }
                 BoulderState::Down { since, .. } => {
                     let landed = tick >= since + FALL_TICKS;
-                    let mut strongest = None;
+                    let mut eggs: Vec<(u8, u64)> = Vec::new();
                     let mut burst = Vec::new();
                     if landed {
                         for o in &mut self.field.objects {
@@ -1240,7 +1532,7 @@ impl Game {
                                 || (fresh_blast && boulder.contains(o.pos, 1.5))
                             {
                                 let charge = breakaway::object_charge(o.yaw).unwrap_or(0);
-                                strongest = strongest.max(Some(charge));
+                                eggs.push((charge, o.owner));
                                 if egg {
                                     // It bursts on the rock.
                                     o.expires = 0;
@@ -1263,10 +1555,39 @@ impl Game {
                         blast.yaw = yaw;
                         self.field.add(blast);
                     }
-                    if let Some(charge) = strongest {
-                        if charge >= course.setup.need(boulder) {
+                    let strongest = eggs.iter().copied().max_by_key(|&(charge, _)| charge);
+                    if let Some((charge, owner)) = strongest {
+                        let need = setup.need(boulder);
+                        let mut smashed = false;
+                        let mut owner = owner;
+                        if pairing {
+                            // Two riders' eggs, each most of a lone egg.
+                            let share = (u32::from(need) * PAIR_SHARE / 100) as u8;
+                            for &(charge, by) in &eggs {
+                                if charge < share {
+                                    continue;
+                                }
+                                match course.first_egg[index] {
+                                    Some((first, at))
+                                        if first != by && tick - at <= PAIR_WINDOW =>
+                                    {
+                                        smashed = true;
+                                        owner = by;
+                                    }
+                                    Some((first, at))
+                                        if first == by && tick - at <= PAIR_WINDOW => {}
+                                    _ => course.first_egg[index] = Some((by, tick)),
+                                }
+                            }
+                        } else {
+                            smashed = charge >= need;
+                        }
+                        let thrower = course.lane_index(owner);
+                        if smashed {
                             course.boulders[index] = BoulderState::Smashed { at: tick, charge };
-                            course.stats.smashed += 1;
+                            if let Some(lane) = thrower.and_then(|i| course.lanes.get_mut(i)) {
+                                lane.stats.smashed += 1;
+                            }
                             continue;
                         }
                         course.boulders[index] = BoulderState::Down {
@@ -1274,65 +1595,98 @@ impl Game {
                             weak_at: tick,
                             weak_charge: charge,
                         };
-                        course.stats.weak = course.stats.weak.saturating_add(1);
-                        if course.setup.twist == RunTwist::OneShot && course.finished == 0 {
-                            // One shot: that was the egg.
-                            course.boulders[index] = BoulderState::Blocked { at: tick };
-                            course.blocked_by = Some(index as u8);
-                            course.finished = tick;
-                            stop_at = Some(*boulder);
-                            continue;
+                        if let Some(lane) = thrower.and_then(|i| course.lanes.get_mut(i)) {
+                            lane.stats.weak = lane.stats.weak.saturating_add(1);
+                            if setup.twist == RunTwist::OneShot && lane.finished == 0 && !pairing {
+                                // One shot: that was the egg.
+                                course.boulders[index] = BoulderState::Blocked { at: tick };
+                                lane.blocked_by = Some(index as u8);
+                                lane.finished = tick;
+                                stops.push((lane.id, *boulder));
+                                continue;
+                            }
                         }
                     }
-                    if course.finished == 0 && course.along >= boulder.along - Boulder::DEPTH - 0.6
-                    {
-                        course.boulders[index] = BoulderState::Blocked { at: tick };
-                        course.blocked_by = Some(index as u8);
-                        course.finished = tick;
-                        stop_at = Some(*boulder);
+                    for lane in &mut course.lanes {
+                        if lane.finished == 0 && lane.along >= boulder.along - Boulder::DEPTH - 0.6
+                        {
+                            course.boulders[index] = BoulderState::Blocked { at: tick };
+                            lane.blocked_by = Some(index as u8);
+                            lane.finished = tick;
+                            stops.push((lane.id, *boulder));
+                        }
                     }
                 }
-                _ => {}
+                BoulderState::Blocked { .. } => {
+                    // A pile left standing ends the run of each rider to reach it.
+                    for lane in &mut course.lanes {
+                        if lane.finished == 0 && lane.along >= boulder.along - Boulder::DEPTH - 0.6
+                        {
+                            lane.blocked_by = Some(index as u8);
+                            lane.finished = tick;
+                            stops.push((lane.id, *boulder));
+                        }
+                    }
+                }
+                BoulderState::Smashed { .. } => {}
             }
         }
         course.seen = self.field.serial;
-        if let Some(boulder) = stop_at
-            && let Some(seat) = self.seats.get_mut(&rider_id)
-        {
-            // Stopped dead at the foot of the rocks.
-            let back = boulder.at - boulder.dir * (Boulder::DEPTH + 1.2);
-            seat.r.pos = Vec3::new(back.x, seat.r.pos.y.max(boulder.at.y + 0.004), back.z);
-            seat.r.vel = Vec3::ZERO;
+        for (id, boulder) in stops {
+            if let Some(seat) = self.seats.get_mut(&id) {
+                // Stopped dead at the foot of the rocks.
+                let back = boulder.at - boulder.dir * (Boulder::DEPTH + 1.2);
+                seat.r.pos = Vec3::new(back.x, seat.r.pos.y.max(boulder.at.y + 0.004), back.z);
+                seat.r.vel = Vec3::ZERO;
+            }
         }
-        // Feds' shots fly straight; one that meets the rider's chest (low in
+        // Feds' shots fly straight; one that meets a rider's chest (low in
         // a slide, high in a hop) shoves the bird and costs points.
-        if !course.shots.is_empty()
-            && let Some(seat) = self.seats.get_mut(&rider_id)
-        {
-            let low = seat.r.slide > 0 || seat.r.crouched;
-            let chest = seat.r.pos + Vec3::Y * if low { 0.7 } else { 1.4 };
-            let mut struck = false;
+        if !course.shots.is_empty() {
+            let chests: Vec<(u64, Vec3)> = course
+                .lanes
+                .iter()
+                .filter_map(|lane| {
+                    let r = &self.seats.get(&lane.id)?.r;
+                    let low = r.slide > 0 || r.crouched;
+                    (r.hp > 0 && r.dead == 0)
+                        .then(|| (lane.id, r.pos + Vec3::Y * if low { 0.7 } else { 1.4 }))
+                })
+                .collect();
+            let mut struck = Vec::new();
             course.shots.retain_mut(|shot| {
                 shot.pos += shot.vel * DT;
-                if !struck && shot.pos.distance(chest) < SHOT_REACH {
-                    struck = true;
+                if let Some(&(id, _)) = chests.iter().find(|(id, chest)| {
+                    !struck.contains(id) && shot.pos.distance(*chest) < SHOT_REACH
+                }) {
+                    struck.push(id);
                     return false;
                 }
                 tick < shot.until && shot.pos.y > -1.
             });
-            if struck && course.finished == 0 {
-                course.stats.shot_hits += 1;
-                course.stung_at = tick;
+            for id in struck {
+                let (Some(i), Some(seat)) = (course.lane_index(id), self.seats.get_mut(&id)) else {
+                    continue;
+                };
+                let lane = &mut course.lanes[i];
+                if lane.finished != 0 {
+                    continue;
+                }
+                lane.stats.shot_hits += 1;
+                lane.stung_at = tick;
                 seat.r.vel.x *= 0.6;
                 seat.r.vel.z *= 0.6;
-                if course.setup.twist == RunTwist::Glass {
-                    course.shattered = true;
-                    course.finished = tick;
+                if setup.twist == RunTwist::Glass {
+                    lane.shattered = true;
+                    lane.finished = tick;
                 }
             }
         }
-        // A blocked pile is a wall: the rider can turn about but not pass.
-        if let Some(seat) = self.seats.get_mut(&rider_id) {
+        // A blocked pile is a wall: a rider can turn about but not pass.
+        for lane in &course.lanes {
+            let Some(seat) = self.seats.get_mut(&lane.id) else {
+                continue;
+            };
             for (index, boulder) in l.boulders.iter().enumerate() {
                 if !matches!(course.boulders[index], BoulderState::Blocked { .. }) {
                     continue;
@@ -1359,11 +1713,12 @@ impl Game {
             .filter(|(_, s)| s.bot)
             .map(|(&id, _)| id)
             .collect();
+        let over = course.all_finished();
         for (index, target) in l.targets.iter().enumerate() {
             let section = usize::from(target.section - 1);
             match course.targets[index] {
                 TargetState::Waiting => {
-                    if course.started == 0 || course.finished != 0 || course.best < target.pop {
+                    if !live || best < target.pop {
                         continue;
                     }
                     let Some(slot) = course.slots.iter().position(Option::is_none) else {
@@ -1386,6 +1741,7 @@ impl Game {
                     };
                     course.burns[index] = 0;
                     course.gaps[index] = FUSE_GAP + 1;
+                    course.hit_by[index] = 0;
                     seat.r.dead = 0;
                     seat.r.crouched = !matches!(target.kind, TargetKind::Fed | TargetKind::Miner);
                     seat.r.spawn_tick = tick;
@@ -1397,6 +1753,9 @@ impl Game {
                     else {
                         continue;
                     };
+                    let hitter = course
+                        .lane_index(course.hit_by[index])
+                        .or((!shared).then_some(0));
                     if target.kind == TargetKind::Fuse {
                         // A fuse burns only under hits close together: a
                         // held beam, not pulses.
@@ -1407,7 +1766,9 @@ impl Game {
                             seat.r.hp = FUSE_HP;
                             if course.burns[index] >= FUSE_HITS {
                                 seat.r.hp = 0;
-                                course.stats.fuses += 1;
+                                if let Some(lane) = hitter.and_then(|i| course.lanes.get_mut(i)) {
+                                    lane.stats.fuses += 1;
+                                }
                             }
                         } else {
                             course.gaps[index] = course.gaps[index].saturating_add(1);
@@ -1422,46 +1783,74 @@ impl Game {
                             after: tick - since,
                         };
                         course.slots[usize::from(slot)] = None;
-                        if target.kind.innocent() {
-                            course.stats.innocents += 1;
-                        } else {
-                            course.stats.hits += 1;
-                            course.stats.hit_ticks += tick - since;
-                            course.stats.section_hits[section] += 1;
-                            course.stats.drill_hits[target.drill as usize] += 1;
+                        let key = course.owner(index);
+                        if let Some(i) = hitter {
+                            let lane = &mut course.lanes[i];
+                            if target.kind.innocent() {
+                                lane.stats.innocents += 1;
+                            } else if target.kind != TargetKind::Fuse {
+                                lane.stats.hits += 1;
+                                lane.stats.hit_ticks += tick - since;
+                                lane.stats.section_hits[section] += 1;
+                                lane.stats.drill_hits[target.drill as usize] += 1;
+                                if setup.pair == Pair::Versus && key.is_some_and(|k| k != i) {
+                                    lane.steals += 1;
+                                }
+                            }
                         }
                         park(&mut seat.r);
-                    } else if tick - since >= course.setup.up(target) || course.finished != 0 {
+                    } else if tick - since >= setup.up(target) || over {
                         course.targets[index] = TargetState::Missed { at: tick };
                         course.slots[usize::from(slot)] = None;
-                        course.stats.missed += u16::from(!target.kind.innocent());
+                        if !target.kind.innocent() {
+                            // Missed by its keyholder, or by everyone.
+                            for (i, lane) in course.lanes.iter_mut().enumerate() {
+                                if course_key_misses(key_of(l, index, places.len()), i) {
+                                    lane.stats.missed += 1;
+                                }
+                            }
+                        }
                         park(&mut seat.r);
                     } else {
                         let now = target.place(tick - since);
                         seat.r.vel = (now - seat.r.pos) * HZ as f32;
                         seat.r.pos = now;
-                        if target.shoots && tick - since == SHOT_AFTER && course.finished == 0 {
-                            // One shot at where the rider will be.
+                        if target.shoots && tick - since == SHOT_AFTER && !over {
+                            // One shot at where the nearest rider will be.
                             let from = now + Vec3::Y * 1.5;
-                            // Where the rider will be if they keep to the
-                            // line at their speed, ten guesses deep.
-                            let speed = r.vel.with_y(0.).length();
-                            let off = r.pos - l.on_line(course.along).0;
-                            let mut at = r.pos + Vec3::Y * 1.4;
-                            for _ in 0..10 {
-                                let lead = at.distance(from) / SHOT_SPEED;
-                                let (on, _) = l.on_line(course.along + speed * lead);
-                                at = on
-                                    + off.with_y(0.)
-                                    + Vec3::Y * (r.pos.y - on.y).max(0.)
-                                    + Vec3::Y * 1.4;
+                            let aim = course
+                                .lanes
+                                .iter()
+                                .filter(|lane| lane.finished == 0)
+                                .filter_map(|lane| {
+                                    let &(_, pos, vel, up) =
+                                        places.iter().find(|p| p.0 == lane.id)?;
+                                    up.then_some((lane.along, pos, vel))
+                                })
+                                .min_by(|a, b| a.1.distance(from).total_cmp(&b.1.distance(from)));
+                            if let Some((along, pos, vel)) = aim {
+                                // Where the rider will be if they keep to
+                                // the line at their speed, ten guesses deep.
+                                let speed = vel.with_y(0.).length();
+                                let off = pos - l.on_line(along).0;
+                                let mut at = pos + Vec3::Y * 1.4;
+                                for _ in 0..10 {
+                                    let lead = at.distance(from) / SHOT_SPEED;
+                                    let (on, _) = l.on_line(along + speed * lead);
+                                    at = on
+                                        + off.with_y(0.)
+                                        + Vec3::Y * (pos.y - on.y).max(0.)
+                                        + Vec3::Y * 1.4;
+                                }
+                                course.shots.push(Shot {
+                                    pos: from,
+                                    vel: (at - from).normalize_or_zero() * SHOT_SPEED,
+                                    until: tick + 150,
+                                });
+                                for lane in &mut course.lanes {
+                                    lane.stats.shots += 1;
+                                }
                             }
-                            course.shots.push(Shot {
-                                pos: from,
-                                vel: (at - from).normalize_or_zero() * SHOT_SPEED,
-                                until: tick + 150,
-                            });
-                            course.stats.shots += 1;
                         }
                     }
                 }
@@ -1469,6 +1858,12 @@ impl Game {
             }
         }
     }
+}
+
+/// A missed target counts against lane `i`: its keyholder, or everyone when
+/// it has no key.
+fn course_key_misses(key: Option<usize>, i: usize) -> bool {
+    key.is_none_or(|k| k == i)
 }
 
 #[cfg(test)]
@@ -1884,7 +2279,11 @@ mod tests {
     fn a_setup_rides_in_the_difficulty_byte() {
         for level in Level::ALL {
             for twist in RunTwist::ALL {
-                let setup = Setup { level, twist };
+                let setup = Setup {
+                    level,
+                    twist,
+                    ..Setup::default()
+                };
                 assert_eq!(Setup::from_byte(setup.byte()), setup);
             }
         }
@@ -1900,10 +2299,12 @@ mod tests {
         let rookie = Setup {
             level: Level::Rookie,
             twist: RunTwist::None,
+            ..Setup::default()
         };
         let pro = Setup {
             level: Level::Pro,
             twist: RunTwist::None,
+            ..Setup::default()
         };
         // About 18 m/s breaks them on Rookie; Pro needs the full 22.
         assert!(charge_speed(rookie.need(&GORGE.boulders[0])) < 18.5);
@@ -1926,6 +2327,7 @@ mod tests {
         let one_shot = Setup {
             level: Level::Pro,
             twist: RunTwist::OneShot,
+            ..Setup::default()
         };
         let run = ride_gorge_set(15., one_shot);
         assert_eq!(run.blocked_by, Some(0));
@@ -1933,6 +2335,7 @@ mod tests {
         let glass = Setup {
             level: Level::Club,
             twist: RunTwist::Glass,
+            ..Setup::default()
         };
         let mut rules = Rules::course(ArenaId::GorgeRun);
         rules.difficulty = glass.byte();
@@ -2158,6 +2561,7 @@ mod tests {
             let setup = Setup {
                 level,
                 twist: RunTwist::None,
+                ..Setup::default()
             };
             let view = drive(&NARROWS, &[652.], setup, Riding::Careful);
             assert!(
@@ -2187,6 +2591,231 @@ mod tests {
         let fast = ride_course(&NARROWS, 23., Setup::default());
         assert!(!fast.caught);
         assert!(fast.cleared(), "{:?} {:?}", fast.boulders, fast.stats);
+    }
+
+    /// Two riders teleported abreast down `l` at `speed`; `each` gives
+    /// rider `k`'s input from their own view.
+    fn ride_two(
+        l: &Layout,
+        setup: Setup,
+        speed: f32,
+        mut each: impl FnMut(usize, &GalleryView, &Rider, Vec3) -> Input,
+        until: impl Fn(&GalleryView) -> bool,
+    ) -> [GalleryView; 2] {
+        let mut rules = Rules::course(l.map);
+        rules.difficulty = setup.byte();
+        let mut g = Game::new(rules, 5);
+        for id in [1, 2] {
+            let seat = g.start_seat(id, false);
+            g.seats.insert(id, seat);
+        }
+        let mut along = -l.run_up;
+        for _ in 0..6000 {
+            along += speed * DT;
+            let views = [1, 2].map(|id| g.gallery_view_for(id).unwrap());
+            if until(&views[0]) || views.iter().all(|v| v.finished.is_some()) {
+                return views;
+            }
+            let (pos, dir) = l.on_line(along);
+            let across = Vec3::new(dir.z, 0., -dir.x);
+            for (k, id) in [1u64, 2].into_iter().enumerate() {
+                let seat = g.seats.get_mut(&id).unwrap();
+                seat.r.pos = pos + across * (k as f32 * 4. - 2.) + Vec3::Y * 0.004;
+                seat.r.vel = dir * speed;
+                let mut input = each(k, &views[k], &seat.r, dir);
+                input.seq = g.tick_no + 1;
+                input.forward = 1;
+                seat.last = input;
+            }
+            step(&mut g);
+        }
+        [1, 2].map(|id| g.gallery_view_for(id).unwrap())
+    }
+
+    /// Rider `shooter` holds the laser on the gorge's first target.
+    fn shoot_first(pair: Pair, shooter: usize) -> [GalleryView; 2] {
+        let setup = Setup {
+            pair,
+            ..Setup::default()
+        };
+        let at = GORGE.targets[0].at + Vec3::Y * 0.9;
+        ride_two(
+            &GORGE,
+            setup,
+            20.,
+            |k, view, r, dir| {
+                let up = matches!(view.targets[0], TargetState::Up { .. });
+                let (yaw, pitch) = if up && k == shooter {
+                    aim(r, at)
+                } else {
+                    aim(r, r.eye() + dir)
+                };
+                Input {
+                    yaw,
+                    pitch,
+                    buttons: if up && k == shooter { FIRE } else { 0 },
+                    slot: 1,
+                    ..Input::default()
+                }
+            },
+            |view| {
+                !matches!(
+                    view.targets[0],
+                    TargetState::Waiting | TargetState::Up { .. }
+                )
+            },
+        )
+    }
+
+    #[test]
+    fn co_op_keys_a_target_to_one_rider_and_versus_lets_a_rival_steal_it() {
+        assert_eq!(key_of(&GORGE, 0, 2), Some(0));
+        assert_eq!(key_of(&GORGE, 0, 1), None);
+        // Co-op: the first target is rider one's; rider two's beam does nothing.
+        let [one, two] = shoot_first(Pair::Coop, 1);
+        assert!(
+            matches!(one.targets[0], TargetState::Missed { .. }),
+            "{:?}",
+            one.targets[0]
+        );
+        assert_eq!(two.stats.hits, 0);
+        assert!(one.shared() && two.shared());
+        assert_eq!(one.you, 0);
+        assert_eq!(two.you, 1);
+        // Its keyholder can.
+        let [one, _] = shoot_first(Pair::Coop, 0);
+        assert!(matches!(one.targets[0], TargetState::Hit { .. }));
+        assert_eq!(one.stats.hits, 1);
+        assert_eq!(one.steals, 0);
+        // Versus: rider two takes it, and it is a steal.
+        let [one, two] = shoot_first(Pair::Versus, 1);
+        assert!(matches!(two.targets[0], TargetState::Hit { .. }));
+        assert_eq!((two.stats.hits, two.steals), (1, 1));
+        assert_eq!(two.own_score() - one.own_score(), 100 + STEAL_POINTS);
+        // Co-op shows the team's score to both, versus each their own.
+        let [one, two] = shoot_first(Pair::Coop, 0);
+        assert_eq!(one.score(), two.score());
+        assert_eq!(one.score(), one.riders.iter().map(|r| r.score).sum::<i32>());
+    }
+
+    /// Both riders lob charged eggs at the first rockfall, or only rider one.
+    fn pair_rockfall(both: bool) -> [GalleryView; 2] {
+        ride_two(
+            &GORGE,
+            Setup::default(),
+            23.,
+            |k, view, r, dir| {
+                let eye = r.eye();
+                let shot = view.next_boulder().and_then(|(_, b, state)| match state {
+                    BoulderState::Down { since, .. }
+                        if view.tick >= since + FALL_TICKS && b.at.distance(eye) < 30. =>
+                    {
+                        Some(b.at + Vec3::Y * 5.)
+                    }
+                    _ => None,
+                });
+                let (yaw, pitch) = aim(r, shot.unwrap_or(eye + dir));
+                let throw = shot.is_some() && (both || k == 0) && view.tick.is_multiple_of(20);
+                Input {
+                    yaw,
+                    pitch,
+                    buttons: if throw { FIRE } else { 0 },
+                    slot: 2,
+                    ..Input::default()
+                }
+            },
+            |view| view.blocked_by.is_some() || view.stats.smashed > 0 || view.along > 340.,
+        )
+    }
+
+    #[test]
+    fn a_co_op_rockfall_wants_eggs_from_both_riders() {
+        let [one, two] = pair_rockfall(false);
+        assert!(
+            !matches!(one.boulders[0], BoulderState::Smashed { .. }),
+            "{:?}",
+            one.boulders[0]
+        );
+        assert!(one.stats.weak >= 1);
+        let _ = two;
+        let [one, two] = pair_rockfall(true);
+        assert!(
+            matches!(one.boulders[0], BoulderState::Smashed { .. }),
+            "{:?}",
+            one.boulders[0]
+        );
+        assert_eq!(one.stats.smashed + two.stats.smashed, 1);
+    }
+
+    #[test]
+    fn a_rider_close_behind_another_is_pulled_along() {
+        let mut g = Game::new(Rules::course(ArenaId::GorgeRun), 5);
+        for id in [1, 2] {
+            let seat = g.start_seat(id, false);
+            g.seats.insert(id, seat);
+        }
+        // Walk both down the line, so the course follows them.
+        let mut along = -GORGE.run_up;
+        while along < 114. {
+            along += 1.5;
+            for (id, ahead) in [(1u64, 6.), (2, 0.)] {
+                let (pos, dir) = GORGE.on_line(along + ahead);
+                let seat = g.seats.get_mut(&id).unwrap();
+                seat.r.pos = pos + Vec3::Y * 0.004;
+                seat.r.vel = dir * 16.;
+                seat.last = Input {
+                    seq: g.tick_no + 1,
+                    ..Input::default()
+                };
+            }
+            step(&mut g);
+        }
+        // On the canyon floor, rider two six metres behind rider one.
+        let (front, dir) = GORGE.on_line(120.);
+        let (back, _) = GORGE.on_line(114.);
+        for (id, pos) in [(1, front), (2, back)] {
+            let seat = g.seats.get_mut(&id).unwrap();
+            seat.r.pos = pos + Vec3::Y * 0.004;
+            seat.r.vel = dir * 16.;
+            seat.r.yaw = (dir.x.atan2(dir.z) * 10430.378) as i32 as i16;
+        }
+        for _ in 0..20 {
+            for id in [1u64, 2] {
+                let seat = g.seats.get_mut(&id).unwrap();
+                seat.last = Input {
+                    seq: g.tick_no + 1,
+                    yaw: seat.r.yaw,
+                    forward: 1,
+                    ..Input::default()
+                };
+            }
+            step(&mut g);
+        }
+        let one = g.gallery_view_for(1).unwrap();
+        let two = g.gallery_view_for(2).unwrap();
+        assert!(
+            two.draft_ticks > 10,
+            "{} {}",
+            two.draft_ticks,
+            one.draft_ticks
+        );
+        assert_eq!(one.draft_ticks, 0);
+        let speed = |id: u64| g.seats[&id].r.vel.with_y(0.).length();
+        assert!(speed(2) > speed(1) + 0.5, "{} vs {}", speed(2), speed(1));
+    }
+
+    #[test]
+    fn a_retry_puts_both_riders_back_side_by_side() {
+        let mut g = Game::new(Rules::course(ArenaId::GorgeRun), 5);
+        for id in [1, 2] {
+            let seat = g.start_seat(id, false);
+            g.seats.insert(id, seat);
+        }
+        g.reset_gallery(1);
+        let (a, b) = (g.seats[&1].r.pos, g.seats[&2].r.pos);
+        assert!((a.distance(b) - 3.).abs() < 0.01, "{a} {b}");
+        let (spawn, _) = GORGE.on_line(-GORGE.run_up);
+        assert!(((a + b) / 2.).with_y(0.).distance(spawn.with_y(0.)) < 1.);
     }
 
     #[test]
