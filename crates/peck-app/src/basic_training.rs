@@ -801,6 +801,8 @@ mod tests {
         let mut o = Offline {
             runner: Runner::new_optional(&dir, rules(), seed).unwrap(),
             view: ClientView::default(),
+            locals: Vec::new(),
+            mail: Vec::new(),
         };
         o.runner.events.push(Action::Join(1));
         let mut t = Training::new();

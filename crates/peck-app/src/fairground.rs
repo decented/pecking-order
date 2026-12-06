@@ -463,6 +463,11 @@ pub(super) fn targets(view: &GalleryView, out: &mut Vec<Vertex>, eye: Vec3) {
                 _ => 0,
             };
             cut_out(out, t, base, age, up, face, eye);
+            if matches!(state, TargetState::Up { .. })
+                && let Some(lane) = view.key(index)
+            {
+                pennant(out, base, lane, eye, tick);
+            }
             if matches!(state, TargetState::Up { .. }) {
                 if t.kind == TargetKind::Fuse {
                     fuse_spark(out, base, view.burns.get(index).copied().unwrap_or(0), tick);
@@ -518,6 +523,41 @@ pub(super) fn targets(view: &GalleryView, out: &mut Vec<Vertex>, eye: Vec3) {
 }
 
 const FLARE: [f32; 3] = [1.00, 0.42, 0.12];
+
+/// Each rider's colour on a shared course, and its name on the HUD.
+const LANES: [[f32; 3]; 4] = [
+    [0.96, 0.52, 0.16],
+    [0.20, 0.74, 0.70],
+    [0.62, 0.38, 0.86],
+    [0.96, 0.84, 0.22],
+];
+
+/// A keyed target's pennant: a pole and a flag in its rider's colour.
+fn pennant(out: &mut Vec<Vertex>, base: Vec3, lane: usize, eye: Vec3, tick: u32) {
+    let foot = base + Vec3::Y * 1.9;
+    let top = foot + Vec3::Y * 0.9;
+    beam(out, graphics(foot), graphics(top), 0.025, INK);
+    let toward = (eye - top).with_y(0.).normalize_or_zero();
+    let side = Vec3::Y.cross(toward).normalize_or_zero();
+    let wave = ((tick as f32) * 0.2).sin() * 0.06;
+    let colour = LANES[lane % LANES.len()];
+    tri(
+        out,
+        graphics(top),
+        graphics(top - Vec3::Y * 0.42),
+        graphics(top + side * 0.6 - Vec3::Y * (0.21 + wave)),
+        colour,
+        4.,
+    );
+    tri(
+        out,
+        graphics(top),
+        graphics(top + side * 0.6 - Vec3::Y * (0.21 + wave)),
+        graphics(top - Vec3::Y * 0.42),
+        colour,
+        4.,
+    );
+}
 
 /// Feds' shots: a glowing ball and a short trail.
 fn shots(view: &GalleryView, out: &mut Vec<Vertex>, tick: u32) {

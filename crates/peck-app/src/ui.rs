@@ -105,6 +105,7 @@ pub enum Choice {
     DriftBack,
     CourseLevel,
     CourseTwist,
+    CoursePair,
     ReconnectAudio,
     Garage,
     Advanced,
@@ -1555,6 +1556,17 @@ pub fn paint(ui: &mut Ui, m: Menu<'_>) -> Option<Choice> {
                             selected = Some(Choice::CourseTwist);
                         }
                         controls_top += 52.;
+                        // Riders sharing the screen: one team, or each for themselves.
+                        if m.frame
+                            .and_then(|s| s.gallery.as_ref())
+                            .is_some_and(peck_session::GalleryView::shared)
+                        {
+                            let pair = format!("Ride as  {}", setup.pair.label());
+                            if p.button(40., controls_top, bw, &pair, false) {
+                                selected = Some(Choice::CoursePair);
+                            }
+                            controls_top += 52.;
+                        }
                     }
                     if m.training.objective.is_some_and(|o| o.can_skip) {
                         if p.button(40., controls_top, bw, "Skip this step", false) {

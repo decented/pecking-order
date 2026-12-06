@@ -6,7 +6,7 @@
 use crate::{aim_assist, controls, gamepad, rumble, scene};
 use gilrs::GamepadId;
 use glam::Vec2;
-use peck_session::{Browse, Client, Input, Snapshot};
+use peck_session::{Browse, Client, ClientView, Input, Snapshot};
 use std::net::SocketAddr;
 use std::path::Path;
 
@@ -17,12 +17,21 @@ pub enum Door {
     Dial(SocketAddr, String),
     /// A room found on the LAN.
     Room(SocketAddr),
+    /// A seat in the game on this machine (a course), as this rider id.
+    Local(u64),
 }
 
 enum Link {
     /// Still looking for the room on the LAN.
     Searching(Browse, SocketAddr),
     Joined(Client),
+    /// Seated in the game on this machine: inputs go out through the outbox,
+    /// and the game's packets come in through `deliver`.
+    Local {
+        id: u64,
+        view: ClientView,
+        outbox: Vec<Vec<u8>>,
+    },
 }
 
 pub struct Guest {
@@ -68,6 +77,11 @@ impl Guest {
             Door::Room(addr) => {
                 Link::Searching(Browse::new(data).map_err(|e| e.to_string())?, *addr)
             }
+            Door::Local(id) => Link::Local {
+                id: *id,
+                view: ClientView::default(),
+                outbox: Vec::new(),
+            },
         };
         Ok(Self {
             pad,
@@ -90,13 +104,65 @@ impl Guest {
     pub fn client(&self) -> Option<&Client> {
         match &self.link {
             Link::Joined(c) => Some(c),
+            Link::Searching(..) | Link::Local { .. } => None,
+        }
+    }
+
+    /// What this player's game has told them.
+    pub fn view(&self) -> Option<&ClientView> {
+        match &self.link {
+            Link::Joined(c) => Some(&c.view),
+            Link::Local { view, .. } => Some(view),
             Link::Searching(..) => None,
+        }
+    }
+
+    /// The rider id of a player seated in the game on this machine.
+    pub fn local_id(&self) -> Option<u64> {
+        match &self.link {
+            Link::Local { id, .. } => Some(*id),
+            _ => None,
+        }
+    }
+
+    /// Send `input` as it is, to the game on this machine (QA).
+    pub fn send(&mut self, input: Input) {
+        if let Link::Local { view, outbox, .. } = &mut self.link {
+            outbox.push(view.packet(input));
+        }
+    }
+
+    /// Start afresh in a new game on this machine.
+    pub fn reset_local(&mut self) {
+        if let Link::Local { view, outbox, .. } = &mut self.link {
+            *view = ClientView::default();
+            outbox.clear();
+            self.aligned = false;
+        }
+    }
+
+    /// Input packets waiting for the game on this machine.
+    pub fn take_outbox(&mut self) -> Vec<Vec<u8>> {
+        match &mut self.link {
+            Link::Local { outbox, .. } => std::mem::take(outbox),
+            _ => Vec::new(),
+        }
+    }
+
+    /// A packet from the game on this machine.
+    pub fn deliver(&mut self, reliable: bool, bytes: &[u8]) {
+        if let Link::Local { view, .. } = &mut self.link {
+            if reliable {
+                view.standings(bytes);
+            } else {
+                view.receive(bytes);
+            }
         }
     }
 
     /// The frame to draw for this player.
     pub fn frame(&self) -> Option<Snapshot> {
-        self.client().and_then(|c| c.view.frame())
+        self.view().and_then(ClientView::frame)
     }
 
     /// Network upkeep, once per rendered frame. An error means the room is gone.
@@ -110,6 +176,10 @@ impl Guest {
                         .with_character(peck_session::Appearance::unpack(self.livery).rider as u8),
                 );
             }
+            return Ok(());
+        }
+        if let Link::Local { view, .. } = &mut self.link {
+            view.elapse(dt);
             return Ok(());
         }
         if let Link::Joined(c) = &mut self.link {
@@ -139,8 +209,10 @@ impl Guest {
 
     /// Run one simulation tick: turn the look stick into aim and send input.
     pub fn tick(&mut self, settings: &crate::ui::Settings, riding: bool, dt: f32) {
-        let Link::Joined(c) = &mut self.link else {
-            return;
+        let c = match &mut self.link {
+            Link::Joined(c) => &mut c.view,
+            Link::Local { view, .. } => view,
+            Link::Searching(..) => return,
         };
         align(
             c,
@@ -154,9 +226,8 @@ impl Guest {
         }
         if riding && self.look != Vec2::ZERO {
             let targets = if settings.aim_assist {
-                let scores: Vec<_> = c.view.scores.values().copied().collect();
-                c.view
-                    .latest
+                let scores: Vec<_> = c.scores.values().copied().collect();
+                c.latest
                     .as_ref()
                     .map(|s| aim_assist::targets(s, &scores))
                     .unwrap_or_default()
@@ -191,7 +262,7 @@ impl Guest {
         if self.look != Vec2::ZERO {
             self.steering.looked();
         }
-        let own = crate::breakaway_rider(Some(&c.view)).filter(|_| riding);
+        let own = crate::breakaway_rider(Some(c)).filter(|_| riding);
         let look = self.controls.held(crate::steering::LOOK_AROUND);
         let recentre = self.controls.held(crate::steering::RECENTRE);
         let input = self.steering.tick(
@@ -204,7 +275,15 @@ impl Guest {
             &mut self.pitch,
             input,
         );
-        c.step(input);
+        match &mut self.link {
+            Link::Joined(client) => client.step(input),
+            Link::Local { view, outbox, .. } => outbox.push(view.packet(input)),
+            Link::Searching(..) => {}
+        }
+        let (Link::Joined(Client { view: c, .. }) | Link::Local { view: c, .. }) = &mut self.link
+        else {
+            return;
+        };
         align(
             c,
             &mut self.aligned,
@@ -235,8 +314,8 @@ impl Guest {
 }
 
 /// Face the way a new life starts, as the main player does.
-fn align(c: &Client, aligned: &mut bool, spawn_tick: &mut u32, yaw: &mut f32, pitch: &mut f32) {
-    let Some(frame) = c.view.latest.as_ref() else {
+fn align(c: &ClientView, aligned: &mut bool, spawn_tick: &mut u32, yaw: &mut f32, pitch: &mut f32) {
+    let Some(frame) = c.latest.as_ref() else {
         return;
     };
     let rider = frame.own;
