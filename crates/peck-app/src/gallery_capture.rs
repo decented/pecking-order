@@ -35,6 +35,31 @@ fn capture_gallery() -> Result<()> {
 
 #[test]
 #[ignore = "requires a GPU and PECK_CAPTURE_DIR"]
+fn capture_narrows() -> Result<()> {
+    ride_and_capture(
+        ArenaId::Narrows,
+        (Vec3::new(0., 300., 300.), Vec3::new(0., 0., 0.)),
+        &[
+            (-50., "narrows-mesa"),
+            (150., "narrows-snake"),
+            (222., "narrows-gunline"),
+            (248., "narrows-gunline-close"),
+            (292., "narrows-fork"),
+            (346., "narrows-fuse"),
+            (404., "narrows-storm-rises"),
+            (440., "narrows-storm"),
+            (512., "narrows-mud"),
+            (575., "narrows-rockfall"),
+            (620., "narrows-bend"),
+            (650., "narrows-log"),
+            (700., "narrows-home"),
+        ],
+        &[],
+    )
+}
+
+#[test]
+#[ignore = "requires a GPU and PECK_CAPTURE_DIR"]
 fn capture_gorge() -> Result<()> {
     ride_and_capture(
         ArenaId::GorgeRun,
@@ -42,19 +67,24 @@ fn capture_gorge() -> Result<()> {
         &[
             (-50., "gorge-mesa"),
             (8., "gorge-drop"),
+            (30., "gorge-gate"),
             (60., "gorge-landing"),
             (92., "gorge-fork"),
             (104., "gorge-fork-turning"),
             (128., "gorge-bend"),
             (195., "gorge-coyotes"),
+            (212., "gorge-miner"),
             (262., "gorge-rockfall-coming"),
             (300., "gorge-rockfall"),
             (322., "gorge-rockfall-close"),
             (345., "gorge-rockfall-broken"),
             (362., "gorge-second-fork"),
             (440., "gorge-garden"),
-            (630., "gorge-ledges"),
-            (684., "gorge-logs"),
+            (616., "gorge-hairpin"),
+            (634., "gorge-needle"),
+            (682., "gorge-logs"),
+            (712., "gorge-mud-coming"),
+            (734., "gorge-mud"),
             (800., "gorge-last-rockfall"),
             (888., "gorge-finish"),
         ],
@@ -278,6 +308,7 @@ fn ride_and_capture(
 fn map_name(map: ArenaId) -> &'static str {
     match map {
         ArenaId::GorgeRun => "gorge",
+        ArenaId::Narrows => "narrows",
         _ => "gallery",
     }
 }

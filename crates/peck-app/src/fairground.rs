@@ -6,7 +6,8 @@
 use super::{Vertex, beam, graphics, quad, tri};
 use glam::Vec3;
 use peck_session::gallery::{
-    Boulder, BoulderState, FALL_TICKS, GALLERY, GORGE, Layout, TRACK_HALF, Target, TargetKind,
+    Boulder, BoulderState, FALL_TICKS, FUSE_HITS, GALLERY, Gate, GateState, Layout, SHOT_AFTER,
+    TRACK_HALF, Target, TargetKind, layout,
 };
 use peck_session::{ArenaId, GalleryView, TargetState};
 
@@ -34,12 +35,17 @@ pub(super) fn dress(v: &mut Vec<Vertex>, map: ArenaId) {
             boards(v, &GALLERY, TRACK_HALF + KERB + 2.5);
             stands(v, &GALLERY, TRACK_HALF + KERB + 0.6);
         }
-        ArenaId::GorgeRun => {
-            trail(v);
-            gantry(v, &GORGE, 0., 9.4, false);
-            gantry(v, &GORGE, GORGE.length, GORGE_WALL, true);
-            boards(v, &GORGE, GORGE_WALL - 2.2);
-            stands(v, &GORGE, GORGE_WALL + 0.4);
+        ArenaId::GorgeRun | ArenaId::Narrows => {
+            let l = layout(map);
+            trail(v, l);
+            gantry(v, l, 0., 9.4, false);
+            gantry(v, l, l.length, GORGE_WALL, true);
+            boards(v, l, GORGE_WALL - 2.2);
+            stands(v, l, GORGE_WALL + 0.4);
+            mud(v, l);
+            for gate in l.gates {
+                arch(v, gate);
+            }
         }
         _ => {}
     }
@@ -85,8 +91,8 @@ fn track(v: &mut Vec<Vertex>) {
 
 /// The Gorge Run's trail: a worn band of dust down the middle of the
 /// canyon, over the mesa and down the drop.
-fn trail(v: &mut Vec<Vertex>) {
-    let line = GORGE.line;
+fn trail(v: &mut Vec<Vertex>, l: &Layout) {
+    let line = l.line;
     for i in 0..line.len() - 2 {
         let p = |k: usize| Vec3::new(line[k][0], line[k][1], line[k][2]);
         let (a, b, c) = (p(i), p(i + 1), p(i + 2));
@@ -105,6 +111,124 @@ fn trail(v: &mut Vec<Vertex>) {
             DUST,
             4.,
         );
+    }
+}
+
+const MUD: [f32; 3] = [0.30, 0.22, 0.16];
+const WET: [f32; 3] = [0.22, 0.17, 0.13];
+
+/// The slow ground: a dark wet flat across the canyon floor, with puddles.
+fn mud(v: &mut Vec<Vertex>, l: &Layout) {
+    for m in l.mud {
+        let mut along = m[0];
+        let mut k = 0;
+        while along < m[1] {
+            let next = (along + 2.).min(m[1]);
+            let (a, da) = l.on_line(along);
+            let (b, db) = l.on_line(next);
+            let (sa, sb) = (Vec3::Y.cross(da), Vec3::Y.cross(db));
+            let w = |q: f32| GORGE_WALL + 1. + 0.6 * (q * 0.7).sin();
+            let at = |p: Vec3, side: Vec3, off: f32| graphics(p + side * off + Vec3::Y * 0.05);
+            quad(
+                v,
+                [
+                    at(a, sa, -w(along)),
+                    at(a, sa, w(along + 3.)),
+                    at(b, sb, w(next + 3.)),
+                    at(b, sb, -w(next)),
+                ],
+                MUD,
+                4.,
+            );
+            // A puddle every few metres, wandering across.
+            if k % 2 == 0 {
+                let off = 6. * ((k as f32) * 1.9).sin();
+                let centre = a + sa * off + Vec3::Y * 0.07;
+                disc(
+                    v,
+                    graphics(centre),
+                    graphics(sa) - graphics(Vec3::ZERO),
+                    graphics(da) - graphics(Vec3::ZERO),
+                    1.1 + 0.5 * ((k as f32) * 0.8).cos(),
+                    WET,
+                    true,
+                );
+            }
+            along = next;
+            k += 1;
+        }
+    }
+}
+
+/// A speed gate: an arch of timber with a board giving the speed it asks.
+fn arch(v: &mut Vec<Vertex>, gate: &Gate) {
+    let side = Vec3::Y.cross(gate.dir);
+    let span = gate.half - 0.4;
+    for s in [-1., 1.] {
+        let foot = gate.at + side * span * s;
+        beam(
+            v,
+            graphics(foot),
+            graphics(foot + Vec3::Y * 5.2),
+            0.18,
+            BLUE,
+        );
+    }
+    let left = gate.at - side * span + Vec3::Y * 5.0;
+    let right = gate.at + side * span + Vec3::Y * 5.0;
+    beam(v, graphics(left), graphics(right), 0.16, BLUE);
+    // The board on the crossbar, facing the rider coming.
+    let centre = gate.at + Vec3::Y * 4.3;
+    let (w, h) = (1.9, 0.55);
+    let face = -gate.dir * 0.08;
+    let corners = [
+        graphics(centre - side * w - Vec3::Y * h + face),
+        graphics(centre + side * w - Vec3::Y * h + face),
+        graphics(centre + side * w + Vec3::Y * h + face),
+        graphics(centre - side * w + Vec3::Y * h + face),
+    ];
+    quad(v, corners, BLUE, 4.);
+    quad(
+        v,
+        [corners[3], corners[2], corners[1], corners[0]],
+        GOLD,
+        4.,
+    );
+    let title = format!("{:.0} MS", gate.speed);
+    let unit = 0.13;
+    super::stadium::letters(
+        v,
+        graphics(centre + face * 2. + Vec3::Y * (unit * 3.5)),
+        graphics(side) - graphics(Vec3::ZERO),
+        unit,
+        &title,
+        INK,
+    );
+}
+
+/// Each gate's lamp: dark until it is ridden, then green made or red slow.
+fn gate_lamps(view: &GalleryView, out: &mut Vec<Vertex>) {
+    for (gate, state) in view.layout().gates.iter().zip(&view.gates) {
+        let colour = match state {
+            GateState::Waiting => INK,
+            GateState::Made { .. } => GREEN,
+            GateState::Slow { .. } => RED,
+        };
+        let side = Vec3::Y.cross(gate.dir);
+        for s in [-1., 1.] {
+            let lamp = gate.at + side * (gate.half - 0.4) * s + Vec3::Y * 5.55;
+            for facing in [-gate.dir, gate.dir] {
+                disc(
+                    out,
+                    graphics(lamp + facing * 0.2),
+                    graphics(side) - graphics(Vec3::ZERO),
+                    graphics(Vec3::Y) - graphics(Vec3::ZERO),
+                    0.32,
+                    colour,
+                    facing == -gate.dir,
+                );
+            }
+        }
     }
 }
 
@@ -265,7 +389,7 @@ fn nearest(l: &Layout, p: Vec3) -> (Vec3, Vec3, f32) {
 /// gantry `span` either side, so nothing stands in the riders' way. On a
 /// canyon wall, a ledge.
 fn stands(v: &mut Vec<Vertex>, l: &Layout, span: f32) {
-    let gorge = l.map == ArenaId::GorgeRun;
+    let gorge = l.map != ArenaId::Gallery;
     for t in l.targets {
         let (on, dir, distance) = nearest(l, t.at);
         if t.at.y - on.y <= 0.3 || t.speed != 0. {
@@ -317,7 +441,7 @@ fn stands(v: &mut Vec<Vertex>, l: &Layout, span: f32) {
 /// and falling back hit (gold) or missed (grey).
 pub(super) fn targets(view: &GalleryView, out: &mut Vec<Vertex>, eye: Vec3) {
     let tick = view.tick;
-    for (t, state) in view.layout().targets.iter().zip(&view.targets) {
+    for (index, (t, state)) in view.layout().targets.iter().zip(&view.targets).enumerate() {
         let (base, up, face) = match *state {
             TargetState::Waiting => (t.at, 0., None),
             TargetState::Up { since, .. } => {
@@ -339,6 +463,24 @@ pub(super) fn targets(view: &GalleryView, out: &mut Vec<Vertex>, eye: Vec3) {
                 _ => 0,
             };
             cut_out(out, t, base, age, up, face, eye);
+            if matches!(state, TargetState::Up { .. })
+                && let Some(lane) = view.key(index)
+            {
+                pennant(out, base, lane, eye, tick);
+            }
+            if matches!(state, TargetState::Up { .. }) {
+                if t.kind == TargetKind::Fuse {
+                    fuse_spark(out, base, view.burns.get(index).copied().unwrap_or(0), tick);
+                }
+                if t.shoots && (SHOT_AFTER.saturating_sub(18)..SHOT_AFTER).contains(&age) {
+                    // The flash before he fires.
+                    let flash = graphics(base + Vec3::Y * 1.5);
+                    let toward = (eye - flash).normalize_or_zero();
+                    let right = Vec3::Y.cross(toward).normalize_or_zero();
+                    let blink = if (age / 3) % 2 == 0 { GOLD } else { WHITE };
+                    disc(out, flash + toward * 0.3, right, Vec3::Y, 0.35, blink, true);
+                }
+            }
             continue;
         }
         let hinge = graphics(base);
@@ -375,6 +517,115 @@ pub(super) fn targets(view: &GalleryView, out: &mut Vec<Vertex>, eye: Vec3) {
         beam(out, hinge - right * 0.3, hinge + right * 0.3, 0.035, INK);
     }
     rockfalls(view, out, eye);
+    gate_lamps(view, out);
+    shots(view, out, tick);
+    storm(view, out, tick);
+}
+
+const FLARE: [f32; 3] = [1.00, 0.42, 0.12];
+
+/// Each rider's colour on a shared course, and its name on the HUD.
+const LANES: [[f32; 3]; 4] = [
+    [0.96, 0.52, 0.16],
+    [0.20, 0.74, 0.70],
+    [0.62, 0.38, 0.86],
+    [0.96, 0.84, 0.22],
+];
+
+/// A keyed target's pennant: a pole and a flag in its rider's colour.
+fn pennant(out: &mut Vec<Vertex>, base: Vec3, lane: usize, eye: Vec3, tick: u32) {
+    let foot = base + Vec3::Y * 1.9;
+    let top = foot + Vec3::Y * 0.9;
+    beam(out, graphics(foot), graphics(top), 0.025, INK);
+    let toward = (eye - top).with_y(0.).normalize_or_zero();
+    let side = Vec3::Y.cross(toward).normalize_or_zero();
+    let wave = ((tick as f32) * 0.2).sin() * 0.06;
+    let colour = LANES[lane % LANES.len()];
+    tri(
+        out,
+        graphics(top),
+        graphics(top - Vec3::Y * 0.42),
+        graphics(top + side * 0.6 - Vec3::Y * (0.21 + wave)),
+        colour,
+        4.,
+    );
+    tri(
+        out,
+        graphics(top),
+        graphics(top + side * 0.6 - Vec3::Y * (0.21 + wave)),
+        graphics(top - Vec3::Y * 0.42),
+        colour,
+        4.,
+    );
+}
+
+/// Feds' shots: a glowing ball and a short trail.
+fn shots(view: &GalleryView, out: &mut Vec<Vertex>, tick: u32) {
+    for (k, shot) in view.shots.iter().enumerate() {
+        rock(out, shot.pos, 0.22, k + tick as usize, FLARE);
+        let back = shot.vel.normalize_or_zero();
+        for i in 1..4 {
+            rock(
+                out,
+                shot.pos - back * (0.5 * i as f32),
+                0.16 - 0.03 * i as f32,
+                k + i,
+                GOLD,
+            );
+        }
+    }
+}
+
+/// The dust storm: a rolling wall of dust across the canyon where it is.
+fn storm(view: &GalleryView, out: &mut Vec<Vertex>, tick: u32) {
+    let l = view.layout();
+    let (Some(at), Some(c)) = (view.chase_at, l.chase) else {
+        return;
+    };
+    if at >= c.to {
+        return;
+    }
+    let roll = tick as f32 * 0.05;
+    for row in 0..3 {
+        let (p, dir) = l.on_line(at - row as f32 * 5.);
+        let across = Vec3::Y.cross(dir);
+        for k in 0..9 {
+            let off = (k as f32 - 4.) * 2.8;
+            for layer in 0..4 {
+                let seed = row * 97 + k * 13 + layer;
+                let wobble = ((seed as f32) * 1.7 + roll).sin();
+                let centre = p
+                    + across * (off + wobble * 0.8)
+                    + Vec3::Y * (1.5 + layer as f32 * 3.2 + wobble)
+                    + dir * (wobble * 1.2);
+                let shade = 0.85 + 0.15 * ((seed as f32) * 0.9).sin();
+                let colour = DUST.map(|c| c * shade);
+                rock(out, centre, 2.4 + 0.6 * wobble.abs(), seed, colour);
+            }
+        }
+    }
+}
+
+/// A fuse burning toward a crate: a spark that runs down the fuse as the
+/// beam is held on it.
+fn fuse_spark(out: &mut Vec<Vertex>, base: Vec3, burn: u8, tick: u32) {
+    let t = f32::from(burn) / f32::from(FUSE_HITS);
+    let top = base + Vec3::Y * 1.6;
+    let foot = base + Vec3::Y * 0.75;
+    let spark = top + (foot - top) * t;
+    let size = if burn > 0 {
+        0.14 + 0.06 * ((tick as f32) * 0.9).sin().abs()
+    } else {
+        0.08
+    };
+    rock(
+        out,
+        spark,
+        size,
+        tick as usize,
+        if burn > 0 { GOLD } else { INK },
+    );
+    beam(out, graphics(spark), graphics(foot), 0.02, INK);
 }
 
 /// A painted plywood shape: convex pieces in metres, x right and y up
@@ -389,6 +640,105 @@ const TIE: [f32; 3] = [0.72, 0.13, 0.12];
 const FUR: [f32; 3] = [0.50, 0.42, 0.36];
 const BELLY: [f32; 3] = [0.95, 0.92, 0.86];
 const SNOUT: [f32; 3] = [0.20, 0.15, 0.12];
+const OVERALLS: [f32; 3] = [0.20, 0.42, 0.78];
+const DYNAMITE: [f32; 3] = [0.78, 0.12, 0.10];
+
+/// A crate of dynamite: planks, three red sticks on top and a fuse post.
+const FUSE: Shape = &[
+    (
+        &[[-0.55, 0.], [0.55, 0.], [0.55, 0.75], [-0.55, 0.75]],
+        WOOD,
+    ),
+    (
+        &[[-0.55, 0.30], [0.55, 0.30], [0.55, 0.36], [-0.55, 0.36]],
+        INK,
+    ),
+    (
+        &[[-0.40, 0.75], [-0.26, 0.75], [-0.26, 1.15], [-0.40, 1.15]],
+        DYNAMITE,
+    ),
+    (
+        &[[-0.07, 0.75], [0.07, 0.75], [0.07, 1.20], [-0.07, 1.20]],
+        DYNAMITE,
+    ),
+    (
+        &[[0.26, 0.75], [0.40, 0.75], [0.40, 1.15], [0.26, 1.15]],
+        DYNAMITE,
+    ),
+    (
+        &[[-0.03, 1.20], [0.03, 1.20], [0.03, 1.60], [-0.03, 1.60]],
+        INK,
+    ),
+];
+const CHECK: [f32; 3] = [0.88, 0.30, 0.20];
+const BEARD: [f32; 3] = [0.85, 0.84, 0.80];
+const HAT: [f32; 3] = [0.55, 0.38, 0.20];
+
+/// A prospector: blue overalls, a red shirt, a white beard, a wide hat and
+/// a pick over his shoulder. Don't shoot him.
+const MINER: Shape = &[
+    (
+        &[[-0.24, 0.], [-0.04, 0.], [-0.06, 0.90], [-0.25, 0.90]],
+        OVERALLS,
+    ),
+    (
+        &[[0.04, 0.], [0.24, 0.], [0.25, 0.90], [0.06, 0.90]],
+        OVERALLS,
+    ),
+    (
+        &[[-0.32, 0.86], [0.32, 0.86], [0.30, 1.50], [-0.30, 1.50]],
+        CHECK,
+    ),
+    (
+        &[[-0.22, 0.86], [0.22, 0.86], [0.20, 1.30], [-0.20, 1.30]],
+        OVERALLS,
+    ),
+    (
+        &[[-0.42, 0.95], [-0.31, 0.93], [-0.30, 1.48], [-0.41, 1.42]],
+        CHECK,
+    ),
+    (
+        &[[0.31, 0.93], [0.42, 0.95], [0.48, 1.62], [0.38, 1.62]],
+        CHECK,
+    ),
+    (
+        &[
+            [-0.13, 1.52],
+            [0.13, 1.52],
+            [0.15, 1.64],
+            [0.14, 1.78],
+            [-0.14, 1.78],
+            [-0.15, 1.64],
+        ],
+        SKIN,
+    ),
+    (
+        &[
+            [-0.15, 1.62],
+            [0.15, 1.62],
+            [0.10, 1.40],
+            [0., 1.32],
+            [-0.10, 1.40],
+        ],
+        BEARD,
+    ),
+    (
+        &[[-0.36, 1.76], [0.36, 1.76], [0.36, 1.81], [-0.36, 1.81]],
+        HAT,
+    ),
+    (
+        &[[-0.17, 1.81], [0.17, 1.81], [0.14, 1.98], [-0.14, 1.98]],
+        HAT,
+    ),
+    (
+        &[[0.40, 1.50], [0.47, 1.50], [0.47, 2.10], [0.40, 2.10]],
+        WOOD,
+    ),
+    (
+        &[[0.15, 2.02], [0.70, 2.12], [0.72, 2.04], [0.17, 1.96]],
+        GREY,
+    ),
+];
 
 /// A fed: suit, tie, shades and hat, 1.95 m to the crown.
 const FED: Shape = &[
@@ -517,6 +867,8 @@ fn cut_out(
     let normal = right.cross(rise).normalize_or_zero();
     let shape = match t.kind {
         TargetKind::Coyote => COYOTE,
+        TargetKind::Miner => MINER,
+        TargetKind::Fuse => FUSE,
         _ => FED,
     };
     // Which way the coyote runs, as seen.
@@ -567,9 +919,15 @@ fn cut_out(
             tri(out, back[0], back[i], back[i + 1], WOOD, 4.);
         }
     }
-    // A range ring to aim at: on the chest, or the flank.
+    // A range ring to aim at: on the chest, or the flank. A prospector has
+    // none.
     let ring = match t.kind {
         TargetKind::Coyote => [-0.06, 0.50],
+        TargetKind::Miner => {
+            beam(out, hinge - right * 0.35, hinge + right * 0.35, 0.04, INK);
+            return;
+        }
+        TargetKind::Fuse => [0., 0.52],
         _ => [0., 1.22],
     };
     let centre = at(ring, 0.004 + 0.002 * shape.len() as f32);

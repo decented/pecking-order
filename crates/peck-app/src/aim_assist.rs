@@ -68,7 +68,7 @@ pub fn targets(s: &Snapshot, scores: &[ScoreEntry]) -> Vec<Target> {
     let eye = s.own.eye();
     s.others
         .iter()
-        .filter(|r| r.id != s.id && r.hp > 0)
+        .filter(|r| r.id != s.id && r.id != crate::ghost::GHOST_ID && r.hp > 0)
         .filter(|r| own_team.is_none() || team(r.id) != own_team)
         .filter_map(|r| {
             let chest = r.position() + Vec3::Y * r.motion.eye_height(r.mounted) * 0.75;

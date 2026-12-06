@@ -18,6 +18,7 @@ mod gallery_capture;
 mod gallery_runs;
 mod gamepad;
 mod garage;
+mod ghost;
 mod gpu;
 mod guest;
 #[cfg(test)]
@@ -52,6 +53,8 @@ use winit::{
 };
 /// Extra local players beside the main one: four to a screen.
 const MAX_GUESTS: usize = 3;
+/// Seat ids from here up are a course's pop-up targets, never riders.
+const POOL_FIRST: u64 = peck_session::gallery::POOL_FIRST;
 const GRID_TICKS: u16 = 3 * HZ as u16;
 
 /// Under Nobody dies, getting back on your bird restarts the shield, which
@@ -80,23 +83,35 @@ pub(crate) fn previous_weapon(kit: &peck_session::Loadout) -> Option<u8> {
 /// course's line at 23 m/s, aiming at the nearest target up with the laser,
 /// and on the Gorge Run taking the egg for each rockfall and lobbing it once
 /// full, so a headless run reaches the results.
-fn gallery_autopilot(
+fn gallery_autopilot(o: &mut peck_session::Offline, i: peck_session::Input) -> peck_session::Input {
+    let Some((id, charge)) = o
+        .view
+        .latest
+        .as_ref()
+        .map(|frame| (frame.id, frame.own.kit.charge))
+    else {
+        return i;
+    };
+    gallery_autopilot_for(o, id, charge, 0., i)
+}
+
+/// The QA autopilot for rider `id`, riding `side` metres across the line.
+fn gallery_autopilot_for(
     o: &mut peck_session::Offline,
+    id: u64,
+    charge: u8,
+    side: f32,
     mut i: peck_session::Input,
 ) -> peck_session::Input {
     use peck_session::gallery::{BoulderState, FALL_TICKS};
     let Some(view) = o
         .runner
         .game
-        .gallery_view()
+        .gallery_view_for(id)
         .filter(|v| v.finished.is_none())
     else {
         return i;
     };
-    let Some(frame) = o.view.latest.as_ref() else {
-        return i;
-    };
-    let (id, charge) = (frame.id, frame.own.kit.charge);
     let l = view.layout();
     // `PECK_QA_GALLERY=15` rides slower: too slow to break a rockfall.
     let speed = std::env::var("PECK_QA_GALLERY")
@@ -105,6 +120,7 @@ fn gallery_autopilot(
         .filter(|v| *v > 1.)
         .unwrap_or(23.);
     let (pos, dir) = l.on_line(view.along + speed * peck_session::DT);
+    let pos = pos + glam::Vec3::new(dir.z, 0., -dir.x) * side;
     o.runner
         .game
         .place_for_capture(id, pos + glam::Vec3::Y * 0.004, dir * speed);
@@ -121,17 +137,31 @@ fn gallery_autopilot(
         .targets
         .iter()
         .zip(&view.targets)
-        .filter(|(t, s)| !t.egg && matches!(s, peck_session::TargetState::Up { .. }))
+        .filter(|(t, s)| {
+            !t.egg && !t.kind.innocent() && matches!(s, peck_session::TargetState::Up { .. })
+        })
         .map(|(t, _)| t.place(0) + glam::Vec3::Y * 0.55)
         .filter(|at| at.distance(eye) < 45.)
         .min_by(|a, b| a.distance(eye).total_cmp(&b.distance(eye)));
+    // A fuse up comes first: hold the beam on it.
+    let fuse = l
+        .targets
+        .iter()
+        .zip(&view.targets)
+        .filter(|(t, s)| {
+            t.kind == peck_session::gallery::TargetKind::Fuse
+                && matches!(s, peck_session::TargetState::Up { .. })
+        })
+        .map(|(t, _)| t.place(0) + glam::Vec3::Y * 0.5)
+        .find(|at| at.distance(eye) < 50.);
+    let target = fuse.or(target);
     let (aim, fire) = match rock {
         Some((b, in_reach)) => {
             i.slot = 2;
             let at = b.at + glam::Vec3::Y * 5.;
             (
                 (at - eye).normalize(),
-                in_reach && (charge >= b.charge || speed < 20.) && i.seq % 20 == 0,
+                in_reach && (charge >= view.egg_need(b) || speed < 20.) && i.seq % 20 == 0,
             )
         }
         None => {
@@ -293,6 +323,11 @@ struct GameApp {
     lan_door: Option<guest::Door>,
     circuit_map: ui::CircuitMapView,
     prior_course_best: ui::CourseBest,
+    /// The ghost of your best run on the course you're riding.
+    ghosts: ghost::Ghosts,
+    ghost_line: ui::GhostLine,
+    /// Riding the daily gorge of this day.
+    daily: Option<u64>,
     previous_range_best: u32,
     practice_pace: practice_pace::Pace,
     debug: bool,
@@ -340,6 +375,8 @@ impl GameApp {
             Some("--target-practice") => Some(Choice::TargetPractice),
             Some("--gallery") => Some(Choice::Gallery),
             Some("--gorge") => Some(Choice::GorgeRun),
+            Some("--narrows") => Some(Choice::Narrows),
+            Some("--daily") => Some(Choice::DailyGorge),
             Some("--skirmish") => Some(Choice::Bots),
             Some("--host") => Some(Choice::Host),
             Some("--replay") => Some(Choice::OpenRecording),
@@ -416,6 +453,9 @@ impl GameApp {
             lan_door: None,
             circuit_map: Default::default(),
             prior_course_best: Default::default(),
+            ghosts: Default::default(),
+            ghost_line: Default::default(),
+            daily: None,
             previous_range_best: 0,
             practice_pace: Default::default(),
             debug: false,
@@ -655,6 +695,7 @@ impl GameApp {
                 | Choice::TargetPractice
                 | Choice::Gallery
                 | Choice::GorgeRun
+                | Choice::Narrows
                 | Choice::Bots
                 | Choice::Host
                 | Choice::Room(_)
@@ -845,13 +886,41 @@ impl GameApp {
                 self.reset();
                 self.set_page(Page::Play);
             }
-            Choice::Gallery | Choice::GorgeRun => {
-                let map = if opt == Choice::GorgeRun {
-                    peck_session::ArenaId::GorgeRun
+            Choice::DailyGorge => {
+                let day = ghost::today();
+                self.daily = Some(day);
+                let (map, _) = ghost::daily(day);
+                return self.choose(if map == peck_session::ArenaId::Narrows {
+                    Choice::Narrows
                 } else {
-                    peck_session::ArenaId::Gallery
+                    Choice::GorgeRun
+                });
+            }
+            Choice::Gallery | Choice::GorgeRun | Choice::Narrows => {
+                let map = match opt {
+                    Choice::GorgeRun => peck_session::ArenaId::GorgeRun,
+                    Choice::Narrows => peck_session::ArenaId::Narrows,
+                    _ => peck_session::ArenaId::Gallery,
                 };
-                self.link = Some(Link::Local(Box::new(Offline::new(Rules::course(map))?)));
+                // The daily gorge holds only on its own course.
+                let daily = self
+                    .daily
+                    .map(ghost::daily)
+                    .filter(|(daily_map, _)| *daily_map == map);
+                if daily.is_none() {
+                    self.daily = None;
+                }
+                let mut rules = Rules::course(map);
+                rules.difficulty = daily.map_or(self.settings.course_setup, |(_, s)| s).byte();
+                let mut offline = Offline::new(rules)?;
+                // Couch riders come along to the new run.
+                for g in &mut self.guests {
+                    if let Some(rider) = g.local_id() {
+                        g.reset_local();
+                        offline.join(rider)?;
+                    }
+                }
+                self.link = Some(Link::Local(Box::new(offline)));
                 self.mode = opt;
                 self.gallery_recorded = None;
                 self.reset();
@@ -867,6 +936,11 @@ impl GameApp {
                 if let Some(runner) = self.link.as_mut().and_then(Link::recorder) {
                     runner.flush()?;
                 }
+                // Couch riders were seated in the course's game.
+                if self.guests.iter().any(|g| g.local_id().is_some()) {
+                    self.drop_all_guests();
+                }
+                self.daily = None;
                 self.link = None;
                 self.set_page(Page::FieldGuide);
             }
@@ -1038,6 +1112,34 @@ impl GameApp {
                     self.settings.drift = Drift::ALL[next(3, at.unwrap_or(0))];
                 }
                 self.save();
+            }
+            Choice::CourseLevel | Choice::CourseTwist | Choice::CoursePair => {
+                use peck_session::gallery::{Level, Pair, RunTwist};
+                let setup = &mut self.settings.course_setup;
+                if opt == Choice::CoursePair {
+                    setup.pair = match setup.pair {
+                        Pair::Coop => Pair::Versus,
+                        Pair::Versus => Pair::Coop,
+                    };
+                } else if opt == Choice::CourseLevel {
+                    let at = Level::ALL
+                        .iter()
+                        .position(|l| *l == setup.level)
+                        .unwrap_or(1);
+                    setup.level = Level::ALL[(at + 1) % Level::ALL.len()];
+                } else {
+                    let at = RunTwist::ALL
+                        .iter()
+                        .position(|t| *t == setup.twist)
+                        .unwrap_or(0);
+                    setup.twist = RunTwist::ALL[(at + 1) % RunTwist::ALL.len()];
+                }
+                self.save();
+                // A new setup is a new run, and no longer the daily one.
+                self.daily = None;
+                if self.mode.is_course() {
+                    return self.choose(self.mode);
+                }
             }
             Choice::RideCamera => {
                 self.settings.ride_camera = self.settings.ride_camera.next();
@@ -1351,6 +1453,28 @@ impl GameApp {
         }
     }
 
+    /// QA: PECK_QA_GUEST=1 seats one padless rider beside player 1 on a
+    /// course, for headless checks.
+    fn qa_couch_guest(&mut self) -> Result<()> {
+        if self.mode.is_course()
+            && matches!(self.page, Page::Play | Page::Pause)
+            && self.guests.is_empty()
+            && std::env::var_os("PECK_QA_GUEST").is_some()
+            && let Some(Link::Local(o)) = &mut self.link
+        {
+            o.join(2)?;
+            self.guests.push(guest::Guest::join(
+                &data_dir(),
+                None,
+                &guest::Door::Local(2),
+                self.settings.livery,
+                2,
+            )?);
+            self.choose(Choice::RetryCourse)?;
+        }
+        Ok(())
+    }
+
     fn update_gamepad(&mut self) -> Result<()> {
         use gilrs::Button;
         let Some(gamepad) = &mut self.gamepad else {
@@ -1387,7 +1511,7 @@ impl GameApp {
                     button,
                     matches!(
                         self.mode,
-                        Choice::Practice | Choice::Gallery | Choice::GorgeRun
+                        Choice::Practice | Choice::Gallery | Choice::GorgeRun | Choice::Narrows
                     ),
                 ) {
                     if action == 9 && pressed {
@@ -1459,7 +1583,11 @@ impl GameApp {
         pad: &mut gamepad::State,
     ) -> Result<()> {
         use gilrs::Button;
-        if self.guests.is_empty() && self.lan_door.is_none() {
+        // On a course on this machine, a spare pad can join the ride.
+        let couch = self.mode.is_course()
+            && matches!(self.link, Some(Link::Local(_)))
+            && matches!(self.page, Page::Play | Page::Pause);
+        if self.guests.is_empty() && self.lan_door.is_none() && !couch {
             return Ok(());
         }
         let lobby = self.page == Page::Waiting;
@@ -1477,13 +1605,13 @@ impl GameApp {
             let pressed = |button| other.buttons.iter().any(|&(b, p)| b == button && p);
             match self.guests.iter_mut().find(|g| g.pad == Some(other.id)) {
                 Some(guest) => {
-                    if lobby && pressed(Button::East) {
+                    if (lobby || (couch && self.page == Page::Pause)) && pressed(Button::East) {
                         leave.push(other.id);
                     } else {
                         guest.read_pad(other, &self.settings.controller_bindings, practice);
                     }
                 }
-                None if lobby && pressed(Button::North) => join.push(other.id),
+                None if (lobby || couch) && pressed(Button::North) => join.push(other.id),
                 None => {}
             }
         }
@@ -1504,8 +1632,23 @@ impl GameApp {
                 2,
             )?);
         }
+        let mut seated = false;
         for id in join {
-            let Some(door) = self.lan_door.clone() else {
+            let door = if couch {
+                // Riders 2 to 4, beside player 1 in the game on this machine.
+                let free = (2..=1 + MAX_GUESTS as u64)
+                    .find(|n| self.guests.iter().all(|g| g.local_id() != Some(*n)));
+                match free {
+                    Some(n) => guest::Door::Local(n),
+                    None => {
+                        self.status =
+                            format!("Up to {} players can share this screen.", MAX_GUESTS + 1);
+                        break;
+                    }
+                }
+            } else if let Some(door) = self.lan_door.clone() {
+                door
+            } else {
                 break;
             };
             if self.guests.len() >= MAX_GUESTS {
@@ -1523,13 +1666,28 @@ impl GameApp {
                 self.clear_pad_controls();
                 self.settings.controller_active = false;
             }
+            if let (Some(rider), Some(Link::Local(o))) = (guest.local_id(), &mut self.link) {
+                o.join(rider)?;
+                seated = true;
+            }
             self.guests.push(guest);
             self.status = format!("Player {number} joined.");
+        }
+        if seated {
+            // Everyone sets off together.
+            self.choose(Choice::RetryCourse)?;
         }
         Ok(())
     }
 
     fn drop_guest(&mut self, id: Option<gilrs::GamepadId>) {
+        if let Some(Link::Local(o)) = &mut self.link {
+            for g in self.guests.iter().filter(|g| g.pad == id) {
+                if let Some(rider) = g.local_id() {
+                    o.leave(rider);
+                }
+            }
+        }
         self.guests.retain(|g| g.pad != id);
         if let (Some(gamepad), Some(id)) = (&mut self.gamepad, id) {
             gamepad.release(id);
@@ -1614,11 +1772,19 @@ impl GameApp {
         self.aligned = true;
     }
     fn advance(&mut self, dt: f32) -> Result<()> {
-        // Split-screen players belong to a LAN room: leaving it lets them go.
+        // Split-screen players belong to a LAN room or a course on this
+        // machine: leaving it lets them go.
         if !matches!(self.link, Some(Link::Lan { .. })) {
             self.lan_door = None;
-            if !self.guests.is_empty() {
-                self.drop_all_guests();
+            let couch = self.mode.is_course() && matches!(self.link, Some(Link::Local(_)));
+            let pads: Vec<_> = self
+                .guests
+                .iter()
+                .filter(|g| !(couch && g.local_id().is_some()))
+                .map(|g| g.pad)
+                .collect();
+            for id in pads {
+                self.drop_guest(id);
             }
         }
         if let Some(scan) = &self.replay_scan {
@@ -1825,8 +1991,46 @@ impl GameApp {
                         } else {
                             i
                         };
+                    // Couch riders' inputs go into the same step.
+                    let qa = std::env::var_os("PECK_QA_GALLERY").is_some();
+                    for g in &mut self.guests {
+                        let Some(rider) = g.local_id() else {
+                            continue;
+                        };
+                        if qa && g.pad.is_none() {
+                            // The QA guest rides the autopilot, a lane over.
+                            let charge = g
+                                .view()
+                                .and_then(|v| v.latest.as_ref())
+                                .map_or(0, |f| f.own.kit.charge);
+                            let input = gallery_autopilot_for(
+                                o,
+                                rider,
+                                charge,
+                                3.,
+                                peck_session::Input {
+                                    seq: i.seq,
+                                    livery: g.livery,
+                                    ..Default::default()
+                                },
+                            );
+                            g.send(input);
+                        } else {
+                            g.tick(&self.settings, true, DT);
+                        }
+                        for bytes in g.take_outbox() {
+                            o.queue(rider, bytes);
+                        }
+                    }
                     o.step(i)?;
                     o.view.elapse(DT);
+                    for (rider, reliable, bytes) in std::mem::take(&mut o.mail) {
+                        if let Some(g) =
+                            self.guests.iter_mut().find(|g| g.local_id() == Some(rider))
+                        {
+                            g.deliver(reliable, &bytes);
+                        }
+                    }
                     if self.mode == Choice::BasicTraining
                         && let (Some(training), Some(frame)) =
                             (self.training.as_mut(), o.view.latest.as_ref())
@@ -1852,6 +2056,7 @@ impl GameApp {
                             | Choice::TargetPractice
                             | Choice::Gallery
                             | Choice::GorgeRun
+                            | Choice::Narrows
                     ) && let Some(id) = o.view.latest.as_ref().map(|s| s.id)
                     {
                         // The in-process authority knows the whole field, where a client's
@@ -2095,6 +2300,11 @@ impl GameApp {
         if let Err(e) = self.update_gamepad() {
             self.status = e.to_string();
         }
+        if std::env::var_os("PECK_QA_GUEST").is_some()
+            && let Err(e) = self.qa_couch_guest()
+        {
+            self.status = e.to_string();
+        }
         let living = self.living_backdrop();
         if living {
             self.backdrop_clock += dt;
@@ -2158,9 +2368,9 @@ impl GameApp {
             frame.cake = o.runner.game.cake_view();
             // So is the Gallery. Its targets are pool seats drawn as boards,
             // never as riders.
-            frame.gallery = o.runner.game.gallery_view();
+            frame.gallery = o.runner.game.gallery_view_for(frame.id);
             if frame.gallery.is_some() {
-                frame.others.clear();
+                frame.others.retain(|r| r.id < POOL_FIRST);
             }
         }
         // Keep each finished Gallery run with the steering it was ridden on.
@@ -2176,7 +2386,29 @@ impl GameApp {
                 self.settings.controller_active,
             );
             gallery_runs::record(&mut self.settings.gallery_runs, run, &data_dir());
+            // Keep the best medal at this course and level.
+            if let Some(medal) = g.medal() {
+                let best = self
+                    .settings
+                    .course_medals
+                    .entry(gallery_runs::medal_key(g))
+                    .or_insert(medal);
+                *best = (*best).max(medal);
+            }
             self.save();
+        }
+        // The ghost of the best run here rides along, and this run may
+        // become it.
+        self.ghost_line = ui::GhostLine {
+            daily: self.daily,
+            ..Default::default()
+        };
+        if let Some(f) = frame.as_mut()
+            && let Some(key) = f.gallery.as_ref().map(|g| ghost::key(g, self.daily))
+        {
+            self.ghost_line.behind = self.ghosts.observe(f, &key, &data_dir());
+            self.ghost_line.best = self.ghosts.best_score();
+            self.ghost_line.beaten = self.ghosts.beaten;
         }
         // A bell for each hit, a deep one for each rockfall broken.
         if let Some(g) = frame.as_ref().and_then(|f| f.gallery.as_ref()) {
@@ -2429,7 +2661,21 @@ impl GameApp {
             scene.view_shift = staged.as_ref().map_or(0., |shot| shot.shift * pan);
         }
         // Split-screen: each local player gets a part of the window while riding.
-        let guest_frames: Vec<Option<Snapshot>> = self.guests.iter().map(|g| g.frame()).collect();
+        let guest_frames: Vec<Option<Snapshot>> = self
+            .guests
+            .iter()
+            .map(|g| {
+                let mut frame = g.frame()?;
+                // A couch rider on a course sees their own lane of it.
+                if let (Some(rider), Some(Link::Local(o))) = (g.local_id(), &self.link) {
+                    frame.gallery = o.runner.game.gallery_view_for(rider);
+                    if frame.gallery.is_some() {
+                        frame.others.retain(|r| r.id < POOL_FIRST);
+                    }
+                }
+                Some(frame)
+            })
+            .collect();
         let split = draw_world
             && staged.is_none()
             && venue.is_none()
@@ -2660,6 +2906,7 @@ impl GameApp {
                     companion,
                     circuit_crop: self.circuit_map.crop(),
                     prior_course_best: self.prior_course_best,
+                    ghost: self.ghost_line,
                     missed_gate,
                     spring_cue,
                     crest: d.crest.id(),
@@ -3281,7 +3528,7 @@ fn main() -> Result<()> {
     let args: Vec<_> = std::env::args().collect();
     if matches!(args.get(1).map(String::as_str), Some("-h" | "--help")) {
         println!(
-            "pecking-order [--practice | --target-practice | --gallery | --gorge | --skirmish | --host | --join [ADDRESS:PORT TOKEN]]\n\
+            "pecking-order [--practice | --target-practice | --gallery | --gorge | --narrows | --daily | --skirmish | --host | --join [ADDRESS:PORT TOKEN]]\n\
              pecking-order --replay RECORDING.peck\n\
              pecking-order --benchmark [SECONDS] [--arena coop|red-gorge|thornwatch] [--bots N] [--1080p] [--scale PERCENT] [--recommended] [--high-shadows] [--antialias]\n\
              pecking-order --asset-check [DIRECTORY]"
@@ -3357,8 +3604,8 @@ fn main() -> Result<()> {
     match args.get(1).map(String::as_str) {
         None => {}
         Some(
-            "--practice" | "--target-practice" | "--gallery" | "--gorge" | "--skirmish" | "--host"
-            | "--join",
+            "--practice" | "--target-practice" | "--gallery" | "--gorge" | "--narrows" | "--daily"
+            | "--skirmish" | "--host" | "--join",
         ) if args.len() == 2 => {}
         Some("--join") => {
             parse_invitation(&args[2..].join(" "))?;
@@ -3618,6 +3865,8 @@ mod focus_tests {
         app.link = Some(Link::Local(Box::new(Offline {
             runner,
             view: ClientView::default(),
+            locals: Vec::new(),
+            mail: Vec::new(),
         })));
         app.mode = Choice::Bots;
         app.grid_ticks = GRID_TICKS;

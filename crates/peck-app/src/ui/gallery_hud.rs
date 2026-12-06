@@ -4,8 +4,12 @@
 //! the same course.
 use super::*;
 use crate::gallery_runs::summaries;
-use peck_session::gallery::{BoulderState, Drill, FALL_TICKS, charge_speed};
-use peck_session::{ArenaId, EGG_FULL, GalleryView};
+use peck_session::BEAM_SPEED;
+use peck_session::gallery::{
+    BoulderState, Drill, FALL_TICKS, FUSE_HITS, GateState, Medal, Pair, RunTwist, TargetKind,
+    charge_speed,
+};
+use peck_session::{ArenaId, EGG_FULL, GalleryView, TargetState};
 
 const BACKING: Color32 = Color32::from_rgba_premultiplied(20, 30, 35, 224);
 const CARD: Color32 = Color32::from_rgb(20, 30, 35);
@@ -22,9 +26,23 @@ fn setup_label(m: &Menu<'_>) -> String {
     )
 }
 
+/// The course, its level and any twist.
+fn course_title(g: &GalleryView) -> String {
+    let mut title = format!(
+        "{} {}",
+        course_name(g),
+        g.setup.level.label().to_uppercase()
+    );
+    if g.setup.twist != RunTwist::None {
+        title += &format!(" · {}", g.setup.twist.label().to_uppercase());
+    }
+    title
+}
+
 fn course_name(g: &GalleryView) -> &'static str {
     match g.map {
         ArenaId::GorgeRun => "GORGE RUN",
+        ArenaId::Narrows => "THE NARROWS",
         _ => "GALLOP GALLERY",
     }
 }
@@ -39,7 +57,16 @@ pub(super) fn status(p: &Panel<'_>, g: &GalleryView, s: &Snapshot, m: &Menu<'_>)
         32.,
         23.,
         14.,
-        &format!("{}  /  {}", course_name(g), setup_label(m).to_uppercase()),
+        &if m.ghost.daily.is_some() {
+            // The daily title is long enough on its own.
+            daily_title(g, m)
+        } else {
+            format!(
+                "{}  /  {}",
+                daily_title(g, m),
+                setup_label(m).to_uppercase()
+            )
+        },
         MINT,
         false,
     );
@@ -48,7 +75,12 @@ pub(super) fn status(p: &Panel<'_>, g: &GalleryView, s: &Snapshot, m: &Menu<'_>)
     let (headline, detail) = match (g.started, g.finished) {
         (None, _) if gorge => (
             "DROP IN".to_owned(),
-            format!("Rockfalls only break at a full gallop  ·  {retry} restarts"),
+            match g.setup.twist {
+                RunTwist::None => format!("Rockfalls only break at a gallop  ·  {retry} restarts"),
+                RunTwist::EggsOnly => "Eggs only: the laser scores nothing".to_owned(),
+                RunTwist::OneShot => "One shot: a weak egg and the rocks win".to_owned(),
+                RunTwist::Glass => "Glass bird: one bump and it's over".to_owned(),
+            },
         ),
         (None, _) => (
             "RIDE TO THE GATE".to_owned(),
@@ -61,8 +93,13 @@ pub(super) fn status(p: &Panel<'_>, g: &GalleryView, s: &Snapshot, m: &Menu<'_>)
                 .get(usize::from(section.max(1) - 1))
                 .copied()
                 .unwrap_or("");
+            let smashed = g
+                .boulders
+                .iter()
+                .filter(|b| matches!(b, BoulderState::Smashed { .. }))
+                .count();
             let rocks = if gorge {
-                format!("  ·  rockfalls {} of {}", g.stats.smashed, l.boulders.len())
+                format!("  ·  rockfalls {smashed} of {}", l.boulders.len())
             } else {
                 String::new()
             };
@@ -79,6 +116,14 @@ pub(super) fn status(p: &Panel<'_>, g: &GalleryView, s: &Snapshot, m: &Menu<'_>)
         (Some(_), Some(_)) if g.blocked_by.is_some() => {
             ("BLOCKED".to_owned(), format!("{retry} rides again"))
         }
+        (Some(_), Some(_)) if g.caught => (
+            "CAUGHT".to_owned(),
+            format!("The dust storm  ·  {retry} rides again"),
+        ),
+        (Some(_), Some(_)) if g.shattered => (
+            "SHATTERED".to_owned(),
+            format!("Glass bird  ·  {retry} rides again"),
+        ),
         (Some(_), Some(_)) if gorge => (
             format!("CLEARED  {:.1} s", g.elapsed()),
             format!("{retry} rides again"),
@@ -118,16 +163,241 @@ pub(super) fn status(p: &Panel<'_>, g: &GalleryView, s: &Snapshot, m: &Menu<'_>)
         };
         painter.circle_filled(Pos2::new(x, bar.center().y), 5., colour);
     }
-    if g.finished.is_none() {
-        rockfall_banner(p, g, s, m);
+    if g.shared() {
+        standings(p, g);
+    } else if let Some(behind) = m.ghost.behind.filter(|_| g.finished.is_none()) {
+        ghost_line(p, behind, m.ghost.best);
+    }
+    if g.finished.is_none() && !rockfall_banner(p, g, s, m) {
+        course_banner(p, g, s);
+    }
+}
+
+/// The course's title, as the daily gorge when it is that.
+fn daily_title(g: &GalleryView, m: &Menu<'_>) -> String {
+    match m.ghost.daily {
+        Some(day) => format!(
+            "DAILY {} · {}",
+            crate::ghost::day_label(day).to_uppercase(),
+            course_title(g)
+        ),
+        None => course_title(g),
+    }
+}
+
+/// How you're doing against the ghost of your best run here.
+fn ghost_line(p: &Panel<'_>, behind: f32, best: Option<i32>) {
+    let painter = p.ui.painter();
+    painter.rect_filled(p.rect(20., 125., 360., 30.), 2., BACKING);
+    let (gap, colour) = if behind <= 0. {
+        (format!("{:.1} s AHEAD", -behind), MINT)
+    } else {
+        (format!("{behind:.1} s BEHIND"), ORANGE)
+    };
+    p.text(32., 131., 16., &format!("GHOST  {gap}"), colour, true);
+    if let Some(best) = best {
+        p.text(230., 133., 13., &format!("its score {best}"), PAPER, false);
+    }
+}
+
+/// Riders sharing the course: the team's score in co-op, everyone's in
+/// versus, whose targets are whose, and the slipstream.
+fn standings(p: &Panel<'_>, g: &GalleryView) {
+    let painter = p.ui.painter();
+    painter.rect_filled(p.rect(20., 125., 360., 52.), 2., BACKING);
+    let you = usize::from(g.you);
+    // As the flags in `fairground` are coloured.
+    let mine = ["ORANGE", "TEAL", "PURPLE", "YELLOW"][you % 4];
+    let line = match g.setup.pair {
+        Pair::Coop => format!("CO-OP  ·  TEAM {}", g.score()),
+        Pair::Versus => g
+            .riders
+            .iter()
+            .enumerate()
+            .map(|(i, r)| format!("P{} {}", i + 1, r.score))
+            .collect::<Vec<_>>()
+            .join("   "),
+    };
+    p.text(32., 130., 18., &line, PAPER, true);
+    let note = match g.setup.pair {
+        Pair::Coop => format!("Yours fly {mine} flags: only you can drop them"),
+        Pair::Versus => format!("Yours fly {mine}  ·  shoot a rival's first for +50"),
+    };
+    let note = if g.drafting {
+        format!("SLIPSTREAM  ·  {note}")
+    } else {
+        note
+    };
+    p.text(
+        32.,
+        154.,
+        13.,
+        &note,
+        if g.drafting { MINT } else { PAPER },
+        false,
+    );
+}
+
+/// A banner above the sight.
+fn banner(p: &Panel<'_>, title: &str, colour: Color32, line: &str, line_colour: Color32) {
+    let w = p.ui.max_rect().width() / p.scale;
+    let x = w * 0.5 - 250.;
+    let y = 150.;
+    p.ui.painter()
+        .rect_filled(p.rect(x, y, 500., 60.), 3., BACKING);
+    p.text(x + 14., y + 6., 22., title, colour, true);
+    p.text(x + 14., y + 36., 15., line, line_colour, false);
+}
+
+/// When no rockfall is up: a crash, a prospector hit, a gate just ridden or
+/// coming, or mud ahead.
+fn course_banner(p: &Panel<'_>, g: &GalleryView, s: &Snapshot) {
+    let l = g.layout();
+    let recent = |at: u32, ticks: u32| g.tick.saturating_sub(at) < ticks;
+    if let Some(at) = g.stung_at
+        && recent(at, 90)
+    {
+        banner(p, "HIT  -75", POOR, "A fed's shot shoved the bird", PAPER);
+        return;
+    }
+    if !g.shots.is_empty() {
+        banner(
+            p,
+            "INCOMING",
+            POOR,
+            "Slide under it or hop over it, or steer out of its line",
+            PAPER,
+        );
+        return;
+    }
+    if let (Some(at), Some(c)) = (g.chase_at, l.chase)
+        && at < c.to
+    {
+        let gap = g.along - at;
+        banner(
+            p,
+            &format!("DUST STORM  {gap:.0} m BEHIND"),
+            if gap < 15. { POOR } else { FAIR },
+            &format!(
+                "Keep galloping: it rolls at about {:.0} m/s until the rockfall",
+                c.speed_on(g.setup.level)
+            ),
+            PAPER,
+        );
+        return;
+    }
+    for (index, (t, state)) in l.targets.iter().zip(&g.targets).enumerate() {
+        if t.kind == TargetKind::Fuse && matches!(state, TargetState::Up { .. }) {
+            let burn = g.burns.get(index).copied().unwrap_or(0);
+            let line = if s.own.speed() < BEAM_SPEED {
+                format!(
+                    "Only a held beam lights it: gallop past {BEAM_SPEED:.0} m/s and hold on it"
+                )
+            } else {
+                format!(
+                    "Hold the beam on it: {}%",
+                    u32::from(burn) * 100 / u32::from(FUSE_HITS)
+                )
+            };
+            banner(p, "FUSE", FAIR, &line, PAPER);
+            return;
+        }
+    }
+    if let Some(at) = g.crashed_at
+        && recent(at, 120)
+    {
+        banner(
+            p,
+            "CRASH  -150",
+            POOR,
+            "Too fast into the rock: the bird stumbled and the egg lost its charge",
+            PAPER,
+        );
+        return;
+    }
+    let shot_innocent = l.targets.iter().zip(&g.targets).any(|(t, state)| {
+        t.kind.innocent() && matches!(state, TargetState::Hit { at, .. } if recent(*at, 120))
+    });
+    if shot_innocent {
+        banner(
+            p,
+            "PROSPECTOR HIT  -200",
+            POOR,
+            "Blue overalls, white beard: hold your fire",
+            PAPER,
+        );
+        return;
+    }
+    for (gate, state) in l.gates.iter().zip(&g.gates) {
+        match *state {
+            GateState::Made { at, tenths } if recent(at, 100) => {
+                banner(
+                    p,
+                    "GATE MADE  +150",
+                    GOOD,
+                    &format!(
+                        "{:.1} m/s through it: it asked {:.0}",
+                        f32::from(tenths) / 10.,
+                        g.setup.gate_speed(gate)
+                    ),
+                    PAPER,
+                );
+                return;
+            }
+            GateState::Slow { at, tenths } if recent(at, 150) => {
+                banner(
+                    p,
+                    "GATE MISSED: TOO SLOW",
+                    POOR,
+                    &format!(
+                        "{:.1} m/s through it: it asks {:.0}. Carry speed out of the corner",
+                        f32::from(tenths) / 10.,
+                        g.setup.gate_speed(gate)
+                    ),
+                    PAPER,
+                );
+                return;
+            }
+            GateState::Waiting if (0. ..70.).contains(&(gate.along - g.along)) => {
+                let speed = s.own.speed();
+                banner(
+                    p,
+                    &format!("SPEED GATE  {:.0} m", gate.along - g.along),
+                    FAIR,
+                    &format!(
+                        "Through it at {:.0} m/s or faster  ·  you: {speed:.1}",
+                        g.setup.gate_speed(gate)
+                    ),
+                    if speed >= g.setup.gate_speed(gate) {
+                        GOOD
+                    } else {
+                        PAPER
+                    },
+                );
+                return;
+            }
+            _ => {}
+        }
+    }
+    for m in l.mud {
+        let ahead = m[0] - g.along;
+        if (-(m[1] - m[0])..60.).contains(&ahead) {
+            let line = if ahead > 0. {
+                format!("{ahead:.0} m: hit it at a gallop or bog down below a trot")
+            } else {
+                "Keep forward: it drags at the bird".to_owned()
+            };
+            banner(p, "MUD", FAIR, &line, PAPER);
+            return;
+        }
     }
 }
 
 /// Above the sight while a rockfall stands ahead: how far, what it takes,
 /// and the egg in hand; and after a weak egg, by how much it fell short.
-fn rockfall_banner(p: &Panel<'_>, g: &GalleryView, s: &Snapshot, m: &Menu<'_>) {
+fn rockfall_banner(p: &Panel<'_>, g: &GalleryView, s: &Snapshot, m: &Menu<'_>) -> bool {
     let Some((_, b, state)) = g.next_boulder() else {
-        return;
+        return false;
     };
     let BoulderState::Down {
         since,
@@ -135,16 +405,17 @@ fn rockfall_banner(p: &Panel<'_>, g: &GalleryView, s: &Snapshot, m: &Menu<'_>) {
         weak_charge,
     } = state
     else {
-        return;
+        return false;
     };
     let ahead = b.along - g.along;
     if ahead > 140. {
-        return;
+        return false;
     }
     let w = p.ui.max_rect().width() / p.scale;
     let painter = p.ui.painter();
     let landed = g.tick >= since + FALL_TICKS;
-    let need = charge_speed(b.charge);
+    let needed = g.egg_need(b);
+    let need = charge_speed(needed);
     let egg_in_hand = s.own.kit.handheld() == Weapon::Egg;
     let charge = s.own.kit.charge;
     let (title, colour) = if !landed {
@@ -158,7 +429,7 @@ fn rockfall_banner(p: &Panel<'_>, g: &GalleryView, s: &Snapshot, m: &Menu<'_>) {
             "TOO SLOW: that egg was {}%, about {:.0} m/s. It needs {}%, {:.0} m/s",
             u32::from(weak_charge) * 100 / u32::from(EGG_FULL),
             charge_speed(weak_charge),
-            u32::from(b.charge) * 100 / u32::from(EGG_FULL),
+            u32::from(needed) * 100 / u32::from(EGG_FULL),
             need
         )
     } else if !egg_in_hand {
@@ -166,7 +437,7 @@ fn rockfall_banner(p: &Panel<'_>, g: &GalleryView, s: &Snapshot, m: &Menu<'_>) {
             "Take the egg ({}) and gallop at {need:.0} m/s to charge it",
             m.settings.key(13)
         )
-    } else if charge >= b.charge {
+    } else if charge >= needed {
         "FULL CHARGE: let it fly".to_owned()
     } else {
         format!(
@@ -192,8 +463,8 @@ fn rockfall_banner(p: &Panel<'_>, g: &GalleryView, s: &Snapshot, m: &Menu<'_>) {
         painter.rect_filled(bar, 2., Color32::from_gray(60));
         let mut done = bar;
         done.set_width(bar.width() * f32::from(charge) / f32::from(EGG_FULL));
-        painter.rect_filled(done, 2., if charge >= b.charge { GOOD } else { FAIR });
-        let mark = bar.left() + bar.width() * f32::from(b.charge) / f32::from(EGG_FULL);
+        painter.rect_filled(done, 2., if charge >= needed { GOOD } else { FAIR });
+        let mark = bar.left() + bar.width() * f32::from(needed) / f32::from(EGG_FULL);
         painter.line_segment(
             [
                 Pos2::new(mark - 1., bar.top() - 3.),
@@ -202,6 +473,7 @@ fn rockfall_banner(p: &Panel<'_>, g: &GalleryView, s: &Snapshot, m: &Menu<'_>) {
             egui::Stroke::new(2_f32, PAPER),
         );
     }
+    true
 }
 
 fn ratio_colour(hits: u8, targets: u8) -> Color32 {
@@ -231,23 +503,56 @@ pub(super) fn results(p: &Panel<'_>, screen: Rect, scale: f32, g: &GalleryView, 
         x + 20.,
         y + 14.,
         15.,
-        &format!("{}  /  {}", course_name(g), setup_label(m).to_uppercase()),
+        &format!(
+            "{}  /  {}",
+            daily_title(g, m),
+            setup_label(m).to_uppercase()
+        ),
         MINT,
         false,
     );
+    let medal = g
+        .medal()
+        .map_or(String::new(), |m| format!("   {}", m.label()));
     let headline = match g.blocked_by {
         Some(i) => format!("BLOCKED AT ROCKFALL {}   {} POINTS", i + 1, g.score()),
-        None if !l.boulders.is_empty() => format!("CLEARED   {} POINTS", g.score()),
-        None => format!("{} POINTS   {:.2} s", g.score(), g.elapsed()),
+        None if g.shattered => format!("SHATTERED   {} POINTS", g.score()),
+        None if g.caught => format!("CAUGHT BY THE STORM   {} POINTS", g.score()),
+        None if !l.boulders.is_empty() => format!("CLEARED   {} POINTS{medal}", g.score()),
+        None => format!("{} POINTS   {:.2} s{medal}", g.score(), g.elapsed()),
     };
     p.text(
         x + 20.,
         y + 34.,
         30.,
         &headline,
-        if g.blocked_by.is_some() { POOR } else { PAPER },
+        if g.cleared() { PAPER } else { POOR },
         true,
     );
+    // The best medal at this level, top right, and the ghost.
+    let key = crate::gallery_runs::medal_key(g);
+    if let Some(best) = m.settings.course_medals.get(&key) {
+        p.text(
+            x + 20.,
+            y + 352.,
+            14.,
+            &format!("Best on {}: {}", g.setup.level.label(), best.label()),
+            MINT,
+            false,
+        );
+    }
+    if !g.shared() {
+        let ghost = if m.ghost.beaten {
+            Some(("New ghost: it rides with you next time".to_owned(), MINT))
+        } else {
+            m.ghost
+                .best
+                .map(|best| (format!("Ghost to beat: {best} points"), PAPER))
+        };
+        if let Some((line, colour)) = ghost {
+            p.text(x + 200., y + 352., 14., &line, colour, false);
+        }
+    }
     let rocks = if l.boulders.is_empty() {
         String::new()
     } else {
@@ -267,14 +572,31 @@ pub(super) fn results(p: &Panel<'_>, screen: Rect, scale: f32, g: &GalleryView, 
             s.average_speed(),
             g.elapsed()
         ),
-        format!(
-            "Below a trot {:.1} s   ·   galloping {:.1} s   ·   off the track {:.1} s   ·   {:.1} m off the line   ·   bumps {}",
-            s.slow_ticks as f32 / 60.,
-            s.fast_ticks as f32 / 60.,
-            s.off_ticks as f32 / 60.,
-            s.line_error_m(),
-            s.bumps
-        ),
+        {
+            let momentum =
+                Medal::momentum(s.momentum()).map_or(String::new(), |m| format!(" {}", m.label()));
+            let mut parts = vec![format!("Momentum {:.0}%{momentum}", s.momentum() * 100.)];
+            if !l.gates.is_empty() {
+                parts.push(format!("gates {} of {}", s.gates_made, l.gates.len()));
+            }
+            parts.push(format!("bumps {}", s.bumps));
+            parts.push(format!("crashes {}", s.crashes));
+            if s.shots > 0 {
+                parts.push(format!("shot {} of {}", s.shot_hits, s.shots));
+            }
+            let fuses = l
+                .targets
+                .iter()
+                .filter(|t| t.kind == TargetKind::Fuse)
+                .count();
+            if fuses > 0 {
+                parts.push(format!("fuses {} of {fuses}", s.fuses));
+            }
+            if l.targets.iter().any(|t| t.kind.innocent()) {
+                parts.push(format!("prospectors hit {}", s.innocents));
+            }
+            parts.join("   ·   ")
+        },
     ];
     for (i, line) in lines.iter().enumerate() {
         p.text(x + 20., y + 76. + i as f32 * 20., 14., line, PAPER, false);
@@ -328,7 +650,7 @@ pub(super) fn results(p: &Panel<'_>, screen: Rect, scale: f32, g: &GalleryView, 
         p.text(x + 20. + cx, top, 12., label, MINT, false);
     }
     let current = (m.settings.steering, m.settings.drift);
-    for (row, sum) in summaries(&m.settings.gallery_runs, g.map)
+    for (row, sum) in summaries(&m.settings.gallery_runs, g.map, g.setup)
         .iter()
         .take(8)
         .enumerate()

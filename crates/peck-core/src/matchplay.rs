@@ -60,7 +60,7 @@ pub use cake::{
     CAKE_TARGET_TICKS, CAKE_TOUCH, CAKE_VERSION, CakeEvent, CakeEventKind, CakeView,
     cake_reset_ticks, cake_spawns, cake_target_points, cake_target_ticks,
 };
-pub const VERSION: u8 = 55;
+pub const VERSION: u8 = 56;
 /// The first rules version where, under Nobody dies, a faster rider hits
 /// harder with every weapon: see [`hit_scale`].
 pub const SPEED_HITS_VERSION: u8 = 47;
@@ -932,8 +932,11 @@ impl Game {
             crossings: Vec::new(),
             joined: Vec::new(),
             breakaway: (schema >= BREAKAWAY_VERSION).then(Default::default),
-            gallery: (schema >= GALLERY_VERSION)
-                .then(|| gallery.then(|| gallery::Course::new(rules.map))),
+            gallery: (schema >= GALLERY_VERSION).then(|| {
+                gallery.then(|| {
+                    gallery::Course::new(rules.map, gallery::Setup::from_byte(rules.difficulty))
+                })
+            }),
         };
         for n in 0..rules.bots {
             let id = 1001 + n as u64;
@@ -1347,7 +1350,7 @@ impl Game {
                 .filter(|&other| self.allies(id, other))
                 .collect(),
             cake: self.cake_view(),
-            gallery: self.gallery_view(),
+            gallery: self.gallery_view_for(id),
         }
     }
     pub fn snapshot(&self, id: u64) -> Option<Snapshot> {

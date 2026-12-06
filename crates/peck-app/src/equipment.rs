@@ -421,8 +421,19 @@ impl Equipment {
                 out.push(draw);
             }
         };
-        // Thorn groves and sandstone strata stand outside the catch nets.
-        for i in 0..(8 + usize::from(detail) * 4) {
+        // Thorn groves and sandstone strata stand outside the catch nets; a
+        // canyon course winds out that far, and has its own buttes.
+        let canyon = f.is_some_and(|s| {
+            matches!(
+                s.arena.map,
+                peck_session::ArenaId::GorgeRun | peck_session::ArenaId::Narrows
+            )
+        });
+        for i in 0..if canyon {
+            0
+        } else {
+            8 + usize::from(detail) * 4
+        } {
             let a = i as f32 * 2.3999631;
             let pos = Vec3::new(a.cos() * 121., -3.1, a.sin() * 182.);
             let model = if i % 3 == 0 { 5 } else { 6 };

@@ -103,6 +103,10 @@ pub enum Choice {
     /// Breakaway: the next steering scheme, and the next drift back.
     SteeringScheme,
     DriftBack,
+    CourseLevel,
+    CourseTwist,
+    CoursePair,
+    DailyGorge,
     ReconnectAudio,
     Garage,
     Advanced,
@@ -129,6 +133,7 @@ pub enum Choice {
     Gallery,
     /// The Gorge Run.
     GorgeRun,
+    Narrows,
     Bots,
     Host,
     StartGrid,
@@ -146,7 +151,7 @@ pub enum Choice {
 impl Choice {
     /// A practice course: the Gallop Gallery or the Gorge Run.
     pub fn is_course(self) -> bool {
-        matches!(self, Self::Gallery | Self::GorgeRun)
+        matches!(self, Self::Gallery | Self::GorgeRun | Self::Narrows)
     }
 }
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
@@ -361,6 +366,10 @@ pub struct Settings {
     pub steering: crate::steering::Scheme,
     /// How firmly an idle Breakaway view drifts back to the bird's line.
     pub drift: crate::steering::Drift,
+    /// The practice courses' level and twist.
+    pub course_setup: peck_session::gallery::Setup,
+    /// The best medal on each course at each level, by "course/level".
+    pub course_medals: std::collections::BTreeMap<String, peck_session::gallery::Medal>,
 }
 impl Default for Settings {
     fn default() -> Self {
@@ -426,6 +435,8 @@ impl Default for Settings {
             twists: Default::default(),
             steering: Default::default(),
             drift: Default::default(),
+            course_setup: Default::default(),
+            course_medals: Default::default(),
         }
     }
 }
@@ -897,6 +908,8 @@ impl GateVisit {
 
 pub struct Menu<'a> {
     pub prior_course_best: CourseBest,
+    /// On a course: the ghost of your best run there.
+    pub ghost: GhostLine,
     pub missed_gate: bool,
     pub spring_cue: Option<crate::spring_return::SpringCue>,
     pub rooms: &'a [peck_session::LanRoom],
@@ -1534,6 +1547,29 @@ pub fn paint(ui: &mut Ui, m: Menu<'_>) -> Option<Choice> {
                             selected = Some(Choice::DriftBack);
                         }
                         controls_top += 52.;
+                    }
+                    if m.frame.is_some_and(|s| s.gallery.is_some()) {
+                        let half = (bw - 8.) * 0.5;
+                        let setup = m.settings.course_setup;
+                        let level = format!("Level  {}", setup.level.label());
+                        if p.button(40., controls_top, half, &level, false) {
+                            selected = Some(Choice::CourseLevel);
+                        }
+                        if p.button(48. + half, controls_top, half, setup.twist.label(), false) {
+                            selected = Some(Choice::CourseTwist);
+                        }
+                        controls_top += 52.;
+                        // Riders sharing the screen: one team, or each for themselves.
+                        if m.frame
+                            .and_then(|s| s.gallery.as_ref())
+                            .is_some_and(peck_session::GalleryView::shared)
+                        {
+                            let pair = format!("Ride as  {}", setup.pair.label());
+                            if p.button(40., controls_top, bw, &pair, false) {
+                                selected = Some(Choice::CoursePair);
+                            }
+                            controls_top += 52.;
+                        }
                     }
                     if m.training.objective.is_some_and(|o| o.can_skip) {
                         if p.button(40., controls_top, bw, "Skip this step", false) {
@@ -3010,19 +3046,75 @@ fn field_guide(p: &mut Panel<'_>, screen: Rect, base: f32, settings: &Settings) 
     if p.button(inset, base + 583., 284., "Assault course", false) {
         return Some(Choice::Gallery);
     }
-    if p.button(inset + 300., base + 583., 200., "Gorge Run", false) {
+    if p.button(inset + 300., base + 583., 160., "Gorge Run", false) {
         return Some(Choice::GorgeRun);
     }
+    if p.button(inset + 470., base + 583., 160., "The Narrows", false) {
+        return Some(Choice::Narrows);
+    }
+    if p.button(inset + 640., base + 583., 172., "Daily gorge", false) {
+        return Some(Choice::DailyGorge);
+    }
+    // The gorge series: the best medal on each at the chosen level.
+    let level = settings.course_setup.level;
+    let series: Vec<String> = peck_session::gallery::SERIES
+        .iter()
+        .map(|map| {
+            let medal = settings
+                .course_medals
+                .get(&format!("{map:?}/{level:?}"))
+                .map_or("-", |m| m.label());
+            format!(
+                "{} {medal}",
+                if *map == peck_session::ArenaId::Narrows {
+                    "Narrows"
+                } else {
+                    "Gorge"
+                }
+            )
+        })
+        .collect();
     p.text(
-        inset + 516.,
-        base + 591.,
+        inset,
+        base + 635.,
         17.,
-        "The same runs every time: compare setups.",
+        &{
+            let (map, daily) = crate::ghost::daily(crate::ghost::today());
+            let course = if map == peck_session::ArenaId::Narrows {
+                "The Narrows"
+            } else {
+                "Gorge Run"
+            };
+            let twist = if daily.twist == peck_session::gallery::RunTwist::None {
+                String::new()
+            } else {
+                format!(" · {}", daily.twist.label())
+            };
+            format!(
+                "{}: {}      Today's daily gorge: {course} {}{twist}",
+                level.label(),
+                series.join("  ·  "),
+                daily.level.label()
+            )
+        },
         carbon,
         false,
     );
     p.button(inset + 491., base + 531., 121., "Back", false)
         .then_some(Choice::LeaveFieldGuide)
+}
+
+/// The ghost of your best run on this course, for the HUD.
+#[derive(Clone, Copy, Default)]
+pub struct GhostLine {
+    /// Seconds behind the ghost; less than nothing is ahead of it.
+    pub behind: Option<f32>,
+    /// The ghost's score.
+    pub best: Option<i32>,
+    /// This run beat it and is the ghost now.
+    pub beaten: bool,
+    /// The daily gorge's day, when riding it.
+    pub daily: Option<u64>,
 }
 
 #[derive(Clone, Default)]
@@ -7101,6 +7193,7 @@ fn paint_page_with(
                 ui,
                 Menu {
                     prior_course_best: CourseBest::default(),
+                    ghost: GhostLine::default(),
                     missed_gate: false,
                     spring_cue: None,
                     rooms: &[],
