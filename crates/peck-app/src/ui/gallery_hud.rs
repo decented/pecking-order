@@ -6,7 +6,7 @@ use super::*;
 use crate::gallery_runs::summaries;
 use peck_session::BEAM_SPEED;
 use peck_session::gallery::{
-    BoulderState, Drill, FALL_TICKS, FUSE_HITS, GateState, Medal, RunTwist, TargetKind,
+    BoulderState, Drill, FALL_TICKS, FUSE_HITS, GateState, Medal, Pair, RunTwist, TargetKind,
     charge_speed,
 };
 use peck_session::{ArenaId, EGG_FULL, GalleryView, TargetState};
@@ -84,8 +84,13 @@ pub(super) fn status(p: &Panel<'_>, g: &GalleryView, s: &Snapshot, m: &Menu<'_>)
                 .get(usize::from(section.max(1) - 1))
                 .copied()
                 .unwrap_or("");
+            let smashed = g
+                .boulders
+                .iter()
+                .filter(|b| matches!(b, BoulderState::Smashed { .. }))
+                .count();
             let rocks = if gorge {
-                format!("  ·  rockfalls {} of {}", g.stats.smashed, l.boulders.len())
+                format!("  ·  rockfalls {smashed} of {}", l.boulders.len())
             } else {
                 String::new()
             };
@@ -149,9 +154,50 @@ pub(super) fn status(p: &Panel<'_>, g: &GalleryView, s: &Snapshot, m: &Menu<'_>)
         };
         painter.circle_filled(Pos2::new(x, bar.center().y), 5., colour);
     }
+    if g.shared() {
+        standings(p, g);
+    }
     if g.finished.is_none() && !rockfall_banner(p, g, s, m) {
         course_banner(p, g, s);
     }
+}
+
+/// Riders sharing the course: the team's score in co-op, everyone's in
+/// versus, whose targets are whose, and the slipstream.
+fn standings(p: &Panel<'_>, g: &GalleryView) {
+    let painter = p.ui.painter();
+    painter.rect_filled(p.rect(20., 125., 360., 52.), 2., BACKING);
+    let you = usize::from(g.you);
+    // As the flags in `fairground` are coloured.
+    let mine = ["ORANGE", "TEAL", "PURPLE", "YELLOW"][you % 4];
+    let line = match g.setup.pair {
+        Pair::Coop => format!("CO-OP  ·  TEAM {}", g.score()),
+        Pair::Versus => g
+            .riders
+            .iter()
+            .enumerate()
+            .map(|(i, r)| format!("P{} {}", i + 1, r.score))
+            .collect::<Vec<_>>()
+            .join("   "),
+    };
+    p.text(32., 130., 18., &line, PAPER, true);
+    let note = match g.setup.pair {
+        Pair::Coop => format!("Yours fly {mine} flags: only you can drop them"),
+        Pair::Versus => format!("Yours fly {mine}  ·  shoot a rival's first for +50"),
+    };
+    let note = if g.drafting {
+        format!("SLIPSTREAM  ·  {note}")
+    } else {
+        note
+    };
+    p.text(
+        32.,
+        154.,
+        13.,
+        &note,
+        if g.drafting { MINT } else { PAPER },
+        false,
+    );
 }
 
 /// A banner above the sight.
@@ -330,7 +376,7 @@ fn rockfall_banner(p: &Panel<'_>, g: &GalleryView, s: &Snapshot, m: &Menu<'_>) -
     let w = p.ui.max_rect().width() / p.scale;
     let painter = p.ui.painter();
     let landed = g.tick >= since + FALL_TICKS;
-    let needed = g.setup.need(b);
+    let needed = g.egg_need(b);
     let need = charge_speed(needed);
     let egg_in_hand = s.own.kit.handheld() == Weapon::Egg;
     let charge = s.own.kit.charge;

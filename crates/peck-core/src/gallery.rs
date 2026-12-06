@@ -36,6 +36,9 @@ pub const TRACK_HALF: f32 = 7.;
 pub const LAPS: f32 = 2.;
 /// Eggs in the launcher at the start of a run.
 const EGGS: u8 = 30;
+/// The first pool seat's id: bots take ids from here, and on a course the
+/// pool seats are the targets.
+pub const POOL_FIRST: u64 = 1001;
 /// Where parked targets wait, out of sight under the floor.
 const PARK: Vec3 = Vec3::new(0., -40., 0.);
 /// Ticks a rockfall takes to come down; eggs pass it until it lands.
@@ -1070,6 +1073,16 @@ impl GalleryView {
         }
         self.own_score()
     }
+    /// The egg charge this rider's egg needs on `b`: in co-op, each of two
+    /// riders' eggs needs only a share of it.
+    pub fn egg_need(&self, b: &Boulder) -> u8 {
+        let need = u32::from(self.setup.need(b));
+        if self.shared() && self.setup.pair == Pair::Coop {
+            (need * PAIR_SHARE / 100) as u8
+        } else {
+            need as u8
+        }
+    }
     /// Riders sharing the course.
     pub fn shared(&self) -> bool {
         self.riders.len() > 1
@@ -1131,7 +1144,8 @@ impl Rules {
             map,
             practice: true,
             bots: POOL,
-            seats: POOL + 1,
+            // Up to four riders share a course on one screen.
+            seats: POOL + 4,
             ..Self::default()
         }
     }
@@ -1246,7 +1260,7 @@ impl Game {
             return false;
         };
         let Some(t) = target
-            .checked_sub(1001)
+            .checked_sub(POOL_FIRST)
             .and_then(|slot| course.slots.get(slot as usize).copied().flatten())
             .map(|index| &layout(course.map).targets[usize::from(index)])
         else {
@@ -1262,7 +1276,7 @@ impl Game {
             return true;
         };
         let Some(index) = target
-            .checked_sub(1001)
+            .checked_sub(POOL_FIRST)
             .and_then(|slot| course.slots.get(slot as usize).copied().flatten())
             .map(usize::from)
         else {

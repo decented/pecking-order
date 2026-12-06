@@ -130,6 +130,9 @@ fn guest_hud(p: &egui::Painter, rect: Rect, hud: &GuestHud, scale: f32) {
     );
     let centre = rect.center();
     let thrown = s.own.kit.foot_ticks > 0;
+    if let Some(g) = &s.gallery {
+        course_hud(p, rect, g, s, scale);
+    }
     if s.own.dead > 0 {
         p.rect_filled(rect, 0., Color32::from_rgba_unmultiplied(20, 30, 35, 140));
         let finished = s.outcome.is_some();
@@ -220,6 +223,9 @@ fn guest_hud(p: &egui::Painter, rect: Rect, hud: &GuestHud, scale: f32) {
         &weapon,
         PAPER,
     );
+    if s.gallery.is_some() {
+        return;
+    }
     let mut ranked = hud.scores.clone();
     ranked.sort_by_key(|e| std::cmp::Reverse(e.frags));
     if let Some(i) = ranked.iter().position(|e| e.id == s.id) {
@@ -235,6 +241,106 @@ fn guest_hud(p: &egui::Painter, rect: Rect, hud: &GuestHud, scale: f32) {
             22.,
             &line,
             PAPER,
+        );
+    }
+}
+
+/// A couch rider's course: where they are, the score, whose targets are
+/// theirs, and the one thing to act on now.
+fn course_hud(
+    p: &egui::Painter,
+    rect: Rect,
+    g: &peck_session::GalleryView,
+    s: &Snapshot,
+    scale: f32,
+) {
+    use peck_session::gallery::{BoulderState, Pair};
+    let font = |size: f32| FontId::proportional(size * scale);
+    let text = |pos: Pos2, align: Align2, size: f32, text: &str, color: Color32| {
+        p.text(pos, align, text, font(size), color);
+    };
+    let pad = 14. * scale;
+    let l = g.layout();
+    let left = rect.left() + pad + 44. * scale;
+    let top = rect.top() + pad;
+    let mine = ["ORANGE", "TEAL", "PURPLE", "YELLOW"][usize::from(g.you) % 4];
+    let headline = match g.finished {
+        Some(_) if g.blocked_by.is_some() => "BLOCKED".to_owned(),
+        Some(_) if g.caught => "CAUGHT BY THE STORM".to_owned(),
+        Some(_) if g.shattered => "SHATTERED".to_owned(),
+        Some(_) => format!("CLEARED  {:.1} s", g.elapsed()),
+        None if g.started.is_none() => "DROP IN".to_owned(),
+        None => {
+            let section = g.section();
+            l.sections
+                .get(usize::from(section.max(1) - 1))
+                .copied()
+                .unwrap_or("")
+                .to_uppercase()
+        }
+    };
+    text(pos2(left, top), Align2::LEFT_TOP, 20., &headline, PAPER);
+    let score = match g.setup.pair {
+        Pair::Coop if g.shared() => format!("Team {}  ·  yours fly {mine}", g.score()),
+        _ => format!("{} points  ·  yours fly {mine}", g.own_score()),
+    };
+    text(
+        pos2(left, top + 26. * scale),
+        Align2::LEFT_TOP,
+        14.,
+        &score,
+        PAPER,
+    );
+    // Progress down the course.
+    let bar = Rect::from_min_size(
+        pos2(left, top + 48. * scale),
+        vec2(180. * scale, 6. * scale),
+    );
+    p.rect_filled(bar, 2., Color32::from_gray(60));
+    let mut done = bar;
+    done.set_width(bar.width() * (g.best / g.length()).clamp(0., 1.));
+    p.rect_filled(done, 2., MINT);
+    // The one thing to act on.
+    let warning = if g.finished.is_some() {
+        Some(("Retry rides again for everyone".to_owned(), PAPER))
+    } else if g.stung_at.is_some_and(|at| g.tick.saturating_sub(at) < 90) {
+        Some(("HIT  -75".to_owned(), ORANGE))
+    } else if !g.shots.is_empty() {
+        Some(("INCOMING  ·  slide or hop".to_owned(), ORANGE))
+    } else if let Some((_, b, BoulderState::Down { .. })) = g.next_boulder()
+        && b.along - g.along < 120.
+    {
+        let need = u32::from(g.egg_need(b));
+        let charge = u32::from(s.own.kit.charge);
+        let colour = if charge >= need { MINT } else { ORANGE };
+        Some((
+            format!(
+                "ROCKFALL {:.0} m  ·  egg {charge}% of {need}%{}",
+                b.along - g.along,
+                if g.shared() && g.setup.pair == Pair::Coop {
+                    " · both throw"
+                } else {
+                    ""
+                }
+            ),
+            colour,
+        ))
+    } else if let (Some(at), Some(c)) = (g.chase_at, l.chase)
+        && at < c.to
+    {
+        Some((format!("DUST STORM {:.0} m behind", g.along - at), ORANGE))
+    } else if g.drafting {
+        Some(("SLIPSTREAM".to_owned(), MINT))
+    } else {
+        None
+    };
+    if let Some((line, colour)) = warning {
+        text(
+            pos2(rect.center().x, rect.top() + rect.height() * 0.22),
+            Align2::CENTER_CENTER,
+            18.,
+            &line,
+            colour,
         );
     }
 }
