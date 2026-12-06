@@ -96,7 +96,7 @@ pub(super) fn race_program(
     }
     let entries = [
         ("Arena skirmish", Choice::SelectSkirmish),
-        ("Movement course", Choice::Practice),
+        ("Courses", Choice::Courses),
         ("Rider garage", Choice::Garage),
         ("Host LAN match", Choice::SelectHost),
         ("Join LAN match", Choice::Browse),
@@ -133,7 +133,7 @@ pub(super) fn race_program(
                 if active { stock } else { carbon },
                 true,
             );
-            if choice != Choice::Practice && !(choice == Choice::SelectSkirmish && w < 200.) {
+            if w > 200. && choice != Choice::Quit {
                 let right = p.xy(x + w - 18., y + 21.);
                 let pen = Stroke::new(p.scale * 1.7, if active { stock } else { green });
                 for (a, b) in [
@@ -149,8 +149,8 @@ pub(super) fn race_program(
         };
         // Make the left item first so Tab and the D-pad read each row left to right.
         let (width, beside) = match choice {
-            Choice::Quit => (101., Some((156., 193., "Replays", Choice::ReplayLibrary))),
-            Choice::Practice => (171., Some((220., 129., "Field guide", Choice::FieldGuide))),
+            Choice::Garage => (171., Some((220., 129., "Replays", Choice::ReplayLibrary))),
+            Choice::Courses => (171., Some((220., 129., "Field guide", Choice::FieldGuide))),
             Choice::SelectSkirmish => (
                 171.,
                 Some((220., 129., "Basic training", Choice::BasicTraining)),

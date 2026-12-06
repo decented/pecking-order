@@ -35,6 +35,8 @@ mod replay_library;
 use replay_library::replay_library;
 mod cup;
 use cup::cup_card;
+pub mod courses;
+use courses::courses_menu;
 mod garage;
 use garage::garage_menu;
 const PICKUP_MARKER_HEIGHT: f32 = 1.65;
@@ -47,6 +49,7 @@ pub enum Page {
     TrainingDone,
     Cup,
     FieldGuide,
+    Courses,
     SkirmishSelect,
     HostSelect,
     Intro,
@@ -107,6 +110,16 @@ pub enum Choice {
     CourseTwist,
     CoursePair,
     DailyGorge,
+    /// The Courses page.
+    Courses,
+    /// Choose a course on the Courses page; choosing it again rides it.
+    PickCourse(u8),
+    SetCourseLevel(u8),
+    SetCourseTwist(u8),
+    SetSteering(u8),
+    SetDrift(u8),
+    /// Ride the course chosen on the Courses page.
+    RideCourse,
     ReconnectAudio,
     Garage,
     Advanced,
@@ -370,6 +383,8 @@ pub struct Settings {
     pub course_setup: peck_session::gallery::Setup,
     /// The best medal on each course at each level, by "course/level".
     pub course_medals: std::collections::BTreeMap<String, peck_session::gallery::Medal>,
+    /// The course last chosen on the Courses page.
+    pub course_pick: u8,
 }
 impl Default for Settings {
     fn default() -> Self {
@@ -437,6 +452,7 @@ impl Default for Settings {
             drift: Default::default(),
             course_setup: Default::default(),
             course_medals: Default::default(),
+            course_pick: 0,
         }
     }
 }
@@ -1245,7 +1261,7 @@ pub fn paint(ui: &mut Ui, m: Menu<'_>) -> Option<Choice> {
             .button(x + 41., y + 172., 192., label, false)
             .then_some(Choice::CancelSceneLoad);
     }
-    if !m.world_visible && !matches!(m.page, Page::Home | Page::FieldGuide) {
+    if !m.world_visible && !matches!(m.page, Page::Home | Page::FieldGuide | Page::Courses) {
         let aspect = screen.width() / screen.height();
         let source = m.menu_art.aspect_ratio();
         let half = vec2((aspect / source).min(1.), (source / aspect).min(1.)) * 0.5;
@@ -1378,6 +1394,9 @@ pub fn paint(ui: &mut Ui, m: Menu<'_>) -> Option<Choice> {
     if m.page == Page::FieldGuide {
         return field_guide(&mut p, screen, base, m.settings);
     }
+    if m.page == Page::Courses {
+        return courses_menu(&mut p, screen, base, &m);
+    }
     if m.page == Page::ReplayLibrary {
         return replay_library(&mut p, screen, base, m);
     }
@@ -1476,6 +1495,9 @@ pub fn paint(ui: &mut Ui, m: Menu<'_>) -> Option<Choice> {
                         _ if m.heat || m.from_cup => "Again to forfeit the heat",
                         _ => "Again to leave the match",
                     };
+                    // A course's retry sits by Resume, where it's wanted most.
+                    let retry = practice.then_some(("Retry course", Choice::RetryCourse));
+                    let extra = if retry.is_some() { 52. } else { 0. };
                     for (j, (label, act)) in [
                         ("Resume", Choice::Resume),
                         ("Settings", Choice::Settings),
@@ -1508,11 +1530,17 @@ pub fn paint(ui: &mut Ui, m: Menu<'_>) -> Option<Choice> {
                     ]
                     .into_iter()
                     .enumerate()
+                    .flat_map(|(j, item)| {
+                        // Retry goes second, then the rest move down.
+                        let first = (j == 1).then_some(retry).flatten();
+                        first.into_iter().chain(std::iter::once(item))
+                    })
+                    .enumerate()
                     {
                         let y = base + 185. + j as f32 * 52.;
                         let chosen = if act == Choice::Resume {
                             p.primary_button(40., y, bw, label)
-                        } else if j == 2 && live {
+                        } else if act != Choice::Settings && act != Choice::RetryCourse && live {
                             p.confirm_button(40., y, bw, label, leave_again)
                         } else {
                             p.button(40., y, bw, label, false)
@@ -1523,7 +1551,7 @@ pub fn paint(ui: &mut Ui, m: Menu<'_>) -> Option<Choice> {
                     }
                     if p.button(
                         40.,
-                        base + 338.,
+                        base + 338. + extra,
                         bw,
                         &format!(
                             "Camera   {}    [{}]",
@@ -1538,10 +1566,11 @@ pub fn paint(ui: &mut Ui, m: Menu<'_>) -> Option<Choice> {
                     ) {
                         selected = Some(Choice::RideCamera);
                     }
-                    let mut controls_top = base + 386.;
+                    let mut controls_top = base + 386. + extra;
                     if m.frame.is_some_and(|s| s.twists.breakaway()) {
                         let half = (bw - 8.) * 0.5;
-                        if p.button(40., controls_top, half, m.settings.steering.label(), false) {
+                        let steer = format!("Steer  {}", courses::steering_short(m.settings.steering));
+                        if p.button(40., controls_top, half, &steer, false) {
                             selected = Some(Choice::SteeringScheme);
                         }
                         let drift = format!("Drift  {}", m.settings.drift.label());
@@ -1579,14 +1608,9 @@ pub fn paint(ui: &mut Ui, m: Menu<'_>) -> Option<Choice> {
                         }
                         controls_top += 52.;
                     }
-                    if practice || m.target_practice {
-                        let (label, action) = if practice {
-                            ("Retry course", Choice::RetryCourse)
-                        } else {
-                            ("Restart range", Choice::Rematch)
-                        };
-                        if p.button(40., controls_top, bw, label, false) {
-                            selected = Some(action);
+                    if m.target_practice {
+                        if p.button(40., controls_top, bw, "Restart range", false) {
+                            selected = Some(Choice::Rematch);
                         }
                         controls_top += 52.;
                     } else if live && m.lan_role.is_none() && !m.heat && !m.from_cup {
@@ -1889,7 +1913,7 @@ pub fn paint(ui: &mut Ui, m: Menu<'_>) -> Option<Choice> {
                         egui::Slider::new(&mut m.settings.bots, 1..=15),
                     );
                     accessible_name(bots, "Skirmish bots");
-                    if p.button(40., base + 426., bw, "Graphics and audio", false) {
+                    if p.button(40., base + 426., bw, "Game options", false) {
                         return Some(Choice::Advanced);
                     }
                     if p.button(40., base + 473., 122., "Controls", false) {
@@ -2088,7 +2112,7 @@ pub fn paint(ui: &mut Ui, m: Menu<'_>) -> Option<Choice> {
                     if p.primary_button(40., base + 322., bw, "Try again") {
                         return Some(Choice::TargetPractice);
                     }
-                    if p.button(40., base + 377., bw, "Field guide", false) {
+                    if p.button(40., base + 377., bw, "Courses", false) {
                         return Some(Choice::LeaveTargetPractice);
                     }
                 }
@@ -3032,77 +3056,20 @@ fn field_guide(p: &mut Panel<'_>, screen: Rect, base: f32, settings: &Settings) 
         inset,
         base + 485.,
         19.,
-        "Ride the movement course, practise on the firing range or learn combat in Basic training.",
+        "Learn to ride in Basic training, then try the movement course, the firing range and the gorges in Courses.",
         carbon,
         false,
     );
-    if p.primary_button(inset, base + 531., 284., "Ride the movement course") {
-        return Some(Choice::Practice);
-    }
-    if p.button(inset + 300., base + 531., 176., "Firing range", false) {
-        return Some(Choice::TargetPractice);
-    }
-    if p.button(inset + 626., base + 531., 186., "Basic training", false) {
+    if p.primary_button(inset, base + 531., 230., "Basic training") {
         return Some(Choice::BasicTraining);
     }
-    if p.button(inset, base + 583., 284., "Assault course", false) {
-        return Some(Choice::Gallery);
+    if p.button(inset + 246., base + 531., 284., "Ride the movement course", false) {
+        return Some(Choice::Practice);
     }
-    if p.button(inset + 300., base + 583., 160., "Gorge Run", false) {
-        return Some(Choice::GorgeRun);
+    if p.button(inset + 546., base + 531., 150., "Courses", false) {
+        return Some(Choice::Courses);
     }
-    if p.button(inset + 470., base + 583., 160., "The Narrows", false) {
-        return Some(Choice::Narrows);
-    }
-    if p.button(inset + 640., base + 583., 172., "Daily gorge", false) {
-        return Some(Choice::DailyGorge);
-    }
-    // The gorge series: the best medal on each at the chosen level.
-    let level = settings.course_setup.level;
-    let series: Vec<String> = peck_session::gallery::SERIES
-        .iter()
-        .map(|map| {
-            let medal = settings
-                .course_medals
-                .get(&format!("{map:?}/{level:?}"))
-                .map_or("-", |m| m.label());
-            format!(
-                "{} {medal}",
-                if *map == peck_session::ArenaId::Narrows {
-                    "Narrows"
-                } else {
-                    "Gorge"
-                }
-            )
-        })
-        .collect();
-    p.text(
-        inset,
-        base + 635.,
-        17.,
-        &{
-            let (map, daily) = crate::ghost::daily(crate::ghost::today());
-            let course = if map == peck_session::ArenaId::Narrows {
-                "The Narrows"
-            } else {
-                "Gorge Run"
-            };
-            let twist = if daily.twist == peck_session::gallery::RunTwist::None {
-                String::new()
-            } else {
-                format!(" · {}", daily.twist.label())
-            };
-            format!(
-                "{}: {}      Today's daily gorge: {course} {}{twist}",
-                level.label(),
-                series.join("  ·  "),
-                daily.level.label()
-            )
-        },
-        carbon,
-        false,
-    );
-    p.button(inset + 491., base + 531., 121., "Back", false)
+    p.button(inset + 712., base + 531., 121., "Back", false)
         .then_some(Choice::LeaveFieldGuide)
 }
 
@@ -5739,7 +5706,7 @@ mod race_hud_tests {
                     .is_some_and(|value| value.contains("Move the mouse to aim."))
         }));
         assert!(nodes.iter().any(|(_, node)| {
-            node.role() == Role::Button && node.label() == Some("Firing range")
+            node.role() == Role::Button && node.label() == Some("Courses")
         }));
     }
 
