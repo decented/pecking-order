@@ -121,7 +121,9 @@ fn gallery_autopilot(
         .targets
         .iter()
         .zip(&view.targets)
-        .filter(|(t, s)| !t.egg && matches!(s, peck_session::TargetState::Up { .. }))
+        .filter(|(t, s)| {
+            !t.egg && !t.kind.innocent() && matches!(s, peck_session::TargetState::Up { .. })
+        })
         .map(|(t, _)| t.place(0) + glam::Vec3::Y * 0.55)
         .filter(|at| at.distance(eye) < 45.)
         .min_by(|a, b| a.distance(eye).total_cmp(&b.distance(eye)));
