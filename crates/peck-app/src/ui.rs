@@ -1482,8 +1482,10 @@ pub fn paint(ui: &mut Ui, m: Menu<'_>) -> Option<Choice> {
                         (
                             if m.training.active {
                                 "Leave training"
-                            } else if m.target_practice || gallery {
-                                "Field guide"
+                            } else if gallery {
+                                "Leave course"
+                            } else if m.target_practice {
+                                "Leave range"
                             } else if m.heat || m.from_cup {
                                 "Return to Cup"
                             } else if m.lan_role == Some(LanRole::Host) {

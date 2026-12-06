@@ -683,7 +683,7 @@ pub(super) fn results(p: &Panel<'_>, screen: Rect, scale: f32, g: &GalleryView, 
         y + 392.,
         14.,
         &format!(
-            "{} rides again  ·  Esc to change steering  ·  every run is saved to gallery-runs.csv",
+            "{} rides again  ·  Esc to change steering or leave  ·  every run is saved to gallery-runs.csv",
             m.settings.key(9)
         ),
         MINT,
