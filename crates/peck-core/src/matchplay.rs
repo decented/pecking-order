@@ -932,8 +932,11 @@ impl Game {
             crossings: Vec::new(),
             joined: Vec::new(),
             breakaway: (schema >= BREAKAWAY_VERSION).then(Default::default),
-            gallery: (schema >= GALLERY_VERSION)
-                .then(|| gallery.then(|| gallery::Course::new(rules.map))),
+            gallery: (schema >= GALLERY_VERSION).then(|| {
+                gallery.then(|| {
+                    gallery::Course::new(rules.map, gallery::Setup::from_byte(rules.difficulty))
+                })
+            }),
         };
         for n in 0..rules.bots {
             let id = 1001 + n as u64;
