@@ -415,6 +415,8 @@ fn arena_vertices(map: ArenaId) -> Result<Vec<Vertex>, String> {
 pub(crate) mod fairground;
 #[path = "gorge_npcs.rs"]
 mod gorge_npcs;
+#[path = "gorge_props.rs"]
+mod gorge_props;
 #[path = "rider_shadow.rs"]
 mod rider_shadow;
 #[path = "stadium.rs"]

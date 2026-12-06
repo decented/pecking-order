@@ -2811,6 +2811,7 @@ pub(super) fn landscape(v: &mut Vec<Vertex>, map: peck_session::ArenaId) {
     if peck_session::gallery::is_course(map) {
         // The course's own dressing: every detail level needs it.
         super::fairground::dress(v, map);
+        super::gorge_props::dress(v, map);
     }
     if matches!(
         map,
