@@ -60,6 +60,15 @@ fn capture_narrows() -> Result<()> {
 
 #[test]
 #[ignore = "requires a GPU and PECK_CAPTURE_DIR"]
+fn capture_npcs() -> Result<()> {
+    for (map, end) in [(ArenaId::GorgeRun, 890.), (ArenaId::Narrows, 700.)] {
+        ride(map, (Vec3::new(0., 300., 300.), Vec3::ZERO), &[], &[], Some(end))?;
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires a GPU and PECK_CAPTURE_DIR"]
 fn capture_gorge() -> Result<()> {
     ride_and_capture(
         ArenaId::GorgeRun,
@@ -101,6 +110,19 @@ fn ride_and_capture(
     overview: (Vec3, Vec3),
     marks: &[(f32, &str)],
     smash: &[(usize, f32)],
+) -> Result<()> {
+    ride(map, overview, marks, smash, None)
+}
+
+/// Ride `map`'s line as [`ride_and_capture`] does, and, with `npcs` set to
+/// the end of the line, close views of each baddie as it pops up, stands,
+/// and goes down.
+fn ride(
+    map: ArenaId,
+    overview: (Vec3, Vec3),
+    marks: &[(f32, &str)],
+    smash: &[(usize, f32)],
+    npcs: Option<f32>,
 ) -> Result<()> {
     let l = layout(map);
     let dir = std::path::PathBuf::from(std::env::var("PECK_CAPTURE_DIR")?);
@@ -231,7 +253,8 @@ fn ride_and_capture(
     let mut along = -l.run_up;
     let mut next = 0;
     let mut killed = false;
-    while next < marks.len() {
+    let mut downed = std::collections::HashSet::new();
+    while next < marks.len() || npcs.is_some_and(|end| along < end) {
         along += speed * DT;
         let (pos, dir) = l.on_line(along);
         game.place_for_capture(1, pos + Vec3::Y * 0.004, dir * speed);
@@ -259,7 +282,55 @@ fn ride_and_capture(
             game.knock_down_for_capture(1001 + u64::from(seat));
             killed = true;
         }
-        let (mark, name) = marks[next];
+        if npcs.is_some() {
+            let view = game.gallery_view().unwrap();
+            let rider = l.on_line(along).0;
+            for (i, (t, state)) in l.targets.iter().zip(&view.targets).enumerate() {
+                let kind = match t.kind {
+                    gallery::TargetKind::Coyote => "coyote",
+                    gallery::TargetKind::Fed => "fed",
+                    gallery::TargetKind::Miner => "prospector",
+                    _ => continue,
+                };
+                let (place, label) = match *state {
+                    TargetState::Up { since, seat } => {
+                        let age = game.tick_no - since;
+                        if age == 44 && t.kind != gallery::TargetKind::Miner {
+                            game.knock_down_for_capture(1001 + u64::from(seat));
+                            downed.insert(i);
+                        }
+                        if ![6, 18, 30, 42].contains(&age) {
+                            continue;
+                        }
+                        (t.place(age), format!("up-{age:02}"))
+                    }
+                    TargetState::Hit { at, after } if downed.contains(&i) => {
+                        let age = game.tick_no - at;
+                        if ![8, 20, 40].contains(&age) {
+                            continue;
+                        }
+                        (t.place(after), format!("down-{age:02}"))
+                    }
+                    _ => continue,
+                };
+                let s = snap(&game);
+                let from = (rider - place).with_y(0.).normalize_or_zero();
+                let side = Vec3::new(from.z, 0., -from.x);
+                let eye = place + from * 4.2 + side * 1.6 + Vec3::Y * 1.5;
+                shoot(
+                    &s,
+                    Camera::Vantage {
+                        eye: graphics(eye),
+                        target: graphics(place + Vec3::Y * 0.8),
+                        fov: 45.,
+                    },
+                    &format!("npc-{}-{i:02}-{kind}-{label}", map_name(map)),
+                )?;
+            }
+        }
+        let Some(&(mark, name)) = marks.get(next) else {
+            continue;
+        };
         if along >= mark {
             next += 1;
             let mut s = snap(&game);

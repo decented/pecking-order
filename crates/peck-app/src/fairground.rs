@@ -462,7 +462,14 @@ pub(super) fn targets(view: &GalleryView, out: &mut Vec<Vertex>, eye: Vec3) {
                 TargetState::Up { since, .. } => tick.saturating_sub(since),
                 _ => 0,
             };
-            cut_out(out, t, base, age, up, face, eye);
+            // The gorges' baddies are drawn as characters.
+            let character = matches!(
+                t.kind,
+                TargetKind::Coyote | TargetKind::Fed | TargetKind::Miner
+            ) && super::gorge_npcs::drawn(view.map);
+            if !character {
+                cut_out(out, t, base, age, up, face, eye);
+            }
             if matches!(state, TargetState::Up { .. })
                 && let Some(lane) = view.key(index)
             {
@@ -474,11 +481,13 @@ pub(super) fn targets(view: &GalleryView, out: &mut Vec<Vertex>, eye: Vec3) {
                 }
                 if t.shoots && (SHOT_AFTER.saturating_sub(18)..SHOT_AFTER).contains(&age) {
                     // The flash before he fires.
-                    let flash = graphics(base + Vec3::Y * 1.5);
+                    // At the muzzle: a character holds his pistol out in front.
+                    let (height, reach) = if character { (1.45, 0.8) } else { (1.5, 0.3) };
+                    let flash = graphics(base + Vec3::Y * height);
                     let toward = (eye - flash).normalize_or_zero();
                     let right = Vec3::Y.cross(toward).normalize_or_zero();
                     let blink = if (age / 3) % 2 == 0 { GOLD } else { WHITE };
-                    disc(out, flash + toward * 0.3, right, Vec3::Y, 0.35, blink, true);
+                    disc(out, flash + toward * reach, right, Vec3::Y, 0.3, blink, true);
                 }
             }
             continue;
