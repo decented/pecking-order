@@ -253,7 +253,7 @@ fn track_texture(
 pub fn check_arena() -> Result<(), String> {
     ArenaId::ALL
         .into_iter()
-        .chain([ArenaId::Gallery, ArenaId::GorgeRun])
+        .chain([ArenaId::Gallery, ArenaId::GorgeRun, ArenaId::Narrows])
         .try_for_each(|id| arena_vertices(id).map(|_| ()))
 }
 /// One arena piece: its collision hull, material, render-space corners and triangles.
@@ -285,7 +285,7 @@ fn model_pieces(map: ArenaId) -> Result<Vec<Piece>, String> {
         ArenaId::Coop => ARENA,
         ArenaId::RedGorge => include_bytes!("../../../assets/runtime/red-gorge.glb"),
         ArenaId::Thornwatch => include_bytes!("../../../assets/runtime/thornwatch.glb"),
-        ArenaId::Gallery | ArenaId::GorgeRun => return Ok(hull_pieces(map)),
+        ArenaId::Gallery | ArenaId::GorgeRun | ArenaId::Narrows => return Ok(hull_pieces(map)),
     })?;
     let blob = doc.blob.as_deref().ok_or("Empty arena GLB")?;
     let mut pieces = Vec::new();
@@ -1297,9 +1297,10 @@ impl Scene {
         let sun = track_shadow::Sunlight::new(d);
         let mut maps = Vec::new();
         // In ArenaId order: the three arenas, then the courses.
-        for map in ArenaId::ALL
-            .into_iter()
-            .chain([ArenaId::Gallery, ArenaId::GorgeRun])
+        for map in
+            ArenaId::ALL
+                .into_iter()
+                .chain([ArenaId::Gallery, ArenaId::GorgeRun, ArenaId::Narrows])
         {
             // Share the course between both recordings' spring layouts in one draw.
             let mut v = Vec::new();
@@ -2357,7 +2358,9 @@ impl Scene {
                 ArenaId::RedGorge => (Vec3::new(-59., 34., 87.), Vec3::new(1., 4., -4.)),
                 ArenaId::Thornwatch => (Vec3::new(55., 29., 74.), Vec3::new(-3., 5., -5.)),
                 ArenaId::Gallery => (Vec3::new(70., 40., 100.), Vec3::new(0., 2., 0.)),
-                ArenaId::GorgeRun => (Vec3::new(0., 160., 260.), Vec3::new(0., 0., 0.)),
+                ArenaId::GorgeRun | ArenaId::Narrows => {
+                    (Vec3::new(0., 160., 260.), Vec3::new(0., 0., 0.))
+                }
             };
             let drift = Vec3::X * (clock * 0.09).sin() * 2.;
             let side = (target - eye).cross(Vec3::Y).normalize();
@@ -2561,7 +2564,7 @@ impl Scene {
             let lateral = foot.back.cross(Vec3::Y) * foot.side;
             let dust = match self.map {
                 ArenaId::Thornwatch | ArenaId::Gallery => [0.63, 0.57, 0.37],
-                ArenaId::RedGorge | ArenaId::GorgeRun => [0.84, 0.62, 0.45],
+                ArenaId::RedGorge | ArenaId::GorgeRun | ArenaId::Narrows => [0.84, 0.62, 0.45],
                 ArenaId::Coop => [0.89, 0.72, 0.52],
             };
             for i in 0..(2 + usize::from(settings.effects.min(2))) {

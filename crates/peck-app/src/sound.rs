@@ -875,7 +875,7 @@ fn redline_whine(s: &Snapshot) -> (f32, f32) {
 fn venue_index(map: ArenaId) -> usize {
     match map {
         ArenaId::Gallery => ArenaId::Thornwatch as usize,
-        ArenaId::GorgeRun => ArenaId::RedGorge as usize,
+        ArenaId::GorgeRun | ArenaId::Narrows => ArenaId::RedGorge as usize,
         map => map as usize,
     }
 }

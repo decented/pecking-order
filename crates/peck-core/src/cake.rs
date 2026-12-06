@@ -98,8 +98,8 @@ pub fn cake_spawns(map: ArenaId) -> [Vec3; 3] {
             Vec3::new(4., 0., 52.),
         ],
         // Never a cake match; the infields of the eight, or the canyon floor.
-        ArenaId::GorgeRun => {
-            let (x, y, z, _) = crate::gallery::gorge::SPAWN;
+        ArenaId::GorgeRun | ArenaId::Narrows => {
+            let (x, y, z, _) = crate::gallery::layout(map).spawn;
             [Vec3::new(x, y, z); 3]
         }
         ArenaId::Gallery => [

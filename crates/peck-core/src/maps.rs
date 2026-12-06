@@ -13,6 +13,9 @@ pub enum ArenaId {
     /// The Gorge Run: a one-way canyon course whose rockfalls only fall to
     /// an egg charged at a full gallop (v55). Never in a match either.
     GorgeRun,
+    /// The Narrows: the second gorge, with feds who fire back, fuses that
+    /// need a held beam and a dust storm on the rider's heels (v56).
+    Narrows,
 }
 impl std::str::FromStr for ArenaId {
     type Err = &'static str;
@@ -24,6 +27,7 @@ impl std::str::FromStr for ArenaId {
             "thornwatch" => Ok(Self::Thornwatch),
             "gallery" => Ok(Self::Gallery),
             "gorge-run" => Ok(Self::GorgeRun),
+            "narrows" => Ok(Self::Narrows),
             _ => Err("Choose coop, red-gorge, or thornwatch."),
         }
     }
@@ -37,6 +41,7 @@ impl ArenaId {
             Self::Thornwatch => "Thornwatch",
             Self::Gallery => "Gallop Gallery",
             Self::GorgeRun => "Gorge Run",
+            Self::Narrows => "The Narrows",
         }
     }
     pub fn description(self) -> &'static str {
@@ -54,6 +59,9 @@ impl ArenaId {
             Self::GorgeRun => {
                 "Drop into the canyon. Rockfalls only break under an egg charged at a full gallop."
             }
+            Self::Narrows => {
+                "Feds fire back, fuses want a held beam, and a dust storm rides your heels."
+            }
         }
     }
     pub fn hulls(self) -> &'static [arena::Hull] {
@@ -63,6 +71,7 @@ impl ArenaId {
             Self::Thornwatch => arena::OUTPOST,
             Self::Gallery => arena::GALLERY,
             Self::GorgeRun => arena::GORGE_RUN,
+            Self::Narrows => arena::NARROWS_RUN,
         }
     }
     pub fn pads(self) -> &'static [(Item, Vec3); 9] {
@@ -94,6 +103,7 @@ impl ArenaId {
             Self::Thornwatch => &T,
             Self::Gallery => &crate::gallery::PADS,
             Self::GorgeRun => &crate::gallery::GORGE_PADS,
+            Self::Narrows => &crate::gallery::NARROWS_PADS,
         }
     }
     pub fn signs(self) -> &'static [Vec3; 6] {
@@ -119,6 +129,7 @@ impl ArenaId {
             Self::Thornwatch => &T,
             Self::Gallery => &crate::gallery::SIGNS,
             Self::GorgeRun => &crate::gallery::GORGE_SIGNS,
+            Self::Narrows => &crate::gallery::NARROWS_SIGNS,
         }
     }
 }

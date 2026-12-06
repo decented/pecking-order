@@ -394,6 +394,7 @@ pub static TARGETS: &[Target] = &[
         egg: false,
         kind: TargetKind::Board,
         drill: Drill::Ahead,
+        shoots: false,
     },
     Target {
         section: 1,
@@ -405,6 +406,7 @@ pub static TARGETS: &[Target] = &[
         egg: false,
         kind: TargetKind::Board,
         drill: Drill::Ahead,
+        shoots: false,
     },
     Target {
         section: 1,
@@ -416,6 +418,7 @@ pub static TARGETS: &[Target] = &[
         egg: false,
         kind: TargetKind::Board,
         drill: Drill::Ahead,
+        shoots: false,
     },
     Target {
         section: 1,
@@ -427,6 +430,7 @@ pub static TARGETS: &[Target] = &[
         egg: false,
         kind: TargetKind::Board,
         drill: Drill::Ahead,
+        shoots: false,
     },
     Target {
         section: 2,
@@ -438,6 +442,7 @@ pub static TARGETS: &[Target] = &[
         egg: false,
         kind: TargetKind::Board,
         drill: Drill::Side,
+        shoots: false,
     },
     Target {
         section: 2,
@@ -449,6 +454,7 @@ pub static TARGETS: &[Target] = &[
         egg: false,
         kind: TargetKind::Board,
         drill: Drill::Side,
+        shoots: false,
     },
     Target {
         section: 2,
@@ -460,6 +466,7 @@ pub static TARGETS: &[Target] = &[
         egg: false,
         kind: TargetKind::Board,
         drill: Drill::Side,
+        shoots: false,
     },
     Target {
         section: 3,
@@ -471,6 +478,7 @@ pub static TARGETS: &[Target] = &[
         egg: false,
         kind: TargetKind::Board,
         drill: Drill::Side,
+        shoots: false,
     },
     Target {
         section: 3,
@@ -482,6 +490,7 @@ pub static TARGETS: &[Target] = &[
         egg: false,
         kind: TargetKind::Board,
         drill: Drill::Side,
+        shoots: false,
     },
     Target {
         section: 3,
@@ -493,6 +502,7 @@ pub static TARGETS: &[Target] = &[
         egg: false,
         kind: TargetKind::Board,
         drill: Drill::Side,
+        shoots: false,
     },
     Target {
         section: 4,
@@ -504,6 +514,7 @@ pub static TARGETS: &[Target] = &[
         egg: false,
         kind: TargetKind::Board,
         drill: Drill::Ahead,
+        shoots: false,
     },
     Target {
         section: 4,
@@ -515,6 +526,7 @@ pub static TARGETS: &[Target] = &[
         egg: false,
         kind: TargetKind::Board,
         drill: Drill::Ahead,
+        shoots: false,
     },
     Target {
         section: 4,
@@ -526,6 +538,7 @@ pub static TARGETS: &[Target] = &[
         egg: false,
         kind: TargetKind::Board,
         drill: Drill::Ahead,
+        shoots: false,
     },
     Target {
         section: 4,
@@ -537,6 +550,7 @@ pub static TARGETS: &[Target] = &[
         egg: false,
         kind: TargetKind::Board,
         drill: Drill::Ahead,
+        shoots: false,
     },
     Target {
         section: 5,
@@ -548,6 +562,7 @@ pub static TARGETS: &[Target] = &[
         egg: false,
         kind: TargetKind::Board,
         drill: Drill::Side,
+        shoots: false,
     },
     Target {
         section: 5,
@@ -559,6 +574,7 @@ pub static TARGETS: &[Target] = &[
         egg: false,
         kind: TargetKind::Board,
         drill: Drill::Side,
+        shoots: false,
     },
     Target {
         section: 5,
@@ -570,6 +586,7 @@ pub static TARGETS: &[Target] = &[
         egg: false,
         kind: TargetKind::Board,
         drill: Drill::Side,
+        shoots: false,
     },
     Target {
         section: 6,
@@ -581,6 +598,7 @@ pub static TARGETS: &[Target] = &[
         egg: false,
         kind: TargetKind::Board,
         drill: Drill::Side,
+        shoots: false,
     },
     Target {
         section: 6,
@@ -592,6 +610,7 @@ pub static TARGETS: &[Target] = &[
         egg: false,
         kind: TargetKind::Board,
         drill: Drill::Side,
+        shoots: false,
     },
     Target {
         section: 6,
@@ -603,6 +622,7 @@ pub static TARGETS: &[Target] = &[
         egg: false,
         kind: TargetKind::Board,
         drill: Drill::Side,
+        shoots: false,
     },
     Target {
         section: 7,
@@ -614,6 +634,7 @@ pub static TARGETS: &[Target] = &[
         egg: false,
         kind: TargetKind::Board,
         drill: Drill::High,
+        shoots: false,
     },
     Target {
         section: 7,
@@ -625,6 +646,7 @@ pub static TARGETS: &[Target] = &[
         egg: false,
         kind: TargetKind::Board,
         drill: Drill::High,
+        shoots: false,
     },
     Target {
         section: 8,
@@ -636,6 +658,7 @@ pub static TARGETS: &[Target] = &[
         egg: false,
         kind: TargetKind::Board,
         drill: Drill::High,
+        shoots: false,
     },
     Target {
         section: 8,
@@ -647,6 +670,7 @@ pub static TARGETS: &[Target] = &[
         egg: false,
         kind: TargetKind::Board,
         drill: Drill::High,
+        shoots: false,
     },
     Target {
         section: 8,
@@ -658,6 +682,7 @@ pub static TARGETS: &[Target] = &[
         egg: false,
         kind: TargetKind::Board,
         drill: Drill::High,
+        shoots: false,
     },
     Target {
         section: 8,
@@ -669,6 +694,7 @@ pub static TARGETS: &[Target] = &[
         egg: false,
         kind: TargetKind::Board,
         drill: Drill::High,
+        shoots: false,
     },
     Target {
         section: 8,
@@ -680,6 +706,7 @@ pub static TARGETS: &[Target] = &[
         egg: false,
         kind: TargetKind::Board,
         drill: Drill::High,
+        shoots: false,
     },
     Target {
         section: 9,
@@ -691,6 +718,7 @@ pub static TARGETS: &[Target] = &[
         egg: true,
         kind: TargetKind::Board,
         drill: Drill::Ahead,
+        shoots: false,
     },
     Target {
         section: 9,
@@ -702,6 +730,7 @@ pub static TARGETS: &[Target] = &[
         egg: true,
         kind: TargetKind::Board,
         drill: Drill::Ahead,
+        shoots: false,
     },
     Target {
         section: 9,
@@ -713,6 +742,7 @@ pub static TARGETS: &[Target] = &[
         egg: true,
         kind: TargetKind::Board,
         drill: Drill::Ahead,
+        shoots: false,
     },
     Target {
         section: 10,
@@ -724,6 +754,7 @@ pub static TARGETS: &[Target] = &[
         egg: false,
         kind: TargetKind::Board,
         drill: Drill::Side,
+        shoots: false,
     },
     Target {
         section: 11,
@@ -735,6 +766,7 @@ pub static TARGETS: &[Target] = &[
         egg: false,
         kind: TargetKind::Board,
         drill: Drill::Hold,
+        shoots: false,
     },
     Target {
         section: 11,
@@ -746,6 +778,7 @@ pub static TARGETS: &[Target] = &[
         egg: false,
         kind: TargetKind::Board,
         drill: Drill::Hold,
+        shoots: false,
     },
     Target {
         section: 11,
@@ -757,6 +790,7 @@ pub static TARGETS: &[Target] = &[
         egg: false,
         kind: TargetKind::Board,
         drill: Drill::Hold,
+        shoots: false,
     },
     Target {
         section: 12,
@@ -768,6 +802,7 @@ pub static TARGETS: &[Target] = &[
         egg: false,
         kind: TargetKind::Board,
         drill: Drill::Ahead,
+        shoots: false,
     },
     Target {
         section: 12,
@@ -779,6 +814,7 @@ pub static TARGETS: &[Target] = &[
         egg: false,
         kind: TargetKind::Board,
         drill: Drill::Ahead,
+        shoots: false,
     },
     Target {
         section: 12,
@@ -790,6 +826,7 @@ pub static TARGETS: &[Target] = &[
         egg: false,
         kind: TargetKind::Board,
         drill: Drill::Ahead,
+        shoots: false,
     },
 ];
 pub static BOULDERS: &[Boulder] = &[];

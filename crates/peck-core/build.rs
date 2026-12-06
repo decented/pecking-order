@@ -16,6 +16,7 @@ fn main() {
         ("thornwatch", "OUTPOST"),
         ("gallery", "GALLERY"),
         ("gorge", "GORGE_RUN"),
+        ("narrows", "NARROWS_RUN"),
     ] {
         let path = format!("../../assets/runtime/{file}.json");
         println!("cargo:rerun-if-changed={path}");

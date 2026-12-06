@@ -131,6 +131,7 @@ pub enum Choice {
     Gallery,
     /// The Gorge Run.
     GorgeRun,
+    Narrows,
     Bots,
     Host,
     StartGrid,
@@ -148,7 +149,7 @@ pub enum Choice {
 impl Choice {
     /// A practice course: the Gallop Gallery or the Gorge Run.
     pub fn is_course(self) -> bool {
-        matches!(self, Self::Gallery | Self::GorgeRun)
+        matches!(self, Self::Gallery | Self::GorgeRun | Self::Narrows)
     }
 }
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
@@ -3030,14 +3031,36 @@ fn field_guide(p: &mut Panel<'_>, screen: Rect, base: f32, settings: &Settings) 
     if p.button(inset, base + 583., 284., "Assault course", false) {
         return Some(Choice::Gallery);
     }
-    if p.button(inset + 300., base + 583., 200., "Gorge Run", false) {
+    if p.button(inset + 300., base + 583., 160., "Gorge Run", false) {
         return Some(Choice::GorgeRun);
     }
+    if p.button(inset + 470., base + 583., 160., "The Narrows", false) {
+        return Some(Choice::Narrows);
+    }
+    // The gorge series: the best medal on each at the chosen level.
+    let level = settings.course_setup.level;
+    let series: Vec<String> = peck_session::gallery::SERIES
+        .iter()
+        .map(|map| {
+            let medal = settings
+                .course_medals
+                .get(&format!("{map:?}/{level:?}"))
+                .map_or("-", |m| m.label());
+            format!(
+                "{} {medal}",
+                if *map == peck_session::ArenaId::Narrows {
+                    "Narrows"
+                } else {
+                    "Gorge"
+                }
+            )
+        })
+        .collect();
     p.text(
-        inset + 516.,
+        inset + 646.,
         base + 591.,
         17.,
-        "The same runs every time: compare setups.",
+        &format!("{}: {}", level.label(), series.join("  ·  ")),
         carbon,
         false,
     );

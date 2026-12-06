@@ -54,6 +54,13 @@ pub struct Run {
     pub innocents: u8,
     #[serde(default)]
     pub momentum: f32,
+    /// Fuses lit, shots taken from feds, and whether the storm caught them.
+    #[serde(default)]
+    pub fuses: u8,
+    #[serde(default)]
+    pub shot_hits: u8,
+    #[serde(default)]
+    pub caught: bool,
 }
 fn gallery() -> ArenaId {
     ArenaId::Gallery
@@ -94,15 +101,18 @@ impl Run {
             crashes: s.crashes,
             innocents: s.innocents,
             momentum: s.momentum(),
+            fuses: s.fuses,
+            shot_hits: s.shot_hits,
+            caught: view.caught,
         }
     }
     fn csv_header() -> &'static str {
-        "when,scheme,drift,pad,seconds,hits,targets,score,time_to_hit,average_speed,slow_seconds,fast_seconds,off_seconds,line_error,bumps,s1,s2,s3,s4,s5,s6,s7,s8,s9,s10,s11,s12,course,cleared,rockfalls,ahead,off_line,turn_hold,high,gates,crashes,prospectors,momentum,level,twist\n"
+        "when,scheme,drift,pad,seconds,hits,targets,score,time_to_hit,average_speed,slow_seconds,fast_seconds,off_seconds,line_error,bumps,s1,s2,s3,s4,s5,s6,s7,s8,s9,s10,s11,s12,course,cleared,rockfalls,ahead,off_line,turn_hold,high,gates,crashes,prospectors,momentum,level,twist,fuses,shot,caught\n"
     }
     fn csv(&self) -> String {
         let sections: Vec<String> = self.section_hits.iter().map(u8::to_string).collect();
         format!(
-            "{},\"{}\",{},{},{:.2},{},{},{},{:.2},{:.1},{:.2},{:.2},{:.2},{:.2},{},{},\"{}\",{},{},{},{},{},{},{:.2},{},\"{}\"\n",
+            "{},\"{}\",{},{},{:.2},{},{},{},{:.2},{:.1},{:.2},{:.2},{:.2},{:.2},{},{},\"{}\",{},{},{},{},{},{},{:.2},{},\"{}\",{},{},{}\n",
             self.when,
             self.scheme.label(),
             self.drift.label(),
@@ -131,7 +141,10 @@ impl Run {
             self.innocents,
             self.momentum,
             self.setup.level.label(),
-            self.setup.twist.label()
+            self.setup.twist.label(),
+            self.fuses,
+            self.shot_hits,
+            self.caught
         )
     }
 }
@@ -274,6 +287,9 @@ mod tests {
             crashes: 0,
             innocents: 0,
             momentum: 0.,
+            fuses: 0,
+            shot_hits: 0,
+            caught: false,
         }
     }
 

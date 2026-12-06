@@ -23,6 +23,8 @@ use super::*;
 pub mod course;
 #[path = "gorge_course.rs"]
 pub mod gorge;
+#[path = "narrows_course.rs"]
+pub mod narrows;
 
 /// The first rules version with the practice courses.
 pub const GALLERY_VERSION: u8 = 55;
@@ -56,6 +58,8 @@ pub struct Layout {
     pub targets: &'static [Target],
     pub boulders: &'static [Boulder],
     pub gates: &'static [Gate],
+    /// A dust storm that chases the rider down part of the line.
+    pub chase: Option<Chase>,
     /// Slow ground: stretches of the line, (from, to) metres from the gate.
     pub mud: &'static [[f32; 2]],
     /// Seconds a finish earns a time bonus under; `None` for no bonus.
@@ -74,6 +78,7 @@ pub static GALLERY: Layout = Layout {
     targets: course::TARGETS,
     boulders: course::BOULDERS,
     gates: course::GATES,
+    chase: None,
     mud: course::MUD,
     par: Some(75.),
     track_half: TRACK_HALF,
@@ -89,20 +94,48 @@ pub static GORGE: Layout = Layout {
     targets: gorge::TARGETS,
     boulders: gorge::BOULDERS,
     gates: gorge::GATES,
+    chase: gorge::CHASE,
     mud: gorge::MUD,
     par: None,
     track_half: 11.,
 };
+pub static NARROWS: Layout = Layout {
+    map: ArenaId::Narrows,
+    line: narrows::LINE,
+    lap: 0.,
+    length: narrows::FINISH,
+    spawn: narrows::SPAWN,
+    run_up: narrows::RUN_UP,
+    sections: &narrows::SECTIONS,
+    targets: narrows::TARGETS,
+    boulders: narrows::BOULDERS,
+    gates: narrows::GATES,
+    chase: narrows::CHASE,
+    mud: narrows::MUD,
+    par: None,
+    track_half: 11.,
+};
+/// Buttes standing off in the desert round a gorge: (x, z, radius, height).
+pub fn buttes(map: ArenaId) -> &'static [[f32; 4]] {
+    match map {
+        ArenaId::GorgeRun => gorge::BUTTES,
+        ArenaId::Narrows => narrows::BUTTES,
+        _ => &[],
+    }
+}
+/// The gorges in the order of the series.
+pub const SERIES: [ArenaId; 2] = [ArenaId::GorgeRun, ArenaId::Narrows];
 /// The course on `map`; the Gallery's for any other.
 pub fn layout(map: ArenaId) -> &'static Layout {
     match map {
         ArenaId::GorgeRun => &GORGE,
+        ArenaId::Narrows => &NARROWS,
         _ => &GALLERY,
     }
 }
 /// `map` is a practice course.
 pub fn is_course(map: ArenaId) -> bool {
-    matches!(map, ArenaId::Gallery | ArenaId::GorgeRun)
+    matches!(map, ArenaId::Gallery | ArenaId::GorgeRun | ArenaId::Narrows)
 }
 impl Layout {
     /// The line ends where it began.
@@ -148,6 +181,7 @@ pub const PADS: [(Item, Vec3); 9] = spread([
 ]);
 /// The Gorge Run's pads, outside the canyon walls.
 pub const GORGE_PADS: [(Item, Vec3); 9] = spread(gorge::PADS_AT);
+pub const NARROWS_PADS: [(Item, Vec3); 9] = spread(narrows::PADS_AT);
 const fn spread(spots: [[f32; 3]; 9]) -> [(Item, Vec3); 9] {
     let mut pads = crate::PADS;
     let mut i = 0;
@@ -167,15 +201,17 @@ pub const SIGNS: [Vec3; 6] = [
     Vec3::new(66., 1.9, 80.),
 ];
 /// The Gorge Run's signs, out of sight beyond the walls.
-pub const GORGE_SIGNS: [Vec3; 6] = {
+pub const GORGE_SIGNS: [Vec3; 6] = signs(gorge::SIGNS_AT);
+pub const NARROWS_SIGNS: [Vec3; 6] = signs(narrows::SIGNS_AT);
+const fn signs(spots: [[f32; 3]; 6]) -> [Vec3; 6] {
     let mut signs = [Vec3::ZERO; 6];
     let mut i = 0;
     while i < 6 {
-        signs[i] = Vec3::from_array(gorge::SIGNS_AT[i]);
+        signs[i] = Vec3::from_array(spots[i]);
         i += 1;
     }
     signs
-};
+}
 
 /// One pop-up target, as generated into a course's `TARGETS`.
 #[derive(Clone, Copy, Debug)]
@@ -195,6 +231,8 @@ pub struct Target {
     pub egg: bool,
     pub kind: TargetKind,
     pub drill: Drill,
+    /// A fed who fires back once, [`SHOT_AFTER`] after he pops.
+    pub shoots: bool,
 }
 /// What a target looks like. A fed stands; the others crouch low.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -207,6 +245,8 @@ pub enum TargetKind {
     Fed,
     /// A prospector who wandered in: don't shoot him.
     Miner,
+    /// A crate of dynamite with a long fuse: only a held beam lights it.
+    Fuse,
 }
 impl TargetKind {
     /// Shooting it costs points instead of scoring.
@@ -214,6 +254,47 @@ impl TargetKind {
         self == Self::Miner
     }
 }
+/// A dust storm: it rises [`Chase::BEHIND`] metres back when the rider
+/// passes `from`, rolls down the line at `speed` (Club) and blows itself
+/// out at `to`. If it reaches the rider, the run is over.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Chase {
+    pub from: f32,
+    pub to: f32,
+    pub speed: f32,
+}
+impl Chase {
+    /// How fast the storm rolls at a level: slower for a Rookie, faster at Pro.
+    pub fn speed_on(self, level: Level) -> f32 {
+        self.speed
+            * match level {
+                Level::Rookie => 0.85,
+                Level::Club => 1.,
+                Level::Pro => 1.1,
+            }
+    }
+}
+impl Chase {
+    pub const BEHIND: f32 = 45.;
+}
+/// A fed's shot: slow enough to see and to slide or hop under.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Shot {
+    pub pos: Vec3,
+    pub vel: Vec3,
+    pub until: u32,
+}
+/// Ticks from a shooter popping up to his shot, the shot's speed, and how
+/// near it must pass the rider's chest to hit.
+pub const SHOT_AFTER: u32 = 40;
+pub const SHOT_SPEED: f32 = 24.;
+pub const SHOT_REACH: f32 = 0.55;
+/// A fuse's hidden health, the beam hits in a row that light it, and the
+/// longest gap between hits that still counts as held.
+const FUSE_HP: i16 = 1000;
+pub const FUSE_HITS: u8 = 12;
+const FUSE_GAP: u8 = 7;
+
 /// A speed gate: an arch that counts only when ridden through at `speed`
 /// or faster.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -533,6 +614,10 @@ pub struct GalleryStats {
     pub crashes: u8,
     /// Bumps that were rubbing along rock.
     pub scrapes: u8,
+    /// Fuses lit, shots fired at the rider and shots that hit.
+    pub fuses: u8,
+    pub shots: u8,
+    pub shot_hits: u8,
 }
 impl GalleryStats {
     /// The share of the run at a gallop (beam speed or faster).
@@ -588,6 +673,16 @@ pub(crate) struct Course {
     setup: Setup,
     /// A glass bird broke: the run is over.
     shattered: bool,
+    shots: Vec<Shot>,
+    /// Beam hits in a row on each target, and ticks since the last.
+    burns: Vec<u8>,
+    gaps: Vec<u8>,
+    /// The dust storm's place on the line, once it has risen.
+    chase_at: Option<f32>,
+    /// The storm caught the rider.
+    caught: bool,
+    /// The tick a shot last hit the rider; 0 for none.
+    stung_at: u32,
     /// Runs started since the course was set up.
     runs: u16,
 }
@@ -620,6 +715,12 @@ impl Course {
             crashed_at: 0,
             setup,
             shattered: false,
+            shots: Vec::new(),
+            burns: vec![0; l.targets.len()],
+            gaps: vec![0; l.targets.len()],
+            chase_at: None,
+            caught: false,
+            stung_at: 0,
             runs: 0,
         }
     }
@@ -687,6 +788,11 @@ impl Course {
             crashed_at: (self.crashed_at != 0).then_some(self.crashed_at),
             setup: self.setup,
             shattered: self.shattered,
+            shots: self.shots.clone(),
+            burns: self.burns.clone(),
+            chase_at: self.chase_at,
+            caught: self.caught,
+            stung_at: (self.stung_at != 0).then_some(self.stung_at),
             stats: self.stats,
             runs: self.runs,
         }
@@ -713,6 +819,16 @@ pub struct GalleryView {
     pub setup: Setup,
     /// A glass bird broke: the run ended on a bump.
     pub shattered: bool,
+    /// Feds' shots in the air.
+    pub shots: Vec<Shot>,
+    /// Beam hits in a row on each target: a fuse lights at [`FUSE_HITS`].
+    pub burns: Vec<u8>,
+    /// The dust storm's place on the line, once it has risen.
+    pub chase_at: Option<f32>,
+    /// The storm caught the rider.
+    pub caught: bool,
+    /// The tick a shot last hit the rider.
+    pub stung_at: Option<u32>,
     pub stats: GalleryStats,
     /// Counts up with each retry, so a presentation can tell runs apart.
     pub runs: u16,
@@ -735,7 +851,7 @@ impl GalleryView {
     }
     /// The run reached the finish.
     pub fn cleared(&self) -> bool {
-        self.finished.is_some() && self.blocked_by.is_none() && !self.shattered
+        self.finished.is_some() && self.blocked_by.is_none() && !self.shattered && !self.caught
     }
     /// The best score a run could make: every target, rockfall and gate,
     /// and on a course with a par, a fast finish.
@@ -743,7 +859,13 @@ impl GalleryView {
         let l = self.layout();
         let par = l.par.map_or(0., |p| p * 10. * 0.4) as i32;
         let clear = if l.boulders.is_empty() { 0 } else { 1000 };
-        i32::from(self.stats.scoring_targets()) * 100
+        let fuses = l
+            .targets
+            .iter()
+            .filter(|t| t.kind == TargetKind::Fuse)
+            .count() as i32;
+        fuses * 100
+            + i32::from(self.stats.scoring_targets()) * 100
             + l.boulders.len() as i32 * 300
             + l.gates.len() as i32 * 150
             + clear
@@ -787,6 +909,8 @@ impl GalleryView {
         i32::from(self.stats.hits) * 100
             + i32::from(self.stats.smashed) * 300
             + i32::from(self.stats.gates_made) * 150
+            + i32::from(self.stats.fuses) * 100
+            - i32::from(self.stats.shot_hits) * 75
             + cleared
             + time
             - i32::from(self.stats.bumps) * 25
@@ -918,12 +1042,15 @@ impl Game {
         let Some(Some(course)) = &self.gallery else {
             return false;
         };
+        let Some(t) = target
+            .checked_sub(1001)
+            .and_then(|slot| course.slots.get(slot as usize).copied().flatten())
+            .map(|index| &layout(course.map).targets[usize::from(index)])
+        else {
+            return false;
+        };
         weapon != Weapon::Egg
-            && (course.setup.twist == RunTwist::EggsOnly
-                || target
-                    .checked_sub(1001)
-                    .and_then(|slot| course.slots.get(slot as usize).copied().flatten())
-                    .is_some_and(|index| layout(course.map).targets[usize::from(index)].egg))
+            && (t.egg || (course.setup.twist == RunTwist::EggsOnly && t.kind != TargetKind::Fuse))
     }
     /// Seat setup for a course: the rider at the spawn, the pool parked.
     pub(super) fn gallery_seat(&self, seat: &mut Seat, bot: bool) {
@@ -1016,7 +1143,9 @@ impl Game {
                         }
                     }
                 }
-                if lost > 2.5 && course.bump_cooldown == 0 {
+                // A fed's shot has its own cost: the speed it took is no bump.
+                let stung = course.stung_at != 0 && tick - course.stung_at <= 2;
+                if lost > 2.5 && course.bump_cooldown == 0 && !stung {
                     if lost >= course.setup.crash_loss() {
                         s.crashes += 1;
                         crashed = true;
@@ -1044,6 +1173,23 @@ impl Game {
                         } else {
                             GateState::Slow { at: tick, tenths }
                         };
+                    }
+                }
+                // The dust storm rises behind and rolls down the line.
+                if let Some(c) = l.chase {
+                    match course.chase_at {
+                        None if course.best >= c.from => {
+                            course.chase_at = Some(c.from - Chase::BEHIND);
+                        }
+                        Some(at) if at < c.to => {
+                            let at = (at + c.speed_on(course.setup.level) * DT).min(c.to);
+                            course.chase_at = Some(at);
+                            if at < c.to && at >= course.along - 1. {
+                                course.caught = true;
+                                course.finished = tick;
+                            }
+                        }
+                        _ => {}
                     }
                 }
             }
@@ -1158,6 +1304,33 @@ impl Game {
             seat.r.pos = Vec3::new(back.x, seat.r.pos.y.max(boulder.at.y + 0.004), back.z);
             seat.r.vel = Vec3::ZERO;
         }
+        // Feds' shots fly straight; one that meets the rider's chest (low in
+        // a slide, high in a hop) shoves the bird and costs points.
+        if !course.shots.is_empty()
+            && let Some(seat) = self.seats.get_mut(&rider_id)
+        {
+            let low = seat.r.slide > 0 || seat.r.crouched;
+            let chest = seat.r.pos + Vec3::Y * if low { 0.7 } else { 1.4 };
+            let mut struck = false;
+            course.shots.retain_mut(|shot| {
+                shot.pos += shot.vel * DT;
+                if !struck && shot.pos.distance(chest) < SHOT_REACH {
+                    struck = true;
+                    return false;
+                }
+                tick < shot.until && shot.pos.y > -1.
+            });
+            if struck && course.finished == 0 {
+                course.stats.shot_hits += 1;
+                course.stung_at = tick;
+                seat.r.vel.x *= 0.6;
+                seat.r.vel.z *= 0.6;
+                if course.setup.twist == RunTwist::Glass {
+                    course.shattered = true;
+                    course.finished = tick;
+                }
+            }
+        }
         // A blocked pile is a wall: the rider can turn about but not pass.
         if let Some(seat) = self.seats.get_mut(&rider_id) {
             for (index, boulder) in l.boulders.iter().enumerate() {
@@ -1206,9 +1379,15 @@ impl Game {
                     };
                     seat.r.pos = target.at;
                     seat.r.vel = Vec3::ZERO;
-                    seat.r.hp = 1;
+                    seat.r.hp = if target.kind == TargetKind::Fuse {
+                        FUSE_HP
+                    } else {
+                        1
+                    };
+                    course.burns[index] = 0;
+                    course.gaps[index] = FUSE_GAP + 1;
                     seat.r.dead = 0;
-                    seat.r.crouched = target.kind != TargetKind::Fed;
+                    seat.r.crouched = !matches!(target.kind, TargetKind::Fed | TargetKind::Miner);
                     seat.r.spawn_tick = tick;
                 }
                 TargetState::Up { since, seat: slot } => {
@@ -1218,6 +1397,25 @@ impl Game {
                     else {
                         continue;
                     };
+                    if target.kind == TargetKind::Fuse {
+                        // A fuse burns only under hits close together: a
+                        // held beam, not pulses.
+                        if seat.r.hp < FUSE_HP {
+                            let held = course.gaps[index] <= FUSE_GAP;
+                            course.burns[index] = if held { course.burns[index] + 1 } else { 1 };
+                            course.gaps[index] = 0;
+                            seat.r.hp = FUSE_HP;
+                            if course.burns[index] >= FUSE_HITS {
+                                seat.r.hp = 0;
+                                course.stats.fuses += 1;
+                            }
+                        } else {
+                            course.gaps[index] = course.gaps[index].saturating_add(1);
+                            if course.gaps[index] > FUSE_GAP {
+                                course.burns[index] = 0;
+                            }
+                        }
+                    }
                     if seat.r.hp <= 0 {
                         course.targets[index] = TargetState::Hit {
                             at: tick,
@@ -1242,6 +1440,29 @@ impl Game {
                         let now = target.place(tick - since);
                         seat.r.vel = (now - seat.r.pos) * HZ as f32;
                         seat.r.pos = now;
+                        if target.shoots && tick - since == SHOT_AFTER && course.finished == 0 {
+                            // One shot at where the rider will be.
+                            let from = now + Vec3::Y * 1.5;
+                            // Where the rider will be if they keep to the
+                            // line at their speed, ten guesses deep.
+                            let speed = r.vel.with_y(0.).length();
+                            let off = r.pos - l.on_line(course.along).0;
+                            let mut at = r.pos + Vec3::Y * 1.4;
+                            for _ in 0..10 {
+                                let lead = at.distance(from) / SHOT_SPEED;
+                                let (on, _) = l.on_line(course.along + speed * lead);
+                                at = on
+                                    + off.with_y(0.)
+                                    + Vec3::Y * (r.pos.y - on.y).max(0.)
+                                    + Vec3::Y * 1.4;
+                            }
+                            course.shots.push(Shot {
+                                pos: from,
+                                vel: (at - from).normalize_or_zero() * SHOT_SPEED,
+                                until: tick + 150,
+                            });
+                            course.stats.shots += 1;
+                        }
                     }
                 }
                 _ => {}
@@ -1531,8 +1752,14 @@ mod tests {
     /// nearest target up (never a prospector) with the laser, and lobbing
     /// full eggs at a landed rockfall. Logs are hopped.
     fn drive_gorge(riding: Riding) -> GalleryView {
+        drive(&GORGE, &[694., 716.], Setup::default(), riding)
+    }
+
+    fn drive(l: &Layout, logs: &[f32], setup: Setup, riding: Riding) -> GalleryView {
         use crate::movement::{ANALOG_MOVEMENT, JUMP, breakaway_turn_rate};
-        let mut g = Game::new(Rules::course(ArenaId::GorgeRun), 5);
+        let mut rules = Rules::course(l.map);
+        rules.difficulty = setup.byte();
+        let mut g = Game::new(rules, 5);
         let seat = g.start_seat(1, false);
         g.seats.insert(1, seat);
         let heading = |v: Vec3| v.x.atan2(v.z);
@@ -1546,7 +1773,7 @@ mod tests {
             let along = view.along;
             // Steer for a point a little way down the line, or the nearest
             // clear one beside it when a rock is in the way.
-            let (ahead, dir) = GORGE.on_line(along + 5. + speed * 0.5);
+            let (ahead, dir) = l.on_line(along + 5. + speed * 0.5);
             let across = Vec3::new(dir.z, 0., -dir.x);
             let from = r.pos + Vec3::Y * 0.6;
             let mut weaving = false;
@@ -1555,7 +1782,7 @@ mod tests {
                 .map(|o| ahead + across * *o + Vec3::Y * 0.6)
                 .enumerate()
                 .find(|(_, p)| {
-                    ArenaId::GorgeRun
+                    l.map
                         .first_hull(from, *p - from, 0.8, 0.5)
                         .is_none_or(|(_, _, h)| {
                             !h.name.starts_with("COL_Rock") && !h.name.starts_with("COL_Stone")
@@ -1573,8 +1800,8 @@ mod tests {
             let bend = (0..8)
                 .map(|k| {
                     let a = along + 4. + k as f32 * 4.;
-                    let (_, d0) = GORGE.on_line(a);
-                    let (_, d1) = GORGE.on_line(a + 4.);
+                    let (_, d0) = l.on_line(a);
+                    let (_, d1) = l.on_line(a + 4.);
                     wrap(heading(d1) - heading(d0)).abs() / 4.
                 })
                 .fold(0., f32::max);
@@ -1594,7 +1821,7 @@ mod tests {
                 BoulderState::Waiting if b.along - along < 140. => Some((b, false)),
                 _ => None,
             });
-            let target = GORGE
+            let target = l
                 .targets
                 .iter()
                 .zip(&view.targets)
@@ -1610,14 +1837,14 @@ mod tests {
             let (aim, fire, slot) = match rock {
                 Some((b, reach)) => (
                     b.at + Vec3::Y * 5.,
-                    reach && r.kit.charge >= b.charge && g.tick_no.is_multiple_of(10),
+                    reach && r.kit.charge >= view.setup.need(b) && g.tick_no.is_multiple_of(10),
                     2,
                 ),
                 None => (target.unwrap_or(eye + r.vel), target.is_some(), 1),
             };
             let aim = (aim - eye).normalize_or_zero();
             // Hold fire with a prospector in the line of it.
-            let clear = GORGE
+            let clear = l
                 .targets
                 .iter()
                 .zip(&view.targets)
@@ -1634,7 +1861,7 @@ mod tests {
                     along_ray < 0. || (to - aim * along_ray).length() > 2.5
                 });
             let fire = fire && (riding == Riding::NeverLift || clear);
-            let log = [694., 716.]
+            let log = logs
                 .iter()
                 .any(|l| (l - along - 2.5..l - along).contains(&(speed * 0.24)));
             let seat = g.seats.get_mut(&1).unwrap();
@@ -1766,20 +1993,24 @@ mod tests {
     }
 
     fn ride_gorge_set(speed: f32, setup: Setup) -> GalleryView {
-        let mut rules = Rules::course(ArenaId::GorgeRun);
+        ride_course(&GORGE, speed, setup)
+    }
+
+    fn ride_course(l: &Layout, speed: f32, setup: Setup) -> GalleryView {
+        let mut rules = Rules::course(l.map);
         rules.difficulty = setup.byte();
         let mut g = Game::new(rules, 5);
         let seat = g.start_seat(1, false);
         g.seats.insert(1, seat);
         g.seats.get_mut(&1).unwrap().r.kit.selected = 1;
-        let mut along = -GORGE.run_up;
+        let mut along = -l.run_up;
         for _ in 0..6000 {
             along += speed * DT;
             let view = g.gallery_view().unwrap();
             if view.finished.is_some() {
                 return view;
             }
-            let (pos, dir) = GORGE.on_line(along);
+            let (pos, dir) = l.on_line(along);
             let seat = g.seats.get_mut(&1).unwrap();
             seat.r.pos = pos + Vec3::Y * 0.004;
             seat.r.vel = dir * speed;
@@ -1809,6 +2040,153 @@ mod tests {
             step(&mut g);
         }
         panic!("the run never ended");
+    }
+
+    /// A Narrows rider teleported down the line at `speed`, until `until`
+    /// says stop; `each` sets the input on every tick.
+    fn ride_narrows(
+        speed: f32,
+        mut each: impl FnMut(&GalleryView, &mut Rider, Vec3) -> Input,
+        until: impl Fn(&GalleryView) -> bool,
+    ) -> GalleryView {
+        let mut g = Game::new(Rules::course(ArenaId::Narrows), 5);
+        let seat = g.start_seat(1, false);
+        g.seats.insert(1, seat);
+        let mut along = -NARROWS.run_up;
+        for _ in 0..4000 {
+            along += speed * DT;
+            let view = g.gallery_view().unwrap();
+            if until(&view) || view.finished.is_some() {
+                return view;
+            }
+            let (pos, dir) = NARROWS.on_line(along);
+            let seat = g.seats.get_mut(&1).unwrap();
+            seat.r.pos = pos + Vec3::Y * 0.004;
+            seat.r.vel = dir * speed;
+            let mut input = each(&view, &mut seat.r, dir);
+            input.seq = g.tick_no + 1;
+            input.forward = 1;
+            seat.last = input;
+            step(&mut g);
+        }
+        g.gallery_view().unwrap()
+    }
+
+    fn aim(r: &Rider, at: Vec3) -> (i16, i16) {
+        let aim = (at - r.eye()).normalize();
+        (
+            (aim.x.atan2(aim.z) * 10430.378) as i32 as i16,
+            (aim.y.asin() / std::f32::consts::FRAC_PI_2 * 32768.) as i16,
+        )
+    }
+
+    fn fuse_ride(held: bool) -> GalleryView {
+        let fuse = NARROWS
+            .targets
+            .iter()
+            .position(|t| t.kind == TargetKind::Fuse)
+            .unwrap();
+        let at = NARROWS.targets[fuse].at + Vec3::Y * 0.5;
+        let mut ticks = 0u32;
+        ride_narrows(
+            22.,
+            |view, r, dir| {
+                let up = matches!(view.targets[fuse], TargetState::Up { .. });
+                ticks += u32::from(up);
+                let (yaw, pitch) = if up {
+                    aim(r, at)
+                } else {
+                    aim(r, r.eye() + dir)
+                };
+                let fire = up && (held || ticks.is_multiple_of(20));
+                Input {
+                    yaw,
+                    pitch,
+                    buttons: if fire { FIRE } else { 0 },
+                    slot: 1,
+                    ..Input::default()
+                }
+            },
+            |view| view.along > 390.,
+        )
+    }
+
+    #[test]
+    fn a_fuse_lights_under_a_held_beam_but_not_under_pulses() {
+        assert_eq!(fuse_ride(true).stats.fuses, 1);
+        assert_eq!(fuse_ride(false).stats.fuses, 0);
+    }
+
+    fn gun_line(duck: bool) -> GalleryView {
+        ride_narrows(
+            18.,
+            |view, _, dir| {
+                let (yaw, pitch) = ((dir.x.atan2(dir.z) * 10430.378) as i32 as i16, 0);
+                Input {
+                    yaw,
+                    pitch,
+                    buttons: if duck && !view.shots.is_empty() {
+                        SLIDE
+                    } else {
+                        0
+                    },
+                    slot: 2,
+                    ..Input::default()
+                }
+            },
+            |view| view.along > 300.,
+        )
+    }
+
+    #[test]
+    fn a_shot_can_be_slid_under() {
+        let upright = gun_line(false);
+        let ducking = gun_line(true);
+        assert!(upright.stats.shots >= 4, "{:?}", upright.stats);
+        assert!(upright.stats.shot_hits >= 3, "{:?}", upright.stats);
+        assert!(
+            ducking.stats.shot_hits < upright.stats.shot_hits,
+            "{:?} vs {:?}",
+            ducking.stats,
+            upright.stats
+        );
+    }
+
+    #[test]
+    fn a_careful_rider_outruns_the_storm_at_every_level() {
+        for level in Level::ALL {
+            let setup = Setup {
+                level,
+                twist: RunTwist::None,
+            };
+            let view = drive(&NARROWS, &[652.], setup, Riding::Careful);
+            assert!(
+                view.cleared(),
+                "{level:?}: caught {} at {:.0}, storm {:?}, {:?}",
+                view.caught,
+                view.along,
+                view.chase_at,
+                view.stats
+            );
+            eprintln!(
+                "{level:?}: {} points in {:.1} s, shot {} of {}, fuses {}",
+                view.score(),
+                view.elapsed(),
+                view.stats.shot_hits,
+                view.stats.shots,
+                view.stats.fuses
+            );
+        }
+    }
+
+    #[test]
+    fn the_storm_catches_a_slow_rider_but_not_a_gallop() {
+        let slow = ride_course(&NARROWS, 12., Setup::default());
+        assert!(slow.caught, "{:?}", slow.chase_at);
+        assert!(!slow.cleared());
+        let fast = ride_course(&NARROWS, 23., Setup::default());
+        assert!(!fast.caught);
+        assert!(fast.cleared(), "{:?} {:?}", fast.boulders, fast.stats);
     }
 
     #[test]
@@ -1842,24 +2220,44 @@ mod tests {
 
     #[test]
     fn the_gorge_line_runs_one_way_clear_of_the_walls() {
-        assert!(!GORGE.closed());
+        one_way_and_walled(&GORGE);
+    }
+
+    #[test]
+    fn the_narrows_line_runs_one_way_clear_of_the_walls() {
+        one_way_and_walled(&NARROWS);
+        assert!(NARROWS.chase.is_some());
+        assert!(NARROWS.targets.iter().any(|t| t.shoots));
+        assert_eq!(
+            NARROWS
+                .targets
+                .iter()
+                .filter(|t| t.kind == TargetKind::Fuse)
+                .count(),
+            2
+        );
+    }
+
+    fn one_way_and_walled(l: &Layout) {
+        let map = l.map;
+        assert!(!l.closed());
         assert!(
-            gorge::LINE.windows(2).all(|w| w[1][3] > w[0][3]),
+            l.line.windows(2).all(|w| w[1][3] > w[0][3]),
             "the line runs forward"
         );
-        for t in gorge::TARGETS {
-            assert!(t.pop > 0. && t.pop < GORGE.length, "{t:?}");
-            assert!((1..=12).contains(&t.section));
+        for t in l.targets {
+            assert!(t.pop > 0. && t.pop < l.length, "{t:?}");
+            assert!((1..=l.sections.len() as u8).contains(&t.section));
         }
-        for b in gorge::BOULDERS {
+        for b in l.boulders {
             assert!(b.fall < b.along - 40., "a rockfall needs a run-up: {b:?}");
         }
         // Along the line, a metre and a half up, nothing stands in the way
         // but the rocks of the rock garden.
-        for w in gorge::LINE.windows(2) {
+        for w in l.line.windows(2) {
             let a = Vec3::new(w[0][0], w[0][1] + 1.5, w[0][2]);
             let b = Vec3::new(w[1][0], w[1][1] + 1.5, w[1][2]);
-            if let Some((_, _, hull)) = ArenaId::GorgeRun.first_hull(a, b - a, 0.45, 0.4) {
+            if let Some((_, _, hull)) = map.first_hull(a, b - a, 0.45, 0.4) {
                 assert!(
                     hull.name.starts_with("COL_Rock"),
                     "{} at {:?}",
@@ -1872,19 +2270,17 @@ mod tests {
         // any direction meets rock before it is far from the line (further
         // than the forks reach), so nobody leaves the canyon.
         let from_line = |q: Vec3| {
-            gorge::LINE
+            l.line
                 .iter()
                 .map(|p| (q.x - p[0]).hypot(q.z - p[2]))
                 .fold(f32::MAX, f32::min)
         };
-        for p in gorge::LINE.iter().step_by(4) {
+        for p in l.line.iter().step_by(4) {
             let from = Vec3::new(p[0], p[1] + 1.5, p[2]);
             for k in 0..16 {
                 let a = k as f32 * std::f32::consts::TAU / 16.;
                 let ray = Vec3::new(a.sin(), 0., a.cos()) * 70.;
-                let reach = ArenaId::GorgeRun
-                    .trace(from, ray, 0.45, 0.4)
-                    .map_or(1., |(t, _)| t);
+                let reach = map.trace(from, ray, 0.45, 0.4).map_or(1., |(t, _)| t);
                 for step in 0..=35 {
                     let q = from + ray * (reach * step as f32 / 35.);
                     assert!(from_line(q) < 40., "a way out at {p:?}, heading {k}/16");
@@ -1892,9 +2288,9 @@ mod tests {
             }
         }
         // The floor is under every point of the line.
-        for p in gorge::LINE {
+        for p in l.line {
             let top = Vec3::new(p[0], p[1] + 3., p[2]);
-            let hit = ArenaId::GorgeRun.first_hull(top, Vec3::Y * -6., 0.3, 0.3);
+            let hit = map.first_hull(top, Vec3::Y * -6., 0.3, 0.3);
             assert!(
                 hit.is_some_and(|(t, _, hull)| hull.name.starts_with("COL_Rock")
                     || hull.name.starts_with("COL_Log")
