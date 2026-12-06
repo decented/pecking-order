@@ -108,6 +108,8 @@ pub(super) fn zap_trip(map: ArenaId, pos: Vec3) -> f32 {
             Vec3::new(25. * side, 0., 48. * end),
             Vec3::new(25. * side, 5.9, 28. * end),
         ),
+        // No ramp to the pad: it sits on the ground.
+        ArenaId::Gallery | ArenaId::GorgeRun => (pad, pad),
     };
     if pos.y > lip.y - 1. {
         return pos.distance(pad);

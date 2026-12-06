@@ -17,9 +17,13 @@ pub use companion::RETURN_SPEED;
 mod breakaway;
 pub use breakaway::{
     ARMED_VERSION, BEAM_DAMAGE, BEAM_REFIRE, BEAM_SPEED, BLINK_DAMAGE, BREAKAWAY_VERSION,
-    BreakawayView, CRATE_DROP_HEIGHT, CRATE_FALL_TICKS, EMP_BLAST_RADIUS, EMP_WARNING_TICKS,
-    Gadget, LaserTier, PULSE_SPEED, swing,
+    BreakawayView, CHARGED_VERSION, CRATE_DROP_HEIGHT, CRATE_FALL_TICKS, EGG_FULL, EGG_FULL_SPEED,
+    EMP_BLAST_RADIUS, EMP_WARNING_TICKS, Gadget, LaserTier, PULSE_SPEED, charged_blast,
+    egg_charge_target, object_charge, swing,
 };
+#[path = "gallery.rs"]
+pub mod gallery;
+pub use gallery::{GALLERY_VERSION, GalleryStats, GalleryView, TargetState};
 #[path = "bunting.rs"]
 mod bunting;
 #[path = "cake.rs"]
@@ -56,7 +60,7 @@ pub use cake::{
     CAKE_TARGET_TICKS, CAKE_TOUCH, CAKE_VERSION, CakeEvent, CakeEventKind, CakeView,
     cake_reset_ticks, cake_spawns, cake_target_points, cake_target_ticks,
 };
-pub const VERSION: u8 = 54;
+pub const VERSION: u8 = 55;
 /// The first rules version where, under Nobody dies, a faster rider hits
 /// harder with every weapon: see [`hit_scale`].
 pub const SPEED_HITS_VERSION: u8 = 47;
@@ -631,6 +635,10 @@ pub struct Snapshot {
     /// from the game. LAN matches don't offer the mode.
     #[serde(skip)]
     pub cake: Option<CakeView>,
+    /// The Gallery's course. Not sent: an in-process frame fills it from
+    /// the game, as for the cake.
+    #[serde(skip)]
+    pub gallery: Option<GalleryView>,
 }
 impl Snapshot {
     pub fn read(bytes: &[u8]) -> Option<Self> {
@@ -819,6 +827,9 @@ pub struct Game {
     // From v52 in every mode: Breakaway's EMP, crates and hot egg.
     #[serde(skip_serializing_if = "Option::is_none")]
     breakaway: Option<breakaway::State>,
+    // From v55 in every mode: the Gallery's course, present only there.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    gallery: Option<Option<gallery::Course>>,
 }
 /// Friendly-fire diagnostics for Team Frag tests and tools. Not hashed.
 #[derive(Clone, Default, Debug)]
@@ -887,7 +898,8 @@ impl Game {
         Ok(Self::new_for_schema(rules, seed, schema))
     }
     fn new_for_schema(mut rules: Rules, seed: u64, schema: u8) -> Self {
-        if rules.practice {
+        let gallery = schema >= GALLERY_VERSION && rules.practice && gallery::is_course(rules.map);
+        if rules.practice && !gallery {
             rules.map = ArenaId::Coop;
         }
         let mut g = Self {
@@ -920,6 +932,8 @@ impl Game {
             crossings: Vec::new(),
             joined: Vec::new(),
             breakaway: (schema >= BREAKAWAY_VERSION).then(Default::default),
+            gallery: (schema >= GALLERY_VERSION)
+                .then(|| gallery.then(|| gallery::Course::new(rules.map))),
         };
         for n in 0..rules.bots {
             let id = 1001 + n as u64;
@@ -1056,6 +1070,10 @@ impl Game {
         seat.joust = (self.schema >= JOUST_VERSION).then(Default::default);
         seat.bunting = (self.schema >= BUNTING_VERSION).then(Default::default);
         seat.gear = (self.schema >= BREAKAWAY_VERSION).then(Default::default);
+        if self.gallery() {
+            self.gallery_seat(&mut seat, bot);
+            return seat;
+        }
         if self.is_target_practice() {
             seat.r.pos = Vec3::new(-3., 0.004, -39.);
             seat.r.vel = Vec3::ZERO;
@@ -1310,7 +1328,13 @@ impl Game {
             trial: s.trial,
             outcome: self.outcome,
             practice: self.rules.practice,
-            twists: self.twists(),
+            // The Gallery shows as Breakaway, so the HUD, steering and
+            // prediction follow it.
+            twists: if self.gallery() {
+                Twists(Twists::NOBODY_DIES | Twists::BREAKAWAY)
+            } else {
+                self.twists()
+            },
             honked: self.honking(id),
             couched: self.couched(id),
             bunting: u8::from(self.has_bunting(id)),
@@ -1323,6 +1347,7 @@ impl Game {
                 .filter(|&other| self.allies(id, other))
                 .collect(),
             cake: self.cake_view(),
+            gallery: self.gallery_view(),
         }
     }
     pub fn snapshot(&self, id: u64) -> Option<Snapshot> {
@@ -1560,7 +1585,10 @@ impl Game {
         let tick = self.tick_no;
         self.team_audit.hits.clear();
         let target_practice = self.is_target_practice();
+        let gallery = self.gallery();
         let range_start = target_practice.then(|| self.start_seat(1, false).r);
+        // Gallery riders who asked for a retry or came back from a fall.
+        let mut gallery_resets = Vec::new();
         if self.started.is_none() && self.seats.len() >= 2 {
             self.started = Some(tick);
             self.standings_changed = true;
@@ -1568,13 +1596,14 @@ impl Game {
         if self.outcome.is_some() {
             return;
         }
+        self.step_gallery(tick);
         self.perceive_cake();
         let brains: Vec<_> = self
             .seats
             .iter()
             .filter(|(_, s)| s.bot)
             .map(|(&id, s)| {
-                let (input, mind) = if target_practice {
+                let (input, mind) = if target_practice || gallery {
                     (
                         Input {
                             seq: tick,
@@ -1627,6 +1656,11 @@ impl Game {
             {
                 s.last = input;
             }
+            if gallery && s.bot {
+                // A target: the course places it and it never moves itself.
+                s.r.ack = s.last.seq;
+                continue;
+            }
             if s.r.dead > 0 {
                 if target_practice && s.bot {
                     continue;
@@ -1646,6 +1680,9 @@ impl Game {
                     s.r.spawn_yaw = s.r.yaw;
                     s.r.score = score;
                     s.r.livery = s.last.livery;
+                    if gallery {
+                        gallery_resets.push(id);
+                    }
                     if self.schema >= SADDLE_RESPAWN_VERSION && !self.rules.practice {
                         // Back in the saddle at full health with a rolling
                         // start. The previous life's ostrich leaves the field.
@@ -1675,7 +1712,13 @@ impl Game {
                 }
                 .pack();
             }
-            if self.rules.practice && !target_practice && i.buttons & 16 != 0 && s.r.prev & 16 == 0
+            if gallery && i.buttons & 16 != 0 && s.r.prev & 16 == 0 {
+                gallery_resets.push(id);
+            } else if self.rules.practice
+                && !target_practice
+                && !gallery
+                && i.buttons & 16 != 0
+                && s.r.prev & 16 == 0
             {
                 if let Some(jump) = &mut s.gate_jump {
                     *jump = false;
@@ -1722,7 +1765,7 @@ impl Game {
             {
                 self.standings_changed = true;
             }
-            if self.rules.practice && !target_practice {
+            if self.rules.practice && !target_practice && !gallery {
                 if s.trial.start == 0 && (i.forward != 0 || i.side != 0 || i.buttons & JUMP != 0) {
                     s.trial.start = tick;
                 }
@@ -1769,6 +1812,9 @@ impl Game {
                 }
             }
             triggers.push((id, i, i.buttons & !previous.prev));
+        }
+        for id in gallery_resets {
+            self.reset_gallery(id);
         }
         let bodies: Vec<_> = self
             .seats

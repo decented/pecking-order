@@ -1,0 +1,370 @@
+//! The practice courses' HUD: the run's clock, section and hits while
+//! riding, the Gorge Run's rockfall warnings, and after the finish a
+//! results card that sets this run against every steering setup ridden on
+//! the same course.
+use super::*;
+use crate::gallery_runs::summaries;
+use peck_session::gallery::{BoulderState, Drill, FALL_TICKS, charge_speed};
+use peck_session::{ArenaId, EGG_FULL, GalleryView};
+
+const BACKING: Color32 = Color32::from_rgba_premultiplied(20, 30, 35, 224);
+const CARD: Color32 = Color32::from_rgb(20, 30, 35);
+const GOOD: Color32 = Color32::from_rgb(110, 214, 150);
+const FAIR: Color32 = Color32::from_rgb(240, 190, 80);
+const POOR: Color32 = Color32::from_rgb(222, 96, 80);
+const STONE: Color32 = Color32::from_rgb(196, 122, 86);
+
+fn setup_label(m: &Menu<'_>) -> String {
+    format!(
+        "{} · drift {}",
+        m.settings.steering.label(),
+        m.settings.drift.label().to_lowercase()
+    )
+}
+
+fn course_name(g: &GalleryView) -> &'static str {
+    match g.map {
+        ArenaId::GorgeRun => "GORGE RUN",
+        _ => "GALLOP GALLERY",
+    }
+}
+
+/// The panel in the top left while riding, and the Gorge Run's rockfall
+/// banner.
+pub(super) fn status(p: &Panel<'_>, g: &GalleryView, s: &Snapshot, m: &Menu<'_>) {
+    let painter = p.ui.painter();
+    let l = g.layout();
+    painter.rect_filled(p.rect(20., 17., 360., 104.), 2., BACKING);
+    p.text(
+        32.,
+        23.,
+        14.,
+        &format!("{}  /  {}", course_name(g), setup_label(m).to_uppercase()),
+        MINT,
+        false,
+    );
+    let retry = m.settings.key(9);
+    let gorge = !l.boulders.is_empty();
+    let (headline, detail) = match (g.started, g.finished) {
+        (None, _) if gorge => (
+            "DROP IN".to_owned(),
+            format!("Rockfalls only break at a full gallop  ·  {retry} restarts"),
+        ),
+        (None, _) => (
+            "RIDE TO THE GATE".to_owned(),
+            format!("The clock starts under the gantry  ·  {retry} restarts"),
+        ),
+        (Some(_), None) => {
+            let section = g.section();
+            let name = l
+                .sections
+                .get(usize::from(section.max(1) - 1))
+                .copied()
+                .unwrap_or("");
+            let rocks = if gorge {
+                format!("  ·  rockfalls {} of {}", g.stats.smashed, l.boulders.len())
+            } else {
+                String::new()
+            };
+            (
+                format!("{:>5.1} s   {section} {}", g.elapsed(), name.to_uppercase()),
+                format!(
+                    "Hits {} of {}{rocks}  ·  bumps {}  ·  {retry} restarts",
+                    g.stats.hits,
+                    g.stats.hits + g.stats.missed,
+                    g.stats.bumps
+                ),
+            )
+        }
+        (Some(_), Some(_)) if g.blocked_by.is_some() => {
+            ("BLOCKED".to_owned(), format!("{retry} rides again"))
+        }
+        (Some(_), Some(_)) if gorge => (
+            format!("CLEARED  {:.1} s", g.elapsed()),
+            format!("{retry} rides again"),
+        ),
+        (Some(_), Some(_)) => (
+            format!("FINISHED  {:.2} s", g.elapsed()),
+            format!("{retry} rides again"),
+        ),
+    };
+    p.text(31., 41., 25., &headline, PAPER, true);
+    p.text(32., 74., 14., &detail, PAPER, false);
+    // Progress down the course.
+    let along = (g.best / g.length()).clamp(0., 1.);
+    let bar = p.rect(32., 100., 336., 8.);
+    painter.rect_filled(bar, 2., Color32::from_gray(60));
+    let mut done = bar;
+    done.set_width(bar.width() * along);
+    painter.rect_filled(done, 2., MINT);
+    if l.closed() {
+        // The lap halfway mark.
+        let half = bar.left() + bar.width() * 0.5;
+        painter.line_segment(
+            [
+                Pos2::new(half, bar.top() - 2.),
+                Pos2::new(half, bar.bottom() + 2.),
+            ],
+            egui::Stroke::new(1.5_f32, PAPER),
+        );
+    }
+    // The rockfalls along the bar: stone standing, mint broken.
+    for (b, state) in l.boulders.iter().zip(&g.boulders) {
+        let x = bar.left() + bar.width() * (b.along / g.length()).clamp(0., 1.);
+        let colour = match state {
+            BoulderState::Smashed { .. } => MINT,
+            BoulderState::Blocked { .. } => POOR,
+            _ => STONE,
+        };
+        painter.circle_filled(Pos2::new(x, bar.center().y), 5., colour);
+    }
+    if g.finished.is_none() {
+        rockfall_banner(p, g, s, m);
+    }
+}
+
+/// Above the sight while a rockfall stands ahead: how far, what it takes,
+/// and the egg in hand; and after a weak egg, by how much it fell short.
+fn rockfall_banner(p: &Panel<'_>, g: &GalleryView, s: &Snapshot, m: &Menu<'_>) {
+    let Some((_, b, state)) = g.next_boulder() else {
+        return;
+    };
+    let BoulderState::Down {
+        since,
+        weak_at,
+        weak_charge,
+    } = state
+    else {
+        return;
+    };
+    let ahead = b.along - g.along;
+    if ahead > 140. {
+        return;
+    }
+    let w = p.ui.max_rect().width() / p.scale;
+    let painter = p.ui.painter();
+    let landed = g.tick >= since + FALL_TICKS;
+    let need = charge_speed(b.charge);
+    let egg_in_hand = s.own.kit.handheld() == Weapon::Egg;
+    let charge = s.own.kit.charge;
+    let (title, colour) = if !landed {
+        ("ROCKFALL!".to_owned(), POOR)
+    } else {
+        (format!("ROCKFALL  {ahead:.0} m"), FAIR)
+    };
+    let weak = weak_at != 0 && g.tick.saturating_sub(weak_at) < 150;
+    let line = if weak {
+        format!(
+            "TOO SLOW: that egg was {}%, about {:.0} m/s. It needs {}%, {:.0} m/s",
+            u32::from(weak_charge) * 100 / u32::from(EGG_FULL),
+            charge_speed(weak_charge),
+            u32::from(b.charge) * 100 / u32::from(EGG_FULL),
+            need
+        )
+    } else if !egg_in_hand {
+        format!(
+            "Take the egg ({}) and gallop at {need:.0} m/s to charge it",
+            m.settings.key(13)
+        )
+    } else if charge >= b.charge {
+        "FULL CHARGE: let it fly".to_owned()
+    } else {
+        format!(
+            "Egg {}%: gallop at {need:.0} m/s to fill it",
+            u32::from(charge) * 100 / u32::from(EGG_FULL)
+        )
+    };
+    let x = w * 0.5 - 250.;
+    let y = 150.;
+    painter.rect_filled(p.rect(x, y, 500., 60.), 3., BACKING);
+    p.text(x + 14., y + 6., 22., &title, colour, true);
+    p.text(
+        x + 14.,
+        y + 36.,
+        15.,
+        &line,
+        if weak { POOR } else { PAPER },
+        false,
+    );
+    if egg_in_hand {
+        // The egg's charge against what this rockfall takes.
+        let bar = p.rect(x + 300., y + 14., 186., 10.);
+        painter.rect_filled(bar, 2., Color32::from_gray(60));
+        let mut done = bar;
+        done.set_width(bar.width() * f32::from(charge) / f32::from(EGG_FULL));
+        painter.rect_filled(done, 2., if charge >= b.charge { GOOD } else { FAIR });
+        let mark = bar.left() + bar.width() * f32::from(b.charge) / f32::from(EGG_FULL);
+        painter.line_segment(
+            [
+                Pos2::new(mark - 1., bar.top() - 3.),
+                Pos2::new(mark - 1., bar.bottom() + 3.),
+            ],
+            egui::Stroke::new(2_f32, PAPER),
+        );
+    }
+}
+
+fn ratio_colour(hits: u8, targets: u8) -> Color32 {
+    if targets == 0 {
+        return Color32::from_gray(80);
+    }
+    let r = f32::from(hits) / f32::from(targets);
+    if r >= 0.99 {
+        GOOD
+    } else if r >= 0.5 {
+        FAIR
+    } else {
+        POOR
+    }
+}
+
+/// The card after the finish: this run, its sections and every setup.
+pub(super) fn results(p: &Panel<'_>, screen: Rect, scale: f32, g: &GalleryView, m: &Menu<'_>) {
+    let w = screen.width() / scale;
+    let x = (w * 0.5 - 330.).max(10.);
+    let y = 136.;
+    let painter = p.ui.painter();
+    let l = g.layout();
+    painter.rect_filled(p.rect(x, y, 660., 420.), 4., CARD);
+    let s = g.stats;
+    p.text(
+        x + 20.,
+        y + 14.,
+        15.,
+        &format!("{}  /  {}", course_name(g), setup_label(m).to_uppercase()),
+        MINT,
+        false,
+    );
+    let headline = match g.blocked_by {
+        Some(i) => format!("BLOCKED AT ROCKFALL {}   {} POINTS", i + 1, g.score()),
+        None if !l.boulders.is_empty() => format!("CLEARED   {} POINTS", g.score()),
+        None => format!("{} POINTS   {:.2} s", g.score(), g.elapsed()),
+    };
+    p.text(
+        x + 20.,
+        y + 34.,
+        30.,
+        &headline,
+        if g.blocked_by.is_some() { POOR } else { PAPER },
+        true,
+    );
+    let rocks = if l.boulders.is_empty() {
+        String::new()
+    } else {
+        format!(
+            "Rockfalls {} of {}   ·   eggs too slow {}   ·   ",
+            s.smashed,
+            l.boulders.len(),
+            s.weak
+        )
+    };
+    let lines = [
+        format!(
+            "{rocks}Hits {} of {}   ·   {:.2} s pop-up to hit   ·   {:.1} m/s average   ·   {:.1} s",
+            s.hits,
+            s.hits + s.missed,
+            s.time_to_hit(),
+            s.average_speed(),
+            g.elapsed()
+        ),
+        format!(
+            "Below a trot {:.1} s   ·   galloping {:.1} s   ·   off the track {:.1} s   ·   {:.1} m off the line   ·   bumps {}",
+            s.slow_ticks as f32 / 60.,
+            s.fast_ticks as f32 / 60.,
+            s.off_ticks as f32 / 60.,
+            s.line_error_m(),
+            s.bumps
+        ),
+    ];
+    for (i, line) in lines.iter().enumerate() {
+        p.text(x + 20., y + 76. + i as f32 * 20., 14., line, PAPER, false);
+    }
+    // Hits by drill: the skills set apart.
+    let mut dx = x + 20.;
+    for (i, drill) in Drill::ALL.into_iter().enumerate() {
+        let (hits, targets) = (s.drill_hits[i], s.drill_targets[i]);
+        if targets == 0 {
+            continue;
+        }
+        let text = format!("{} {hits}/{targets}", drill.label());
+        let colour = ratio_colour(hits, targets);
+        let r = p.rect(dx, y + 118., 150., 22.);
+        painter.rect_filled(r, 2., colour.gamma_multiply(0.85));
+        painter.text(
+            r.center(),
+            Align2::CENTER_CENTER,
+            text,
+            FontId::proportional(12. * scale),
+            INK,
+        );
+        dx += 156.;
+    }
+    // Hits by section.
+    let cell = 620. / 12.;
+    for i in 0..12 {
+        let r = p.rect(x + 20. + i as f32 * cell, y + 148., cell - 4., 26.);
+        painter.rect_filled(r, 2., ratio_colour(s.section_hits[i], s.section_targets[i]));
+        painter.text(
+            r.center(),
+            Align2::CENTER_CENTER,
+            format!("{} {}/{}", i + 1, s.section_hits[i], s.section_targets[i]),
+            FontId::proportional(11. * scale),
+            INK,
+        );
+    }
+    // Every setup ridden on this course: the median of its last five runs.
+    let columns = [
+        (0., "Setup (median of last 5)"),
+        (270., "Runs"),
+        (315., "Score"),
+        (375., "Best"),
+        (430., "Time"),
+        (490., "Hits"),
+        (540., "To hit"),
+        (595., "Bumps"),
+    ];
+    let top = y + 188.;
+    for (cx, label) in columns {
+        p.text(x + 20. + cx, top, 12., label, MINT, false);
+    }
+    let current = (m.settings.steering, m.settings.drift);
+    for (row, sum) in summaries(&m.settings.gallery_runs, g.map)
+        .iter()
+        .take(8)
+        .enumerate()
+    {
+        let ry = top + 20. + row as f32 * 21.;
+        let mine = (sum.scheme, sum.drift) == current;
+        if mine {
+            painter.rect_filled(
+                p.rect(x + 14., ry - 2., 632., 20.),
+                2.,
+                MINT.gamma_multiply(0.18),
+            );
+        }
+        let cells = [
+            format!("{} · {}", sum.scheme.label(), sum.drift.label()),
+            sum.runs.to_string(),
+            sum.median_score.to_string(),
+            sum.best_score.to_string(),
+            format!("{:.1}", sum.median_seconds),
+            format!("{:.0}", sum.median_hits),
+            format!("{:.2}", sum.median_time_to_hit),
+            format!("{:.0}", sum.median_bumps),
+        ];
+        for ((cx, _), text) in columns.iter().zip(cells) {
+            p.text(x + 20. + cx, ry, 13., &text, PAPER, false);
+        }
+    }
+    p.text(
+        x + 20.,
+        y + 392.,
+        14.,
+        &format!(
+            "{} rides again  ·  Esc to change steering  ·  every run is saved to gallery-runs.csv",
+            m.settings.key(9)
+        ),
+        MINT,
+        false,
+    );
+}

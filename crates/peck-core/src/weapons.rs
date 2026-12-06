@@ -18,6 +18,8 @@ pub(super) struct Shot {
     pub weapon: Weapon,
     pub damage: i16,
     pub view: u32,
+    /// A Breakaway egg's charge plus one from v55, else 0.
+    pub charge: u8,
 }
 pub(super) struct LineHit {
     pub end: Vec3,
@@ -141,11 +143,19 @@ pub(super) fn trigger(
         r.heat = (r.heat - (25. + 25. * r.laser_power()) * DT).max(0.);
     }
     r.recharge = r.recharge.saturating_sub(1);
+    // From v55 a Breakaway egg grows as its rider runs.
+    let charged_egg = breakaway && schema >= CHARGED_VERSION && r.kit.handheld() == Weapon::Egg;
+    if charged_egg {
+        r.kit.charge = breakaway::grow_egg(r.kit.charge, r.speed());
+    }
     if tier == LaserTier::Cold {
         // Breakaway, below a trot: run to fire.
-        r.kit.charge = 0;
+        if !charged_egg {
+            r.kit.charge = 0;
+        }
         return None;
     }
+    let egg_charge = if charged_egg { r.kit.charge + 1 } else { 0 };
     let peck = (input.buttons & MELEE != 0 || close.is_some()) && r.kit.foot_ticks == 0;
     let weapon = if peck { Weapon::Peck } else { r.kit.handheld() };
     let fire = peck || input.buttons & FIRE != 0;
@@ -215,6 +225,7 @@ pub(super) fn trigger(
             .view
             .min(seen)
             .clamp(tick.saturating_sub(MAX_REWIND_TICKS), tick),
+        charge: if weapon == Weapon::Egg { egg_charge } else { 0 },
     })
 }
 pub(super) fn object(
@@ -310,6 +321,9 @@ impl Game {
         // Spawn protection (v39) ignores the hit entirely: no damage, no hit
         // confirmation and no record.
         if self.rider(target).is_some_and(|r| self.shielded(&r)) {
+            return;
+        }
+        if self.gallery_ignores(target, weapon) {
             return;
         }
         let killer = self.rider(owner).filter(|_| owner != target);
@@ -495,6 +509,7 @@ impl Game {
             weapon,
             damage,
             view,
+            charge,
         } = shot;
         if let Some(speed) = weapon.projectile_speed() {
             let count = if weapon == Weapon::Egg { 1 } else { 10 };
@@ -518,6 +533,7 @@ impl Game {
                     self.tick_no + lifetime,
                 );
                 o.launch = velocity;
+                o.yaw = i16::from(charge);
                 self.field.add(o);
             }
             self.seats.get_mut(&id).unwrap().r.beam = eye + dir * 2.;
@@ -613,6 +629,11 @@ impl Game {
             .map(|o| (o.id, o.pos))
     }
     pub(super) fn explode(&mut self, o: &MovingObject, direct: Option<u64>) {
+        // A charged Breakaway egg (v55) bursts wider and harder.
+        let (reach, strength, direct_damage) =
+            breakaway::object_charge(o.yaw).map_or((1., 1., 80), breakaway::charged_blast);
+        let (base_radius, base_peak) = Balance::at(self.schema).egg_splash();
+        let (radius, peak) = (base_radius * reach, base_peak * strength);
         self.cut_by_blast(o.owner, o.pos, 2.);
         for (i, p) in self.rules.map.signs().iter().enumerate() {
             if p.distance_squared(o.pos) < 5. {
@@ -633,10 +654,8 @@ impl Game {
                 let closing = (o.launch - r.vel).dot(o.vel.normalize_or_zero());
                 // From v39 any direct egg hit knocks the jockey out of the saddle.
                 let buck = closing >= 15. || self.schema >= SADDLE_RESPAWN_VERSION;
-                self.damage(o.owner, id, 80, buck, Weapon::Egg, o.pos, true);
-            } else if distance < Balance::at(self.schema).egg_splash().0
-                && !self.rules.map.occluded(o.pos, closest)
-            {
+                self.damage(o.owner, id, direct_damage, buck, Weapon::Egg, o.pos, true);
+            } else if distance < radius && !self.rules.map.occluded(o.pos, closest) {
                 // The egg jump keeps its two-metre reach in every version.
                 if id == o.owner && distance >= 2. {
                     continue;
@@ -658,7 +677,6 @@ impl Game {
                         }
                     }
                 } else {
-                    let (radius, peak) = Balance::at(self.schema).egg_splash();
                     self.damage(
                         o.owner,
                         id,
@@ -671,13 +689,15 @@ impl Game {
                 }
             }
         }
-        self.field.add(object(
+        let mut blast = object(
             ObjectKind::Explosion,
             o.owner,
             o.pos,
             Vec3::ZERO,
             self.tick_no + BLAST_TICKS,
-        ));
+        );
+        blast.yaw = o.yaw;
+        self.field.add(blast);
     }
     pub(super) fn advance_field(&mut self) {
         let tick = self.tick_no;

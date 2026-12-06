@@ -122,6 +122,7 @@ fn a_teammate_cannot_hurt_unseat_or_frag() {
                 weapon,
                 damage: 80,
                 view: g.tick_no,
+                charge: 0,
             });
         }
         // The egg bursts on the body within a few ticks.
@@ -262,6 +263,7 @@ fn a_teammates_shot_or_egg_never_startles_a_teammates_ostrich() {
             weapon: Weapon::Laser,
             damage: 10,
             view: g.tick_no,
+            charge: 0,
         });
         assert_eq!(ammo(&g) > 0, spooked, "laser, teammates {mates}");
         if let Some(o) = g.field.objects.iter_mut().find(|o| o.id == bird) {

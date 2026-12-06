@@ -19,6 +19,51 @@ pub const BREAKAWAY_VERSION: u8 = 52;
 /// From rules v54 a Breakaway rider below a trot can't fire at all: no
 /// blinks and no peck. Running is the price of a shot.
 pub const ARMED_VERSION: u8 = 54;
+/// From rules v55 the egg launcher is back on its pads in Breakaway, and
+/// running charges it: the egg in hand grows from a trot to
+/// [`EGG_FULL_SPEED`], and a full one glows and bursts wider and harder.
+pub const CHARGED_VERSION: u8 = 55;
+/// A held egg grows toward full from a trot to this speed.
+pub const EGG_FULL_SPEED: f32 = 22.;
+/// A held egg's charge, out of [`EGG_FULL`]: it grows this much a tick
+/// toward what the speed allows, about two seconds from nothing, and
+/// shrinks twice as fast.
+pub const EGG_FULL: u8 = 100;
+const EGG_GROW: u8 = 1;
+const EGG_SHRINK: u8 = 2;
+
+/// The charge a held egg grows toward at `speed`.
+pub fn egg_charge_target(speed: f32) -> u8 {
+    let t = ((speed - PULSE_SPEED) / (EGG_FULL_SPEED - PULSE_SPEED)).clamp(0., 1.);
+    (t * f32::from(EGG_FULL)).round() as u8
+}
+
+/// One tick of a held egg's charge.
+pub fn grow_egg(charge: u8, speed: f32) -> u8 {
+    let target = egg_charge_target(speed);
+    if charge < target {
+        (charge + EGG_GROW).min(target)
+    } else {
+        charge.saturating_sub(EGG_SHRINK).max(target)
+    }
+}
+
+/// A charged egg's or blast's charge, from its object's `yaw`: 0 is an
+/// uncharged egg, from before v55 or outside Breakaway.
+pub fn object_charge(yaw: i16) -> Option<u8> {
+    (yaw > 0).then(|| (yaw - 1).clamp(0, i16::from(EGG_FULL)) as u8)
+}
+
+/// How a charged egg's blast scales its reach, its splash and its direct
+/// hit, from its charge.
+pub fn charged_blast(charge: u8) -> (f32, f32, i16) {
+    if charge >= EGG_FULL {
+        (1.6, 1.4, 100)
+    } else {
+        let c = f32::from(charge) / f32::from(EGG_FULL);
+        (0.8 + 0.4 * c, 0.85 + 0.3 * c, 80)
+    }
+}
 /// A gallop: from here Laser Eyes are a beam.
 pub const BEAM_SPEED: f32 = 20.;
 /// A trot: from here Laser Eyes pulse.
@@ -330,9 +375,11 @@ fn towards(from: Vec3, to: Vec3) -> [i8; 3] {
 
 impl Game {
     pub(crate) fn breakaway_on(&self) -> bool {
-        self.schema >= BREAKAWAY_VERSION
-            && !self.rules.practice
-            && self.twists.is_some_and(Twists::breakaway)
+        // The Gallery rides and fires under Breakaway, with classic hits.
+        self.gallery()
+            || self.schema >= BREAKAWAY_VERSION
+                && !self.rules.practice
+                && self.twists.is_some_and(Twists::breakaway)
     }
 
     /// `id`'s Breakaway HUD state.
@@ -390,9 +437,11 @@ impl Game {
             return;
         }
         let tick = self.tick_no;
-        // Weapon pads stay empty: weapons come by air.
+        // Weapon pads stay empty: weapons come by air. From v55 the egg
+        // launcher's pads are back.
+        let eggs = self.schema >= CHARGED_VERSION;
         for (i, (item, _)) in self.rules.map.pads().iter().enumerate() {
-            if item.weapon().is_some() {
+            if item.weapon().is_some() && !(eggs && *item == Item::Egg) {
                 self.field.pads[i] = self.field.pads[i].max(tick + 60 * HZ);
             }
         }

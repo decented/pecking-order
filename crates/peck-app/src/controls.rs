@@ -1,7 +1,7 @@
 //! The first ten entries retain their positions in older settings files.
 use serde::{Deserialize, Deserializer};
 
-pub const KEYS: [(&str, &str); 17] = [
+pub const KEYS: [(&str, &str); 19] = [
     ("Run forward", "KeyW"),
     ("Run backward", "KeyS"),
     ("Strafe left", "KeyA"),
@@ -19,6 +19,8 @@ pub const KEYS: [(&str, &str); 17] = [
     ("Second pickup", "Digit3"),
     ("Show standings", "Tab"),
     ("Fire / charge", "MouseLeft"),
+    ("Look around (hold)", "AltLeft"),
+    ("Recentre view", "KeyV"),
 ];
 
 pub const PRIMARY_FIRE: usize = 16;

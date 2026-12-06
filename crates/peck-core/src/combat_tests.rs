@@ -1066,6 +1066,7 @@ fn sights_follow_the_first_shootable_actor_and_ignore_temporary_birds() {
             weapon: Weapon::Laser,
             damage: 25,
             view: game.tick_no,
+            charge: 0,
         });
         assert!(sight.point.distance(game.rider(1).unwrap().beam) < 0.015);
         assert_eq!(game.rider(2).unwrap().hp, if blocked { 100 } else { 75 });
@@ -1376,6 +1377,7 @@ fn a_shot_looses_the_mount_and_only_the_next_hit_on_the_jockey_scores() {
             weapon: Weapon::Laser,
             damage: 25,
             view: g.tick_no,
+            charge: 0,
         });
     };
     shoot(&mut g, before + Vec3::Y);
@@ -1449,6 +1451,7 @@ fn a_shot_at_a_loose_bird_beside_a_rail_starts_a_chase() {
                 weapon: Weapon::Laser,
                 damage: 25,
                 view: game.tick_no,
+                charge: 0,
             });
             assert!(game.field.objects.last().unwrap().ammo > 0);
             for _ in 0..34 {
@@ -1647,6 +1650,7 @@ fn spawn_protection_blocks_hits_until_two_seconds_pass_or_the_rider_fires() {
             weapon: Weapon::Laser,
             damage: 25,
             view: g.tick_no,
+            charge: 0,
         });
     };
     // v38 has no protection: the jockey on foot falls to the first hit.
@@ -1896,6 +1900,7 @@ fn a_shot_passes_through_a_shielded_rider_to_the_rival_behind() {
                 weapon,
                 damage: 25,
                 view: g.tick_no,
+                charge: 0,
             });
             let (middle, behind) = (g.rider(1).unwrap().hp, g.rider(3).unwrap().hp);
             if shielded {

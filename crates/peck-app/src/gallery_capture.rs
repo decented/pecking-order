@@ -1,0 +1,283 @@
+//! Capture the practice courses at fixed points of a scripted run, for
+//! review: `PECK_CAPTURE_DIR=... cargo test --release -p pecking-order
+//! capture_ -- --ignored`.
+use crate::{
+    scene::{Camera, DEPTH, Scene, graphics},
+    ui::Settings,
+};
+use glam::Vec3;
+use peck_session::authority::Authority;
+use peck_session::gallery::{BoulderState, FALL_TICKS, layout};
+use peck_session::*;
+
+const W: u32 = 1024;
+const H: u32 = 640;
+
+#[test]
+#[ignore = "requires a GPU and PECK_CAPTURE_DIR"]
+fn capture_gallery() -> Result<()> {
+    ride_and_capture(
+        ArenaId::Gallery,
+        (Vec3::new(95., 95., 130.), Vec3::ZERO),
+        &[
+            (20., "gallery-warm-up"),
+            (95., "gallery-sweeper"),
+            (300., "gallery-chicane"),
+            (560., "gallery-jump"),
+            (680., "gallery-high"),
+            (760., "gallery-pens"),
+            (850., "gallery-slider"),
+            (960., "gallery-behind"),
+        ],
+        &[],
+    )
+}
+
+#[test]
+#[ignore = "requires a GPU and PECK_CAPTURE_DIR"]
+fn capture_gorge() -> Result<()> {
+    ride_and_capture(
+        ArenaId::GorgeRun,
+        (Vec3::new(0., 330., 330.), Vec3::new(0., 0., 20.)),
+        &[
+            (-50., "gorge-mesa"),
+            (8., "gorge-drop"),
+            (60., "gorge-landing"),
+            (92., "gorge-fork"),
+            (104., "gorge-fork-turning"),
+            (128., "gorge-bend"),
+            (195., "gorge-coyotes"),
+            (262., "gorge-rockfall-coming"),
+            (300., "gorge-rockfall"),
+            (322., "gorge-rockfall-close"),
+            (345., "gorge-rockfall-broken"),
+            (362., "gorge-second-fork"),
+            (440., "gorge-garden"),
+            (630., "gorge-ledges"),
+            (684., "gorge-logs"),
+            (800., "gorge-last-rockfall"),
+            (888., "gorge-finish"),
+        ],
+        // Break the first two rockfalls by hand; leave the last standing.
+        &[(0, 330.), (1, 590.)],
+    )
+}
+
+/// Ride `map`'s line at 22 m/s, shooting a view at each mark, after an
+/// overview from `overview` (eye, target, game space). Rockfalls listed in
+/// `smash` break as the ride passes the given progress.
+fn ride_and_capture(
+    map: ArenaId,
+    overview: (Vec3, Vec3),
+    marks: &[(f32, &str)],
+    smash: &[(usize, f32)],
+) -> Result<()> {
+    let l = layout(map);
+    let dir = std::path::PathBuf::from(std::env::var("PECK_CAPTURE_DIR")?);
+    std::fs::create_dir_all(&dir)?;
+    let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
+    let adapter = pollster::block_on(instance.request_adapter(&Default::default()))?;
+    let (device, queue) = pollster::block_on(adapter.request_device(&Default::default()))?;
+    let fmt = wgpu::TextureFormat::Rgba8Unorm;
+    let texture = |format, usage| {
+        device.create_texture(&wgpu::TextureDescriptor {
+            label: None,
+            size: wgpu::Extent3d {
+                width: W,
+                height: H,
+                depth_or_array_layers: 1,
+            },
+            format,
+            usage,
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            view_formats: &[],
+        })
+    };
+    let target = texture(
+        fmt,
+        wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+    );
+    let depth =
+        texture(DEPTH, wgpu::TextureUsages::RENDER_ATTACHMENT).create_view(&Default::default());
+    let color = target.create_view(&Default::default());
+    let staging = device.create_buffer(&wgpu::BufferDescriptor {
+        label: None,
+        size: u64::from(W * H * 4),
+        usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+        mapped_at_creation: false,
+    });
+    let mut scene = Scene::new(&device, &queue, fmt, 256)?;
+    let settings = Settings {
+        detail: 3,
+        ..Settings::default()
+    };
+    let mut shoot = |snap: &Snapshot, camera: Camera, name: &str| -> Result<()> {
+        scene.prepare(
+            &queue,
+            Some(snap),
+            (W, H),
+            snap.tick as f32 / 60.,
+            camera,
+            &settings,
+        );
+        let mut enc = device.create_command_encoder(&Default::default());
+        {
+            let mut pass = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: &color,
+                    resolve_target: None,
+                    depth_slice: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                        store: wgpu::StoreOp::Store,
+                    },
+                })],
+                depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                    view: &depth,
+                    depth_ops: Some(wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(crate::scene::DEPTH_CLEAR),
+                        store: wgpu::StoreOp::Discard,
+                    }),
+                    stencil_ops: None,
+                }),
+                ..Default::default()
+            });
+            scene.draw(&mut pass);
+        }
+        enc.copy_texture_to_buffer(
+            target.as_image_copy(),
+            wgpu::TexelCopyBufferInfo {
+                buffer: &staging,
+                layout: wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(W * 4),
+                    rows_per_image: Some(H),
+                },
+            },
+            target.size(),
+        );
+        queue.submit([enc.finish()]);
+        let (tx, rx) = std::sync::mpsc::channel();
+        staging
+            .slice(..)
+            .map_async(wgpu::MapMode::Read, move |result| {
+                let _ = tx.send(result);
+            });
+        device.poll(wgpu::PollType::wait_indefinitely())?;
+        rx.recv()??;
+        let img = image::RgbaImage::from_raw(W, H, staging.slice(..).get_mapped_range().to_vec())
+            .unwrap();
+        img.save(dir.join(format!("{name}.png")))?;
+        staging.unmap();
+        Ok(())
+    };
+
+    let mut game = Game::new(Rules::course(map), 3);
+    game.seat_for_capture(1);
+    let snap = |game: &Game| {
+        let mut s = game.snapshot(1).unwrap();
+        s.others.clear();
+        s
+    };
+    let first = snap(&game);
+    shoot(
+        &first,
+        Camera::Vantage {
+            eye: graphics(overview.0),
+            target: graphics(overview.1),
+            fov: 52.,
+        },
+        &format!("{}-overview", map_name(map)),
+    )?;
+    shoot(
+        &first,
+        Camera::Rider(None),
+        &format!("{}-start", map_name(map)),
+    )?;
+    // Ride the line at 22 m/s, looking at whatever target is up.
+    let speed = 22.;
+    let mut along = -l.run_up;
+    let mut next = 0;
+    let mut killed = false;
+    while next < marks.len() {
+        along += speed * DT;
+        let (pos, dir) = l.on_line(along);
+        game.place_for_capture(1, pos + Vec3::Y * 0.004, dir * speed);
+        for &(index, at) in smash {
+            if along >= at
+                && matches!(
+                    game.gallery_view().unwrap().boulders[index],
+                    BoulderState::Down { .. }
+                )
+            {
+                game.smash_for_capture(index);
+            }
+        }
+        let time = authority::Time::at_tick(u64::from(game.tick_no) + 1, HZ).unwrap();
+        game.tick(time).unwrap();
+        // Knock down the first target in the sweeper, to see it fall.
+        let view = game.gallery_view().unwrap();
+        if !killed
+            && along > 110.
+            && let Some(seat) = view.targets.iter().find_map(|t| match t {
+                TargetState::Up { seat, .. } => Some(*seat),
+                _ => None,
+            })
+        {
+            game.knock_down_for_capture(1001 + u64::from(seat));
+            killed = true;
+        }
+        let (mark, name) = marks[next];
+        if along >= mark {
+            next += 1;
+            let mut s = snap(&game);
+            // Aim at the nearest target that is up, else down the line.
+            let eye = s.own.eye();
+            // At a rockfall, look at it.
+            let rock = view.next_boulder().and_then(|(_, b, state)| match state {
+                BoulderState::Down { since, .. }
+                    if game.tick_no >= since + FALL_TICKS && b.along - along < 60. =>
+                {
+                    Some(b.at + Vec3::Y * 2.5)
+                }
+                _ => None,
+            });
+            let aim = rock
+                .or_else(|| {
+                    l.targets
+                        .iter()
+                        .zip(&view.targets)
+                        .filter(|(_, st)| matches!(st, TargetState::Up { .. }))
+                        .map(|(t, _)| t.at + Vec3::Y * 0.8)
+                        .filter(|at| (*at - eye).with_y(0.).normalize_or_zero().dot(dir) > 0.)
+                        .min_by(|a, b| a.distance(eye).total_cmp(&b.distance(eye)))
+                })
+                .map_or(dir, |at| (at - eye).normalize());
+            s.own.yaw = (aim.x.atan2(aim.z) * 10430.378) as i32 as i16;
+            s.own.pitch = (aim.y.asin() * 20860.75) as i16;
+            shoot(&s, Camera::Rider(None), name)?;
+            if name == "gallery-sweeper" || name == "gorge-bend" {
+                let eye = graphics(s.own.pos) + Vec3::new(0., 30., 0.) - graphics(dir) * 30.;
+                shoot(
+                    &s,
+                    Camera::Vantage {
+                        eye,
+                        target: graphics(s.own.pos + dir * 30.),
+                        fov: 50.,
+                    },
+                    &format!("{name}-above"),
+                )?;
+            }
+        }
+    }
+    Ok(())
+}
+
+fn map_name(map: ArenaId) -> &'static str {
+    match map {
+        ArenaId::GorgeRun => "gorge",
+        _ => "gallery",
+    }
+}

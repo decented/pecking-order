@@ -870,6 +870,15 @@ fn redline_whine(s: &Snapshot) -> (f32, f32) {
         .unwrap_or((0., 0.))
 }
 
+/// The crowd and ambience an arena uses: the Gallery borrows Thornwatch's,
+/// the Gorge Run Red Gorge's.
+fn venue_index(map: ArenaId) -> usize {
+    match map {
+        ArenaId::Gallery => ArenaId::Thornwatch as usize,
+        ArenaId::GorgeRun => ArenaId::RedGorge as usize,
+        map => map as usize,
+    }
+}
 fn nearest_stand(map: ArenaId, from: Vec3) -> Option<Vec3> {
     if map == ArenaId::RedGorge {
         // The rodeo crowd: lean toward whichever bleacher is nearest.
@@ -903,7 +912,7 @@ fn reaction_source(
     cue: &Cue,
     view: Viewpoint,
 ) -> Option<impl Source<Item = f32> + use<>> {
-    let bytes = CROWD_KIT[map as usize][cue.reaction as usize][cue.variant];
+    let bytes = CROWD_KIT[venue_index(map)][cue.reaction as usize][cue.variant];
     let decoder = Decoder::new(Cursor::new(bytes)).ok()?;
     let (levels, cutoff) = crowd_stereo(map, view, cue.focus);
     Some(rodio::source::ChannelVolume::new(
@@ -1387,6 +1396,10 @@ impl Sound {
     pub fn click(&self, volume: f32) {
         self.effect(&self.effects[BELL], volume, 1.);
     }
+    /// A target hit on a practice course: a high ding.
+    pub fn hit_bell(&self, volume: f32) {
+        self.effect(&self.effects[BELL], volume * 0.8, 1.45);
+    }
     pub fn grid_signal(&self, volume: f32) {
         self.effect(&self.effects[BELL], volume, 0.76);
     }
@@ -1517,7 +1530,7 @@ impl Sound {
         let (whine, pitch) = s.filter(|_| active).map_or((0., 0.), redline_whine);
         self.whine.set_speed(0.85 + 0.55 * pitch);
         self.whine.set_volume(effects * 0.11 * whine);
-        let venue = s.filter(|_| active).map(|s| s.arena.map as usize);
+        let venue = s.filter(|_| active).map(|s| venue_index(s.arena.map));
         if self.active_venue != venue {
             if let Some(i) = self.active_venue {
                 self.venues[i].pause();
