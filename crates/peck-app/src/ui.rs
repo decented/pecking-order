@@ -13,6 +13,7 @@ const COPPER: Color32 = Color32::from_rgb(232, 133, 74);
 const LOW_HEALTH: i16 = 30;
 mod breakaway_hud;
 mod cake_hud;
+mod gallery_hud;
 mod hurt;
 mod options;
 mod play_hud;
@@ -99,6 +100,9 @@ pub enum Choice {
     /// Save a clip around the current replay frame.
     ReplayClip,
     RideCamera,
+    /// Breakaway: the next steering scheme, and the next drift back.
+    SteeringScheme,
+    DriftBack,
     ReconnectAudio,
     Garage,
     Advanced,
@@ -121,6 +125,10 @@ pub enum Choice {
     RetryCourse,
     TargetPractice,
     LeaveTargetPractice,
+    /// The Gallop Gallery assault course.
+    Gallery,
+    /// The Gorge Run.
+    GorgeRun,
     Bots,
     Host,
     StartGrid,
@@ -134,6 +142,12 @@ pub enum Choice {
     Quit,
     Home,
     Rematch,
+}
+impl Choice {
+    /// A practice course: the Gallop Gallery or the Gorge Run.
+    pub fn is_course(self) -> bool {
+        matches!(self, Self::Gallery | Self::GorgeRun)
+    }
 }
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
 pub enum Inspection {
@@ -275,6 +289,8 @@ pub struct Settings {
     pub frags: u32,
     pub best_lap: u32,
     pub best_range_ticks: u32,
+    /// Finished Gallop Gallery runs, newest last.
+    pub gallery_runs: Vec<crate::gallery_runs::Run>,
     /// Rider XP, titles and the week's challenges.
     pub progress: crate::progression::Progress,
     pub best_lap_recording: Option<String>,
@@ -341,6 +357,10 @@ pub struct Settings {
     pub training: crate::basic_training::Record,
     /// Experimental rules for skirmishes and hosted LAN rooms (v44).
     pub twists: peck_session::Twists,
+    /// Breakaway steering, on this machine only.
+    pub steering: crate::steering::Scheme,
+    /// How firmly an idle Breakaway view drifts back to the bird's line.
+    pub drift: crate::steering::Drift,
 }
 impl Default for Settings {
     fn default() -> Self {
@@ -352,6 +372,7 @@ impl Default for Settings {
             frags: 0,
             best_lap: 0,
             best_range_ticks: 0,
+            gallery_runs: Vec::new(),
             progress: Default::default(),
             best_lap_recording: None,
             show_practice_pace: true,
@@ -403,6 +424,8 @@ impl Default for Settings {
             lan_mode: peck_session::Mode::FreeForAll,
             training: Default::default(),
             twists: Default::default(),
+            steering: Default::default(),
+            drift: Default::default(),
         }
     }
 }
@@ -1400,6 +1423,7 @@ pub fn paint(ui: &mut Ui, m: Menu<'_>) -> Option<Choice> {
                 Page::Pause => {
                     let mut selected = None;
                     let practice = m.frame.is_some_and(|s| s.practice) && !m.target_practice;
+                    let gallery = m.frame.is_some_and(|s| s.gallery.is_some());
                     if m.lan_role.is_some() {
                         let seconds = m.frame.and_then(|s| match_seconds(s.tick, m.started, None));
                         let message = match (m.connection_stalled, seconds) {
@@ -1445,7 +1469,7 @@ pub fn paint(ui: &mut Ui, m: Menu<'_>) -> Option<Choice> {
                         (
                             if m.training.active {
                                 "Leave training"
-                            } else if m.target_practice {
+                            } else if m.target_practice || gallery {
                                 "Field guide"
                             } else if m.heat || m.from_cup {
                                 "Return to Cup"
@@ -1458,7 +1482,7 @@ pub fn paint(ui: &mut Ui, m: Menu<'_>) -> Option<Choice> {
                             },
                             if m.training.active {
                                 Choice::LeaveTraining
-                            } else if m.target_practice {
+                            } else if m.target_practice || gallery {
                                 Choice::LeaveTargetPractice
                             } else if m.heat || m.from_cup {
                                 Choice::CupCard
@@ -1500,8 +1524,19 @@ pub fn paint(ui: &mut Ui, m: Menu<'_>) -> Option<Choice> {
                         selected = Some(Choice::RideCamera);
                     }
                     let mut controls_top = base + 386.;
+                    if m.frame.is_some_and(|s| s.twists.breakaway()) {
+                        let half = (bw - 8.) * 0.5;
+                        if p.button(40., controls_top, half, m.settings.steering.label(), false) {
+                            selected = Some(Choice::SteeringScheme);
+                        }
+                        let drift = format!("Drift  {}", m.settings.drift.label());
+                        if p.button(48. + half, controls_top, half, &drift, false) {
+                            selected = Some(Choice::DriftBack);
+                        }
+                        controls_top += 52.;
+                    }
                     if m.training.objective.is_some_and(|o| o.can_skip) {
-                        if p.button(40., base + 386., bw, "Skip this step", false) {
+                        if p.button(40., controls_top, bw, "Skip this step", false) {
                             selected = Some(Choice::SkipTrainingStep);
                         }
                         controls_top += 52.;
@@ -1512,7 +1547,7 @@ pub fn paint(ui: &mut Ui, m: Menu<'_>) -> Option<Choice> {
                         } else {
                             ("Restart range", Choice::Rematch)
                         };
-                        if p.button(40., base + 386., bw, label, false) {
+                        if p.button(40., controls_top, bw, label, false) {
                             selected = Some(action);
                         }
                         controls_top += 52.;
@@ -1666,8 +1701,8 @@ pub fn paint(ui: &mut Ui, m: Menu<'_>) -> Option<Choice> {
                         hint,
                     );
                     for (i, (action, _)) in KEYS.iter().enumerate() {
-                        let y = base + 172. + i as f32 * 23.;
-                        let rect = p.rect(40., y, 346., 23.);
+                        let y = base + 172. + i as f32 * 21.;
+                        let rect = p.rect(40., y, 346., 21.);
                         let response = p.ui.interact(
                             rect,
                             egui::Id::new(("binding", i)),
@@ -2972,6 +3007,20 @@ fn field_guide(p: &mut Panel<'_>, screen: Rect, base: f32, settings: &Settings) 
     if p.button(inset + 626., base + 531., 186., "Basic training", false) {
         return Some(Choice::BasicTraining);
     }
+    if p.button(inset, base + 583., 284., "Assault course", false) {
+        return Some(Choice::Gallery);
+    }
+    if p.button(inset + 300., base + 583., 200., "Gorge Run", false) {
+        return Some(Choice::GorgeRun);
+    }
+    p.text(
+        inset + 516.,
+        base + 591.,
+        17.,
+        "The same runs every time: compare setups.",
+        carbon,
+        false,
+    );
     p.button(inset + 491., base + 531., 121., "Back", false)
         .then_some(Choice::LeaveFieldGuide)
 }
@@ -3788,12 +3837,23 @@ fn combat_tips(settings: &Settings) -> [CombatTip; 3] {
                 } else {
                     format!("{} {} {} {}", keys(0), keys(2), keys(1), keys(3))
                 },
-                detail: "The mouse only aims. Turns widen as you speed up, but never cost you speed.".into(),
+                detail: match settings.steering {
+                    crate::steering::Scheme::LookToSteer => format!(
+                        "The bird runs where you look. Hold {} to look around without turning.",
+                        keys(crate::steering::LOOK_AROUND)
+                    ),
+                    _ => format!(
+                        "The {} looks; hold {} to look freely, {} to recentre. Turns widen with speed.",
+                        if settings.controller_active { "right stick" } else { "mouse" },
+                        keys(crate::steering::LOOK_AROUND),
+                        keys(crate::steering::RECENTRE)
+                    ),
+                },
             },
             CombatTip {
                 title: "Laser Eyes run on speed",
                 control: fire.map_or_else(|| "Bind Fire in Controls".into(), str::to_owned),
-                detail: "Slow, they blink; at a trot, pulse; at a gallop, hold a beam. Running refills them.".into(),
+                detail: "Below a trot nothing fires. A trot pulses, a gallop holds a beam, and running grows an egg until it glows.".into(),
             },
             CombatTip {
                 title: "Crates and the EMP",

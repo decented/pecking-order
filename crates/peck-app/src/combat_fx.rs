@@ -569,6 +569,21 @@ pub(super) fn projectile(
     }
 }
 
+/// A full Breakaway egg's glow, pulsing gold.
+pub(super) fn egg_glow(flashes: &mut Vec<Flash>, centre: Vec3, tick: u32) {
+    let pulse = 0.5 + 0.5 * (tick as f32 * 0.35).sin();
+    flashes.push(Flash {
+        centre,
+        color: [1., 0.78, 0.22],
+        radius: 0.10 + 0.05 * pulse,
+        strength: 0.55 + 0.35 * pulse,
+        glow: 2.5 + 1.5 * pulse,
+        flare: false,
+    });
+}
+
+/// An egg's burst; `size` scales a charged Breakaway egg's ring and shell.
+#[allow(clippy::too_many_arguments)]
 pub(super) fn egg_burst(
     out: &mut Vec<Vertex>,
     rays: &mut Vec<Ray>,
@@ -577,17 +592,22 @@ pub(super) fn egg_burst(
     age: f32,
     seed: u32,
     detail: u8,
+    size: f32,
 ) {
     use std::f32::consts::TAU;
     let t = age.clamp(0., 1.);
     let fade = 1. - t;
-    let radius = 2. * (1. - (1. - t * 2.8).max(0.).powi(2));
+    let radius = 2. * size * (1. - (1. - t * 2.8).max(0.).powi(2));
     if t < 0.56 {
         let k = 1. - t / 0.56;
         flashes.push(Flash {
             centre: pos + Vec3::Y * 0.11,
-            color: [1., 0.39, 0.026],
-            radius: 0.16 + 0.83 * (t * 7.).min(1.),
+            color: if size > 1.5 {
+                [1., 0.72, 0.18]
+            } else {
+                [1., 0.39, 0.026]
+            },
+            radius: (0.16 + 0.83 * (t * 7.).min(1.)) * size,
             strength: k * k,
             glow: 1.5 + 3.5 * k,
             flare: false,
@@ -615,7 +635,7 @@ pub(super) fn egg_burst(
         let dir = Vec3::new(a.cos(), 0., a.sin());
         let lateral = Vec3::new(-dir.z, 0., dir.x);
         let c = pos
-            + dir * t * (1.55 + 0.7 * (a * 3.).sin())
+            + dir * t * (1.55 + 0.7 * (a * 3.).sin()) * size
             + Vec3::Y * (0.075 + (3.6 + 1.25 * (a * 2.).cos()) * t - 3.6 * t * t).max(0.);
         let r = 0.13 * fade.sqrt();
         let spin = a + t * (7. + k * 0.25);

@@ -13,6 +13,9 @@ mod desktop_host;
 mod equipment;
 mod finale;
 mod gait;
+#[cfg(test)]
+mod gallery_capture;
+mod gallery_runs;
 mod gamepad;
 mod garage;
 mod gpu;
@@ -28,6 +31,7 @@ mod rumble;
 mod scene;
 mod sound;
 mod spring_return;
+mod steering;
 mod ui;
 mod viewer;
 use controls::BindingEdit;
@@ -56,13 +60,95 @@ pub(crate) fn remounted(frame: &Snapshot) -> bool {
     frame.twists.nobody_dies() && frame.own.kit.foot_ticks == 0 && frame.own.hp > 0
 }
 
-/// Under Breakaway the view rides with the bird, like a driver's: the
-/// side keys turn the bird and the camera turns with it, while the mouse or
-/// right stick only looks around. Returns the camera turn for this tick.
-pub(crate) fn steer_follow(frame: Option<&Snapshot>, i: Input) -> f32 {
-    frame
-        .filter(|s| s.twists.breakaway())
-        .map_or(0., |s| breakaway_steer(&s.own, i))
+/// Our rider, predicted where we can, in a Breakaway match: the steering
+/// schemes in [`steering`] work from its line and speed.
+pub(crate) fn breakaway_rider(view: Option<&peck_session::ClientView>) -> Option<Rider> {
+    let v = view?;
+    let s = v.latest.as_ref().filter(|s| s.twists.breakaway())?;
+    Some(v.predicted.unwrap_or(s.own))
+}
+
+/// The weapon before the selected one that can fire (the beak always can),
+/// as a selection index, or None when there is nowhere else to go.
+pub(crate) fn previous_weapon(kit: &peck_session::Loadout) -> Option<u8> {
+    (1..3)
+        .map(|i| (kit.selected + 3 - i) % 3)
+        .find(|s| *s == 0 || kit.slots[usize::from(*s - 1)].ammo > 0)
+}
+
+/// QA only (`PECK_QA_GALLERY=1`): carry the rider down a practice
+/// course's line at 23 m/s, aiming at the nearest target up with the laser,
+/// and on the Gorge Run taking the egg for each rockfall and lobbing it once
+/// full, so a headless run reaches the results.
+fn gallery_autopilot(
+    o: &mut peck_session::Offline,
+    mut i: peck_session::Input,
+) -> peck_session::Input {
+    use peck_session::gallery::{BoulderState, FALL_TICKS};
+    let Some(view) = o
+        .runner
+        .game
+        .gallery_view()
+        .filter(|v| v.finished.is_none())
+    else {
+        return i;
+    };
+    let Some(frame) = o.view.latest.as_ref() else {
+        return i;
+    };
+    let (id, charge) = (frame.id, frame.own.kit.charge);
+    let l = view.layout();
+    // `PECK_QA_GALLERY=15` rides slower: too slow to break a rockfall.
+    let speed = std::env::var("PECK_QA_GALLERY")
+        .ok()
+        .and_then(|v| v.parse::<f32>().ok())
+        .filter(|v| *v > 1.)
+        .unwrap_or(23.);
+    let (pos, dir) = l.on_line(view.along + speed * peck_session::DT);
+    o.runner
+        .game
+        .place_for_capture(id, pos + glam::Vec3::Y * 0.004, dir * speed);
+    let eye = pos + glam::Vec3::Y * 1.8;
+    // A rockfall within reach of a charge: the egg in hand, thrown when full.
+    let rock = view.next_boulder().and_then(|(_, b, state)| match state {
+        BoulderState::Down { since, .. } if b.along - view.along < 150. => Some((
+            b,
+            view.tick >= since + FALL_TICKS && b.at.distance(eye) < 32.,
+        )),
+        _ => None,
+    });
+    let target = l
+        .targets
+        .iter()
+        .zip(&view.targets)
+        .filter(|(t, s)| !t.egg && matches!(s, peck_session::TargetState::Up { .. }))
+        .map(|(t, _)| t.place(0) + glam::Vec3::Y * 0.55)
+        .filter(|at| at.distance(eye) < 45.)
+        .min_by(|a, b| a.distance(eye).total_cmp(&b.distance(eye)));
+    let (aim, fire) = match rock {
+        Some((b, in_reach)) => {
+            i.slot = 2;
+            let at = b.at + glam::Vec3::Y * 5.;
+            (
+                (at - eye).normalize(),
+                in_reach && (charge >= b.charge || speed < 20.) && i.seq % 20 == 0,
+            )
+        }
+        None => {
+            i.slot = 1;
+            (
+                target.map_or(dir, |at| (at - eye).normalize()),
+                target.is_some() && i.seq % 2 == 0,
+            )
+        }
+    };
+    i.yaw = (aim.x.atan2(aim.z) * 10430.378) as i32 as i16;
+    i.pitch = (aim.y.asin() * 20860.75) as i16;
+    i.forward = 127;
+    i.side = 0;
+    // Keep Retry, so the run can be restarted by hand.
+    i.buttons = (i.buttons & 16) | if fire { peck_session::FIRE } else { 0 };
+    i
 }
 
 pub(crate) fn respawn_yaw(frame: &Snapshot) -> f32 {
@@ -170,6 +256,13 @@ struct GameApp {
     pad_drive: glam::Vec2,
     pad_look: glam::Vec2,
     aim_assist: aim_assist::Assist,
+    steering: steering::Steering,
+    /// Mouse wheel travel toward the next weapon cycle.
+    wheel: f32,
+    /// The Gallery run last saved, as (retries, finish tick).
+    gallery_recorded: Option<(u16, u32)>,
+    /// Runs, hits and rockfalls broken last frame, to ring for new ones.
+    gallery_heard: Option<(u16, u16, u8)>,
     pad_connected: bool,
     pad_navigation: Vec<egui::Event>,
     binding: Option<BindingEdit>,
@@ -245,6 +338,8 @@ impl GameApp {
         let initial = match args.get(1).and_then(|arg| arg.to_str()) {
             Some("--practice") => Some(Choice::Practice),
             Some("--target-practice") => Some(Choice::TargetPractice),
+            Some("--gallery") => Some(Choice::Gallery),
+            Some("--gorge") => Some(Choice::GorgeRun),
             Some("--skirmish") => Some(Choice::Bots),
             Some("--host") => Some(Choice::Host),
             Some("--replay") => Some(Choice::OpenRecording),
@@ -289,6 +384,10 @@ impl GameApp {
             pad_drive: glam::Vec2::ZERO,
             pad_look: glam::Vec2::ZERO,
             aim_assist: Default::default(),
+            steering: Default::default(),
+            wheel: 0.,
+            gallery_recorded: None,
+            gallery_heard: None,
             pad_connected: false,
             pad_navigation: Vec::new(),
             binding: None,
@@ -554,6 +653,8 @@ impl GameApp {
                 | Choice::TrainingBegin
                 | Choice::Practice
                 | Choice::TargetPractice
+                | Choice::Gallery
+                | Choice::GorgeRun
                 | Choice::Bots
                 | Choice::Host
                 | Choice::Room(_)
@@ -744,6 +845,18 @@ impl GameApp {
                 self.reset();
                 self.set_page(Page::Play);
             }
+            Choice::Gallery | Choice::GorgeRun => {
+                let map = if opt == Choice::GorgeRun {
+                    peck_session::ArenaId::GorgeRun
+                } else {
+                    peck_session::ArenaId::Gallery
+                };
+                self.link = Some(Link::Local(Box::new(Offline::new(Rules::course(map))?)));
+                self.mode = opt;
+                self.gallery_recorded = None;
+                self.reset();
+                self.set_page(Page::Play);
+            }
             Choice::RetryCourse => {
                 self.set_page(Page::Play);
                 self.reset_training_aim();
@@ -911,6 +1024,20 @@ impl GameApp {
                     viewer.toggle()?;
                     self.accum = 0.;
                 }
+            }
+            Choice::SteeringScheme | Choice::DriftBack => {
+                use steering::{Drift, Scheme};
+                let next = |n: usize, i: usize| (i + 1) % n;
+                if opt == Choice::SteeringScheme {
+                    let at = Scheme::ALL
+                        .iter()
+                        .position(|s| *s == self.settings.steering);
+                    self.settings.steering = Scheme::ALL[next(3, at.unwrap_or(0))];
+                } else {
+                    let at = Drift::ALL.iter().position(|d| *d == self.settings.drift);
+                    self.settings.drift = Drift::ALL[next(3, at.unwrap_or(0))];
+                }
+                self.save();
             }
             Choice::RideCamera => {
                 self.settings.ride_camera = self.settings.ride_camera.next();
@@ -1256,11 +1383,13 @@ impl GameApp {
                     self.set_page(Page::Pause);
                 } else if button == Button::RightThumb && pressed {
                     self.choose(Choice::RideCamera)?;
-                } else if let Some(action) = self
-                    .settings
-                    .controller_bindings
-                    .action(button, self.mode == Choice::Practice)
-                {
+                } else if let Some(action) = self.settings.controller_bindings.action(
+                    button,
+                    matches!(
+                        self.mode,
+                        Choice::Practice | Choice::Gallery | Choice::GorgeRun
+                    ),
+                ) {
                     if action == 9 && pressed {
                         self.reset_training_aim();
                     }
@@ -1662,8 +1791,24 @@ impl GameApp {
                 continue;
             }
             let i = self.tick_input();
-            let follow = steer_follow(self.view().and_then(|v| v.latest.as_ref()), i);
-            self.yaw = (self.yaw + follow).rem_euclid(std::f32::consts::TAU);
+            let own = breakaway_rider(self.view()).filter(|_| riding);
+            if self.pad_look != glam::Vec2::ZERO {
+                self.steering.looked();
+            }
+            let held = |a| self.controls.held(a) || self.pad_controls.held(a);
+            let (look, recentre) = (held(steering::LOOK_AROUND), held(steering::RECENTRE));
+            let (mut yaw, mut pitch) = (self.yaw, self.pitch);
+            let i = self.steering.tick(
+                self.settings.steering,
+                self.settings.drift,
+                own.as_ref(),
+                look,
+                recentre,
+                &mut yaw,
+                &mut pitch,
+                i,
+            );
+            (self.yaw, self.pitch) = (yaw, pitch);
             match &mut self.link {
                 Some(Link::Playback(play)) if !seeking => play.advance()?,
                 Some(Link::Exhibition(demo)) => {
@@ -1674,6 +1819,12 @@ impl GameApp {
                     }
                 }
                 Some(Link::Local(o)) if riding => {
+                    let i =
+                        if self.mode.is_course() && std::env::var_os("PECK_QA_GALLERY").is_some() {
+                            gallery_autopilot(o, i)
+                        } else {
+                            i
+                        };
                     o.step(i)?;
                     o.view.elapse(DT);
                     if self.mode == Choice::BasicTraining
@@ -1695,8 +1846,13 @@ impl GameApp {
                             break;
                         }
                     }
-                    if !matches!(self.mode, Choice::Practice | Choice::TargetPractice)
-                        && let Some(id) = o.view.latest.as_ref().map(|s| s.id)
+                    if !matches!(
+                        self.mode,
+                        Choice::Practice
+                            | Choice::TargetPractice
+                            | Choice::Gallery
+                            | Choice::GorgeRun
+                    ) && let Some(id) = o.view.latest.as_ref().map(|s| s.id)
                     {
                         // The in-process authority knows the whole field, where a client's
                         // snapshot leaves out riders it cannot see.
@@ -2000,6 +2156,46 @@ impl GameApp {
         // King of the Cake is a local mode: the cake comes from the authority.
         if let (Some(Link::Local(o)), Some(frame)) = (&self.link, &mut frame) {
             frame.cake = o.runner.game.cake_view();
+            // So is the Gallery. Its targets are pool seats drawn as boards,
+            // never as riders.
+            frame.gallery = o.runner.game.gallery_view();
+            if frame.gallery.is_some() {
+                frame.others.clear();
+            }
+        }
+        // Keep each finished Gallery run with the steering it was ridden on.
+        if let Some(g) = frame.as_ref().and_then(|f| f.gallery.as_ref())
+            && let Some(finished) = g.finished
+            && self.gallery_recorded != Some((g.runs, finished))
+        {
+            self.gallery_recorded = Some((g.runs, finished));
+            let run = gallery_runs::Run::from_view(
+                g,
+                self.settings.steering,
+                self.settings.drift,
+                self.settings.controller_active,
+            );
+            gallery_runs::record(&mut self.settings.gallery_runs, run, &data_dir());
+            self.save();
+        }
+        // A bell for each hit, a deep one for each rockfall broken.
+        if let Some(g) = frame.as_ref().and_then(|f| f.gallery.as_ref()) {
+            let now = (g.runs, g.stats.hits, g.stats.smashed);
+            if let Some(before) = self.gallery_heard
+                && before.0 == now.0
+                && let Some(sound) = &self.sound
+            {
+                let volume = self.settings.effects_volume();
+                if now.1 > before.1 {
+                    sound.hit_bell(volume);
+                }
+                if now.2 > before.2 {
+                    sound.grid_signal(volume);
+                }
+            }
+            self.gallery_heard = Some(now);
+        } else {
+            self.gallery_heard = None;
         }
         let missed_gate = self
             .gate_visit
@@ -2204,7 +2400,7 @@ impl GameApp {
         let frame_time = (!self.still_menu()).then_some(dt);
         let Some(d) = &mut self.display else { return };
         if let Some(scene) = &mut d.scene {
-            scene.show_course_gates = !target_practice;
+            scene.show_course_gates = !target_practice && !self.mode.is_course();
             scene.pace_marker = pace_marker;
             scene.shot_pose =
                 if self.page == Page::Play && matches!(self.link, Some(Link::Lan { .. })) {
@@ -2808,6 +3004,30 @@ impl ApplicationHandler<AccessibilityEvent> for GameApp {
             WindowEvent::Focused(focused) => {
                 self.change_focus(focused, Instant::now());
             }
+            WindowEvent::MouseWheel { delta, .. } if self.riding_input() => {
+                // Each notch of the wheel, either way, cycles the weapon.
+                self.wheel += match delta {
+                    winit::event::MouseScrollDelta::LineDelta(_, y) => y,
+                    winit::event::MouseScrollDelta::PixelDelta(p) => p.y as f32 / 40.,
+                };
+                if self.wheel.abs() >= 1. {
+                    let back = self.wheel < 0.;
+                    self.wheel = 0.;
+                    // Up cycles forward, whatever key that is bound to; down
+                    // picks the previous loaded weapon by its slot key.
+                    let own = self
+                        .view()
+                        .and_then(|v| v.predicted.or(v.latest.as_ref().map(|s| s.own)));
+                    let action = match own {
+                        Some(r) if back => previous_weapon(&r.kit).map(|s| 12 + usize::from(s)),
+                        _ => Some(8),
+                    };
+                    if let Some(a) = action.filter(|a| !self.controls.held(*a)) {
+                        self.controls.set(a, true);
+                        self.controls.set(a, false);
+                    }
+                }
+            }
             WindowEvent::MouseInput { button, state, .. } if self.riding_input() => {
                 if let Some(binding) = mouse_binding(button) {
                     self.ride_button(binding, state.is_pressed());
@@ -2961,6 +3181,7 @@ impl ApplicationHandler<AccessibilityEvent> for GameApp {
             if x.abs() + y.abs() > 0.2 {
                 self.settings.controller_active = false;
             }
+            self.steering.looked();
             self.yaw = (self.yaw + x as f32 * 0.0023 * self.settings.sensitivity)
                 .rem_euclid(std::f32::consts::TAU);
             self.pitch = (self.pitch
@@ -3060,7 +3281,7 @@ fn main() -> Result<()> {
     let args: Vec<_> = std::env::args().collect();
     if matches!(args.get(1).map(String::as_str), Some("-h" | "--help")) {
         println!(
-            "pecking-order [--practice | --target-practice | --skirmish | --host | --join [ADDRESS:PORT TOKEN]]\n\
+            "pecking-order [--practice | --target-practice | --gallery | --gorge | --skirmish | --host | --join [ADDRESS:PORT TOKEN]]\n\
              pecking-order --replay RECORDING.peck\n\
              pecking-order --benchmark [SECONDS] [--arena coop|red-gorge|thornwatch] [--bots N] [--1080p] [--scale PERCENT] [--recommended] [--high-shadows] [--antialias]\n\
              pecking-order --asset-check [DIRECTORY]"
@@ -3135,8 +3356,10 @@ fn main() -> Result<()> {
     }
     match args.get(1).map(String::as_str) {
         None => {}
-        Some("--practice" | "--target-practice" | "--skirmish" | "--host" | "--join")
-            if args.len() == 2 => {}
+        Some(
+            "--practice" | "--target-practice" | "--gallery" | "--gorge" | "--skirmish" | "--host"
+            | "--join",
+        ) if args.len() == 2 => {}
         Some("--join") => {
             parse_invitation(&args[2..].join(" "))?;
         }
@@ -3214,6 +3437,18 @@ fn show_startup_error(error: &str) {
 #[cfg(test)]
 mod binding_edit_tests {
     use super::*;
+
+    #[test]
+    fn the_wheel_steps_back_past_empty_slots() {
+        let mut kit = peck_session::Loadout::default();
+        assert_eq!(previous_weapon(&kit), None, "only the beak");
+        kit.slots[1].ammo = 3;
+        assert_eq!(previous_weapon(&kit), Some(2));
+        kit.selected = 2;
+        assert_eq!(previous_weapon(&kit), Some(0));
+        kit.slots[0].ammo = 1;
+        assert_eq!(previous_weapon(&kit), Some(1));
+    }
 
     #[test]
     fn a_binding_conflict_changes_both_controls_only_after_confirmation() {

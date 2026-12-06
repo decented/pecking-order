@@ -11,6 +11,8 @@ pub(super) fn draw(out: &mut Vec<Vertex>, map: ArenaId, index: usize, sign: Vec3
         ArenaId::Coop => ([0, 1, 7, 4, 2, 3], [0.10, 0.36, 0.35], [0.88, 0.45, 0.17]),
         ArenaId::RedGorge => ([0, 3, 7, 8, 4, 2], [0.55, 0.21, 0.105], [0.86, 0.65, 0.34]),
         ArenaId::Thornwatch => ([2, 3, 4, 7, 6, 0], [0.21, 0.29, 0.17], [0.83, 0.69, 0.32]),
+        // The Gallery's own boards name its sections instead.
+        ArenaId::Gallery | ArenaId::GorgeRun => return,
     };
     let (item, target) = map.pads()[pads[index]];
     let centre = graphics(sign);
@@ -232,6 +234,12 @@ impl Boards {
         let mut vertices = Vec::new();
         for (i, sign) in map.signs().iter().enumerate() {
             draw(&mut vertices, map, i, *sign, levels[i]);
+        }
+        // The Gallery has no marshal boards.
+        if vertices.is_empty() {
+            self.shape = Some((map, levels));
+            self.mesh = None;
+            return;
         }
         let buffer = self
             .device

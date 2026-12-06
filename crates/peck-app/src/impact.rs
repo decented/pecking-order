@@ -464,8 +464,8 @@ fn kill_feathers(out: &mut Vec<Vertex>, r: &Remote, fall: &FallPath, age: u32, d
 /// Dust thrown up where the tumbling body hits the ground, bigger for a harder landing.
 pub(super) fn dust(out: &mut Vec<Vertex>, fall: &FallPath, age: u32, detail: u8) {
     let colour = match fall.map {
-        ArenaId::Thornwatch => [0.63, 0.57, 0.37],
-        ArenaId::RedGorge => [0.84, 0.62, 0.45],
+        ArenaId::Thornwatch | ArenaId::Gallery => [0.63, 0.57, 0.37],
+        ArenaId::RedGorge | ArenaId::GorgeRun => [0.84, 0.62, 0.45],
         ArenaId::Coop => [0.89, 0.72, 0.52],
     };
     for impact in &fall.trajectory().impacts {

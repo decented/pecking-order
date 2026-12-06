@@ -724,3 +724,77 @@ fn nothing_fires_below_a_trot() {
         "a trot fires"
     );
 }
+
+#[test]
+fn running_grows_the_egg_and_a_full_one_bursts_wider() {
+    let mut r = Rider::spawn(1, 0);
+    r.kit.foot_ticks = 0;
+    r.kit.slots[0] = Slot {
+        weapon: Weapon::Egg,
+        ammo: 5,
+    };
+    r.kit.selected = 1;
+    r.vel = Vec3::Z * 30.;
+    let idle = Input::default();
+    let mut until = 0;
+    // Two seconds of a gallop fills it; a walk lets it shrink away.
+    for tick in 0..130 {
+        let tier = breakaway::rider_tier(&mut until, &r, tick, VERSION);
+        assert!(super::weapons::trigger(1, &mut r, idle, tick, 0, None, VERSION, tier).is_none());
+    }
+    assert_eq!(r.kit.charge, breakaway::EGG_FULL);
+    let mut walk = r;
+    walk.vel = Vec3::Z * 4.;
+    for tick in 130..150 {
+        let tier = breakaway::rider_tier(&mut until, &walk, tick, VERSION);
+        super::weapons::trigger(1, &mut walk, idle, tick, 0, None, VERSION, tier);
+    }
+    assert_eq!(walk.kit.charge, breakaway::EGG_FULL - 40);
+    // Before v55 nothing grows.
+    let mut old = r;
+    old.kit.charge = 0;
+    super::weapons::trigger(1, &mut old, idle, 200, 0, None, 54, LaserTier::Beam);
+    assert_eq!(old.kit.charge, 0);
+    // The full egg carries its charge into the air.
+    r.recharge = 0;
+    let fire = Input {
+        buttons: FIRE,
+        ..Default::default()
+    };
+    let shot = super::weapons::trigger(1, &mut r, fire, 300, 0, None, VERSION, LaserTier::Beam)
+        .expect("a gallop throws");
+    assert_eq!(shot.charge, breakaway::EGG_FULL + 1);
+    assert_eq!(r.kit.charge, 0, "the next egg starts small");
+
+    // A full egg reaches a rival five metres off; a small one doesn't.
+    for (charge, reaches) in [(breakaway::EGG_FULL, true), (0, false)] {
+        let mut g = game();
+        let rival = FIELD + Vec3::new(0., 0., 30.);
+        place(&mut g, 2, rival, Vec3::ZERO);
+        let mut egg = super::weapons::object(
+            ObjectKind::Egg,
+            1,
+            rival + Vec3::new(5., 1., 0.),
+            Vec3::ZERO,
+            0,
+        );
+        egg.yaw = i16::from(charge) + 1;
+        g.explode(&egg, None);
+        assert_eq!(g.rider(2).unwrap().hp < 100, reaches, "charge {charge}");
+    }
+}
+
+#[test]
+fn egg_pads_come_back_from_v55() {
+    for (schema, open) in [(54, false), (VERSION, true)] {
+        let mut g = game();
+        g.schema = schema;
+        run(&mut g, 1);
+        let pads = g.rules.map.pads();
+        for (i, (item, _)) in pads.iter().enumerate() {
+            if *item == Item::Egg {
+                assert_eq!(g.field.pads[i] <= g.tick_no, open, "v{schema}");
+            }
+        }
+    }
+}

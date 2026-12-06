@@ -564,6 +564,7 @@ mod tests {
             practice: false,
             allies: Vec::new(),
             cake: None,
+            gallery: None,
             twists: Default::default(),
             honked: false,
             couched: false,
