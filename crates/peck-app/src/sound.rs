@@ -870,10 +870,12 @@ fn redline_whine(s: &Snapshot) -> (f32, f32) {
         .unwrap_or((0., 0.))
 }
 
-/// The crowd and ambience an arena uses: the Gallery borrows Thornwatch's.
+/// The crowd and ambience an arena uses: the Gallery borrows Thornwatch's,
+/// the Gorge Run Red Gorge's.
 fn venue_index(map: ArenaId) -> usize {
     match map {
         ArenaId::Gallery => ArenaId::Thornwatch as usize,
+        ArenaId::GorgeRun => ArenaId::RedGorge as usize,
         map => map as usize,
     }
 }

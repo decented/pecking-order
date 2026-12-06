@@ -76,44 +76,78 @@ pub(crate) fn previous_weapon(kit: &peck_session::Loadout) -> Option<u8> {
         .find(|s| *s == 0 || kit.slots[usize::from(*s - 1)].ammo > 0)
 }
 
-/// QA only (`PECK_QA_GALLERY=1`): carry the rider round the Gallery's line
-/// at 22 m/s, aiming at the nearest target up and firing the laser, so a
-/// headless run reaches the results.
+/// QA only (`PECK_QA_GALLERY=1`): carry the rider down a practice
+/// course's line at 23 m/s, aiming at the nearest target up with the laser,
+/// and on the Gorge Run taking the egg for each rockfall and lobbing it once
+/// full, so a headless run reaches the results.
 fn gallery_autopilot(
     o: &mut peck_session::Offline,
     mut i: peck_session::Input,
 ) -> peck_session::Input {
-    use peck_session::gallery::course;
-    let Some(view) = o.runner.game.gallery_view() else {
+    use peck_session::gallery::{BoulderState, FALL_TICKS};
+    let Some(view) = o
+        .runner
+        .game
+        .gallery_view()
+        .filter(|v| v.finished.is_none())
+    else {
         return i;
     };
-    let Some(id) = o.view.latest.as_ref().map(|s| s.id) else {
+    let Some(frame) = o.view.latest.as_ref() else {
         return i;
     };
-    let (pos, dir) = scene::fairground::on_line(view.along + 22. * peck_session::DT);
+    let (id, charge) = (frame.id, frame.own.kit.charge);
+    let l = view.layout();
+    // `PECK_QA_GALLERY=15` rides slower: too slow to break a rockfall.
+    let speed = std::env::var("PECK_QA_GALLERY")
+        .ok()
+        .and_then(|v| v.parse::<f32>().ok())
+        .filter(|v| *v > 1.)
+        .unwrap_or(23.);
+    let (pos, dir) = l.on_line(view.along + speed * peck_session::DT);
     o.runner
         .game
-        .place_for_capture(id, pos + glam::Vec3::Y * 0.004, dir * 22.);
+        .place_for_capture(id, pos + glam::Vec3::Y * 0.004, dir * speed);
     let eye = pos + glam::Vec3::Y * 1.8;
-    let target = course::TARGETS
+    // A rockfall within reach of a charge: the egg in hand, thrown when full.
+    let rock = view.next_boulder().and_then(|(_, b, state)| match state {
+        BoulderState::Down { since, .. } if b.along - view.along < 150. => Some((
+            b,
+            view.tick >= since + FALL_TICKS && b.at.distance(eye) < 32.,
+        )),
+        _ => None,
+    });
+    let target = l
+        .targets
         .iter()
         .zip(&view.targets)
         .filter(|(t, s)| !t.egg && matches!(s, peck_session::TargetState::Up { .. }))
-        .map(|(t, _)| t.at + glam::Vec3::Y * 0.55)
+        .map(|(t, _)| t.place(0) + glam::Vec3::Y * 0.55)
         .filter(|at| at.distance(eye) < 45.)
         .min_by(|a, b| a.distance(eye).total_cmp(&b.distance(eye)));
-    let aim = target.map_or(dir, |at| (at - eye).normalize());
+    let (aim, fire) = match rock {
+        Some((b, in_reach)) => {
+            i.slot = 2;
+            let at = b.at + glam::Vec3::Y * 5.;
+            (
+                (at - eye).normalize(),
+                in_reach && (charge >= b.charge || speed < 20.) && i.seq % 20 == 0,
+            )
+        }
+        None => {
+            i.slot = 1;
+            (
+                target.map_or(dir, |at| (at - eye).normalize()),
+                target.is_some() && i.seq % 2 == 0,
+            )
+        }
+    };
     i.yaw = (aim.x.atan2(aim.z) * 10430.378) as i32 as i16;
     i.pitch = (aim.y.asin() * 20860.75) as i16;
     i.forward = 127;
     i.side = 0;
     // Keep Retry, so the run can be restarted by hand.
-    i.buttons = (i.buttons & 16)
-        | if target.is_some() && i.seq % 2 == 0 {
-            peck_session::FIRE
-        } else {
-            0
-        };
+    i.buttons = (i.buttons & 16) | if fire { peck_session::FIRE } else { 0 };
     i
 }
 
@@ -303,6 +337,7 @@ impl GameApp {
             Some("--practice") => Some(Choice::Practice),
             Some("--target-practice") => Some(Choice::TargetPractice),
             Some("--gallery") => Some(Choice::Gallery),
+            Some("--gorge") => Some(Choice::GorgeRun),
             Some("--skirmish") => Some(Choice::Bots),
             Some("--host") => Some(Choice::Host),
             Some("--replay") => Some(Choice::OpenRecording),
@@ -616,6 +651,7 @@ impl GameApp {
                 | Choice::Practice
                 | Choice::TargetPractice
                 | Choice::Gallery
+                | Choice::GorgeRun
                 | Choice::Bots
                 | Choice::Host
                 | Choice::Room(_)
@@ -806,8 +842,13 @@ impl GameApp {
                 self.reset();
                 self.set_page(Page::Play);
             }
-            Choice::Gallery => {
-                self.link = Some(Link::Local(Box::new(Offline::new(Rules::gallery())?)));
+            Choice::Gallery | Choice::GorgeRun => {
+                let map = if opt == Choice::GorgeRun {
+                    peck_session::ArenaId::GorgeRun
+                } else {
+                    peck_session::ArenaId::Gallery
+                };
+                self.link = Some(Link::Local(Box::new(Offline::new(Rules::course(map))?)));
                 self.mode = opt;
                 self.gallery_recorded = None;
                 self.reset();
@@ -1341,7 +1382,10 @@ impl GameApp {
                     self.choose(Choice::RideCamera)?;
                 } else if let Some(action) = self.settings.controller_bindings.action(
                     button,
-                    matches!(self.mode, Choice::Practice | Choice::Gallery),
+                    matches!(
+                        self.mode,
+                        Choice::Practice | Choice::Gallery | Choice::GorgeRun
+                    ),
                 ) {
                     if action == 9 && pressed {
                         self.reset_training_aim();
@@ -1772,13 +1816,12 @@ impl GameApp {
                     }
                 }
                 Some(Link::Local(o)) if riding => {
-                    let i = if self.mode == Choice::Gallery
-                        && std::env::var_os("PECK_QA_GALLERY").is_some()
-                    {
-                        gallery_autopilot(o, i)
-                    } else {
-                        i
-                    };
+                    let i =
+                        if self.mode.is_course() && std::env::var_os("PECK_QA_GALLERY").is_some() {
+                            gallery_autopilot(o, i)
+                        } else {
+                            i
+                        };
                     o.step(i)?;
                     o.view.elapse(DT);
                     if self.mode == Choice::BasicTraining
@@ -1802,7 +1845,10 @@ impl GameApp {
                     }
                     if !matches!(
                         self.mode,
-                        Choice::Practice | Choice::TargetPractice | Choice::Gallery
+                        Choice::Practice
+                            | Choice::TargetPractice
+                            | Choice::Gallery
+                            | Choice::GorgeRun
                     ) && let Some(id) = o.view.latest.as_ref().map(|s| s.id)
                     {
                         // The in-process authority knows the whole field, where a client's
@@ -2332,7 +2378,7 @@ impl GameApp {
         let frame_time = (!self.still_menu()).then_some(dt);
         let Some(d) = &mut self.display else { return };
         if let Some(scene) = &mut d.scene {
-            scene.show_course_gates = !target_practice && self.mode != Choice::Gallery;
+            scene.show_course_gates = !target_practice && !self.mode.is_course();
             scene.pace_marker = pace_marker;
             scene.shot_pose =
                 if self.page == Page::Play && matches!(self.link, Some(Link::Lan { .. })) {
@@ -3213,7 +3259,7 @@ fn main() -> Result<()> {
     let args: Vec<_> = std::env::args().collect();
     if matches!(args.get(1).map(String::as_str), Some("-h" | "--help")) {
         println!(
-            "pecking-order [--practice | --target-practice | --gallery | --skirmish | --host | --join [ADDRESS:PORT TOKEN]]\n\
+            "pecking-order [--practice | --target-practice | --gallery | --gorge | --skirmish | --host | --join [ADDRESS:PORT TOKEN]]\n\
              pecking-order --replay RECORDING.peck\n\
              pecking-order --benchmark [SECONDS] [--arena coop|red-gorge|thornwatch] [--bots N] [--1080p] [--scale PERCENT] [--recommended] [--high-shadows] [--antialias]\n\
              pecking-order --asset-check [DIRECTORY]"
@@ -3289,7 +3335,8 @@ fn main() -> Result<()> {
     match args.get(1).map(String::as_str) {
         None => {}
         Some(
-            "--practice" | "--target-practice" | "--gallery" | "--skirmish" | "--host" | "--join",
+            "--practice" | "--target-practice" | "--gallery" | "--gorge" | "--skirmish" | "--host"
+            | "--join",
         ) if args.len() == 2 => {}
         Some("--join") => {
             parse_invitation(&args[2..].join(" "))?;

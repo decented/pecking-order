@@ -204,7 +204,7 @@ impl Rider {
     pub(crate) fn grid_start(map: ArenaId, id: u64, life: u32) -> Self {
         let mut r = Self::spawn(id, life);
         // The Gallery places its own rider and targets.
-        if matches!(map, ArenaId::Coop | ArenaId::Gallery) {
+        if matches!(map, ArenaId::Coop | ArenaId::Gallery | ArenaId::GorgeRun) {
             return r;
         }
         let locations = match map {
@@ -226,7 +226,7 @@ impl Rider {
                 (38., 0., 72.),
                 (-4., 0., -9.),
             ],
-            ArenaId::Coop | ArenaId::Gallery => unreachable!(),
+            ArenaId::Coop | ArenaId::Gallery | ArenaId::GorgeRun => unreachable!(),
             ArenaId::Thornwatch => [
                 (-12., 0., -51.),
                 (9., 0., 48.),

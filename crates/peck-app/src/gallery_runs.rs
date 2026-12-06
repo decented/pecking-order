@@ -3,7 +3,7 @@
 //! settings; every run is also appended to `gallery-runs.csv` in the data
 //! folder for a spreadsheet.
 use crate::steering::{Drift, Scheme};
-use peck_session::GalleryView;
+use peck_session::{ArenaId, GalleryView};
 use serde::{Deserialize, Serialize};
 
 /// Runs kept in the settings.
@@ -11,6 +11,9 @@ const KEEP: usize = 120;
 
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Run {
+    /// The course ridden; runs saved before the Gorge Run were the Gallery.
+    #[serde(default = "gallery")]
+    pub course: ArenaId,
     pub scheme: Scheme,
     pub drift: Drift,
     pub pad: bool,
@@ -28,12 +31,24 @@ pub struct Run {
     pub section_hits: [u8; 12],
     /// Seconds since the Unix epoch.
     pub when: u64,
+    /// Rockfalls broken, and whether the run reached the finish.
+    #[serde(default)]
+    pub smashed: u8,
+    #[serde(default = "yes")]
+    pub cleared: bool,
+}
+fn gallery() -> ArenaId {
+    ArenaId::Gallery
+}
+fn yes() -> bool {
+    true
 }
 impl Run {
     pub fn from_view(view: &GalleryView, scheme: Scheme, drift: Drift, pad: bool) -> Self {
         let s = view.stats;
         let dt = 1. / peck_session::HZ as f32;
         Self {
+            course: view.map,
             scheme,
             drift,
             pad,
@@ -52,15 +67,17 @@ impl Run {
             when: std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
                 .map_or(0, |d| d.as_secs()),
+            smashed: s.smashed,
+            cleared: view.cleared(),
         }
     }
     fn csv_header() -> &'static str {
-        "when,scheme,drift,pad,seconds,hits,targets,score,time_to_hit,average_speed,slow_seconds,fast_seconds,off_seconds,line_error,bumps,s1,s2,s3,s4,s5,s6,s7,s8,s9,s10,s11,s12\n"
+        "when,scheme,drift,pad,seconds,hits,targets,score,time_to_hit,average_speed,slow_seconds,fast_seconds,off_seconds,line_error,bumps,s1,s2,s3,s4,s5,s6,s7,s8,s9,s10,s11,s12,course,cleared,rockfalls\n"
     }
     fn csv(&self) -> String {
         let sections: Vec<String> = self.section_hits.iter().map(u8::to_string).collect();
         format!(
-            "{},\"{}\",{},{},{:.2},{},{},{},{:.2},{:.1},{:.2},{:.2},{:.2},{:.2},{},{}\n",
+            "{},\"{}\",{},{},{:.2},{},{},{},{:.2},{:.1},{:.2},{:.2},{:.2},{:.2},{},{},\"{}\",{},{}\n",
             self.when,
             self.scheme.label(),
             self.drift.label(),
@@ -76,7 +93,10 @@ impl Run {
             self.off_seconds,
             self.line_error,
             self.bumps,
-            sections.join(",")
+            sections.join(","),
+            self.course.title(),
+            self.cleared,
+            self.smashed
         )
     }
 }
@@ -130,15 +150,15 @@ fn median(mut values: Vec<f32>) -> f32 {
     }
 }
 
-/// A summary for every scheme and drift ridden, steering schemes in their
-/// menu order.
-pub fn summaries(runs: &[Run]) -> Vec<Summary> {
+/// A summary for every scheme and drift ridden on `course`, steering
+/// schemes in their menu order.
+pub fn summaries(runs: &[Run], course: ArenaId) -> Vec<Summary> {
     let mut out = Vec::new();
     for scheme in Scheme::ALL {
         for drift in Drift::ALL {
             let mine: Vec<&Run> = runs
                 .iter()
-                .filter(|r| r.scheme == scheme && r.drift == drift)
+                .filter(|r| r.course == course && r.scheme == scheme && r.drift == drift)
                 .collect();
             let Some(last) = mine.last() else { continue };
             let recent: Vec<&Run> = mine.iter().rev().take(5).copied().collect();
@@ -166,6 +186,7 @@ mod tests {
 
     fn run(scheme: Scheme, score: i32) -> Run {
         Run {
+            course: ArenaId::Gallery,
             scheme,
             drift: Drift::Gentle,
             pad: false,
@@ -182,6 +203,8 @@ mod tests {
             bumps: 0,
             section_hits: [0; 12],
             when: 0,
+            smashed: 0,
+            cleared: true,
         }
     }
 
@@ -192,7 +215,11 @@ mod tests {
             runs.push(run(Scheme::Keys, score));
         }
         runs.push(run(Scheme::LookToSteer, 700));
-        let s = summaries(&runs);
+        runs.push(Run {
+            course: ArenaId::GorgeRun,
+            ..run(Scheme::Keys, 5000)
+        });
+        let s = summaries(&runs, ArenaId::Gallery);
         assert_eq!(s.len(), 2);
         assert_eq!(s[0].scheme, Scheme::Keys);
         assert_eq!(s[0].runs, 6);

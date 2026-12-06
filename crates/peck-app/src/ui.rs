@@ -127,6 +127,8 @@ pub enum Choice {
     LeaveTargetPractice,
     /// The Gallop Gallery assault course.
     Gallery,
+    /// The Gorge Run.
+    GorgeRun,
     Bots,
     Host,
     StartGrid,
@@ -140,6 +142,12 @@ pub enum Choice {
     Quit,
     Home,
     Rematch,
+}
+impl Choice {
+    /// A practice course: the Gallop Gallery or the Gorge Run.
+    pub fn is_course(self) -> bool {
+        matches!(self, Self::Gallery | Self::GorgeRun)
+    }
 }
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
 pub enum Inspection {
@@ -3002,11 +3010,14 @@ fn field_guide(p: &mut Panel<'_>, screen: Rect, base: f32, settings: &Settings) 
     if p.button(inset, base + 583., 284., "Assault course", false) {
         return Some(Choice::Gallery);
     }
+    if p.button(inset + 300., base + 583., 200., "Gorge Run", false) {
+        return Some(Choice::GorgeRun);
+    }
     p.text(
-        inset + 300.,
+        inset + 516.,
         base + 591.,
         17.,
-        "Compare steering setups: the same pop-up targets every run.",
+        "The same runs every time: compare setups.",
         carbon,
         false,
     );

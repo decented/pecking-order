@@ -898,7 +898,7 @@ impl Game {
         Ok(Self::new_for_schema(rules, seed, schema))
     }
     fn new_for_schema(mut rules: Rules, seed: u64, schema: u8) -> Self {
-        let gallery = schema >= GALLERY_VERSION && rules.practice && rules.map == ArenaId::Gallery;
+        let gallery = schema >= GALLERY_VERSION && rules.practice && gallery::is_course(rules.map);
         if rules.practice && !gallery {
             rules.map = ArenaId::Coop;
         }
@@ -932,7 +932,8 @@ impl Game {
             crossings: Vec::new(),
             joined: Vec::new(),
             breakaway: (schema >= BREAKAWAY_VERSION).then(Default::default),
-            gallery: (schema >= GALLERY_VERSION).then(|| gallery.then(gallery::Course::new)),
+            gallery: (schema >= GALLERY_VERSION)
+                .then(|| gallery.then(|| gallery::Course::new(rules.map))),
         };
         for n in 0..rules.bots {
             let id = 1001 + n as u64;

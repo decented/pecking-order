@@ -1,12 +1,17 @@
-//! The Gallop Gallery's fairground: the painted figure of eight, its kerbs,
-//! the start gantry, section boards and the flip-up targets. The course
-//! itself (ramp, chicane blocks, pen walls, fence) is drawn from its hulls.
+//! The practice courses' dressing. The Gallop Gallery's fairground: the
+//! painted figure of eight, its kerbs, the start gantry, section boards and
+//! the flip-up targets. The Gorge Run's trail, arches and boards, and its
+//! rockfalls as they come down, shake off weak eggs and break apart. Each
+//! course itself (walls, ramps, rocks, logs, fence) is drawn from its hulls.
 use super::{Vertex, beam, graphics, quad, tri};
 use glam::Vec3;
-use peck_session::gallery::{TRACK_HALF, course};
-use peck_session::{GalleryView, TargetState};
+use peck_session::gallery::{
+    Boulder, BoulderState, FALL_TICKS, GALLERY, GORGE, Layout, TRACK_HALF,
+};
+use peck_session::{ArenaId, GalleryView, TargetState};
 
 const SAND: [f32; 3] = [0.84, 0.70, 0.50];
+const DUST: [f32; 3] = [0.74, 0.55, 0.39];
 const RED: [f32; 3] = [0.80, 0.16, 0.12];
 const WHITE: [f32; 3] = [0.96, 0.93, 0.86];
 const BLUE: [f32; 3] = [0.14, 0.33, 0.70];
@@ -15,35 +20,38 @@ const GOLD: [f32; 3] = [1.00, 0.78, 0.22];
 const GREY: [f32; 3] = [0.45, 0.45, 0.43];
 const WOOD: [f32; 3] = [0.50, 0.34, 0.20];
 const INK: [f32; 3] = [0.10, 0.12, 0.12];
+const STONE: [f32; 3] = [0.66, 0.42, 0.30];
 const KERB: f32 = 0.8;
+/// From the Gorge Run's line to the foot of its walls, roughly.
+const GORGE_WALL: f32 = 10.6;
 
-/// A point on the line `along` metres from the gate, and the line's
-/// direction there, in game space.
-pub fn on_line(along: f32) -> (Vec3, Vec3) {
-    let a = along.rem_euclid(course::LAP);
-    let n = course::LINE.len();
-    let i = course::LINE.iter().rposition(|p| p[2] <= a).unwrap_or(0);
-    let [ax, az, start] = course::LINE[i];
-    let [bx, bz, _] = course::LINE[(i + 1) % n];
-    let dir = Vec3::new(bx - ax, 0., bz - az);
-    let t = (a - start) / dir.length().max(0.001);
-    (Vec3::new(ax, 0., az) + dir * t, dir.normalize_or_zero())
-}
-
-/// Everything that stands still.
-pub(super) fn dress(v: &mut Vec<Vertex>) {
-    track(v);
-    gantry(v);
-    boards(v);
-    stands(v);
+/// Everything that stands still on a course map.
+pub(super) fn dress(v: &mut Vec<Vertex>, map: ArenaId) {
+    match map {
+        ArenaId::Gallery => {
+            track(v);
+            gantry(v, &GALLERY, 0., TRACK_HALF + KERB + 0.6, true);
+            boards(v, &GALLERY, TRACK_HALF + KERB + 2.5);
+            stands(v, &GALLERY, TRACK_HALF + KERB + 0.6);
+        }
+        ArenaId::GorgeRun => {
+            trail(v);
+            gantry(v, &GORGE, 0., 9.4, false);
+            gantry(v, &GORGE, GORGE.length, GORGE_WALL, true);
+            boards(v, &GORGE, GORGE_WALL - 2.2);
+            stands(v, &GORGE, GORGE_WALL + 0.4);
+        }
+        _ => {}
+    }
 }
 
 fn track(v: &mut Vec<Vertex>) {
-    let n = course::LINE.len();
+    let line = GALLERY.line;
+    let n = line.len();
     for i in 0..n {
-        let [ax, az, _] = course::LINE[i];
-        let [bx, bz, _] = course::LINE[(i + 1) % n];
-        let [cx, cz, _] = course::LINE[(i + 2) % n];
+        let [ax, _, az, _] = line[i];
+        let [bx, _, bz, _] = line[(i + 1) % n];
+        let [cx, _, cz, _] = line[(i + 2) % n];
         let a = Vec3::new(ax, 0., az);
         let b = Vec3::new(bx, 0., bz);
         let c = Vec3::new(cx, 0., cz);
@@ -75,11 +83,36 @@ fn track(v: &mut Vec<Vertex>) {
     }
 }
 
-/// The start and finish gantry over the gate, chequered, with a bell.
-fn gantry(v: &mut Vec<Vertex>) {
-    let (gate, dir) = on_line(0.);
+/// The Gorge Run's trail: a worn band of dust down the middle of the
+/// canyon, over the mesa and down the drop.
+fn trail(v: &mut Vec<Vertex>) {
+    let line = GORGE.line;
+    for i in 0..line.len() - 2 {
+        let p = |k: usize| Vec3::new(line[k][0], line[k][1], line[k][2]);
+        let (a, b, c) = (p(i), p(i + 1), p(i + 2));
+        let left_a = Vec3::Y.cross(b - a).normalize_or_zero();
+        let left_b = Vec3::Y.cross(c - b).normalize_or_zero();
+        let wobble = |k: usize| 0.6 * (k as f32 * 0.37).sin();
+        let at = |q: Vec3, side: Vec3, off: f32| graphics(q + side * off + Vec3::Y * 0.03);
+        quad(
+            v,
+            [
+                at(a, left_a, -3.6 + wobble(i)),
+                at(a, left_a, 3.6 + wobble(i)),
+                at(b, left_b, 3.6 + wobble(i + 1)),
+                at(b, left_b, -3.6 + wobble(i + 1)),
+            ],
+            DUST,
+            4.,
+        );
+    }
+}
+
+/// A gantry across the line `along` metres from the gate, posts `span`
+/// either side: chequered at a finish, plain timber with bunting at a start.
+fn gantry(v: &mut Vec<Vertex>, l: &Layout, along: f32, span: f32, chequered: bool) {
+    let (gate, dir) = l.on_line(along);
     let side = Vec3::Y.cross(dir);
-    let span = TRACK_HALF + KERB + 0.6;
     for s in [-1., 1.] {
         let foot = gate + side * span * s;
         beam(
@@ -93,14 +126,18 @@ fn gantry(v: &mut Vec<Vertex>) {
     let left = gate - side * span + Vec3::Y * 5.6;
     let right = gate + side * span + Vec3::Y * 5.6;
     beam(v, graphics(left), graphics(right), 0.14, WOOD);
-    // A chequered board both ways.
+    // A board both ways: chequered, or striped red and white.
     let squares = 16;
     for k in 0..squares {
         for row in 0..2 {
             let t0 = k as f32 / squares as f32;
             let t1 = (k + 1) as f32 / squares as f32;
             let y0 = 5.75 + row as f32 * 0.45;
-            let colour = if (k + row) % 2 == 0 { INK } else { WHITE };
+            let colour = match (chequered, (k + row) % 2 == 0) {
+                (true, true) => INK,
+                (true, false) | (false, false) => WHITE,
+                (false, true) => RED,
+            };
             let p = |t: f32, y: f32| gate - side * span + side * (2. * span * t) + Vec3::Y * y;
             for face in [-0.03, 0.03] {
                 let o = dir * face;
@@ -145,17 +182,17 @@ fn flag(v: &mut Vec<Vertex>, a: Vec3, b: Vec3, colour: [f32; 3]) {
     tri(v, b, a, tip, colour, 4.);
 }
 
-/// A numbered board before each section, beside the line.
-fn boards(v: &mut Vec<Vertex>) {
+/// A numbered board before each section, `offset` metres beside the line.
+fn boards(v: &mut Vec<Vertex>, l: &Layout, offset: f32) {
     let mut seen = 0;
-    for t in course::TARGETS {
+    for t in l.targets {
         if t.section == seen {
             continue;
         }
         seen = t.section;
-        let (p, dir) = on_line(t.pop - 6.);
+        let (p, dir) = l.on_line(t.pop - 6.);
         let side = Vec3::Y.cross(dir);
-        let foot = p + side * (TRACK_HALF + KERB + 2.5);
+        let foot = p + side * offset;
         for s in [-1.3, 1.3] {
             let post = foot + perpendicular(dir) * s;
             beam(
@@ -180,7 +217,7 @@ fn boards(v: &mut Vec<Vertex>) {
         ];
         quad(v, corners, WHITE, 4.);
         quad(v, [corners[3], corners[2], corners[1], corners[0]], RED, 4.);
-        let name = course::SECTIONS[usize::from(t.section - 1)].to_uppercase();
+        let name = l.sections[usize::from(t.section - 1)].to_uppercase();
         let name: String = name
             .chars()
             .filter(|c| c.is_ascii_alphanumeric() || *c == ' ')
@@ -202,41 +239,63 @@ fn perpendicular(dir: Vec3) -> Vec3 {
     Vec3::Y.cross(dir).normalize_or_zero()
 }
 
-/// The nearest point on the line to `p`, and the line's direction there.
-fn nearest(p: Vec3) -> (Vec3, Vec3, f32) {
-    let n = course::LINE.len();
+/// The nearest point on a course's line to `p` (on the floor), the line's
+/// direction there, and the flat distance.
+fn nearest(l: &Layout, p: Vec3) -> (Vec3, Vec3, f32) {
+    let n = l.line.len();
+    let ends = if l.closed() { n } else { n - 1 };
     let mut best = (Vec3::ZERO, Vec3::Z, f32::MAX);
-    for i in 0..n {
-        let [ax, az, _] = course::LINE[i];
-        let [bx, bz, _] = course::LINE[(i + 1) % n];
-        let a = Vec3::new(ax, 0., az);
-        let d = Vec3::new(bx, 0., bz) - a;
-        let t = ((p.with_y(0.) - a).dot(d) / d.length_squared()).clamp(0., 1.);
+    for i in 0..ends {
+        let [ax, ay, az, _] = l.line[i];
+        let [bx, by, bz, _] = l.line[(i + 1) % n];
+        let a = Vec3::new(ax, ay, az);
+        let d = Vec3::new(bx, by, bz) - a;
+        let flat = d.with_y(0.);
+        let t = ((p - a).with_y(0.).dot(flat) / flat.length_squared()).clamp(0., 1.);
         let q = a + d * t;
-        let distance = q.distance(p.with_y(0.));
+        let distance = q.with_y(0.).distance(p.with_y(0.));
         if distance < best.2 {
-            best = (q, d.normalize_or_zero(), distance);
+            best = (q, flat.normalize_or_zero(), distance);
         }
     }
     best
 }
 
-/// Poles under the raised targets beside the track; those over it hang
-/// from a gantry across it, so nothing stands in the riders' way.
-fn stands(v: &mut Vec<Vertex>) {
-    for t in course::TARGETS {
-        if t.at.y <= 0.3 || t.speed != 0. {
-            continue;
-        }
-        let (on, dir, distance) = nearest(t.at);
-        if distance > TRACK_HALF + KERB + 1. {
-            let foot = Vec3::new(t.at.x, 0., t.at.z);
-            beam(v, graphics(foot), graphics(t.at), 0.06, WOOD);
+/// What holds up the raised targets. Beside the line, a pole. Over it, a
+/// gantry `span` either side, so nothing stands in the riders' way. On a
+/// canyon wall, a ledge.
+fn stands(v: &mut Vec<Vertex>, l: &Layout, span: f32) {
+    let gorge = l.map == ArenaId::GorgeRun;
+    for t in l.targets {
+        let (on, dir, distance) = nearest(l, t.at);
+        if t.at.y - on.y <= 0.3 || t.speed != 0. {
             continue;
         }
         let side = perpendicular(dir);
-        let span = TRACK_HALF + KERB + 0.6;
-        let top = Vec3::Y * t.at.y;
+        let out = side * side.dot(t.at - on).signum();
+        if gorge && distance > GORGE_WALL - 2. {
+            // A timber ledge out of the rock, braced from below.
+            let foot = t.at.with_y(t.at.y);
+            let wall = on.with_y(t.at.y) + out * (GORGE_WALL + 2.2);
+            for s in [-0.7, 0.7] {
+                let along = dir * s;
+                beam(v, graphics(foot + along), graphics(wall + along), 0.1, WOOD);
+                beam(
+                    v,
+                    graphics(foot + along - out * 0.2),
+                    graphics(wall + along - Vec3::Y * 2.2),
+                    0.06,
+                    WOOD,
+                );
+            }
+            continue;
+        }
+        if distance > span {
+            let foot = t.at.with_y(on.y);
+            beam(v, graphics(foot), graphics(t.at), 0.06, WOOD);
+            continue;
+        }
+        let top = Vec3::Y * (t.at.y - on.y);
         let ends = [on - side * span, on + side * span];
         for end in ends {
             beam(v, graphics(end), graphics(end + top), 0.1, WOOD);
@@ -249,7 +308,7 @@ fn stands(v: &mut Vec<Vertex>) {
             WOOD,
         );
         // A hanger from the bar to the board's hinge.
-        let under = on + side * side.dot(t.at.with_y(0.) - on) + top;
+        let under = on + side * side.dot((t.at - on).with_y(0.)) + top;
         beam(v, graphics(under), graphics(t.at), 0.03, INK);
     }
 }
@@ -258,7 +317,7 @@ fn stands(v: &mut Vec<Vertex>) {
 /// and falling back hit (gold) or missed (grey).
 pub(super) fn targets(view: &GalleryView, out: &mut Vec<Vertex>, eye: Vec3) {
     let tick = view.tick;
-    for (t, state) in course::TARGETS.iter().zip(&view.targets) {
+    for (t, state) in view.layout().targets.iter().zip(&view.targets) {
         let (base, up, face) = match *state {
             TargetState::Waiting => (t.at, 0., None),
             TargetState::Up { since, .. } => {
@@ -306,6 +365,189 @@ pub(super) fn targets(view: &GalleryView, out: &mut Vec<Vertex>, eye: Vec3) {
         disc(out, centre - normal * 0.002, right, rise, 0.55, WOOD, false);
         // The hinge bar the board swings on.
         beam(out, hinge - right * 0.3, hinge + right * 0.3, 0.035, INK);
+    }
+    rockfalls(view, out, eye);
+}
+
+/// Each rock of a rockfall, game space, and its radius: a big boulder in
+/// the middle, and two rows of overlapping rocks sunk into the floor from
+/// wall to wall.
+fn pile(b: &Boulder) -> Vec<(Vec3, f32)> {
+    let across = Vec3::new(b.dir.z, 0., -b.dir.x);
+    let mut rocks = vec![(b.at + Vec3::Y * 2.4 + b.dir * 0.8, 3.5)];
+    for row in 0..2 {
+        let count = 9 - row;
+        for k in 0..count {
+            let f = (k as f32 + 0.5 + 0.5 * row as f32) / 9. * 2. - 1.;
+            let seed = (k * 7 + row * 29) as f32;
+            let r = 2.0 + 0.7 * (seed * 1.3).sin().abs() - 0.3 * row as f32;
+            let back = b.dir * (row as f32 * 1.9 - 0.9 + 0.4 * (seed * 0.7).cos());
+            let lift = r * (0.45 + 0.25 * (seed * 2.1).sin().abs()) + row as f32 * 0.8;
+            rocks.push((b.at + across * (f * b.half) + back + Vec3::Y * lift, r));
+        }
+    }
+    rocks
+}
+
+/// The rockfalls: coming down, standing with a gold ring to aim at,
+/// shaking off a weak egg, and bursting into rubble when an egg is strong
+/// enough.
+fn rockfalls(view: &GalleryView, out: &mut Vec<Vertex>, eye: Vec3) {
+    let tick = view.tick;
+    for (index, (b, state)) in view
+        .layout()
+        .boulders
+        .iter()
+        .zip(&view.boulders)
+        .enumerate()
+    {
+        let across = Vec3::new(b.dir.z, 0., -b.dir.x);
+        match *state {
+            BoulderState::Waiting => {}
+            BoulderState::Down { since, weak_at, .. } => {
+                let age = tick.saturating_sub(since) as f32;
+                let falling = 1. - (age / FALL_TICKS as f32).min(1.);
+                let drop = Vec3::Y * 34. * falling * falling;
+                let shake_age = tick.saturating_sub(weak_at);
+                let shaking = weak_at != 0 && shake_age < 24;
+                let shake = if shaking {
+                    across * ((shake_age as f32 * 2.1).sin() * 0.25)
+                } else {
+                    Vec3::ZERO
+                };
+                let colour = if shaking && shake_age < 8 {
+                    [0.95, 0.86, 0.74]
+                } else {
+                    STONE
+                };
+                for (k, (centre, r)) in pile(b).into_iter().enumerate() {
+                    rock(out, centre + drop + shake, r, index * 31 + k, colour);
+                }
+                if falling <= 0. {
+                    // A gold ring on the big rock's face: full gallop, aim here.
+                    let pulse = 0.5 + 0.5 * (tick as f32 * 0.15).sin();
+                    let centre = b.at + Vec3::Y * 2.9 - b.dir * 3.0 + shake;
+                    let g = graphics(centre);
+                    let mut toward = (eye - g).with_y(0.);
+                    if toward.length_squared() < 0.01 {
+                        toward = Vec3::Z;
+                    }
+                    let toward = toward.normalize();
+                    let right = Vec3::Y.cross(toward);
+                    let ring = [GOLD[0], GOLD[1] * (0.8 + 0.2 * pulse), GOLD[2] * pulse];
+                    for (k, (colour, radius)) in
+                        [(ring, 1.2), (STONE, 0.95), (ring, 0.55), (STONE, 0.3)]
+                            .into_iter()
+                            .enumerate()
+                    {
+                        disc(
+                            out,
+                            g + toward * (0.01 * k as f32),
+                            right,
+                            Vec3::Y,
+                            radius,
+                            colour,
+                            true,
+                        );
+                    }
+                }
+            }
+            BoulderState::Blocked { .. } => {
+                for (k, (centre, r)) in pile(b).into_iter().enumerate() {
+                    rock(out, centre, r, index * 31 + k, STONE);
+                }
+            }
+            BoulderState::Smashed { at, .. } => {
+                // Every rock bursts into pieces that fly, fall and lie as rubble.
+                let age = tick.saturating_sub(at) as f32 / 60.;
+                for (k, (centre, r)) in pile(b).into_iter().enumerate() {
+                    for piece in 0..5 {
+                        let seed = (index * 131 + k * 17 + piece * 7) as f32;
+                        let heading = seed * 2.399;
+                        let spread = Vec3::new(heading.cos(), 0., heading.sin());
+                        let speed = 5. + 6. * (seed * 0.61).sin().abs();
+                        let up = 6. + 6. * (seed * 1.37).cos().abs();
+                        let start = centre + spread * r * 0.5;
+                        // Land when it comes back to the floor; stay there.
+                        let land = (up + (up * up + 46. * (start.y - b.at.y)).sqrt()) / 23.;
+                        let t = age.min(land);
+                        let p = start + spread * speed * t + Vec3::Y * (up * t - 11.5 * t * t);
+                        let size = r * (0.22 + 0.12 * (seed * 0.9).sin().abs());
+                        let p = p.with_y(p.y.max(b.at.y + size * 0.6));
+                        rock(out, p, size, index * 31 + k * 5 + piece, STONE);
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// A rough low-poly rock: an icosahedron with its corners pushed about.
+fn rock(out: &mut Vec<Vertex>, centre: Vec3, radius: f32, seed: usize, colour: [f32; 3]) {
+    let t = (1. + 5f32.sqrt()) / 2.;
+    let corners = [
+        [-1., t, 0.],
+        [1., t, 0.],
+        [-1., -t, 0.],
+        [1., -t, 0.],
+        [0., -1., t],
+        [0., 1., t],
+        [0., -1., -t],
+        [0., 1., -t],
+        [t, 0., -1.],
+        [t, 0., 1.],
+        [-t, 0., -1.],
+        [-t, 0., 1.],
+    ];
+    const FACES: [[usize; 3]; 20] = [
+        [0, 11, 5],
+        [0, 5, 1],
+        [0, 1, 7],
+        [0, 7, 10],
+        [0, 10, 11],
+        [1, 5, 9],
+        [5, 11, 4],
+        [11, 10, 2],
+        [10, 7, 6],
+        [7, 1, 8],
+        [3, 9, 4],
+        [3, 4, 2],
+        [3, 2, 6],
+        [3, 6, 8],
+        [3, 8, 9],
+        [4, 9, 5],
+        [2, 4, 11],
+        [6, 2, 10],
+        [8, 6, 7],
+        [9, 8, 1],
+    ];
+    let c = graphics(centre);
+    let points: Vec<Vec3> = corners
+        .iter()
+        .enumerate()
+        .map(|(i, p)| {
+            let h = |k: usize| ((seed * 131 + i * 17 + k * 7) as f32 * 1.713).sin().abs();
+            let jitter = 0.62 + 0.5 * h(0);
+            // Squat and lopsided, as fallen rock lies.
+            let v = Vec3::from_array(*p).normalize() * radius * jitter;
+            let lean = 0.25 * (h(1) - 0.5);
+            c + Vec3::new(
+                v.x * (1. + lean),
+                v.y * (0.7 + 0.2 * h(2)),
+                v.z * (1. - lean),
+            )
+        })
+        .collect();
+    for [a, b, d] in FACES {
+        let (pa, mut pb, mut pd) = (points[a], points[b], points[d]);
+        // Face outward, whichever way the corners came.
+        if (pb - pa).cross(pd - pa).dot(pa - c) < 0. {
+            std::mem::swap(&mut pb, &mut pd);
+        }
+        // Each facet a shade of its own, lighter facing up, like weathered rock.
+        let facing = (pb - pa).cross(pd - pa).normalize_or_zero().y;
+        let shade = 0.86 + 0.14 * facing + 0.06 * ((seed + a * 3 + b) as f32 * 2.3).sin();
+        tri(out, pa, pb, pd, colour.map(|c| (c * shade).min(1.)), 4.);
     }
 }
 
