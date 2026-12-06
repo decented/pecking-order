@@ -4,7 +4,7 @@
 //! the same course.
 use super::*;
 use crate::gallery_runs::summaries;
-use peck_session::gallery::{BoulderState, FALL_TICKS, charge_speed};
+use peck_session::gallery::{BoulderState, Drill, FALL_TICKS, charge_speed};
 use peck_session::{ArenaId, EGG_FULL, GalleryView};
 
 const BACKING: Color32 = Color32::from_rgba_premultiplied(20, 30, 35, 224);
@@ -279,10 +279,30 @@ pub(super) fn results(p: &Panel<'_>, screen: Rect, scale: f32, g: &GalleryView, 
     for (i, line) in lines.iter().enumerate() {
         p.text(x + 20., y + 76. + i as f32 * 20., 14., line, PAPER, false);
     }
+    // Hits by drill: the skills set apart.
+    let mut dx = x + 20.;
+    for (i, drill) in Drill::ALL.into_iter().enumerate() {
+        let (hits, targets) = (s.drill_hits[i], s.drill_targets[i]);
+        if targets == 0 {
+            continue;
+        }
+        let text = format!("{} {hits}/{targets}", drill.label());
+        let colour = ratio_colour(hits, targets);
+        let r = p.rect(dx, y + 118., 150., 22.);
+        painter.rect_filled(r, 2., colour.gamma_multiply(0.85));
+        painter.text(
+            r.center(),
+            Align2::CENTER_CENTER,
+            text,
+            FontId::proportional(12. * scale),
+            INK,
+        );
+        dx += 156.;
+    }
     // Hits by section.
     let cell = 620. / 12.;
     for i in 0..12 {
-        let r = p.rect(x + 20. + i as f32 * cell, y + 124., cell - 4., 30.);
+        let r = p.rect(x + 20. + i as f32 * cell, y + 148., cell - 4., 26.);
         painter.rect_filled(r, 2., ratio_colour(s.section_hits[i], s.section_targets[i]));
         painter.text(
             r.center(),
@@ -303,14 +323,14 @@ pub(super) fn results(p: &Panel<'_>, screen: Rect, scale: f32, g: &GalleryView, 
         (540., "To hit"),
         (595., "Bumps"),
     ];
-    let top = y + 170.;
+    let top = y + 188.;
     for (cx, label) in columns {
         p.text(x + 20. + cx, top, 12., label, MINT, false);
     }
     let current = (m.settings.steering, m.settings.drift);
     for (row, sum) in summaries(&m.settings.gallery_runs, g.map)
         .iter()
-        .take(9)
+        .take(8)
         .enumerate()
     {
         let ry = top + 20. + row as f32 * 21.;

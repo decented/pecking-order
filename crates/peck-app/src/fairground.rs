@@ -6,7 +6,7 @@
 use super::{Vertex, beam, graphics, quad, tri};
 use glam::Vec3;
 use peck_session::gallery::{
-    Boulder, BoulderState, FALL_TICKS, GALLERY, GORGE, Layout, TRACK_HALF,
+    Boulder, BoulderState, FALL_TICKS, GALLERY, GORGE, Layout, TRACK_HALF, Target, TargetKind,
 };
 use peck_session::{ArenaId, GalleryView, TargetState};
 
@@ -333,6 +333,14 @@ pub(super) fn targets(view: &GalleryView, out: &mut Vec<Vertex>, eye: Vec3) {
                 (t.at, 1. - (age / 14.).min(1.), Some(GREY))
             }
         };
+        if t.kind != TargetKind::Board {
+            let age = match *state {
+                TargetState::Up { since, .. } => tick.saturating_sub(since),
+                _ => 0,
+            };
+            cut_out(out, t, base, age, up, face, eye);
+            continue;
+        }
         let hinge = graphics(base);
         let mut toward = (eye - hinge).with_y(0.);
         if toward.length_squared() < 0.01 {
@@ -367,6 +375,212 @@ pub(super) fn targets(view: &GalleryView, out: &mut Vec<Vertex>, eye: Vec3) {
         beam(out, hinge - right * 0.3, hinge + right * 0.3, 0.035, INK);
     }
     rockfalls(view, out, eye);
+}
+
+/// A painted plywood shape: convex pieces in metres, x right and y up
+/// from the foot, each with its paint.
+type Shape = &'static [(&'static [[f32; 2]], [f32; 3])];
+
+const SUIT: [f32; 3] = [0.15, 0.17, 0.22];
+const TROUSERS: [f32; 3] = [0.11, 0.12, 0.15];
+const SKIN: [f32; 3] = [0.86, 0.68, 0.54];
+const SHADES: [f32; 3] = [0.05, 0.05, 0.06];
+const TIE: [f32; 3] = [0.72, 0.13, 0.12];
+const FUR: [f32; 3] = [0.74, 0.55, 0.35];
+const BELLY: [f32; 3] = [0.88, 0.78, 0.62];
+const SNOUT: [f32; 3] = [0.20, 0.15, 0.12];
+
+/// A fed: suit, tie, shades and hat, 1.95 m to the crown.
+const FED: Shape = &[
+    (
+        &[[-0.24, 0.], [-0.04, 0.], [-0.06, 0.92], [-0.25, 0.92]],
+        TROUSERS,
+    ),
+    (
+        &[[0.04, 0.], [0.24, 0.], [0.25, 0.92], [0.06, 0.92]],
+        TROUSERS,
+    ),
+    (
+        &[[-0.31, 0.88], [0.31, 0.88], [0.28, 1.52], [-0.28, 1.52]],
+        SUIT,
+    ),
+    (
+        &[[-0.40, 0.96], [-0.29, 0.94], [-0.28, 1.50], [-0.39, 1.44]],
+        SUIT,
+    ),
+    (
+        &[[0.29, 0.94], [0.40, 0.96], [0.39, 1.44], [0.28, 1.50]],
+        SUIT,
+    ),
+    (
+        &[[-0.40, 0.86], [-0.30, 0.86], [-0.29, 0.96], [-0.40, 0.96]],
+        SKIN,
+    ),
+    (
+        &[[0.30, 0.86], [0.40, 0.86], [0.40, 0.96], [0.29, 0.96]],
+        SKIN,
+    ),
+    (&[[-0.09, 1.52], [0., 1.22], [0.09, 1.52]], WHITE),
+    (&[[-0.03, 1.48], [0., 1.18], [0.03, 1.48]], TIE),
+    (
+        &[[-0.06, 1.50], [0.06, 1.50], [0.06, 1.56], [-0.06, 1.56]],
+        SKIN,
+    ),
+    (
+        &[
+            [-0.13, 1.56],
+            [0.13, 1.56],
+            [0.15, 1.66],
+            [0.14, 1.80],
+            [-0.14, 1.80],
+            [-0.15, 1.66],
+        ],
+        SKIN,
+    ),
+    (
+        &[[-0.14, 1.68], [0.14, 1.68], [0.14, 1.73], [-0.14, 1.73]],
+        SHADES,
+    ),
+    (
+        &[[-0.24, 1.79], [0.24, 1.79], [0.24, 1.83], [-0.24, 1.83]],
+        SUIT,
+    ),
+    (
+        &[[-0.14, 1.83], [0.14, 1.83], [0.12, 1.95], [-0.12, 1.95]],
+        SUIT,
+    ),
+];
+/// A coyote side on, nose to +x: 1.45 m long, 0.9 m to the ears.
+const COYOTE: Shape = &[
+    (
+        &[[-0.50, 0.58], [-0.46, 0.47], [-0.80, 0.30], [-0.80, 0.44]],
+        FUR,
+    ),
+    (
+        &[[-0.46, 0.36], [0.34, 0.38], [0.33, 0.63], [-0.44, 0.61]],
+        FUR,
+    ),
+    (
+        &[[-0.38, 0.36], [0.26, 0.38], [0.20, 0.45], [-0.34, 0.45]],
+        BELLY,
+    ),
+    (
+        &[[-0.42, 0.], [-0.35, 0.], [-0.32, 0.42], [-0.42, 0.42]],
+        FUR,
+    ),
+    (
+        &[[-0.27, 0.], [-0.20, 0.], [-0.19, 0.42], [-0.28, 0.42]],
+        FUR,
+    ),
+    (&[[0.14, 0.], [0.21, 0.], [0.22, 0.42], [0.13, 0.42]], FUR),
+    (&[[0.25, 0.], [0.32, 0.], [0.33, 0.42], [0.24, 0.42]], FUR),
+    (
+        &[
+            [0.28, 0.54],
+            [0.44, 0.50],
+            [0.70, 0.58],
+            [0.66, 0.67],
+            [0.47, 0.76],
+            [0.30, 0.70],
+        ],
+        FUR,
+    ),
+    (&[[0.38, 0.73], [0.48, 0.74], [0.45, 0.90]], FUR),
+    (&[[0.65, 0.58], [0.72, 0.60], [0.68, 0.66]], SNOUT),
+    (
+        &[[0.50, 0.66], [0.54, 0.66], [0.54, 0.69], [0.50, 0.69]],
+        SHADES,
+    ),
+];
+
+/// A cut-out baddie at `base`, swinging up as `up` goes from 0 to 1, facing
+/// the eye. A coyote faces the way it runs. A hit one folds down gilded, a
+/// missed one grey.
+fn cut_out(
+    out: &mut Vec<Vertex>,
+    t: &Target,
+    base: Vec3,
+    age: u32,
+    up: f32,
+    face: Option<[f32; 3]>,
+    eye: Vec3,
+) {
+    let hinge = graphics(base);
+    let mut toward = (eye - hinge).with_y(0.);
+    if toward.length_squared() < 0.01 {
+        toward = Vec3::Z;
+    }
+    let toward = toward.normalize();
+    let right = Vec3::Y.cross(toward);
+    let angle = up * std::f32::consts::FRAC_PI_2;
+    let rise = Vec3::Y * angle.sin() - toward * angle.cos();
+    let normal = right.cross(rise).normalize_or_zero();
+    let shape = match t.kind {
+        TargetKind::Coyote => COYOTE,
+        _ => FED,
+    };
+    // Which way the coyote runs, as seen.
+    let run = graphics(t.place(age + 1)) - graphics(t.place(age));
+    let mirror = if t.kind == TargetKind::Coyote && run.dot(right) < 0. {
+        -1.
+    } else {
+        1.
+    };
+    let paint = |c: [f32; 3]| match face {
+        Some(tint) => {
+            let k = if tint == GOLD { 0.6 } else { 0.7 };
+            [0, 1, 2].map(|i| c[i] * (1. - k) + tint[i] * k)
+        }
+        None => c,
+    };
+    let at = |p: [f32; 2], lift: f32| hinge + right * (p[0] * mirror) + rise * p[1] + normal * lift;
+    for (k, (piece, colour)) in shape.iter().enumerate() {
+        let lift = 0.004 + 0.002 * k as f32;
+        let mut corners: Vec<Vec3> = piece.iter().map(|p| at(*p, lift)).collect();
+        if mirror < 0. {
+            corners.reverse();
+        }
+        for i in 1..corners.len() - 1 {
+            tri(
+                out,
+                corners[0],
+                corners[i],
+                corners[i + 1],
+                paint(*colour),
+                4.,
+            );
+        }
+        // The plywood back.
+        let mut back: Vec<Vec3> = piece.iter().map(|p| at(*p, -0.004)).collect();
+        if mirror > 0. {
+            back.reverse();
+        }
+        for i in 1..back.len() - 1 {
+            tri(out, back[0], back[i], back[i + 1], WOOD, 4.);
+        }
+    }
+    // A range ring to aim at: on the chest, or the flank.
+    let ring = match t.kind {
+        TargetKind::Coyote => [-0.06, 0.50],
+        _ => [0., 1.22],
+    };
+    let centre = at(ring, 0.004 + 0.002 * shape.len() as f32);
+    for (k, (colour, radius)) in [(WHITE, 0.13), (RED, 0.10), (WHITE, 0.06), (RED, 0.03)]
+        .into_iter()
+        .enumerate()
+    {
+        disc(
+            out,
+            centre + normal * (0.002 * k as f32),
+            right,
+            rise,
+            radius,
+            paint(colour),
+            true,
+        );
+    }
+    // The stand's foot.
+    beam(out, hinge - right * 0.35, hinge + right * 0.35, 0.04, INK);
 }
 
 /// Each rock of a rockfall, game space, and its radius: a big boulder in

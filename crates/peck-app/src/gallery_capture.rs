@@ -43,12 +43,15 @@ fn capture_gorge() -> Result<()> {
             (-50., "gorge-mesa"),
             (8., "gorge-drop"),
             (60., "gorge-landing"),
+            (92., "gorge-fork"),
+            (104., "gorge-fork-turning"),
             (140., "gorge-bend"),
+            (195., "gorge-coyotes"),
             (262., "gorge-rockfall-coming"),
             (300., "gorge-rockfall"),
             (322., "gorge-rockfall-close"),
             (345., "gorge-rockfall-broken"),
-            (366., "gorge-ambush"),
+            (362., "gorge-second-fork"),
             (440., "gorge-garden"),
             (630., "gorge-ledges"),
             (684., "gorge-logs"),
@@ -247,7 +250,8 @@ fn ride_and_capture(
                         .iter()
                         .zip(&view.targets)
                         .filter(|(_, st)| matches!(st, TargetState::Up { .. }))
-                        .map(|(t, _)| t.at + Vec3::Y * 0.55)
+                        .map(|(t, _)| t.at + Vec3::Y * 0.8)
+                        .filter(|at| (*at - eye).with_y(0.).normalize_or_zero().dot(dir) > 0.)
                         .min_by(|a, b| a.distance(eye).total_cmp(&b.distance(eye)))
                 })
                 .map_or(dir, |at| (at - eye).normalize());

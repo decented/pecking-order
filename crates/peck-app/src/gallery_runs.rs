@@ -36,6 +36,11 @@ pub struct Run {
     pub smashed: u8,
     #[serde(default = "yes")]
     pub cleared: bool,
+    /// Hits and targets by drill: ahead, aim off line, turn and hold, high.
+    #[serde(default)]
+    pub drill_hits: [u8; 4],
+    #[serde(default)]
+    pub drill_targets: [u8; 4],
 }
 fn gallery() -> ArenaId {
     ArenaId::Gallery
@@ -69,15 +74,17 @@ impl Run {
                 .map_or(0, |d| d.as_secs()),
             smashed: s.smashed,
             cleared: view.cleared(),
+            drill_hits: s.drill_hits,
+            drill_targets: s.drill_targets,
         }
     }
     fn csv_header() -> &'static str {
-        "when,scheme,drift,pad,seconds,hits,targets,score,time_to_hit,average_speed,slow_seconds,fast_seconds,off_seconds,line_error,bumps,s1,s2,s3,s4,s5,s6,s7,s8,s9,s10,s11,s12,course,cleared,rockfalls\n"
+        "when,scheme,drift,pad,seconds,hits,targets,score,time_to_hit,average_speed,slow_seconds,fast_seconds,off_seconds,line_error,bumps,s1,s2,s3,s4,s5,s6,s7,s8,s9,s10,s11,s12,course,cleared,rockfalls,ahead,off_line,turn_hold,high\n"
     }
     fn csv(&self) -> String {
         let sections: Vec<String> = self.section_hits.iter().map(u8::to_string).collect();
         format!(
-            "{},\"{}\",{},{},{:.2},{},{},{},{:.2},{:.1},{:.2},{:.2},{:.2},{:.2},{},{},\"{}\",{},{}\n",
+            "{},\"{}\",{},{},{:.2},{},{},{},{:.2},{:.1},{:.2},{:.2},{:.2},{:.2},{},{},\"{}\",{},{},{}\n",
             self.when,
             self.scheme.label(),
             self.drift.label(),
@@ -96,7 +103,11 @@ impl Run {
             sections.join(","),
             self.course.title(),
             self.cleared,
-            self.smashed
+            self.smashed,
+            (0..4)
+                .map(|i| format!("{}/{}", self.drill_hits[i], self.drill_targets[i]))
+                .collect::<Vec<_>>()
+                .join(",")
         )
     }
 }
@@ -108,6 +119,7 @@ pub fn record(runs: &mut Vec<Run>, run: Run, dir: &std::path::Path) {
         runs.drain(..runs.len() - KEEP);
     }
     let path = dir.join("gallery-runs.csv");
+    upgrade_header(&path);
     let fresh = !path.exists();
     if let Ok(mut file) = std::fs::OpenOptions::new()
         .create(true)
@@ -119,6 +131,21 @@ pub fn record(runs: &mut Vec<Run>, run: Run, dir: &std::path::Path) {
             let _ = file.write_all(Run::csv_header().as_bytes());
         }
         let _ = file.write_all(run.csv().as_bytes());
+    }
+}
+
+/// A log written by an older build keeps its rows, which leave the newer
+/// columns empty, under the current header.
+fn upgrade_header(path: &std::path::Path) {
+    let Ok(text) = std::fs::read_to_string(path) else {
+        return;
+    };
+    let header = Run::csv_header();
+    let Some((first, rest)) = text.split_once('\n') else {
+        return;
+    };
+    if first.starts_with("when,") && format!("{first}\n") != header {
+        let _ = std::fs::write(path, format!("{header}{rest}"));
     }
 }
 
@@ -205,6 +232,8 @@ mod tests {
             when: 0,
             smashed: 0,
             cleared: true,
+            drill_hits: [0; 4],
+            drill_targets: [0; 4],
         }
     }
 
@@ -226,6 +255,21 @@ mod tests {
         assert_eq!(s[0].best_score, 900);
         assert_eq!(s[0].median_score, 400);
         assert_eq!(s[1].last.score, 700);
+    }
+
+    #[test]
+    fn an_old_header_is_brought_up_to_date() {
+        let dir = std::env::temp_dir().join(format!("peck-runs-old-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let path = dir.join("gallery-runs.csv");
+        std::fs::write(&path, "when,scheme,score\n1,\"Keys steer\",900\n").unwrap();
+        record(&mut Vec::new(), run(Scheme::Keys, 1000), &dir);
+        let text = std::fs::read_to_string(&path).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+        let lines: Vec<&str> = text.lines().collect();
+        assert_eq!(format!("{}\n", lines[0]), Run::csv_header());
+        assert_eq!(lines[1], "1,\"Keys steer\",900");
+        assert_eq!(lines.len(), 3);
     }
 
     #[test]
