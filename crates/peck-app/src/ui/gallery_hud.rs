@@ -57,7 +57,16 @@ pub(super) fn status(p: &Panel<'_>, g: &GalleryView, s: &Snapshot, m: &Menu<'_>)
         32.,
         23.,
         14.,
-        &format!("{}  /  {}", course_title(g), setup_label(m).to_uppercase()),
+        &if m.ghost.daily.is_some() {
+            // The daily title is long enough on its own.
+            daily_title(g, m)
+        } else {
+            format!(
+                "{}  /  {}",
+                daily_title(g, m),
+                setup_label(m).to_uppercase()
+            )
+        },
         MINT,
         false,
     );
@@ -156,9 +165,38 @@ pub(super) fn status(p: &Panel<'_>, g: &GalleryView, s: &Snapshot, m: &Menu<'_>)
     }
     if g.shared() {
         standings(p, g);
+    } else if let Some(behind) = m.ghost.behind.filter(|_| g.finished.is_none()) {
+        ghost_line(p, behind, m.ghost.best);
     }
     if g.finished.is_none() && !rockfall_banner(p, g, s, m) {
         course_banner(p, g, s);
+    }
+}
+
+/// The course's title, as the daily gorge when it is that.
+fn daily_title(g: &GalleryView, m: &Menu<'_>) -> String {
+    match m.ghost.daily {
+        Some(day) => format!(
+            "DAILY {} · {}",
+            crate::ghost::day_label(day).to_uppercase(),
+            course_title(g)
+        ),
+        None => course_title(g),
+    }
+}
+
+/// How you're doing against the ghost of your best run here.
+fn ghost_line(p: &Panel<'_>, behind: f32, best: Option<i32>) {
+    let painter = p.ui.painter();
+    painter.rect_filled(p.rect(20., 125., 360., 30.), 2., BACKING);
+    let (gap, colour) = if behind <= 0. {
+        (format!("{:.1} s AHEAD", -behind), MINT)
+    } else {
+        (format!("{behind:.1} s BEHIND"), ORANGE)
+    };
+    p.text(32., 131., 16., &format!("GHOST  {gap}"), colour, true);
+    if let Some(best) = best {
+        p.text(230., 133., 13., &format!("its score {best}"), PAPER, false);
     }
 }
 
@@ -465,7 +503,11 @@ pub(super) fn results(p: &Panel<'_>, screen: Rect, scale: f32, g: &GalleryView, 
         x + 20.,
         y + 14.,
         15.,
-        &format!("{}  /  {}", course_title(g), setup_label(m).to_uppercase()),
+        &format!(
+            "{}  /  {}",
+            daily_title(g, m),
+            setup_label(m).to_uppercase()
+        ),
         MINT,
         false,
     );
@@ -487,17 +529,29 @@ pub(super) fn results(p: &Panel<'_>, screen: Rect, scale: f32, g: &GalleryView, 
         if g.cleared() { PAPER } else { POOR },
         true,
     );
-    // The best medal at this level, top right.
+    // The best medal at this level, top right, and the ghost.
     let key = crate::gallery_runs::medal_key(g);
     if let Some(best) = m.settings.course_medals.get(&key) {
         p.text(
-            x + 470.,
-            y + 16.,
-            13.,
+            x + 20.,
+            y + 352.,
+            14.,
             &format!("Best on {}: {}", g.setup.level.label(), best.label()),
             MINT,
             false,
         );
+    }
+    if !g.shared() {
+        let ghost = if m.ghost.beaten {
+            Some(("New ghost: it rides with you next time".to_owned(), MINT))
+        } else {
+            m.ghost
+                .best
+                .map(|best| (format!("Ghost to beat: {best} points"), PAPER))
+        };
+        if let Some((line, colour)) = ghost {
+            p.text(x + 200., y + 352., 14., &line, colour, false);
+        }
     }
     let rocks = if l.boulders.is_empty() {
         String::new()
