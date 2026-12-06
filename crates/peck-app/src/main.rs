@@ -18,6 +18,7 @@ mod gallery_capture;
 mod gallery_runs;
 mod gamepad;
 mod garage;
+mod ghost;
 mod gpu;
 mod guest;
 #[cfg(test)]
@@ -322,6 +323,11 @@ struct GameApp {
     lan_door: Option<guest::Door>,
     circuit_map: ui::CircuitMapView,
     prior_course_best: ui::CourseBest,
+    /// The ghost of your best run on the course you're riding.
+    ghosts: ghost::Ghosts,
+    ghost_line: ui::GhostLine,
+    /// Riding the daily gorge of this day.
+    daily: Option<u64>,
     previous_range_best: u32,
     practice_pace: practice_pace::Pace,
     debug: bool,
@@ -370,6 +376,7 @@ impl GameApp {
             Some("--gallery") => Some(Choice::Gallery),
             Some("--gorge") => Some(Choice::GorgeRun),
             Some("--narrows") => Some(Choice::Narrows),
+            Some("--daily") => Some(Choice::DailyGorge),
             Some("--skirmish") => Some(Choice::Bots),
             Some("--host") => Some(Choice::Host),
             Some("--replay") => Some(Choice::OpenRecording),
@@ -446,6 +453,9 @@ impl GameApp {
             lan_door: None,
             circuit_map: Default::default(),
             prior_course_best: Default::default(),
+            ghosts: Default::default(),
+            ghost_line: Default::default(),
+            daily: None,
             previous_range_best: 0,
             practice_pace: Default::default(),
             debug: false,
@@ -876,14 +886,32 @@ impl GameApp {
                 self.reset();
                 self.set_page(Page::Play);
             }
+            Choice::DailyGorge => {
+                let day = ghost::today();
+                self.daily = Some(day);
+                let (map, _) = ghost::daily(day);
+                return self.choose(if map == peck_session::ArenaId::Narrows {
+                    Choice::Narrows
+                } else {
+                    Choice::GorgeRun
+                });
+            }
             Choice::Gallery | Choice::GorgeRun | Choice::Narrows => {
                 let map = match opt {
                     Choice::GorgeRun => peck_session::ArenaId::GorgeRun,
                     Choice::Narrows => peck_session::ArenaId::Narrows,
                     _ => peck_session::ArenaId::Gallery,
                 };
+                // The daily gorge holds only on its own course.
+                let daily = self
+                    .daily
+                    .map(ghost::daily)
+                    .filter(|(daily_map, _)| *daily_map == map);
+                if daily.is_none() {
+                    self.daily = None;
+                }
                 let mut rules = Rules::course(map);
-                rules.difficulty = self.settings.course_setup.byte();
+                rules.difficulty = daily.map_or(self.settings.course_setup, |(_, s)| s).byte();
                 let mut offline = Offline::new(rules)?;
                 // Couch riders come along to the new run.
                 for g in &mut self.guests {
@@ -912,6 +940,7 @@ impl GameApp {
                 if self.guests.iter().any(|g| g.local_id().is_some()) {
                     self.drop_all_guests();
                 }
+                self.daily = None;
                 self.link = None;
                 self.set_page(Page::FieldGuide);
             }
@@ -1106,7 +1135,8 @@ impl GameApp {
                     setup.twist = RunTwist::ALL[(at + 1) % RunTwist::ALL.len()];
                 }
                 self.save();
-                // A new setup is a new run: start the course again with it.
+                // A new setup is a new run, and no longer the daily one.
+                self.daily = None;
                 if self.mode.is_course() {
                     return self.choose(self.mode);
                 }
@@ -2367,6 +2397,19 @@ impl GameApp {
             }
             self.save();
         }
+        // The ghost of the best run here rides along, and this run may
+        // become it.
+        self.ghost_line = ui::GhostLine {
+            daily: self.daily,
+            ..Default::default()
+        };
+        if let Some(f) = frame.as_mut()
+            && let Some(key) = f.gallery.as_ref().map(|g| ghost::key(g, self.daily))
+        {
+            self.ghost_line.behind = self.ghosts.observe(f, &key, &data_dir());
+            self.ghost_line.best = self.ghosts.best_score();
+            self.ghost_line.beaten = self.ghosts.beaten;
+        }
         // A bell for each hit, a deep one for each rockfall broken.
         if let Some(g) = frame.as_ref().and_then(|f| f.gallery.as_ref()) {
             let now = (g.runs, g.stats.hits, g.stats.smashed);
@@ -2863,6 +2906,7 @@ impl GameApp {
                     companion,
                     circuit_crop: self.circuit_map.crop(),
                     prior_course_best: self.prior_course_best,
+                    ghost: self.ghost_line,
                     missed_gate,
                     spring_cue,
                     crest: d.crest.id(),
@@ -3484,7 +3528,7 @@ fn main() -> Result<()> {
     let args: Vec<_> = std::env::args().collect();
     if matches!(args.get(1).map(String::as_str), Some("-h" | "--help")) {
         println!(
-            "pecking-order [--practice | --target-practice | --gallery | --gorge | --narrows | --skirmish | --host | --join [ADDRESS:PORT TOKEN]]\n\
+            "pecking-order [--practice | --target-practice | --gallery | --gorge | --narrows | --daily | --skirmish | --host | --join [ADDRESS:PORT TOKEN]]\n\
              pecking-order --replay RECORDING.peck\n\
              pecking-order --benchmark [SECONDS] [--arena coop|red-gorge|thornwatch] [--bots N] [--1080p] [--scale PERCENT] [--recommended] [--high-shadows] [--antialias]\n\
              pecking-order --asset-check [DIRECTORY]"
@@ -3560,7 +3604,7 @@ fn main() -> Result<()> {
     match args.get(1).map(String::as_str) {
         None => {}
         Some(
-            "--practice" | "--target-practice" | "--gallery" | "--gorge" | "--narrows"
+            "--practice" | "--target-practice" | "--gallery" | "--gorge" | "--narrows" | "--daily"
             | "--skirmish" | "--host" | "--join",
         ) if args.len() == 2 => {}
         Some("--join") => {

@@ -106,6 +106,7 @@ pub enum Choice {
     CourseLevel,
     CourseTwist,
     CoursePair,
+    DailyGorge,
     ReconnectAudio,
     Garage,
     Advanced,
@@ -907,6 +908,8 @@ impl GateVisit {
 
 pub struct Menu<'a> {
     pub prior_course_best: CourseBest,
+    /// On a course: the ghost of your best run there.
+    pub ghost: GhostLine,
     pub missed_gate: bool,
     pub spring_cue: Option<crate::spring_return::SpringCue>,
     pub rooms: &'a [peck_session::LanRoom],
@@ -3049,6 +3052,9 @@ fn field_guide(p: &mut Panel<'_>, screen: Rect, base: f32, settings: &Settings) 
     if p.button(inset + 470., base + 583., 160., "The Narrows", false) {
         return Some(Choice::Narrows);
     }
+    if p.button(inset + 640., base + 583., 172., "Daily gorge", false) {
+        return Some(Choice::DailyGorge);
+    }
     // The gorge series: the best medal on each at the chosen level.
     let level = settings.course_setup.level;
     let series: Vec<String> = peck_session::gallery::SERIES
@@ -3069,15 +3075,46 @@ fn field_guide(p: &mut Panel<'_>, screen: Rect, base: f32, settings: &Settings) 
         })
         .collect();
     p.text(
-        inset + 646.,
-        base + 591.,
+        inset,
+        base + 635.,
         17.,
-        &format!("{}: {}", level.label(), series.join("  ·  ")),
+        &{
+            let (map, daily) = crate::ghost::daily(crate::ghost::today());
+            let course = if map == peck_session::ArenaId::Narrows {
+                "The Narrows"
+            } else {
+                "Gorge Run"
+            };
+            let twist = if daily.twist == peck_session::gallery::RunTwist::None {
+                String::new()
+            } else {
+                format!(" · {}", daily.twist.label())
+            };
+            format!(
+                "{}: {}      Today's daily gorge: {course} {}{twist}",
+                level.label(),
+                series.join("  ·  "),
+                daily.level.label()
+            )
+        },
         carbon,
         false,
     );
     p.button(inset + 491., base + 531., 121., "Back", false)
         .then_some(Choice::LeaveFieldGuide)
+}
+
+/// The ghost of your best run on this course, for the HUD.
+#[derive(Clone, Copy, Default)]
+pub struct GhostLine {
+    /// Seconds behind the ghost; less than nothing is ahead of it.
+    pub behind: Option<f32>,
+    /// The ghost's score.
+    pub best: Option<i32>,
+    /// This run beat it and is the ghost now.
+    pub beaten: bool,
+    /// The daily gorge's day, when riding it.
+    pub daily: Option<u64>,
 }
 
 #[derive(Clone, Default)]
@@ -7156,6 +7193,7 @@ fn paint_page_with(
                 ui,
                 Menu {
                     prior_course_best: CourseBest::default(),
+                    ghost: GhostLine::default(),
                     missed_gate: false,
                     spring_cue: None,
                     rooms: &[],
