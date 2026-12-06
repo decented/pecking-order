@@ -2808,9 +2808,35 @@ fn thornwatch_route_paint_stays_on_the_collision_surfaces() {
 }
 
 pub(super) fn landscape(v: &mut Vec<Vertex>, map: peck_session::ArenaId) {
-    if map == peck_session::ArenaId::Gallery {
-        // The painted track is the course: every detail level needs it.
-        super::fairground::dress(v);
+    if peck_session::gallery::is_course(map) {
+        // The course's own dressing: every detail level needs it.
+        super::fairground::dress(v, map);
+    }
+    if map == peck_session::ArenaId::GorgeRun {
+        // A canyon in open desert: sky, a floor far below the rim and
+        // buttes standing off either side of the course.
+        quad(
+            v,
+            [
+                Vec3::new(-432., -2., -432.),
+                Vec3::new(-432., -2., 432.),
+                Vec3::new(432., -2., 432.),
+                Vec3::new(432., -2., -432.),
+            ],
+            [0.81, 0.63, 0.46],
+            10.,
+        );
+        sky(v, 24.);
+        for (i, [x, z, r, h]) in peck_session::gallery::gorge::BUTTES.iter().enumerate() {
+            butte(
+                v,
+                super::graphics(Vec3::new(*x, -2.5, *z)),
+                *r,
+                *h,
+                i as f32 * 2.399963,
+            );
+        }
+        return;
     }
     let savanna = map == peck_session::ArenaId::Thornwatch;
     quad(
@@ -2911,57 +2937,60 @@ pub(super) fn landscape(v: &mut Vec<Vertex>, map: peck_session::ArenaId) {
                 -2.5,
                 a.sin() * (122. + (i % 5) as f32 * 4.),
             );
-            let r = 3. + (i % 7) as f32;
-            let h = 5. + (i % 9) as f32 * 2.;
-            // Broad talus gives way to a narrowing column with a broken cap.
-            let rings = [
-                (-0.1, 1.43),
-                (0.20, 1.01),
-                (0.42, 0.72),
-                (0.79, 0.59),
-                (0.87, 0.67),
-                (1., 0.58),
-            ];
-            let rock = |j: usize, k: i32| {
-                let theta = (k % 11) as f32 * std::f32::consts::TAU / 11.;
-                let radial = r
-                    * rings[j].1
-                    * (1. + 0.19 * (theta * 3. + a).sin() + 0.09 * (theta * 5. - a).cos());
-                p + Vec3::new(
-                    theta.cos() * radial + rings[j].0 * r * 0.31,
-                    h * rings[j].0 + (theta * 2. + a).sin() * rings[j].0 * 1.4,
-                    theta.sin() * radial * 0.84,
-                )
-            };
-            for k in 0..11 {
-                for j in 0..rings.len() - 1 {
-                    let col = if j == 3 {
-                        [0.50, 0.34, 0.27]
-                    } else {
-                        [0.70, 0.46, 0.32]
-                    };
-                    quad(
-                        v,
-                        [
-                            rock(j, k + 1),
-                            rock(j, k),
-                            rock(j + 1, k),
-                            rock(j + 1, k + 1),
-                        ],
-                        col,
-                        13.,
-                    );
-                }
-                tri(
-                    v,
-                    p + Vec3::new(r * 0.31, h, 0.),
-                    rock(5, k + 1),
-                    rock(5, k),
-                    [0.77, 0.57, 0.40],
-                    13.,
-                );
-            }
+            butte(v, p, 3. + (i % 7) as f32, 5. + (i % 9) as f32 * 2., a);
         }
+    }
+}
+
+/// A desert butte at `p` (graphics space): broad talus giving way to a
+/// narrowing column with a broken cap, `r` wide and `h` tall.
+fn butte(v: &mut Vec<Vertex>, p: Vec3, r: f32, h: f32, a: f32) {
+    // Broad talus gives way to a narrowing column with a broken cap.
+    let rings = [
+        (-0.1, 1.43),
+        (0.20, 1.01),
+        (0.42, 0.72),
+        (0.79, 0.59),
+        (0.87, 0.67),
+        (1., 0.58),
+    ];
+    let rock = |j: usize, k: i32| {
+        let theta = (k % 11) as f32 * std::f32::consts::TAU / 11.;
+        let radial =
+            r * rings[j].1 * (1. + 0.19 * (theta * 3. + a).sin() + 0.09 * (theta * 5. - a).cos());
+        p + Vec3::new(
+            theta.cos() * radial + rings[j].0 * r * 0.31,
+            h * rings[j].0 + (theta * 2. + a).sin() * rings[j].0 * 1.4,
+            theta.sin() * radial * 0.84,
+        )
+    };
+    for k in 0..11 {
+        for j in 0..rings.len() - 1 {
+            let col = if j == 3 {
+                [0.50, 0.34, 0.27]
+            } else {
+                [0.70, 0.46, 0.32]
+            };
+            quad(
+                v,
+                [
+                    rock(j, k + 1),
+                    rock(j, k),
+                    rock(j + 1, k),
+                    rock(j + 1, k + 1),
+                ],
+                col,
+                13.,
+            );
+        }
+        tri(
+            v,
+            p + Vec3::new(r * 0.31, h, 0.),
+            rock(5, k + 1),
+            rock(5, k),
+            [0.77, 0.57, 0.40],
+            13.,
+        );
     }
 }
 
@@ -4863,8 +4892,8 @@ pub(super) fn dressing(v: &mut Vec<Vertex>, map: peck_session::ArenaId) {
             savanna_floor(v);
             savanna_outside(v);
         }
-        // Every detail level draws the fairground: see `landscape`.
-        ArenaId::Gallery => {}
+        // Every detail level draws the courses: see `landscape`.
+        ArenaId::Gallery | ArenaId::GorgeRun => {}
         ArenaId::Coop => {}
     }
 }

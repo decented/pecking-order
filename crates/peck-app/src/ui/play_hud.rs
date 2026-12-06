@@ -383,7 +383,7 @@ pub(super) fn play_hud(p: Panel<'_>, screen: Rect, scale: f32, m: Menu<'_>) -> O
             false,
         );
     } else if let Some(g) = &s.gallery {
-        gallery_hud::status(&p, g, &m);
+        gallery_hud::status(&p, g, s, &m);
     } else if s.practice {
         panel(&p, 20., 17., 275., 66.);
         p.text(32., 23., 14., "TRAINING   /   THE COOP", MINT, false);
@@ -564,7 +564,7 @@ pub(super) fn play_hud(p: Panel<'_>, screen: Rect, scale: f32, m: Menu<'_>) -> O
             PAPER,
             true,
         );
-        if m.debug.is_none() && s.arena.map != peck_session::ArenaId::Gallery {
+        if m.debug.is_none() && !peck_session::gallery::is_course(s.arena.map) {
             upper_panel = circuit_map(&p, w, s, &m, recovery_guide, companion);
         }
         let top = if upper_panel.is_finite() {

@@ -253,7 +253,7 @@ fn track_texture(
 pub fn check_arena() -> Result<(), String> {
     ArenaId::ALL
         .into_iter()
-        .chain([ArenaId::Gallery])
+        .chain([ArenaId::Gallery, ArenaId::GorgeRun])
         .try_for_each(|id| arena_vertices(id).map(|_| ()))
 }
 /// One arena piece: its collision hull, material, render-space corners and triangles.
@@ -285,7 +285,7 @@ fn model_pieces(map: ArenaId) -> Result<Vec<Piece>, String> {
         ArenaId::Coop => ARENA,
         ArenaId::RedGorge => include_bytes!("../../../assets/runtime/red-gorge.glb"),
         ArenaId::Thornwatch => include_bytes!("../../../assets/runtime/thornwatch.glb"),
-        ArenaId::Gallery => return Ok(hull_pieces(map)),
+        ArenaId::Gallery | ArenaId::GorgeRun => return Ok(hull_pieces(map)),
     })?;
     let blob = doc.blob.as_deref().ok_or("Empty arena GLB")?;
     let mut pieces = Vec::new();
@@ -359,10 +359,13 @@ fn arena_vertices(map: ArenaId) -> Result<Vec<Vertex>, String> {
                 return Err("Invalid triangle indices".into());
             }
             let surf_bank = hull.name.to_ascii_lowercase().contains("surf");
+            // The Gorge Run's walls are runs of blocks: inked seams between
+            // them would read as masonry, not rock.
             let ink = !matches!(
                 hull.kind,
                 "floor" | "net" | "oval" | "canyon_floor" | "savanna_floor"
-            );
+            ) && !hull.name.starts_with("COL_Wall")
+                && !hull.name.starts_with("COL_Alcove");
             for t in indices.chunks_exact(3) {
                 let [a, b, c] = [
                     positions[t[0] as usize],
@@ -1293,8 +1296,11 @@ impl Scene {
         });
         let sun = track_shadow::Sunlight::new(d);
         let mut maps = Vec::new();
-        // In ArenaId order: the three arenas, then the Gallery.
-        for map in ArenaId::ALL.into_iter().chain([ArenaId::Gallery]) {
+        // In ArenaId order: the three arenas, then the courses.
+        for map in ArenaId::ALL
+            .into_iter()
+            .chain([ArenaId::Gallery, ArenaId::GorgeRun])
+        {
             // Share the course between both recordings' spring layouts in one draw.
             let mut v = Vec::new();
             if map == ArenaId::Coop {
@@ -2351,6 +2357,7 @@ impl Scene {
                 ArenaId::RedGorge => (Vec3::new(-59., 34., 87.), Vec3::new(1., 4., -4.)),
                 ArenaId::Thornwatch => (Vec3::new(55., 29., 74.), Vec3::new(-3., 5., -5.)),
                 ArenaId::Gallery => (Vec3::new(70., 40., 100.), Vec3::new(0., 2., 0.)),
+                ArenaId::GorgeRun => (Vec3::new(0., 160., 260.), Vec3::new(0., 0., 0.)),
             };
             let drift = Vec3::X * (clock * 0.09).sin() * 2.;
             let side = (target - eye).cross(Vec3::Y).normalize();
@@ -2554,7 +2561,7 @@ impl Scene {
             let lateral = foot.back.cross(Vec3::Y) * foot.side;
             let dust = match self.map {
                 ArenaId::Thornwatch | ArenaId::Gallery => [0.63, 0.57, 0.37],
-                ArenaId::RedGorge => [0.84, 0.62, 0.45],
+                ArenaId::RedGorge | ArenaId::GorgeRun => [0.84, 0.62, 0.45],
                 ArenaId::Coop => [0.89, 0.72, 0.52],
             };
             for i in 0..(2 + usize::from(settings.effects.min(2))) {
