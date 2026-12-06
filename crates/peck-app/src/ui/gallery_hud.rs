@@ -4,7 +4,9 @@
 //! the same course.
 use super::*;
 use crate::gallery_runs::summaries;
-use peck_session::gallery::{BoulderState, Drill, FALL_TICKS, GateState, charge_speed};
+use peck_session::gallery::{
+    BoulderState, Drill, FALL_TICKS, GateState, Medal, RunTwist, charge_speed,
+};
 use peck_session::{ArenaId, EGG_FULL, GalleryView, TargetState};
 
 const BACKING: Color32 = Color32::from_rgba_premultiplied(20, 30, 35, 224);
@@ -20,6 +22,19 @@ fn setup_label(m: &Menu<'_>) -> String {
         m.settings.steering.label(),
         m.settings.drift.label().to_lowercase()
     )
+}
+
+/// The course, its level and any twist.
+fn course_title(g: &GalleryView) -> String {
+    let mut title = format!(
+        "{} {}",
+        course_name(g),
+        g.setup.level.label().to_uppercase()
+    );
+    if g.setup.twist != RunTwist::None {
+        title += &format!(" · {}", g.setup.twist.label().to_uppercase());
+    }
+    title
 }
 
 fn course_name(g: &GalleryView) -> &'static str {
@@ -39,7 +54,7 @@ pub(super) fn status(p: &Panel<'_>, g: &GalleryView, s: &Snapshot, m: &Menu<'_>)
         32.,
         23.,
         14.,
-        &format!("{}  /  {}", course_name(g), setup_label(m).to_uppercase()),
+        &format!("{}  /  {}", course_title(g), setup_label(m).to_uppercase()),
         MINT,
         false,
     );
@@ -48,7 +63,12 @@ pub(super) fn status(p: &Panel<'_>, g: &GalleryView, s: &Snapshot, m: &Menu<'_>)
     let (headline, detail) = match (g.started, g.finished) {
         (None, _) if gorge => (
             "DROP IN".to_owned(),
-            format!("Rockfalls only break at a full gallop  ·  {retry} restarts"),
+            match g.setup.twist {
+                RunTwist::None => format!("Rockfalls only break at a gallop  ·  {retry} restarts"),
+                RunTwist::EggsOnly => "Eggs only: the laser scores nothing".to_owned(),
+                RunTwist::OneShot => "One shot: a weak egg and the rocks win".to_owned(),
+                RunTwist::Glass => "Glass bird: one bump and it's over".to_owned(),
+            },
         ),
         (None, _) => (
             "RIDE TO THE GATE".to_owned(),
@@ -79,6 +99,10 @@ pub(super) fn status(p: &Panel<'_>, g: &GalleryView, s: &Snapshot, m: &Menu<'_>)
         (Some(_), Some(_)) if g.blocked_by.is_some() => {
             ("BLOCKED".to_owned(), format!("{retry} rides again"))
         }
+        (Some(_), Some(_)) if g.shattered => (
+            "SHATTERED".to_owned(),
+            format!("Glass bird  ·  {retry} rides again"),
+        ),
         (Some(_), Some(_)) if gorge => (
             format!("CLEARED  {:.1} s", g.elapsed()),
             format!("{retry} rides again"),
@@ -174,7 +198,7 @@ fn course_banner(p: &Panel<'_>, g: &GalleryView, s: &Snapshot) {
                     &format!(
                         "{:.1} m/s through it: it asked {:.0}",
                         f32::from(tenths) / 10.,
-                        gate.speed
+                        g.setup.gate_speed(gate)
                     ),
                     PAPER,
                 );
@@ -188,7 +212,7 @@ fn course_banner(p: &Panel<'_>, g: &GalleryView, s: &Snapshot) {
                     &format!(
                         "{:.1} m/s through it: it asks {:.0}. Carry speed out of the corner",
                         f32::from(tenths) / 10.,
-                        gate.speed
+                        g.setup.gate_speed(gate)
                     ),
                     PAPER,
                 );
@@ -202,9 +226,13 @@ fn course_banner(p: &Panel<'_>, g: &GalleryView, s: &Snapshot) {
                     FAIR,
                     &format!(
                         "Through it at {:.0} m/s or faster  ·  you: {speed:.1}",
-                        gate.speed
+                        g.setup.gate_speed(gate)
                     ),
-                    if speed >= gate.speed { GOOD } else { PAPER },
+                    if speed >= g.setup.gate_speed(gate) {
+                        GOOD
+                    } else {
+                        PAPER
+                    },
                 );
                 return;
             }
@@ -246,7 +274,8 @@ fn rockfall_banner(p: &Panel<'_>, g: &GalleryView, s: &Snapshot, m: &Menu<'_>) -
     let w = p.ui.max_rect().width() / p.scale;
     let painter = p.ui.painter();
     let landed = g.tick >= since + FALL_TICKS;
-    let need = charge_speed(b.charge);
+    let needed = g.setup.need(b);
+    let need = charge_speed(needed);
     let egg_in_hand = s.own.kit.handheld() == Weapon::Egg;
     let charge = s.own.kit.charge;
     let (title, colour) = if !landed {
@@ -260,7 +289,7 @@ fn rockfall_banner(p: &Panel<'_>, g: &GalleryView, s: &Snapshot, m: &Menu<'_>) -
             "TOO SLOW: that egg was {}%, about {:.0} m/s. It needs {}%, {:.0} m/s",
             u32::from(weak_charge) * 100 / u32::from(EGG_FULL),
             charge_speed(weak_charge),
-            u32::from(b.charge) * 100 / u32::from(EGG_FULL),
+            u32::from(needed) * 100 / u32::from(EGG_FULL),
             need
         )
     } else if !egg_in_hand {
@@ -268,7 +297,7 @@ fn rockfall_banner(p: &Panel<'_>, g: &GalleryView, s: &Snapshot, m: &Menu<'_>) -
             "Take the egg ({}) and gallop at {need:.0} m/s to charge it",
             m.settings.key(13)
         )
-    } else if charge >= b.charge {
+    } else if charge >= needed {
         "FULL CHARGE: let it fly".to_owned()
     } else {
         format!(
@@ -294,8 +323,8 @@ fn rockfall_banner(p: &Panel<'_>, g: &GalleryView, s: &Snapshot, m: &Menu<'_>) -
         painter.rect_filled(bar, 2., Color32::from_gray(60));
         let mut done = bar;
         done.set_width(bar.width() * f32::from(charge) / f32::from(EGG_FULL));
-        painter.rect_filled(done, 2., if charge >= b.charge { GOOD } else { FAIR });
-        let mark = bar.left() + bar.width() * f32::from(b.charge) / f32::from(EGG_FULL);
+        painter.rect_filled(done, 2., if charge >= needed { GOOD } else { FAIR });
+        let mark = bar.left() + bar.width() * f32::from(needed) / f32::from(EGG_FULL);
         painter.line_segment(
             [
                 Pos2::new(mark - 1., bar.top() - 3.),
@@ -334,23 +363,39 @@ pub(super) fn results(p: &Panel<'_>, screen: Rect, scale: f32, g: &GalleryView, 
         x + 20.,
         y + 14.,
         15.,
-        &format!("{}  /  {}", course_name(g), setup_label(m).to_uppercase()),
+        &format!("{}  /  {}", course_title(g), setup_label(m).to_uppercase()),
         MINT,
         false,
     );
+    let medal = g
+        .medal()
+        .map_or(String::new(), |m| format!("   {}", m.label()));
     let headline = match g.blocked_by {
         Some(i) => format!("BLOCKED AT ROCKFALL {}   {} POINTS", i + 1, g.score()),
-        None if !l.boulders.is_empty() => format!("CLEARED   {} POINTS", g.score()),
-        None => format!("{} POINTS   {:.2} s", g.score(), g.elapsed()),
+        None if g.shattered => format!("SHATTERED   {} POINTS", g.score()),
+        None if !l.boulders.is_empty() => format!("CLEARED   {} POINTS{medal}", g.score()),
+        None => format!("{} POINTS   {:.2} s{medal}", g.score(), g.elapsed()),
     };
     p.text(
         x + 20.,
         y + 34.,
         30.,
         &headline,
-        if g.blocked_by.is_some() { POOR } else { PAPER },
+        if g.cleared() { PAPER } else { POOR },
         true,
     );
+    // The best medal at this level, top right.
+    let key = crate::gallery_runs::medal_key(g);
+    if let Some(best) = m.settings.course_medals.get(&key) {
+        p.text(
+            x + 470.,
+            y + 16.,
+            13.,
+            &format!("Best on {}: {}", g.setup.level.label(), best.label()),
+            MINT,
+            false,
+        );
+    }
     let rocks = if l.boulders.is_empty() {
         String::new()
     } else {
@@ -371,7 +416,9 @@ pub(super) fn results(p: &Panel<'_>, screen: Rect, scale: f32, g: &GalleryView, 
             g.elapsed()
         ),
         {
-            let mut parts = vec![format!("Momentum {:.0}% at a gallop", s.momentum() * 100.)];
+            let momentum =
+                Medal::momentum(s.momentum()).map_or(String::new(), |m| format!(" {}", m.label()));
+            let mut parts = vec![format!("Momentum {:.0}%{momentum}", s.momentum() * 100.)];
             if !l.gates.is_empty() {
                 parts.push(format!("gates {} of {}", s.gates_made, l.gates.len()));
             }
@@ -435,7 +482,7 @@ pub(super) fn results(p: &Panel<'_>, screen: Rect, scale: f32, g: &GalleryView, 
         p.text(x + 20. + cx, top, 12., label, MINT, false);
     }
     let current = (m.settings.steering, m.settings.drift);
-    for (row, sum) in summaries(&m.settings.gallery_runs, g.map)
+    for (row, sum) in summaries(&m.settings.gallery_runs, g.map, g.setup)
         .iter()
         .take(8)
         .enumerate()

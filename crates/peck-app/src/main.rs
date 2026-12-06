@@ -853,7 +853,9 @@ impl GameApp {
                 } else {
                     peck_session::ArenaId::Gallery
                 };
-                self.link = Some(Link::Local(Box::new(Offline::new(Rules::course(map))?)));
+                let mut rules = Rules::course(map);
+                rules.difficulty = self.settings.course_setup.byte();
+                self.link = Some(Link::Local(Box::new(Offline::new(rules)?)));
                 self.mode = opt;
                 self.gallery_recorded = None;
                 self.reset();
@@ -1040,6 +1042,28 @@ impl GameApp {
                     self.settings.drift = Drift::ALL[next(3, at.unwrap_or(0))];
                 }
                 self.save();
+            }
+            Choice::CourseLevel | Choice::CourseTwist => {
+                use peck_session::gallery::{Level, RunTwist};
+                let setup = &mut self.settings.course_setup;
+                if opt == Choice::CourseLevel {
+                    let at = Level::ALL
+                        .iter()
+                        .position(|l| *l == setup.level)
+                        .unwrap_or(1);
+                    setup.level = Level::ALL[(at + 1) % Level::ALL.len()];
+                } else {
+                    let at = RunTwist::ALL
+                        .iter()
+                        .position(|t| *t == setup.twist)
+                        .unwrap_or(0);
+                    setup.twist = RunTwist::ALL[(at + 1) % RunTwist::ALL.len()];
+                }
+                self.save();
+                // A new setup is a new run: start the course again with it.
+                if self.mode.is_course() {
+                    return self.choose(self.mode);
+                }
             }
             Choice::RideCamera => {
                 self.settings.ride_camera = self.settings.ride_camera.next();
@@ -2178,6 +2202,15 @@ impl GameApp {
                 self.settings.controller_active,
             );
             gallery_runs::record(&mut self.settings.gallery_runs, run, &data_dir());
+            // Keep the best medal at this course and level.
+            if let Some(medal) = g.medal() {
+                let best = self
+                    .settings
+                    .course_medals
+                    .entry(gallery_runs::medal_key(g))
+                    .or_insert(medal);
+                *best = (*best).max(medal);
+            }
             self.save();
         }
         // A bell for each hit, a deep one for each rockfall broken.

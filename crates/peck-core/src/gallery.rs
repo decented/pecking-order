@@ -234,6 +234,143 @@ pub enum GateState {
     Made { at: u32, tenths: u16 },
     Slow { at: u32, tenths: u16 },
 }
+/// A medal for a run, a drill or the run's momentum.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+pub enum Medal {
+    Bronze,
+    Silver,
+    Gold,
+}
+impl Medal {
+    /// The medal for a share of the best: half, seven tenths or 85%.
+    pub fn of(share: f32) -> Option<Self> {
+        if share >= 0.85 {
+            Some(Self::Gold)
+        } else if share >= 0.7 {
+            Some(Self::Silver)
+        } else if share >= 0.5 {
+            Some(Self::Bronze)
+        } else {
+            None
+        }
+    }
+    /// The medal for a share of a run spent at a gallop: half, 65%, 80%.
+    pub fn momentum(share: f32) -> Option<Self> {
+        if share >= 0.8 {
+            Some(Self::Gold)
+        } else if share >= 0.65 {
+            Some(Self::Silver)
+        } else if share >= 0.5 {
+            Some(Self::Bronze)
+        } else {
+            None
+        }
+    }
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Bronze => "BRONZE",
+            Self::Silver => "SILVER",
+            Self::Gold => "GOLD",
+        }
+    }
+}
+
+/// How hard a course run is: what the rockfalls and gates ask, how much
+/// rock a bird can hit before it crashes, and how long targets stand.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Level {
+    Rookie,
+    #[default]
+    Club,
+    Pro,
+}
+impl Level {
+    pub const ALL: [Self; 3] = [Self::Rookie, Self::Club, Self::Pro];
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Rookie => "Rookie",
+            Self::Club => "Club",
+            Self::Pro => "Pro",
+        }
+    }
+}
+/// A twist on a course run.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum RunTwist {
+    #[default]
+    None,
+    /// The laser scores nothing: every target is an egg target.
+    EggsOnly,
+    /// A weak egg on a rockfall blocks the run.
+    OneShot,
+    /// Any bump or crash ends the run.
+    Glass,
+}
+impl RunTwist {
+    pub const ALL: [Self; 4] = [Self::None, Self::EggsOnly, Self::OneShot, Self::Glass];
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::None => "No twist",
+            Self::EggsOnly => "Eggs only",
+            Self::OneShot => "One shot",
+            Self::Glass => "Glass bird",
+        }
+    }
+}
+/// A course run's level and twist, carried in [`Rules::difficulty`] on a
+/// course map: the level in the low two bits, the twist above.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Setup {
+    pub level: Level,
+    pub twist: RunTwist,
+}
+impl Setup {
+    pub fn from_byte(b: u8) -> Self {
+        Self {
+            level: Level::ALL[usize::from(b & 3).min(2)],
+            twist: RunTwist::ALL[usize::from(b >> 2).min(3)],
+        }
+    }
+    pub fn byte(self) -> u8 {
+        self.level as u8 | (self.twist as u8) << 2
+    }
+    /// The egg charge, out of [`EGG_FULL`], that breaks `b`.
+    pub fn need(self, b: &Boulder) -> u8 {
+        let k = match self.level {
+            Level::Rookie => 66,
+            Level::Club => 83,
+            Level::Pro => 100,
+        };
+        (u32::from(b.charge) * k / 100) as u8
+    }
+    /// The speed `g` asks.
+    pub fn gate_speed(self, g: &Gate) -> f32 {
+        g.speed
+            - match self.level {
+                Level::Rookie => 3.,
+                Level::Club => 1.5,
+                Level::Pro => 0.,
+            }
+    }
+    /// Speed lost in one tick that makes a bump a crash.
+    pub fn crash_loss(self) -> f32 {
+        match self.level {
+            Level::Rookie => 8.,
+            Level::Club => 7.,
+            Level::Pro => CRASH_LOSS,
+        }
+    }
+    /// How long `t` stands, in ticks.
+    pub fn up(self, t: &Target) -> u32 {
+        let k = match self.level {
+            Level::Rookie => 130,
+            Level::Club => 110,
+            Level::Pro => 100,
+        };
+        u32::from(t.up) * k / 100
+    }
+}
+
 /// How much of its speed a bird keeps each tick on slow ground. With
 /// forward held a galloping bird ploughs through still over a trot; a slow
 /// one bogs down to a walk.
@@ -448,11 +585,14 @@ pub(crate) struct Course {
     scrape_ticks: u8,
     /// The tick of the last crash; 0 for none.
     crashed_at: u32,
+    setup: Setup,
+    /// A glass bird broke: the run is over.
+    shattered: bool,
     /// Runs started since the course was set up.
     runs: u16,
 }
 impl Course {
-    pub(crate) fn new(map: ArenaId) -> Self {
+    pub(crate) fn new(map: ArenaId, setup: Setup) -> Self {
         let l = layout(map);
         let mut stats = GalleryStats::default();
         for t in l.targets.iter().filter(|t| !t.kind.innocent()) {
@@ -478,6 +618,8 @@ impl Course {
             bump_cooldown: 0,
             scrape_ticks: 0,
             crashed_at: 0,
+            setup,
+            shattered: false,
             runs: 0,
         }
     }
@@ -543,6 +685,8 @@ impl Course {
             gates: self.gates.clone(),
             blocked_by: self.blocked_by,
             crashed_at: (self.crashed_at != 0).then_some(self.crashed_at),
+            setup: self.setup,
+            shattered: self.shattered,
             stats: self.stats,
             runs: self.runs,
         }
@@ -566,6 +710,9 @@ pub struct GalleryView {
     pub blocked_by: Option<u8>,
     /// The tick of the last crash, if there was one.
     pub crashed_at: Option<u32>,
+    pub setup: Setup,
+    /// A glass bird broke: the run ended on a bump.
+    pub shattered: bool,
     pub stats: GalleryStats,
     /// Counts up with each retry, so a presentation can tell runs apart.
     pub runs: u16,
@@ -588,7 +735,26 @@ impl GalleryView {
     }
     /// The run reached the finish.
     pub fn cleared(&self) -> bool {
-        self.finished.is_some() && self.blocked_by.is_none()
+        self.finished.is_some() && self.blocked_by.is_none() && !self.shattered
+    }
+    /// The best score a run could make: every target, rockfall and gate,
+    /// and on a course with a par, a fast finish.
+    pub fn top_score(&self) -> i32 {
+        let l = self.layout();
+        let par = l.par.map_or(0., |p| p * 10. * 0.4) as i32;
+        let clear = if l.boulders.is_empty() { 0 } else { 1000 };
+        i32::from(self.stats.scoring_targets()) * 100
+            + l.boulders.len() as i32 * 300
+            + l.gates.len() as i32 * 150
+            + clear
+            + par
+    }
+    /// The run's medal: none unless the run got to the end.
+    pub fn medal(&self) -> Option<Medal> {
+        if !self.cleared() {
+            return None;
+        }
+        Medal::of(self.score() as f32 / self.top_score().max(1) as f32)
     }
     /// The section the rider is in: the section of the next target to pop,
     /// or of a rockfall still standing before it.
@@ -753,10 +919,11 @@ impl Game {
             return false;
         };
         weapon != Weapon::Egg
-            && target
-                .checked_sub(1001)
-                .and_then(|slot| course.slots.get(slot as usize).copied().flatten())
-                .is_some_and(|index| layout(course.map).targets[usize::from(index)].egg)
+            && (course.setup.twist == RunTwist::EggsOnly
+                || target
+                    .checked_sub(1001)
+                    .and_then(|slot| course.slots.get(slot as usize).copied().flatten())
+                    .is_some_and(|index| layout(course.map).targets[usize::from(index)].egg))
     }
     /// Seat setup for a course: the rider at the spawn, the pool parked.
     pub(super) fn gallery_seat(&self, seat: &mut Seat, bot: bool) {
@@ -775,7 +942,7 @@ impl Game {
             return;
         };
         let runs = course.runs + 1;
-        *course = Course::new(course.map);
+        *course = Course::new(course.map, course.setup);
         course.runs = runs;
         for seat in self.seats.values_mut() {
             if seat.bot {
@@ -843,16 +1010,24 @@ impl Game {
                         course.scrape_ticks = 0;
                         s.bumps += 1;
                         s.scrapes += 1;
+                        if course.setup.twist == RunTwist::Glass {
+                            course.shattered = true;
+                            course.finished = tick;
+                        }
                     }
                 }
                 if lost > 2.5 && course.bump_cooldown == 0 {
-                    if lost >= CRASH_LOSS {
+                    if lost >= course.setup.crash_loss() {
                         s.crashes += 1;
                         crashed = true;
                     } else {
                         s.bumps += 1;
                     }
                     course.bump_cooldown = 30;
+                    if course.setup.twist == RunTwist::Glass {
+                        course.shattered = true;
+                        course.finished = tick;
+                    }
                 }
                 if course.best >= l.length {
                     course.finished = tick;
@@ -862,7 +1037,8 @@ impl Game {
                     if *state == GateState::Waiting && course.best >= gate.along {
                         let tenths = (speed * 10.).round() as u16;
                         s.gates += 1;
-                        *state = if speed >= gate.speed && distance <= gate.half {
+                        *state = if speed >= course.setup.gate_speed(gate) && distance <= gate.half
+                        {
                             s.gates_made += 1;
                             GateState::Made { at: tick, tenths }
                         } else {
@@ -942,7 +1118,7 @@ impl Game {
                         self.field.add(blast);
                     }
                     if let Some(charge) = strongest {
-                        if charge >= boulder.charge {
+                        if charge >= course.setup.need(boulder) {
                             course.boulders[index] = BoulderState::Smashed { at: tick, charge };
                             course.stats.smashed += 1;
                             continue;
@@ -953,6 +1129,14 @@ impl Game {
                             weak_charge: charge,
                         };
                         course.stats.weak = course.stats.weak.saturating_add(1);
+                        if course.setup.twist == RunTwist::OneShot && course.finished == 0 {
+                            // One shot: that was the egg.
+                            course.boulders[index] = BoulderState::Blocked { at: tick };
+                            course.blocked_by = Some(index as u8);
+                            course.finished = tick;
+                            stop_at = Some(*boulder);
+                            continue;
+                        }
                     }
                     if course.finished == 0 && course.along >= boulder.along - Boulder::DEPTH - 0.6
                     {
@@ -1049,7 +1233,7 @@ impl Game {
                             course.stats.drill_hits[target.drill as usize] += 1;
                         }
                         park(&mut seat.r);
-                    } else if tick - since >= u32::from(target.up) || course.finished != 0 {
+                    } else if tick - since >= course.setup.up(target) || course.finished != 0 {
                         course.targets[index] = TargetState::Missed { at: tick };
                         course.slots[usize::from(slot)] = None;
                         course.stats.missed += u16::from(!target.kind.innocent());
@@ -1470,6 +1654,79 @@ mod tests {
     }
 
     #[test]
+    fn a_setup_rides_in_the_difficulty_byte() {
+        for level in Level::ALL {
+            for twist in RunTwist::ALL {
+                let setup = Setup { level, twist };
+                assert_eq!(Setup::from_byte(setup.byte()), setup);
+            }
+        }
+        // A plain course keeps the old default: Club, no twist.
+        assert_eq!(
+            Setup::from_byte(Rules::course(ArenaId::GorgeRun).difficulty),
+            Setup::default()
+        );
+    }
+
+    #[test]
+    fn the_level_sets_how_fast_a_rockfall_needs_the_egg() {
+        let rookie = Setup {
+            level: Level::Rookie,
+            twist: RunTwist::None,
+        };
+        let pro = Setup {
+            level: Level::Pro,
+            twist: RunTwist::None,
+        };
+        // About 18 m/s breaks them on Rookie; Pro needs the full 22.
+        assert!(charge_speed(rookie.need(&GORGE.boulders[0])) < 18.5);
+        assert!(ride_gorge_set(19., rookie).cleared());
+        let pro_run = ride_gorge_set(19., pro);
+        assert_eq!(pro_run.blocked_by, Some(0));
+        assert!(pro_run.medal().is_none());
+        let gallop = ride_gorge_set(23., pro);
+        assert!(gallop.cleared(), "{:?}", gallop.stats);
+        // Rockfalls, gates and the clear without a target hit: under half
+        // the best, so no medal.
+        assert!(gallop.medal().is_none());
+        assert_eq!(Medal::of(0.86), Some(Medal::Gold));
+        assert_eq!(Medal::of(0.7), Some(Medal::Silver));
+        assert_eq!(Medal::momentum(0.66), Some(Medal::Silver));
+    }
+
+    #[test]
+    fn one_shot_blocks_on_the_first_weak_egg_and_glass_breaks_on_a_bump() {
+        let one_shot = Setup {
+            level: Level::Pro,
+            twist: RunTwist::OneShot,
+        };
+        let run = ride_gorge_set(15., one_shot);
+        assert_eq!(run.blocked_by, Some(0));
+        assert_eq!(run.stats.weak, 1);
+        let glass = Setup {
+            level: Level::Club,
+            twist: RunTwist::Glass,
+        };
+        let mut rules = Rules::course(ArenaId::GorgeRun);
+        rules.difficulty = glass.byte();
+        let mut g = Game::new(rules, 5);
+        let seat = g.start_seat(1, false);
+        g.seats.insert(1, seat);
+        // Gallop down the line, then stop dead as if into rock.
+        let mut along = -GORGE.run_up;
+        for k in 0..400 {
+            along += 22. * DT;
+            let (pos, dir) = GORGE.on_line(along);
+            let seat = g.seats.get_mut(&1).unwrap();
+            seat.r.pos = pos + Vec3::Y * 0.004;
+            seat.r.vel = if k == 300 { Vec3::ZERO } else { dir * 22. };
+            step(&mut g);
+        }
+        let view = g.gallery_view().unwrap();
+        assert!(view.shattered && view.finished.is_some() && !view.cleared());
+    }
+
+    #[test]
     fn holding_forward_all_the_way_loses_to_riding_the_corners() {
         let reckless = drive_gorge(Riding::NeverLift);
         let careful = drive_gorge(Riding::Careful);
@@ -1505,7 +1762,13 @@ mod tests {
     /// A rider carried down the Gorge Run at `speed`, egg in hand, lobbing
     /// an egg at each rockfall once it has landed, and at nothing else.
     fn ride_gorge(speed: f32) -> GalleryView {
-        let mut g = Game::new(Rules::course(ArenaId::GorgeRun), 5);
+        ride_gorge_set(speed, Setup::default())
+    }
+
+    fn ride_gorge_set(speed: f32, setup: Setup) -> GalleryView {
+        let mut rules = Rules::course(ArenaId::GorgeRun);
+        rules.difficulty = setup.byte();
+        let mut g = Game::new(rules, 5);
         let seat = g.start_seat(1, false);
         g.seats.insert(1, seat);
         g.seats.get_mut(&1).unwrap().r.kit.selected = 1;

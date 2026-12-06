@@ -14,6 +14,9 @@ pub struct Run {
     /// The course ridden; runs saved before the Gorge Run were the Gallery.
     #[serde(default = "gallery")]
     pub course: ArenaId,
+    /// The level and twist: older runs were Club with none.
+    #[serde(default)]
+    pub setup: peck_session::gallery::Setup,
     pub scheme: Scheme,
     pub drift: Drift,
     pub pad: bool,
@@ -64,6 +67,7 @@ impl Run {
         let dt = 1. / peck_session::HZ as f32;
         Self {
             course: view.map,
+            setup: view.setup,
             scheme,
             drift,
             pad,
@@ -93,12 +97,12 @@ impl Run {
         }
     }
     fn csv_header() -> &'static str {
-        "when,scheme,drift,pad,seconds,hits,targets,score,time_to_hit,average_speed,slow_seconds,fast_seconds,off_seconds,line_error,bumps,s1,s2,s3,s4,s5,s6,s7,s8,s9,s10,s11,s12,course,cleared,rockfalls,ahead,off_line,turn_hold,high,gates,crashes,prospectors,momentum\n"
+        "when,scheme,drift,pad,seconds,hits,targets,score,time_to_hit,average_speed,slow_seconds,fast_seconds,off_seconds,line_error,bumps,s1,s2,s3,s4,s5,s6,s7,s8,s9,s10,s11,s12,course,cleared,rockfalls,ahead,off_line,turn_hold,high,gates,crashes,prospectors,momentum,level,twist\n"
     }
     fn csv(&self) -> String {
         let sections: Vec<String> = self.section_hits.iter().map(u8::to_string).collect();
         format!(
-            "{},\"{}\",{},{},{:.2},{},{},{},{:.2},{:.1},{:.2},{:.2},{:.2},{:.2},{},{},\"{}\",{},{},{},{},{},{},{:.2}\n",
+            "{},\"{}\",{},{},{:.2},{},{},{},{:.2},{:.1},{:.2},{:.2},{:.2},{:.2},{},{},\"{}\",{},{},{},{},{},{},{:.2},{},\"{}\"\n",
             self.when,
             self.scheme.label(),
             self.drift.label(),
@@ -125,9 +129,16 @@ impl Run {
             self.gates_made,
             self.crashes,
             self.innocents,
-            self.momentum
+            self.momentum,
+            self.setup.level.label(),
+            self.setup.twist.label()
         )
     }
+}
+
+/// The key a course's best medal is kept under: course and level.
+pub fn medal_key(g: &peck_session::GalleryView) -> String {
+    format!("{:?}/{:?}", g.map, g.setup.level)
 }
 
 /// Keep `run` and append it to the CSV beside the settings.
@@ -197,13 +208,19 @@ fn median(mut values: Vec<f32>) -> f32 {
 
 /// A summary for every scheme and drift ridden on `course`, steering
 /// schemes in their menu order.
-pub fn summaries(runs: &[Run], course: ArenaId) -> Vec<Summary> {
+pub fn summaries(
+    runs: &[Run],
+    course: ArenaId,
+    setup: peck_session::gallery::Setup,
+) -> Vec<Summary> {
     let mut out = Vec::new();
     for scheme in Scheme::ALL {
         for drift in Drift::ALL {
             let mine: Vec<&Run> = runs
                 .iter()
-                .filter(|r| r.course == course && r.scheme == scheme && r.drift == drift)
+                .filter(|r| {
+                    r.course == course && r.setup == setup && r.scheme == scheme && r.drift == drift
+                })
                 .collect();
             let Some(last) = mine.last() else { continue };
             let recent: Vec<&Run> = mine.iter().rev().take(5).copied().collect();
@@ -232,6 +249,7 @@ mod tests {
     fn run(scheme: Scheme, score: i32) -> Run {
         Run {
             course: ArenaId::Gallery,
+            setup: Default::default(),
             scheme,
             drift: Drift::Gentle,
             pad: false,
@@ -270,7 +288,7 @@ mod tests {
             course: ArenaId::GorgeRun,
             ..run(Scheme::Keys, 5000)
         });
-        let s = summaries(&runs, ArenaId::Gallery);
+        let s = summaries(&runs, ArenaId::Gallery, Default::default());
         assert_eq!(s.len(), 2);
         assert_eq!(s[0].scheme, Scheme::Keys);
         assert_eq!(s[0].runs, 6);

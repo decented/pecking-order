@@ -103,6 +103,8 @@ pub enum Choice {
     /// Breakaway: the next steering scheme, and the next drift back.
     SteeringScheme,
     DriftBack,
+    CourseLevel,
+    CourseTwist,
     ReconnectAudio,
     Garage,
     Advanced,
@@ -361,6 +363,10 @@ pub struct Settings {
     pub steering: crate::steering::Scheme,
     /// How firmly an idle Breakaway view drifts back to the bird's line.
     pub drift: crate::steering::Drift,
+    /// The practice courses' level and twist.
+    pub course_setup: peck_session::gallery::Setup,
+    /// The best medal on each course at each level, by "course/level".
+    pub course_medals: std::collections::BTreeMap<String, peck_session::gallery::Medal>,
 }
 impl Default for Settings {
     fn default() -> Self {
@@ -426,6 +432,8 @@ impl Default for Settings {
             twists: Default::default(),
             steering: Default::default(),
             drift: Default::default(),
+            course_setup: Default::default(),
+            course_medals: Default::default(),
         }
     }
 }
@@ -1532,6 +1540,18 @@ pub fn paint(ui: &mut Ui, m: Menu<'_>) -> Option<Choice> {
                         let drift = format!("Drift  {}", m.settings.drift.label());
                         if p.button(48. + half, controls_top, half, &drift, false) {
                             selected = Some(Choice::DriftBack);
+                        }
+                        controls_top += 52.;
+                    }
+                    if m.frame.is_some_and(|s| s.gallery.is_some()) {
+                        let half = (bw - 8.) * 0.5;
+                        let setup = m.settings.course_setup;
+                        let level = format!("Level  {}", setup.level.label());
+                        if p.button(40., controls_top, half, &level, false) {
+                            selected = Some(Choice::CourseLevel);
+                        }
+                        if p.button(48. + half, controls_top, half, setup.twist.label(), false) {
+                            selected = Some(Choice::CourseTwist);
                         }
                         controls_top += 52.;
                     }
