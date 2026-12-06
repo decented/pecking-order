@@ -127,6 +127,18 @@ fn gallery_autopilot(
         .map(|(t, _)| t.place(0) + glam::Vec3::Y * 0.55)
         .filter(|at| at.distance(eye) < 45.)
         .min_by(|a, b| a.distance(eye).total_cmp(&b.distance(eye)));
+    // A fuse up comes first: hold the beam on it.
+    let fuse = l
+        .targets
+        .iter()
+        .zip(&view.targets)
+        .filter(|(t, s)| {
+            t.kind == peck_session::gallery::TargetKind::Fuse
+                && matches!(s, peck_session::TargetState::Up { .. })
+        })
+        .map(|(t, _)| t.place(0) + glam::Vec3::Y * 0.5)
+        .find(|at| at.distance(eye) < 50.);
+    let target = fuse.or(target);
     let (aim, fire) = match rock {
         Some((b, in_reach)) => {
             i.slot = 2;
@@ -342,6 +354,7 @@ impl GameApp {
             Some("--target-practice") => Some(Choice::TargetPractice),
             Some("--gallery") => Some(Choice::Gallery),
             Some("--gorge") => Some(Choice::GorgeRun),
+            Some("--narrows") => Some(Choice::Narrows),
             Some("--skirmish") => Some(Choice::Bots),
             Some("--host") => Some(Choice::Host),
             Some("--replay") => Some(Choice::OpenRecording),
@@ -657,6 +670,7 @@ impl GameApp {
                 | Choice::TargetPractice
                 | Choice::Gallery
                 | Choice::GorgeRun
+                | Choice::Narrows
                 | Choice::Bots
                 | Choice::Host
                 | Choice::Room(_)
@@ -847,11 +861,11 @@ impl GameApp {
                 self.reset();
                 self.set_page(Page::Play);
             }
-            Choice::Gallery | Choice::GorgeRun => {
-                let map = if opt == Choice::GorgeRun {
-                    peck_session::ArenaId::GorgeRun
-                } else {
-                    peck_session::ArenaId::Gallery
+            Choice::Gallery | Choice::GorgeRun | Choice::Narrows => {
+                let map = match opt {
+                    Choice::GorgeRun => peck_session::ArenaId::GorgeRun,
+                    Choice::Narrows => peck_session::ArenaId::Narrows,
+                    _ => peck_session::ArenaId::Gallery,
                 };
                 let mut rules = Rules::course(map);
                 rules.difficulty = self.settings.course_setup.byte();
@@ -1413,7 +1427,7 @@ impl GameApp {
                     button,
                     matches!(
                         self.mode,
-                        Choice::Practice | Choice::Gallery | Choice::GorgeRun
+                        Choice::Practice | Choice::Gallery | Choice::GorgeRun | Choice::Narrows
                     ),
                 ) {
                     if action == 9 && pressed {
@@ -1878,6 +1892,7 @@ impl GameApp {
                             | Choice::TargetPractice
                             | Choice::Gallery
                             | Choice::GorgeRun
+                            | Choice::Narrows
                     ) && let Some(id) = o.view.latest.as_ref().map(|s| s.id)
                     {
                         // The in-process authority knows the whole field, where a client's
@@ -3316,7 +3331,7 @@ fn main() -> Result<()> {
     let args: Vec<_> = std::env::args().collect();
     if matches!(args.get(1).map(String::as_str), Some("-h" | "--help")) {
         println!(
-            "pecking-order [--practice | --target-practice | --gallery | --gorge | --skirmish | --host | --join [ADDRESS:PORT TOKEN]]\n\
+            "pecking-order [--practice | --target-practice | --gallery | --gorge | --narrows | --skirmish | --host | --join [ADDRESS:PORT TOKEN]]\n\
              pecking-order --replay RECORDING.peck\n\
              pecking-order --benchmark [SECONDS] [--arena coop|red-gorge|thornwatch] [--bots N] [--1080p] [--scale PERCENT] [--recommended] [--high-shadows] [--antialias]\n\
              pecking-order --asset-check [DIRECTORY]"
@@ -3392,8 +3407,8 @@ fn main() -> Result<()> {
     match args.get(1).map(String::as_str) {
         None => {}
         Some(
-            "--practice" | "--target-practice" | "--gallery" | "--gorge" | "--skirmish" | "--host"
-            | "--join",
+            "--practice" | "--target-practice" | "--gallery" | "--gorge" | "--narrows"
+            | "--skirmish" | "--host" | "--join",
         ) if args.len() == 2 => {}
         Some("--join") => {
             parse_invitation(&args[2..].join(" "))?;

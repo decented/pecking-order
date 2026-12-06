@@ -4,8 +4,10 @@
 //! the same course.
 use super::*;
 use crate::gallery_runs::summaries;
+use peck_session::BEAM_SPEED;
 use peck_session::gallery::{
-    BoulderState, Drill, FALL_TICKS, GateState, Medal, RunTwist, charge_speed,
+    BoulderState, Drill, FALL_TICKS, FUSE_HITS, GateState, Medal, RunTwist, TargetKind,
+    charge_speed,
 };
 use peck_session::{ArenaId, EGG_FULL, GalleryView, TargetState};
 
@@ -40,6 +42,7 @@ fn course_title(g: &GalleryView) -> String {
 fn course_name(g: &GalleryView) -> &'static str {
     match g.map {
         ArenaId::GorgeRun => "GORGE RUN",
+        ArenaId::Narrows => "THE NARROWS",
         _ => "GALLOP GALLERY",
     }
 }
@@ -99,6 +102,10 @@ pub(super) fn status(p: &Panel<'_>, g: &GalleryView, s: &Snapshot, m: &Menu<'_>)
         (Some(_), Some(_)) if g.blocked_by.is_some() => {
             ("BLOCKED".to_owned(), format!("{retry} rides again"))
         }
+        (Some(_), Some(_)) if g.caught => (
+            "CAUGHT".to_owned(),
+            format!("The dust storm  ·  {retry} rides again"),
+        ),
         (Some(_), Some(_)) if g.shattered => (
             "SHATTERED".to_owned(),
             format!("Glass bird  ·  {retry} rides again"),
@@ -163,6 +170,55 @@ fn banner(p: &Panel<'_>, title: &str, colour: Color32, line: &str, line_colour: 
 fn course_banner(p: &Panel<'_>, g: &GalleryView, s: &Snapshot) {
     let l = g.layout();
     let recent = |at: u32, ticks: u32| g.tick.saturating_sub(at) < ticks;
+    if let Some(at) = g.stung_at
+        && recent(at, 90)
+    {
+        banner(p, "HIT  -75", POOR, "A fed's shot shoved the bird", PAPER);
+        return;
+    }
+    if !g.shots.is_empty() {
+        banner(
+            p,
+            "INCOMING",
+            POOR,
+            "Slide under it or hop over it, or steer out of its line",
+            PAPER,
+        );
+        return;
+    }
+    if let (Some(at), Some(c)) = (g.chase_at, l.chase)
+        && at < c.to
+    {
+        let gap = g.along - at;
+        banner(
+            p,
+            &format!("DUST STORM  {gap:.0} m BEHIND"),
+            if gap < 15. { POOR } else { FAIR },
+            &format!(
+                "Keep galloping: it rolls at about {:.0} m/s until the rockfall",
+                c.speed_on(g.setup.level)
+            ),
+            PAPER,
+        );
+        return;
+    }
+    for (index, (t, state)) in l.targets.iter().zip(&g.targets).enumerate() {
+        if t.kind == TargetKind::Fuse && matches!(state, TargetState::Up { .. }) {
+            let burn = g.burns.get(index).copied().unwrap_or(0);
+            let line = if s.own.speed() < BEAM_SPEED {
+                format!(
+                    "Only a held beam lights it: gallop past {BEAM_SPEED:.0} m/s and hold on it"
+                )
+            } else {
+                format!(
+                    "Hold the beam on it: {}%",
+                    u32::from(burn) * 100 / u32::from(FUSE_HITS)
+                )
+            };
+            banner(p, "FUSE", FAIR, &line, PAPER);
+            return;
+        }
+    }
     if let Some(at) = g.crashed_at
         && recent(at, 120)
     {
@@ -373,6 +429,7 @@ pub(super) fn results(p: &Panel<'_>, screen: Rect, scale: f32, g: &GalleryView, 
     let headline = match g.blocked_by {
         Some(i) => format!("BLOCKED AT ROCKFALL {}   {} POINTS", i + 1, g.score()),
         None if g.shattered => format!("SHATTERED   {} POINTS", g.score()),
+        None if g.caught => format!("CAUGHT BY THE STORM   {} POINTS", g.score()),
         None if !l.boulders.is_empty() => format!("CLEARED   {} POINTS{medal}", g.score()),
         None => format!("{} POINTS   {:.2} s{medal}", g.score(), g.elapsed()),
     };
@@ -424,6 +481,17 @@ pub(super) fn results(p: &Panel<'_>, screen: Rect, scale: f32, g: &GalleryView, 
             }
             parts.push(format!("bumps {}", s.bumps));
             parts.push(format!("crashes {}", s.crashes));
+            if s.shots > 0 {
+                parts.push(format!("shot {} of {}", s.shot_hits, s.shots));
+            }
+            let fuses = l
+                .targets
+                .iter()
+                .filter(|t| t.kind == TargetKind::Fuse)
+                .count();
+            if fuses > 0 {
+                parts.push(format!("fuses {} of {fuses}", s.fuses));
+            }
             if l.targets.iter().any(|t| t.kind.innocent()) {
                 parts.push(format!("prospectors hit {}", s.innocents));
             }

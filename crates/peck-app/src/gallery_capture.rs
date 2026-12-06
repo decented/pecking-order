@@ -35,6 +35,31 @@ fn capture_gallery() -> Result<()> {
 
 #[test]
 #[ignore = "requires a GPU and PECK_CAPTURE_DIR"]
+fn capture_narrows() -> Result<()> {
+    ride_and_capture(
+        ArenaId::Narrows,
+        (Vec3::new(0., 300., 300.), Vec3::new(0., 0., 0.)),
+        &[
+            (-50., "narrows-mesa"),
+            (150., "narrows-snake"),
+            (222., "narrows-gunline"),
+            (248., "narrows-gunline-close"),
+            (292., "narrows-fork"),
+            (346., "narrows-fuse"),
+            (404., "narrows-storm-rises"),
+            (440., "narrows-storm"),
+            (512., "narrows-mud"),
+            (575., "narrows-rockfall"),
+            (620., "narrows-bend"),
+            (650., "narrows-log"),
+            (700., "narrows-home"),
+        ],
+        &[],
+    )
+}
+
+#[test]
+#[ignore = "requires a GPU and PECK_CAPTURE_DIR"]
 fn capture_gorge() -> Result<()> {
     ride_and_capture(
         ArenaId::GorgeRun,
@@ -283,6 +308,7 @@ fn ride_and_capture(
 fn map_name(map: ArenaId) -> &'static str {
     match map {
         ArenaId::GorgeRun => "gorge",
+        ArenaId::Narrows => "narrows",
         _ => "gallery",
     }
 }
