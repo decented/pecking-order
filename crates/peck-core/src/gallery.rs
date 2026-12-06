@@ -186,6 +186,42 @@ pub struct Target {
     pub up: u16,
     /// Only an egg knocks it down: lasers pass it by.
     pub egg: bool,
+    pub kind: TargetKind,
+    pub drill: Drill,
+}
+/// What a target looks like. A fed stands; the others crouch low.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TargetKind {
+    /// A flip-up bullseye board.
+    Board,
+    /// A coyote cut-out: low and quick.
+    Coyote,
+    /// A fed cut-out, standing.
+    Fed,
+}
+/// The skill a target asks for, scored apart so setups can be compared on
+/// each.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Drill {
+    /// Straight ahead of the line.
+    Ahead,
+    /// Off to the side while the bird runs straight: aim off your line.
+    Side,
+    /// Ahead of where the bird must turn away: turn and hold the aim.
+    Hold,
+    /// High up: aim above the line.
+    High,
+}
+impl Drill {
+    pub const ALL: [Self; 4] = [Self::Ahead, Self::Side, Self::Hold, Self::High];
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Ahead => "Ahead",
+            Self::Side => "Aim off line",
+            Self::Hold => "Turn and hold",
+            Self::High => "High",
+        }
+    }
 }
 impl Target {
     /// Where it is `age` ticks after popping up.
@@ -303,6 +339,9 @@ pub struct GalleryStats {
     /// Rockfalls broken, and eggs that bounced off one.
     pub smashed: u8,
     pub weak: u8,
+    /// Hits and targets by [`Drill`], in [`Drill::ALL`] order.
+    pub drill_hits: [u8; 4],
+    pub drill_targets: [u8; 4],
 }
 impl GalleryStats {
     pub fn average_speed(&self) -> f32 {
@@ -351,6 +390,7 @@ impl Course {
         let mut stats = GalleryStats::default();
         for t in l.targets {
             stats.section_targets[usize::from(t.section - 1)] += 1;
+            stats.drill_targets[t.drill as usize] += 1;
         }
         Self {
             map: l.map,
@@ -825,7 +865,7 @@ impl Game {
                     seat.r.vel = Vec3::ZERO;
                     seat.r.hp = 1;
                     seat.r.dead = 0;
-                    seat.r.crouched = true;
+                    seat.r.crouched = target.kind != TargetKind::Fed;
                     seat.r.spawn_tick = tick;
                 }
                 TargetState::Up { since, seat: slot } => {
@@ -844,6 +884,7 @@ impl Game {
                         course.stats.hits += 1;
                         course.stats.hit_ticks += tick - since;
                         course.stats.section_hits[section] += 1;
+                        course.stats.drill_hits[target.drill as usize] += 1;
                         park(&mut seat.r);
                     } else if tick - since >= u32::from(target.up) || course.finished != 0 {
                         course.targets[index] = TargetState::Missed { at: tick };
@@ -1198,6 +1239,29 @@ mod tests {
                     hull.name,
                     w[0]
                 );
+            }
+        }
+        // Walls all round: from every few metres down the line, a ride in
+        // any direction meets rock before it is far from the line (further
+        // than the forks reach), so nobody leaves the canyon.
+        let from_line = |q: Vec3| {
+            gorge::LINE
+                .iter()
+                .map(|p| (q.x - p[0]).hypot(q.z - p[2]))
+                .fold(f32::MAX, f32::min)
+        };
+        for p in gorge::LINE.iter().step_by(4) {
+            let from = Vec3::new(p[0], p[1] + 1.5, p[2]);
+            for k in 0..16 {
+                let a = k as f32 * std::f32::consts::TAU / 16.;
+                let ray = Vec3::new(a.sin(), 0., a.cos()) * 70.;
+                let reach = ArenaId::GorgeRun
+                    .trace(from, ray, 0.45, 0.4)
+                    .map_or(1., |(t, _)| t);
+                for step in 0..=35 {
+                    let q = from + ray * (reach * step as f32 / 35.);
+                    assert!(from_line(q) < 40., "a way out at {p:?}, heading {k}/16");
+                }
             }
         }
         // The floor is under every point of the line.
