@@ -45,7 +45,7 @@ fn capture_gorge() -> Result<()> {
             (60., "gorge-landing"),
             (92., "gorge-fork"),
             (104., "gorge-fork-turning"),
-            (140., "gorge-bend"),
+            (128., "gorge-bend"),
             (195., "gorge-coyotes"),
             (262., "gorge-rockfall-coming"),
             (300., "gorge-rockfall"),

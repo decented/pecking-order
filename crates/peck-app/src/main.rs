@@ -261,6 +261,8 @@ struct GameApp {
     wheel: f32,
     /// The Gallery run last saved, as (retries, finish tick).
     gallery_recorded: Option<(u16, u32)>,
+    /// Runs, hits and rockfalls broken last frame, to ring for new ones.
+    gallery_heard: Option<(u16, u16, u8)>,
     pad_connected: bool,
     pad_navigation: Vec<egui::Event>,
     binding: Option<BindingEdit>,
@@ -385,6 +387,7 @@ impl GameApp {
             steering: Default::default(),
             wheel: 0.,
             gallery_recorded: None,
+            gallery_heard: None,
             pad_connected: false,
             pad_navigation: Vec::new(),
             binding: None,
@@ -2174,6 +2177,25 @@ impl GameApp {
             );
             gallery_runs::record(&mut self.settings.gallery_runs, run, &data_dir());
             self.save();
+        }
+        // A bell for each hit, a deep one for each rockfall broken.
+        if let Some(g) = frame.as_ref().and_then(|f| f.gallery.as_ref()) {
+            let now = (g.runs, g.stats.hits, g.stats.smashed);
+            if let Some(before) = self.gallery_heard
+                && before.0 == now.0
+                && let Some(sound) = &self.sound
+            {
+                let volume = self.settings.effects_volume();
+                if now.1 > before.1 {
+                    sound.hit_bell(volume);
+                }
+                if now.2 > before.2 {
+                    sound.grid_signal(volume);
+                }
+            }
+            self.gallery_heard = Some(now);
+        } else {
+            self.gallery_heard = None;
         }
         let missed_gate = self
             .gate_visit

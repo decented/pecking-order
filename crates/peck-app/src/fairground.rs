@@ -386,8 +386,8 @@ const TROUSERS: [f32; 3] = [0.11, 0.12, 0.15];
 const SKIN: [f32; 3] = [0.86, 0.68, 0.54];
 const SHADES: [f32; 3] = [0.05, 0.05, 0.06];
 const TIE: [f32; 3] = [0.72, 0.13, 0.12];
-const FUR: [f32; 3] = [0.74, 0.55, 0.35];
-const BELLY: [f32; 3] = [0.88, 0.78, 0.62];
+const FUR: [f32; 3] = [0.50, 0.42, 0.36];
+const BELLY: [f32; 3] = [0.95, 0.92, 0.86];
 const SNOUT: [f32; 3] = [0.20, 0.15, 0.12];
 
 /// A fed: suit, tie, shades and hat, 1.95 m to the crown.
@@ -533,7 +533,15 @@ fn cut_out(
         }
         None => c,
     };
-    let at = |p: [f32; 2], lift: f32| hinge + right * (p[0] * mirror) + rise * p[1] + normal * lift;
+    // Coyotes are cut a size up, to read against the sand at range.
+    let size = if t.kind == TargetKind::Coyote {
+        1.35
+    } else {
+        1.
+    };
+    let at = |p: [f32; 2], lift: f32| {
+        hinge + right * (p[0] * mirror * size) + rise * (p[1] * size) + normal * lift
+    };
     for (k, (piece, colour)) in shape.iter().enumerate() {
         let lift = 0.004 + 0.002 * k as f32;
         let mut corners: Vec<Vec3> = piece.iter().map(|p| at(*p, lift)).collect();
