@@ -2812,7 +2812,10 @@ pub(super) fn landscape(v: &mut Vec<Vertex>, map: peck_session::ArenaId) {
         // The course's own dressing: every detail level needs it.
         super::fairground::dress(v, map);
     }
-    if map == peck_session::ArenaId::GorgeRun {
+    if matches!(
+        map,
+        peck_session::ArenaId::GorgeRun | peck_session::ArenaId::Narrows
+    ) {
         // A canyon in open desert: sky, a floor far below the rim and
         // buttes standing off either side of the course.
         quad(
@@ -2827,7 +2830,7 @@ pub(super) fn landscape(v: &mut Vec<Vertex>, map: peck_session::ArenaId) {
             10.,
         );
         sky(v, 24.);
-        for (i, [x, z, r, h]) in peck_session::gallery::gorge::BUTTES.iter().enumerate() {
+        for (i, [x, z, r, h]) in peck_session::gallery::buttes(map).iter().enumerate() {
             butte(
                 v,
                 super::graphics(Vec3::new(*x, -2.5, *z)),
@@ -4893,7 +4896,7 @@ pub(super) fn dressing(v: &mut Vec<Vertex>, map: peck_session::ArenaId) {
             savanna_outside(v);
         }
         // Every detail level draws the courses: see `landscape`.
-        ArenaId::Gallery | ArenaId::GorgeRun => {}
+        ArenaId::Gallery | ArenaId::GorgeRun | ArenaId::Narrows => {}
         ArenaId::Coop => {}
     }
 }

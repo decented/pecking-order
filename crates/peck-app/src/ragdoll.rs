@@ -700,7 +700,7 @@ mod tests {
                         ArenaId::Coop => Vec3::new(0., 0.001, -39.),
                         ArenaId::RedGorge => Vec3::new(27.71, 0.782, -39.568),
                         ArenaId::Thornwatch => Vec3::new(-25.481, 0.001, -28.519),
-                        ArenaId::Gallery | ArenaId::GorgeRun => unreachable!(),
+                        ArenaId::Gallery | ArenaId::GorgeRun | ArenaId::Narrows => unreachable!(),
                     };
                     let t = simulate(
                         map,

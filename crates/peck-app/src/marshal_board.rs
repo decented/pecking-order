@@ -12,7 +12,7 @@ pub(super) fn draw(out: &mut Vec<Vertex>, map: ArenaId, index: usize, sign: Vec3
         ArenaId::RedGorge => ([0, 3, 7, 8, 4, 2], [0.55, 0.21, 0.105], [0.86, 0.65, 0.34]),
         ArenaId::Thornwatch => ([2, 3, 4, 7, 6, 0], [0.21, 0.29, 0.17], [0.83, 0.69, 0.32]),
         // The Gallery's own boards name its sections instead.
-        ArenaId::Gallery | ArenaId::GorgeRun => return,
+        ArenaId::Gallery | ArenaId::GorgeRun | ArenaId::Narrows => return,
     };
     let (item, target) = map.pads()[pads[index]];
     let centre = graphics(sign);
