@@ -112,6 +112,16 @@ fn scripts() -> Vec<(&'static str, Script, Vec<u32>, Vec3)> {
             vec![8, 16, 24, 32, 40, 44, 45, 46, 47, 49, 52, 56],
             Vec3::new(5.2, 1.7, 0.8),
         ),
+        // A rival riding past at about 15 m, as seen across the arena.
+        (
+            "rival",
+            |t| Beat {
+                mounted: true,
+                ..travel(t, 5, 400, 14., 0.)
+            },
+            vec![10, 20, 30],
+            Vec3::new(-13.5, 3.0, 6.0),
+        ),
         // Looks from straight down to straight up.
         (
             "aim",
