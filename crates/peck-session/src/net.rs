@@ -2,8 +2,8 @@ use crate::{
     authority::{Command, Delivery, Target},
     snapshot_wire, *,
 };
-pub use fray_net::LanRoom;
 use fray_net::{self as net, ClientEvent, HostEvent, PeerId};
+pub use fray_net::{Identity, LanRoom};
 use std::{
     collections::BTreeMap,
     net::SocketAddr,
@@ -70,6 +70,30 @@ pub struct LobbyRider {
     pub id: u64,
     /// The rider's character index, as chosen in the garage.
     pub character: u8,
+}
+
+/// What a peer showed of itself when it connected: the key its handshake
+/// proved, the persona attestation it carried (event JSON, unverified: the
+/// transport does not check it) and where it reads invites. The game checks
+/// the attestation itself.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct PeerPersona {
+    pub pubkey: [u8; 32],
+    pub attestation: Option<String>,
+    pub inbox_relays: Vec<String>,
+}
+impl PeerPersona {
+    fn new(
+        pubkey: &net::PublicKey,
+        attestation: Option<String>,
+        inbox_relays: Vec<String>,
+    ) -> Self {
+        Self {
+            pubkey: pubkey.to_bytes(),
+            attestation,
+            inbox_relays,
+        }
+    }
 }
 
 #[derive(Default)]
@@ -144,7 +168,20 @@ pub fn online_config(path: &Path, seats: u8, beacon: bool) -> net::NetConfig {
     cfg.lossy_send_queue_bytes = 2112;
     cfg.host_has_player = false;
     cfg.lan_beacon = beacon;
+    cfg.inbox_relays = inbox_relays();
     cfg
+}
+/// Where a signed-in player reads game invites (at most three `wss://`
+/// relays), sent in every hello and welcome from now on. Empty when signed out.
+static INBOX_RELAYS: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+pub fn set_inbox_relays(relays: Vec<String>) {
+    *INBOX_RELAYS.lock().unwrap_or_else(|e| e.into_inner()) = relays;
+}
+fn inbox_relays() -> Vec<String> {
+    INBOX_RELAYS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone()
 }
 fn app_tag() -> String {
     format!("pecking-order/{VERSION}")
@@ -155,6 +192,7 @@ pub fn config(path: &Path, seats: u8, beacon: bool) -> net::NetConfig {
     cfg.lossy_send_queue_bytes = 2112;
     cfg.host_has_player = false;
     cfg.lan_beacon = beacon;
+    cfg.inbox_relays = inbox_relays();
     cfg
 }
 /// Per-peer snapshot cadence. The echoed snapshot tick measures the full path,
@@ -245,6 +283,10 @@ pub struct Host {
     pub runner: Runner,
     pub handle: net::HostHandle,
     pending: BTreeMap<PeerId, Instant>,
+    /// What each connected peer showed of itself, until it has a seat.
+    joining: BTreeMap<PeerId, PeerPersona>,
+    /// What each seated rider showed of itself when it connected.
+    personas: BTreeMap<u64, PeerPersona>,
     players: BTreeMap<u64, PeerId>,
     snapshots: BTreeMap<u64, PeerSnapshots>,
     next_id: u64,
@@ -272,9 +314,21 @@ impl Host {
     /// A room hosted from the game window, on the LAN, and with `online` on
     /// the internet too, by its room code.
     pub fn open_desktop(path: &Path, rules: Rules, seed: u64, online: bool) -> Result<Self> {
+        Self::open_desktop_as(path, rules, seed, online, None)
+    }
+    /// [`Host::open_desktop`] as `identity` (a signed-in player's key, with
+    /// its persona attestation), else this install's own key.
+    pub fn open_desktop_as(
+        path: &Path,
+        rules: Rules,
+        seed: u64,
+        online: bool,
+        identity: Option<net::Identity>,
+    ) -> Result<Self> {
         let runner = Runner::new_optional(path, rules, seed)?;
-        let identity =
-            net::Identity::load_or_create(path).unwrap_or_else(|_| net::Identity::ephemeral());
+        let identity = identity.unwrap_or_else(|| {
+            net::Identity::load_or_create(path).unwrap_or_else(|_| net::Identity::ephemeral())
+        });
         Ok(
             Self::open_with_runner(path, rules, true, online, runner, &identity)
                 .single_match()
@@ -313,6 +367,8 @@ impl Host {
             runner,
             handle,
             pending: BTreeMap::new(),
+            joining: BTreeMap::new(),
+            personas: BTreeMap::new(),
             players: BTreeMap::new(),
             snapshots: BTreeMap::new(),
             next_id: 1,
@@ -440,13 +496,23 @@ impl Host {
                 }
                 // Riders stay on the results while the host decides on a rematch.
                 HostEvent::Reliable { .. } if finished => {}
-                HostEvent::PeerJoined { peer, .. } => {
+                HostEvent::PeerJoined {
+                    peer,
+                    pubkey,
+                    attestation,
+                    inbox_relays,
+                    ..
+                } => {
                     self.pending.insert(peer, Instant::now());
+                    self.joining
+                        .insert(peer, PeerPersona::new(&pubkey, attestation, inbox_relays));
                 }
                 HostEvent::PeerLeft { peer, reason } => {
                     self.pending.remove(&peer);
+                    self.joining.remove(&peer);
                     if let Some(id) = self.id(peer) {
                         self.players.remove(&id);
+                        self.personas.remove(&id);
                         self.characters.remove(&id);
                         self.snapshots.remove(&id);
                         if let Some(grid) = &mut self.grid {
@@ -472,6 +538,9 @@ impl Host {
                         self.next_id += 1;
                         self.players.insert(id, peer);
                         self.characters.insert(id, character);
+                        if let Some(persona) = self.joining.remove(&peer) {
+                            self.personas.insert(id, persona);
+                        }
                         self.handle
                             .send_reliable(peer, encode(&(VERSION, id)).into());
                         if self.grid.is_some() {
@@ -498,6 +567,7 @@ impl Host {
                 }
             }
         }
+        self.joining.retain(|p, _| self.pending.contains_key(p));
         self.pending.retain(|&p, t| {
             if t.elapsed() > Duration::from_secs(5) {
                 self.handle.disconnect_with_reason(p, "Join timed out");
@@ -507,6 +577,10 @@ impl Host {
             }
         });
         Ok(())
+    }
+    /// What each seated rider showed of itself when it connected, by rider id.
+    pub fn personas(&self) -> &BTreeMap<u64, PeerPersona> {
+        &self.personas
     }
     pub fn player_count(&self) -> usize {
         self.players.len()
@@ -641,23 +715,38 @@ pub struct Client {
     pub character: u8,
     /// Why the room closed after the match, while its results stay on screen.
     pub closed: Option<String>,
+    /// What the host showed of itself when we connected.
+    pub host: Option<PeerPersona>,
     advanced: u32,
     retry_ticks: u8,
 }
 impl Client {
     pub fn dial(path: &Path, addr: SocketAddr, token: &str) -> Self {
+        Self::dial_as(path, addr, token, None)
+    }
+    /// [`Client::dial`] as `identity` (a signed-in player), else a throwaway key.
+    pub fn dial_as(
+        path: &Path,
+        addr: SocketAddr,
+        token: &str,
+        identity: Option<&Identity>,
+    ) -> Self {
         Self::from_handle(net::join_addr(
             &config(path, 16, false),
-            &net::Identity::ephemeral(),
+            identity.unwrap_or(&net::Identity::ephemeral()),
             addr,
             token,
         ))
     }
     /// Join an internet room by its code, through the relays.
     pub fn code(path: &Path, code: &str) -> Self {
+        Self::code_as(path, code, None)
+    }
+    /// [`Client::code`] as `identity` (a signed-in player), else a throwaway key.
+    pub fn code_as(path: &Path, code: &str, identity: Option<&Identity>) -> Self {
         let mut client = Self::from_handle(net::join(
             &online_config(path, 16, false),
-            &net::Identity::ephemeral(),
+            identity.unwrap_or(&net::Identity::ephemeral()),
             code,
         ));
         client.status = "Looking for the room on the relays…".into();
@@ -672,6 +761,7 @@ impl Client {
             lobby: None,
             character: 0,
             closed: None,
+            host: None,
             advanced: 0,
             retry_ticks: 0,
         }
@@ -692,7 +782,13 @@ impl Client {
                     }
                     .into();
                 }
-                ClientEvent::Connected { .. } => {
+                ClientEvent::Connected {
+                    host_pubkey,
+                    attestation,
+                    inbox_relays,
+                    ..
+                } => {
+                    self.host = Some(PeerPersona::new(&host_pubkey, attestation, inbox_relays));
                     self.status = "Waiting for a seat…".into();
                     self.handle.send_reliable(hello(self.character).into());
                 }
@@ -838,6 +934,11 @@ impl Browse {
             id: net::Identity::ephemeral(),
         })
     }
+    /// Join LAN rooms as `identity` (a signed-in player) from now on.
+    pub fn with_identity(mut self, identity: Identity) -> Self {
+        self.id = identity;
+        self
+    }
     pub fn refresh(&mut self) {
         if self
             .refreshed
@@ -910,7 +1011,7 @@ mod tests {
         cfg.stun.clear();
         let handle = net::host_with_relay(
             &cfg,
-            &net::Identity::ephemeral(),
+            &net::Identity::ephemeral().with_attestation("host-attestation".into()),
             net::RoomInfo {
                 name: "Code room".into(),
                 max_players: 4,
@@ -933,9 +1034,10 @@ mod tests {
             Some(code.clone())
         );
         assert!(host.notices.iter().any(|n| n.contains(&show_code(&code))));
+        let rider = net::Identity::ephemeral().with_attestation("rider-attestation".into());
         let mut client = Client::from_handle(net::join_with_relay(
             &cfg,
-            &net::Identity::ephemeral(),
+            &rider,
             &code,
             Box::new(hub.client()),
         ));
@@ -951,6 +1053,12 @@ mod tests {
             std::thread::sleep(Duration::from_millis(2));
         }
         assert_eq!(host.riders(), 1);
+        // Each side keeps what the other showed of itself, for the game to check.
+        let seated = &host.personas()[&client.id.unwrap()];
+        assert_eq!(seated.pubkey, rider.pubkey().to_bytes());
+        assert_eq!(seated.attestation.as_deref(), Some("rider-attestation"));
+        let shown = client.host.as_ref().expect("the host's welcome");
+        assert_eq!(shown.attestation.as_deref(), Some("host-attestation"));
         let _ = std::fs::remove_dir_all(&dir);
     }
     #[test]
