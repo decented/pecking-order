@@ -1,4 +1,5 @@
 #![cfg_attr(target_os = "windows", windows_subsystem = "windows")]
+mod account;
 mod aim_assist;
 mod assets;
 mod basic_training;
@@ -367,6 +368,19 @@ struct GameApp {
     training_after: Option<Choice>,
     /// The XP a first finish paid, for the completion card.
     training_award: Option<(u32, u32)>,
+    /// The optional My Signet account: sign-in, contacts, invites.
+    account: account::Account,
+    /// Where Back goes from the Account and Contacts pages.
+    before_account: Page,
+    /// The lobby's contact picker is open.
+    invite_picker: bool,
+    /// Verified persona names of the hosted room's riders, by rider id,
+    /// and the personas they were checked from.
+    roster_names: std::collections::BTreeMap<u64, String>,
+    roster_checked: std::collections::BTreeMap<u64, peck_session::PeerPersona>,
+    roster_at: Option<Instant>,
+    /// This match's riders went in the played-with book.
+    played_recorded: bool,
 }
 impl GameApp {
     fn new() -> Self {
@@ -382,6 +396,8 @@ impl GameApp {
             Some("--skirmish") => Some(Choice::Bots),
             Some("--host") => Some(Choice::Host),
             Some("--replay") => Some(Choice::OpenRecording),
+            // My Signet's sign-in callback: open on the Account page.
+            Some(link) if account::is_signin_link(link) => Some(Choice::Account),
             Some("--join") => Some(if args.len() >= 3 {
                 Choice::Address
             } else {
@@ -489,6 +505,13 @@ impl GameApp {
             training_offer: None,
             training_after: None,
             training_award: None,
+            account: open_account(),
+            before_account: Page::Home,
+            invite_picker: false,
+            roster_names: Default::default(),
+            roster_checked: Default::default(),
+            roster_at: None,
+            played_recorded: false,
         }
     }
     fn set_page(&mut self, page: Page) {
@@ -980,7 +1003,13 @@ impl GameApp {
             }
             Choice::Host => {
                 self.save();
-                let host = DesktopHost::open(
+                if self.settings.lan_online && !self.account.online_allowed() {
+                    self.status = "Sign in with My Signet to open an internet room.".into();
+                    return self.choose(Choice::Account);
+                }
+                self.invite_picker = false;
+                self.played_recorded = false;
+                let host = DesktopHost::open_as(
                     &data_dir(),
                     Rules {
                         map: self.settings.map,
@@ -992,6 +1021,7 @@ impl GameApp {
                     },
                     134,
                     self.settings.lan_online,
+                    self.account.identity_for_play(),
                 )?;
                 self.link = Some(Link::Lan {
                     host: Some(Box::new(host)),
@@ -1012,7 +1042,7 @@ impl GameApp {
             Choice::Browse | Choice::QuickJoin => {
                 self.set_page(Page::Join);
                 self.link = None;
-                self.link = Some(Link::Search(Browse::new(&data_dir())?));
+                self.link = Some(Link::Search(self.browse()?));
                 self.mode = opt;
                 self.reset();
             }
@@ -1032,11 +1062,20 @@ impl GameApp {
                 self.set_page(Page::Waiting);
             }
             Choice::Address if peck_session::room_code(&self.address).is_some() => {
+                if !self.account.online_allowed() {
+                    self.status = "Sign in with My Signet to join an internet room.".into();
+                    return self.choose(Choice::Account);
+                }
                 let code = peck_session::room_code(&self.address).unwrap_or_default();
                 self.lan_door = Some(guest::Door::Code(code.clone()));
+                self.played_recorded = false;
+                let me = self.account.identity_for_play();
                 self.link = Some(Link::Lan {
                     host: None,
-                    client: Some(Client::code(&data_dir(), &code).with_character(self.character())),
+                    client: Some(
+                        Client::code_as(&data_dir(), &code, me.as_ref())
+                            .with_character(self.character()),
+                    ),
                 });
                 self.mode = opt;
                 self.reset();
@@ -1045,10 +1084,13 @@ impl GameApp {
             Choice::Address => {
                 let (addr, token) = parse_invitation(&self.address)?;
                 self.lan_door = Some(guest::Door::Dial(addr, token.to_owned()));
+                self.played_recorded = false;
+                let me = self.account.identity_for_play();
                 self.link = Some(Link::Lan {
                     host: None,
                     client: Some(
-                        Client::dial(&data_dir(), addr, token).with_character(self.character()),
+                        Client::dial_as(&data_dir(), addr, token, me.as_ref())
+                            .with_character(self.character()),
                     ),
                 });
                 self.mode = opt;
@@ -1303,6 +1345,77 @@ impl GameApp {
             }
             Choice::Resume => self.set_page(Page::Play),
             Choice::Quit => self.exit = true,
+            Choice::Account | Choice::Contacts => {
+                if !matches!(self.page, Page::Account | Page::Contacts) {
+                    self.before_account = self.page;
+                }
+                if opt == Choice::Contacts {
+                    self.account.refresh_contacts();
+                }
+                self.set_page(if opt == Choice::Account {
+                    Page::Account
+                } else {
+                    Page::Contacts
+                });
+            }
+            Choice::SignIn => self.account.begin_sign_in(false),
+            Choice::SignInOtherWay => self.account.begin_sign_in(true),
+            Choice::OpenSignInLink => {
+                if let Some(link) = self.account.app_link()
+                    && let Err(e) = account::open_url(&link)
+                {
+                    self.account.notice = Some(e);
+                }
+                self.account.fake_approve();
+            }
+            Choice::CancelSignIn => self.account.cancel_sign_in(),
+            Choice::SignOut => self.account.sign_out(),
+            Choice::PairContacts => self.account.pair_contacts(),
+            Choice::OpenPairLink => {
+                if let Some((web, _)) = self.account.pairing_links()
+                    && let Err(e) = account::open_url(&web)
+                {
+                    self.account.notice = Some(e);
+                }
+            }
+            Choice::ConfirmPairing => self.account.confirm_pairing(),
+            Choice::CancelPairing => self.account.cancel_pairing(),
+            Choice::RefreshContacts => self.account.refresh_contacts(),
+            Choice::ForgetContacts => self.account.forget_contacts(),
+            Choice::InvitePicker => {
+                self.invite_picker = !self.invite_picker;
+                if self.invite_picker {
+                    self.account.refresh_contacts();
+                }
+            }
+            Choice::InviteContact(index) => {
+                let code = match &self.link {
+                    Some(Link::Lan { host: Some(h), .. }) => {
+                        h.online.as_ref().and_then(|o| o.code.clone())
+                    }
+                    _ => None,
+                };
+                let contact = self.account.contacts().get(index).cloned();
+                if let (Some(code), Some(contact)) = (code, contact) {
+                    let host_name = self
+                        .account
+                        .display_name()
+                        .unwrap_or_else(|| "A rider".into());
+                    if let Err(e) = self.account.invite(&contact, &host_name, &code) {
+                        self.account.notice = Some(e);
+                    }
+                }
+            }
+            Choice::JoinInvite(index) => {
+                if let Some(invite) = self.account.invites.get(index) {
+                    self.address = invite.payload.code.clone();
+                    self.account.dismiss_invite(index);
+                    self.link = None;
+                    self.mode = Choice::Browse;
+                    return self.choose(Choice::Address);
+                }
+            }
+            Choice::DismissInvite(index) => self.account.dismiss_invite(index),
             Choice::Home => {
                 self.training = None;
                 self.training_after = None;
@@ -1472,6 +1585,16 @@ impl GameApp {
             Page::Results if self.mode == Choice::Heat => Choice::CupCard,
             Page::Waiting if matches!(self.link, Some(Link::Lan { host: None, .. })) => {
                 Choice::Browse
+            }
+            Page::Account | Page::Contacts => {
+                if self.page == Page::Account {
+                    self.account.cancel_sign_in();
+                } else {
+                    self.account.cancel_pairing();
+                }
+                self.account.notice = None;
+                self.set_page(self.before_account);
+                return Ok(());
             }
             Page::Home => return Ok(()),
             _ => Choice::Home,
@@ -1853,6 +1976,49 @@ impl GameApp {
         self.spawn_tick = rider.spawn_tick;
         self.aligned = true;
     }
+    /// LAN room discovery, as the signed-in player when there is one.
+    fn browse(&self) -> Result<Browse> {
+        let browse = Browse::new(&data_dir())?;
+        Ok(match self.account.identity_for_play() {
+            Some(me) => browse.with_identity(me),
+            None => browse,
+        })
+    }
+    /// Check the hosted room's riders' attestations when they change.
+    fn check_roster(&mut self) {
+        let personas = match &self.link {
+            Some(Link::Lan { host: Some(h), .. }) => &h.personas,
+            _ => {
+                self.roster_checked.clear();
+                self.roster_names.clear();
+                return;
+            }
+        };
+        // Again each second: attestations expire, and names looked up since show.
+        let due = self
+            .roster_at
+            .is_none_or(|at| at.elapsed() >= std::time::Duration::from_secs(1));
+        if *personas != self.roster_checked || (due && !personas.is_empty()) {
+            self.roster_checked = personas.clone();
+            self.roster_names = account::roster_names(&mut self.account, &self.roster_checked);
+            self.roster_at = Some(Instant::now());
+        }
+    }
+    /// A match started: the signed-in riders in it go in the played-with book.
+    fn record_played_with(&mut self) {
+        if self.played_recorded || !self.account.signed_in() {
+            return;
+        }
+        self.played_recorded = true;
+        let peers: Vec<peck_session::PeerPersona> = match &self.link {
+            Some(Link::Lan { host: Some(h), .. }) => h.personas.values().cloned().collect(),
+            Some(Link::Lan {
+                client: Some(c), ..
+            }) => c.host.iter().cloned().collect(),
+            _ => Vec::new(),
+        };
+        self.account.record_played_with(&peers);
+    }
     fn advance(&mut self, dt: f32) -> Result<()> {
         // Split-screen players belong to a LAN room or a course on this
         // machine: leaving it lets them go.
@@ -1973,10 +2139,15 @@ impl GameApp {
         }
         if back_to_lobby {
             self.reset();
+            self.played_recorded = false;
             self.set_page(Page::Waiting);
         }
+        self.account.poll();
+        self.check_roster();
         if self.page == Page::Waiting && self.view().is_some_and(|v| v.latest.is_some()) {
             self.set_page(Page::Play);
+            self.invite_picker = false;
+            self.record_played_with();
         }
         self.align_spawn_view();
         let (half_speed, seeking) = if let Some(Link::Playback(viewer)) = &mut self.link {
@@ -2404,7 +2575,7 @@ impl GameApp {
             if guest {
                 self.mode = Choice::Browse;
                 self.set_page(Page::Join);
-                self.link = Browse::new(&data_dir()).ok().map(Link::Search);
+                self.link = self.browse().ok().map(Link::Search);
             } else if library {
                 self.replay_from_library = false;
                 self.set_page(Page::ReplayLibrary);
@@ -2959,6 +3130,7 @@ impl GameApp {
         };
         let hosted_online = hosted_online.as_ref();
         let large_hud = self.settings.accessibility.large_hud;
+        let account_view = account_view(&mut self.account, &self.roster_names, self.invite_picker);
         let mut choice = None;
         let output = d.ctx.run_ui(raw, |u| {
             choice = ui::paint_in(
@@ -3055,6 +3227,7 @@ impl GameApp {
                     scoreboard: self.controls.held(15) || self.pad_controls.held(15),
                     address: &mut self.address,
                     settings: &mut self.settings,
+                    account: &account_view,
                 },
             );
             if split {
@@ -3692,7 +3865,9 @@ fn main() -> Result<()> {
         );
     }
     match args.get(1).map(String::as_str) {
-        None => {}
+        None => {
+            first_instance();
+        }
         Some(
             "--practice" | "--target-practice" | "--gallery" | "--gorge" | "--narrows" | "--daily"
             | "--skirmish" | "--host" | "--join",
@@ -3703,11 +3878,94 @@ fn main() -> Result<()> {
                 parse_invitation(&typed)?;
             }
         }
+        Some(link) if account::is_signin_link(link) && args.len() == 2 => {
+            // My Signet's callback while the game is open: that window
+            // finishes the sign-in over the relay by itself.
+            if !first_instance() {
+                println!("Pecking Order is already open; it finishes the sign-in by itself.");
+                return Ok(());
+            }
+        }
         Some(option) => {
             return Err(format!("Invalid launch arguments for {option}. See --help.").into());
         }
     }
     run_desktop()
+}
+
+/// Whether no other Pecking Order window holds this data folder. The first
+/// one keeps a lock on `instance.lock` until it quits.
+fn first_instance() -> bool {
+    static LOCK: std::sync::OnceLock<Option<std::fs::File>> = std::sync::OnceLock::new();
+    LOCK.get_or_init(|| {
+        let _ = std::fs::create_dir_all(data_dir());
+        let file = std::fs::File::create(data_dir().join("instance.lock")).ok()?;
+        file.try_lock().ok().map(|()| file)
+    })
+    .is_some()
+}
+
+/// What the My Signet pages show this frame.
+fn account_view(
+    a: &mut account::Account,
+    roster_names: &std::collections::BTreeMap<u64, String>,
+    picker: bool,
+) -> ui::AccountView {
+    let book = a.played_with();
+    let contacts = a
+        .contacts()
+        .iter()
+        .map(|c| ui::ContactRow {
+            name: c.display_name.clone(),
+            tier: match c.tier {
+                Some(decented_signet::Tier::Kin) => "Kin",
+                Some(decented_signet::Tier::Kith) => "Kith",
+                Some(decented_signet::Tier::Ken) => "Ken",
+                None => "",
+            },
+            may_invite: c.tier.is_some_and(|t| t.may_invite()) && !c.blocked,
+            played: c
+                .identities
+                .iter()
+                .any(|k| book.iter().any(|e| e.persona_key() == Some(*k))),
+        })
+        .collect();
+    ui::AccountView {
+        name: a.signed_in().then(|| a.display_name()).flatten(),
+        attested: a.attested(),
+        stage: a.stage.clone(),
+        app_link: a.app_link(),
+        qr: a.nostrconnect_uri(),
+        pair: a.pair.clone(),
+        pair_links: a.pairing_links(),
+        has_grant: a.has_contacts_grant(),
+        stale: a.contacts_stale(),
+        refreshing: a.refreshing_contacts(),
+        contacts,
+        played_with: book.len(),
+        invites: a
+            .invites
+            .iter()
+            .map(|i| ui::InviteRow {
+                from: i.display_sender(),
+                code: i.payload.code.clone(),
+            })
+            .collect(),
+        notice: a.notice.clone(),
+        roster_names: roster_names.clone(),
+        picker,
+    }
+}
+
+/// The My Signet account. Debug builds can stand in a fake My Signet with
+/// `PECK_FAKE_SIGNET=NAME` (an in-memory relay, nothing goes online).
+fn open_account() -> account::Account {
+    #[cfg(debug_assertions)]
+    if let Ok(name) = std::env::var("PECK_FAKE_SIGNET") {
+        let net = decented_signet::relay::FakeNetwork::new();
+        return account::Account::with_fake_network(&data_dir(), net, Some(&name));
+    }
+    account::Account::open(&data_dir())
 }
 
 fn run_desktop() -> Result<()> {
@@ -3876,6 +4134,23 @@ mod training_flow_tests {
         finished.settings.complete_training();
         finished.settings.training.offered = false;
         assert!(!finished.training_offer_due(Choice::Heat));
+    }
+
+    #[test]
+    fn escape_leaves_the_my_signet_pages_for_where_they_were_opened() -> Result<()> {
+        let mut app = app();
+        app.set_page(Page::Settings);
+        app.choose(Choice::Account)?;
+        assert!(app.page == Page::Account);
+        app.choose(Choice::Contacts)?;
+        assert!(app.page == Page::Contacts);
+        app.go_back()?;
+        assert!(app.page == Page::Settings, "Back returns past both pages");
+        app.set_page(Page::Home);
+        app.choose(Choice::Account)?;
+        app.go_back()?;
+        assert!(app.page == Page::Home);
+        Ok(())
     }
 
     #[test]

@@ -1,0 +1,948 @@
+//! The optional My Signet account, copied from Twang Thang: sign-in (the
+//! `?auth=1` App Link, or a `nostrconnect://` QR), the persona attestation
+//! for this install's key, the contacts My Signet grants this game, the
+//! played-with book and game invites.
+//!
+//! Everything here runs on `decented-signet`'s own runtime; nothing blocks the
+//! frame. Nothing is logged that names a key, an invite secret or a
+//! verification code.
+
+#[cfg(any(test, debug_assertions))]
+pub mod fake_signer;
+
+use std::collections::{BTreeMap, HashMap};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+use decented_signet::relay::FakeNetwork;
+use decented_signet::{
+    Contact, ContactsPairing, ContactsSync, Invite, InviteInbox, InvitePayload, PairingEvent,
+    PersonaInfo, PlayedWithEntry, RUNTIME_KEY_USED, SignIn, SignInEvent, Signet, SignetConfig,
+    Task, verify_attestation,
+};
+use fray_net::Identity;
+use nostr::PublicKey;
+use peck_session::PeerPersona;
+
+/// The attestation's `d` tag: which game a persona-to-install link is for.
+pub const APP_ID: &str = "pecking-order";
+/// The name My Signet shows when asking for approval.
+pub const APP_NAME: &str = "Pecking Order";
+/// The `origin` of Sign in with Signet, as Twang Thang's: signed into the
+/// challenge and compared exactly. Nothing is hosted there.
+pub const SIGNIN_ORIGIN: &str = "https://decented.org";
+/// Where My Signet would send the player back after approving. My Signet
+/// follows only `https://` callbacks today, so this one is dropped and the
+/// player comes back by hand; the sign-in completes over the relay anyway.
+pub const SIGNIN_CALLBACK: &str = "pecking-order://signin";
+/// Sign in with Signet tries these first, in order (relay.primal.net is My
+/// Signet's own), then the player's relays. As Twang Thang and Stampede.
+pub const SIGNIN_RELAYS: [&str; 3] = [
+    "wss://relay.primal.net",
+    "wss://nos.lol",
+    "wss://relay.damus.io",
+];
+/// Internet rooms need a signed-in, attested player. Off: anyone with the
+/// code may host or join, as before. Turn on to match Twang Thang and
+/// Stampede, which both require it.
+pub const REQUIRE_SIGN_IN_ONLINE: bool = false;
+/// How long a lobby invite stays good.
+pub const INVITE_LIFETIME_SECS: u64 = 2 * 60 * 60;
+
+pub fn unix_now() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs())
+}
+
+/// Where the sign-in stands, as the Account page shows it.
+#[derive(Clone, Debug, PartialEq)]
+pub enum SignInStage {
+    Idle,
+    /// Finding a relay.
+    Preparing,
+    /// Waiting for the player to approve in My Signet.
+    Approve,
+    /// Approved; My Signet is signing this install's attestation.
+    Signing,
+    Done {
+        warning: Option<String>,
+    },
+    Failed(String),
+}
+
+/// Contacts pairing, as the Contacts page shows it.
+#[derive(Clone, Debug, PartialEq)]
+pub enum PairStage {
+    Idle,
+    /// Links are out; waiting for My Signet.
+    Waiting,
+    /// Type this code into My Signet, then press Continue here.
+    Code(String),
+    Confirming,
+    Failed(String),
+}
+
+/// A peer's persona as this install checked it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Checked {
+    pub info: PersonaInfo,
+    pub name: String,
+}
+
+pub struct Account {
+    data_dir: PathBuf,
+    relays: Vec<String>,
+    identity: Identity,
+    signet: Signet,
+    fake_net: Option<FakeNetwork>,
+    #[cfg(any(test, debug_assertions))]
+    fake: Option<fake_signer::FakeSigner>,
+    sign_in: Option<SignIn>,
+    other_way: bool,
+    key_retried: bool,
+    pub stage: SignInStage,
+    profile_task: Option<Task<Option<String>>>,
+    pairing: Option<ContactsPairing>,
+    pub pair: PairStage,
+    contacts_task: Option<Task<Result<ContactsSync, String>>>,
+    inbox: Option<InviteInbox>,
+    /// Invites received while the game is open, newest last.
+    pub invites: Vec<Invite>,
+    sends: Vec<(String, Task<Result<(), String>>)>,
+    /// One line for the player: what the last action came to.
+    pub notice: Option<String>,
+    /// Persona names: our contacts', the book's, else looked up (kind 0).
+    names: HashMap<PublicKey, String>,
+    lookups: Vec<PublicKey>,
+    lookup: Option<(PublicKey, Task<Option<String>>)>,
+}
+
+fn signet_config(dir: &Path, relays: &[String]) -> SignetConfig {
+    let mut c = SignetConfig::new(
+        dir.join("signet"),
+        APP_ID,
+        APP_NAME,
+        Some(SIGNIN_CALLBACK.to_string()),
+    );
+    c.signin_origin = Some(SIGNIN_ORIGIN.to_string());
+    c.signin_relays = SIGNIN_RELAYS.map(String::from).to_vec();
+    if !relays.is_empty() {
+        c.relays = relays.to_vec();
+    }
+    c
+}
+
+fn load_identity(dir: &Path) -> Identity {
+    Identity::load_or_create(dir).unwrap_or_else(|e| {
+        eprintln!("identity: {e}; using a throwaway key");
+        Identity::ephemeral()
+    })
+}
+
+impl Account {
+    /// Live: the player's relays (relays.txt, else the defaults).
+    pub fn open(data_dir: &Path) -> Account {
+        let relays = peck_session::relays(data_dir);
+        let identity = load_identity(data_dir);
+        let signet = Signet::open(signet_config(data_dir, &relays), identity.keys().clone());
+        Self::assemble(data_dir, relays, identity, signet, None)
+    }
+
+    /// On an in-memory relay network, with a stand-in My Signet serving
+    /// `persona` when given (tests, and debug builds with
+    /// `PECK_FAKE_SIGNET=NAME`). Release builds have no stand-in.
+    #[cfg(any(test, debug_assertions))]
+    pub fn with_fake_network(data_dir: &Path, net: FakeNetwork, persona: Option<&str>) -> Account {
+        let identity = load_identity(data_dir);
+        let signet = Signet::with_connector(
+            fake_config(data_dir),
+            identity.keys().clone(),
+            Arc::new(net.clone()),
+        );
+        let mut a = Self::assemble(
+            data_dir,
+            vec![FAKE_RELAY.into()],
+            identity,
+            signet,
+            Some(net.clone()),
+        );
+        a.fake = persona
+            .filter(|p| !p.trim().is_empty())
+            .map(|p| fake_signer::FakeSigner::start(&net, p));
+        a
+    }
+
+    fn assemble(
+        data_dir: &Path,
+        relays: Vec<String>,
+        identity: Identity,
+        signet: Signet,
+        fake_net: Option<FakeNetwork>,
+    ) -> Account {
+        let mut a = Account {
+            data_dir: data_dir.to_owned(),
+            relays,
+            identity,
+            signet,
+            fake_net,
+            #[cfg(any(test, debug_assertions))]
+            fake: None,
+            sign_in: None,
+            other_way: false,
+            key_retried: false,
+            stage: SignInStage::Idle,
+            profile_task: None,
+            pairing: None,
+            pair: PairStage::Idle,
+            contacts_task: None,
+            inbox: None,
+            invites: Vec::new(),
+            sends: Vec::new(),
+            notice: None,
+            names: HashMap::new(),
+            lookups: Vec::new(),
+            lookup: None,
+        };
+        a.publish_inbox_relays();
+        if a.signed_in() {
+            a.signed_in_now();
+        }
+        a
+    }
+
+    // ── Identity ──
+
+    pub fn signed_in(&self) -> bool {
+        self.signet.is_signed_in()
+    }
+
+    /// Signed in, and this install holds a live attestation.
+    pub fn attested(&self) -> bool {
+        self.signed_in() && self.signet.attestation_json().is_some()
+    }
+
+    /// May this player host or join an internet room? Always, unless
+    /// [`REQUIRE_SIGN_IN_ONLINE`] is on.
+    pub fn online_allowed(&self) -> bool {
+        !REQUIRE_SIGN_IN_ONLINE || self.attested()
+    }
+
+    /// The persona's name (kind 0), else its short npub.
+    pub fn display_name(&self) -> Option<String> {
+        self.signet.display_name()
+    }
+
+    /// The key to play as, carrying the attestation: `None` while signed out
+    /// (play then uses a throwaway key, as before).
+    pub fn identity_for_play(&self) -> Option<Identity> {
+        let att = self.signet.attestation_json()?;
+        self.signed_in()
+            .then(|| self.identity.clone().with_attestation(att))
+    }
+
+    fn publish_inbox_relays(&self) {
+        let relays = if self.attested() {
+            self.signet.inbox_relays()
+        } else {
+            Vec::new()
+        };
+        peck_session::set_inbox_relays(relays);
+    }
+
+    // ── Sign-in ──
+
+    /// Start Sign in with Signet (`other_way` false: the `?auth=1` link) or
+    /// the `nostrconnect://` QR (`other_way` true).
+    pub fn begin_sign_in(&mut self, other_way: bool) {
+        self.cancel_sign_in();
+        self.other_way = other_way;
+        self.key_retried = false;
+        if !self.signed_in() && self.signet.sign_in_refusal().is_some() {
+            self.rotate_identity();
+        }
+        self.sign_in = Some(self.start());
+        self.stage = SignInStage::Preparing;
+    }
+
+    fn start(&self) -> SignIn {
+        if self.other_way {
+            self.signet.sign_in()
+        } else {
+            self.signet.sign_in_with_signet()
+        }
+    }
+
+    pub fn cancel_sign_in(&mut self) {
+        if let Some(si) = self.sign_in.take() {
+            si.cancel();
+        }
+        if !matches!(self.stage, SignInStage::Done { .. }) {
+            self.stage = SignInStage::Idle;
+        }
+    }
+
+    /// The `https://mysignet.app/…` link to open (empty until a relay opened).
+    pub fn app_link(&self) -> Option<String> {
+        self.sign_in
+            .as_ref()
+            .map(|s| s.app_link().to_string())
+            .filter(|l| !l.is_empty())
+    }
+
+    /// The `nostrconnect://` URI for the QR ("Sign in another way").
+    pub fn nostrconnect_uri(&self) -> Option<String> {
+        self.sign_in
+            .as_ref()
+            .filter(|s| s.has_qr())
+            .map(|s| s.nostrconnect_uri().to_string())
+    }
+
+    /// The stand-in My Signet approves what is on screen (tests, debug builds).
+    pub fn fake_approve(&self) -> bool {
+        #[cfg(any(test, debug_assertions))]
+        if let (Some(fake), Some(si)) = (&self.fake, &self.sign_in) {
+            let link = if si.has_qr() {
+                si.nostrconnect_uri()
+            } else {
+                si.app_link()
+            };
+            if !link.is_empty() {
+                fake.approve(link);
+                return true;
+            }
+        }
+        false
+    }
+
+    fn poll_sign_in(&mut self) {
+        let mut events = Vec::new();
+        if let Some(si) = &self.sign_in {
+            while let Some(ev) = si.poll() {
+                events.push(ev);
+            }
+        }
+        for ev in events {
+            eprintln!("sign-in: {}", event_kind(&ev));
+            match ev {
+                SignInEvent::AwaitingApproval => self.stage = SignInStage::Approve,
+                SignInEvent::Connected { .. } | SignInEvent::AwaitingSignature => {
+                    self.stage = SignInStage::Signing
+                }
+                SignInEvent::Attested { .. } => {
+                    self.sign_in = None;
+                    self.stage = SignInStage::Done { warning: None };
+                    self.signed_in_now();
+                }
+                SignInEvent::NoBunker { .. } => {
+                    self.sign_in = None;
+                    self.stage = SignInStage::Done {
+                        warning: Some("Signed in by name only: My Signet gave this persona no signer, so other riders can't confirm it's you.".into()),
+                    };
+                    self.signed_in_now();
+                }
+                SignInEvent::AttestationFailed { reason } => {
+                    self.sign_in = None;
+                    self.stage = SignInStage::Done {
+                        warning: Some(friendly(&reason)),
+                    };
+                    self.signed_in_now();
+                }
+                SignInEvent::Failed { reason } => {
+                    // A key an earlier sign-in used: a new one, once.
+                    if reason == RUNTIME_KEY_USED && !self.key_retried && !self.signed_in() {
+                        self.key_retried = true;
+                        self.rotate_identity();
+                        self.sign_in = Some(self.start());
+                        self.stage = SignInStage::Preparing;
+                        break;
+                    }
+                    self.sign_in = None;
+                    self.stage = SignInStage::Failed(friendly(&reason));
+                }
+            }
+        }
+    }
+
+    fn signed_in_now(&mut self) {
+        self.profile_task = Some(self.signet.refresh_profile());
+        if self.signet.has_contacts_grant() {
+            self.contacts_task = Some(self.signet.refresh_contacts());
+        }
+        if self.signet.accepting_invites() {
+            self.inbox = Some(self.signet.inbox());
+        }
+        self.publish_inbox_relays();
+    }
+
+    /// Sign out: forget the persona, its contacts grant and its session, and
+    /// play on a new key, so nothing links this persona to the next one. The
+    /// played-with book stays on this computer (it is theirs).
+    pub fn sign_out(&mut self) {
+        self.cancel_sign_in();
+        self.cancel_pairing();
+        let task = self.signet.sign_out();
+        let _ = task.wait(std::time::Duration::from_secs(2));
+        self.inbox = None;
+        self.invites.clear();
+        self.sends.clear();
+        self.profile_task = None;
+        self.contacts_task = None;
+        self.names.clear();
+        self.lookups.clear();
+        self.lookup = None;
+        self.stage = SignInStage::Idle;
+        self.notice = Some("Signed out.".into());
+        self.rotate_identity();
+        self.publish_inbox_relays();
+    }
+
+    /// A new install key, and the signet re-opened on it.
+    fn rotate_identity(&mut self) {
+        let key = self.data_dir.join("identity.key");
+        if let Err(e) = std::fs::remove_file(&key)
+            && e.kind() != std::io::ErrorKind::NotFound
+        {
+            eprintln!("could not retire the install key: {e}");
+        }
+        self.identity = load_identity(&self.data_dir);
+        let keys = self.identity.keys().clone();
+        self.signet = match &self.fake_net {
+            Some(net) => {
+                Signet::with_connector(fake_config(&self.data_dir), keys, Arc::new(net.clone()))
+            }
+            None => Signet::open(signet_config(&self.data_dir, &self.relays), keys),
+        };
+    }
+
+    // ── Contacts ──
+
+    pub fn has_contacts_grant(&self) -> bool {
+        self.signet.has_contacts_grant()
+    }
+
+    /// The picker list: Kin, Kith, Ken, then untiered. Blocked contacts are
+    /// never shown.
+    pub fn contacts(&self) -> Vec<Contact> {
+        self.signet.contacts()
+    }
+
+    /// The list is past My Signet's expiry: nobody is admitted by tier until
+    /// it is refreshed (blocks still apply).
+    pub fn contacts_stale(&self) -> bool {
+        self.signet.contacts_stale(unix_now())
+    }
+
+    pub fn refreshing_contacts(&self) -> bool {
+        self.contacts_task.is_some()
+    }
+
+    pub fn refresh_contacts(&mut self) {
+        if self.signet.has_contacts_grant() && self.contacts_task.is_none() {
+            self.contacts_task = Some(self.signet.refresh_contacts());
+        }
+    }
+
+    /// Start pairing with My Signet's contacts. The link opens My Signet on
+    /// the web; the QR is for My Signet on a phone.
+    pub fn pair_contacts(&mut self) {
+        self.cancel_pairing();
+        match self.signet.pair_contacts() {
+            Ok(p) => {
+                self.pairing = Some(p);
+                self.pair = PairStage::Waiting;
+            }
+            Err(e) => self.pair = PairStage::Failed(e),
+        }
+    }
+
+    /// The pairing links, rebuilt first when they are getting old (My Signet
+    /// refuses an old one): (web link, `signet-grant://` for the QR).
+    pub fn pairing_links(&mut self) -> Option<(String, String)> {
+        let p = self.pairing.as_mut()?;
+        let _ = p.refresh_links_if_stale(unix_now());
+        Some((p.links().web.clone(), p.links().uri.clone()))
+    }
+
+    /// My Signet said the code matched.
+    pub fn confirm_pairing(&mut self) {
+        if let Some(p) = &self.pairing {
+            p.confirm();
+            self.pair = PairStage::Confirming;
+        }
+    }
+
+    pub fn cancel_pairing(&mut self) {
+        if let Some(p) = self.pairing.take() {
+            p.cancel();
+        }
+        self.pair = PairStage::Idle;
+    }
+
+    /// Drop the grant and the list here (revoke it in My Signet too).
+    pub fn forget_contacts(&mut self) {
+        self.signet.forget_contacts();
+        self.notice = Some("Contacts forgotten here. Revoke the grant in My Signet too.".into());
+    }
+
+    fn poll_pairing(&mut self) {
+        let mut events = Vec::new();
+        if let Some(p) = &self.pairing {
+            while let Some(ev) = p.poll() {
+                events.push(ev);
+            }
+        }
+        for ev in events {
+            match ev {
+                PairingEvent::AwaitingApproval => {
+                    eprintln!("contacts pairing: awaiting approval");
+                    self.pair = PairStage::Waiting;
+                }
+                PairingEvent::VerificationCode { code } => {
+                    eprintln!("contacts pairing: verification code (not logged)");
+                    self.pair = PairStage::Code(code);
+                }
+                PairingEvent::Paired { sync } => {
+                    eprintln!("contacts pairing: paired");
+                    self.pairing = None;
+                    self.pair = PairStage::Idle;
+                    self.notice = Some(sync_text(&sync));
+                }
+                PairingEvent::Failed { reason } => {
+                    eprintln!("contacts pairing: failed");
+                    self.pairing = None;
+                    self.pair = PairStage::Failed(reason);
+                }
+            }
+        }
+    }
+
+    // ── Riders met in rooms ──
+
+    /// Check what a peer showed: its attestation must verify for the key its
+    /// handshake proved, for this game, in date. Fray does not check it.
+    pub fn check(&mut self, peer: &PeerPersona) -> Option<Checked> {
+        let info = verify_peer(peer)?;
+        let name = self.name_of(&info.persona);
+        Some(Checked { info, name })
+    }
+
+    /// The name to show for a persona: our contact's, the book's, else a
+    /// kind 0 lookup (queued; the short npub until it answers).
+    pub fn name_of(&mut self, persona: &PublicKey) -> String {
+        if let Some(c) = self.signet.contact_book().and_then(|b| {
+            b.all()
+                .iter()
+                .find(|c| c.identities.contains(persona))
+                .cloned()
+        }) {
+            return c.display_name;
+        }
+        if let Some(n) = self.names.get(persona) {
+            return n.clone();
+        }
+        if let Some(e) = self
+            .signet
+            .played_with()
+            .and_then(|b| b.by_persona(persona))
+            .filter(|e| !e.name.is_empty())
+        {
+            return e.name;
+        }
+        if self.signed_in()
+            && !self.lookups.contains(persona)
+            && self.lookup.as_ref().is_none_or(|(k, _)| k != persona)
+        {
+            self.lookups.push(*persona);
+        }
+        decented_signet::contacts::short_npub(persona)
+    }
+
+    /// Note a shared match with each signed-in rider (their attestation
+    /// verified), so they can be invited later.
+    pub fn record_played_with(&mut self, peers: &[PeerPersona]) {
+        let Some(book) = self.signet.played_with() else {
+            return;
+        };
+        let now = unix_now();
+        for peer in peers {
+            let (Some(att), Ok(runtime)) = (
+                peer.attestation.as_deref(),
+                PublicKey::from_slice(&peer.pubkey),
+            ) else {
+                continue;
+            };
+            let Some(info) = verify_peer(peer) else {
+                continue;
+            };
+            if self.signet.persona() == Some(info.persona) {
+                continue;
+            }
+            let name = self.name_of(&info.persona);
+            let name = if name.starts_with("npub") {
+                String::new()
+            } else {
+                name
+            };
+            if let Err(e) = book.record(att, &runtime, &name, &peer.inbox_relays, now) {
+                eprintln!("played-with: not recorded ({e:?})");
+            }
+        }
+    }
+
+    /// Everyone in the played-with book.
+    pub fn played_with(&self) -> Vec<PlayedWithEntry> {
+        self.signet
+            .played_with()
+            .map(|b| b.list())
+            .unwrap_or_default()
+    }
+
+    // ── Invites ──
+
+    /// The played-with entry an invite to `contact` would go to: the crate
+    /// invites only people in the book, and the book is keyed by persona.
+    pub fn entry_for(&self, contact: &Contact) -> Option<PlayedWithEntry> {
+        let book = self.signet.played_with()?;
+        contact.identities.iter().find_map(|k| book.by_persona(k))
+    }
+
+    /// Gift-wrap the room code to `contact`'s install (NIP-59, to their inbox
+    /// relays only). Only contacts whose tier may be invited, and only those
+    /// in the played-with book; for the rest, share the code by hand.
+    pub fn invite(&mut self, contact: &Contact, host_name: &str, code: &str) -> Result<(), String> {
+        if contact.blocked || !contact.tier.is_some_and(|t| t.may_invite()) {
+            return Err("My Signet doesn't let this game invite them.".into());
+        }
+        if self.contacts_stale() {
+            return Err("Your contacts are out of date. Refresh them first.".into());
+        }
+        let Some(entry) = self.entry_for(contact) else {
+            return Err(format!(
+                "{} hasn't played with you yet. Send them the room code instead.",
+                contact.display_name
+            ));
+        };
+        let payload = InvitePayload {
+            host_name: host_name.into(),
+            code: code.into(),
+            expires_at: unix_now() + INVITE_LIFETIME_SECS,
+        };
+        self.sends.push((
+            contact.display_name.clone(),
+            self.signet.send_invite(&entry, payload),
+        ));
+        self.notice = Some(format!("Sending the invite to {}…", contact.display_name));
+        Ok(())
+    }
+
+    /// Drop an invite from the list (joined or dismissed).
+    pub fn dismiss_invite(&mut self, index: usize) {
+        if index < self.invites.len() {
+            self.invites.remove(index);
+        }
+    }
+
+    // ── Frame ──
+
+    /// Drive every flow one step. Call once a frame.
+    pub fn poll(&mut self) {
+        self.poll_sign_in();
+        self.poll_pairing();
+        if let Some(t) = &self.profile_task
+            && t.poll().is_some()
+        {
+            self.profile_task = None;
+        }
+        if let Some(t) = &self.contacts_task
+            && let Some(r) = t.poll()
+        {
+            self.contacts_task = None;
+            match r {
+                Ok(sync) => {
+                    if sync != ContactsSync::Unchanged {
+                        self.notice = Some(sync_text(&sync));
+                    }
+                }
+                Err(_) => {
+                    self.notice = Some(
+                        "Couldn't refresh your contacts. Open My Signet, then try again.".into(),
+                    )
+                }
+            }
+        }
+        if let Some(inbox) = &self.inbox {
+            let now = unix_now();
+            while let Some(inv) = inbox.poll() {
+                if let Some(book) = self.signet.played_with()
+                    && let Some(runtime) = inv.new_runtime
+                {
+                    let _ = book.rekey(&inv.persona, &runtime, &inv.attestation, now);
+                }
+                self.invites
+                    .retain(|i| i.id != inv.id && i.persona != inv.persona);
+                self.invites.push(inv);
+            }
+            self.invites
+                .retain(|i| !i.is_expired(now) && self.signet.still_admits(i));
+        }
+        let mut done = Vec::new();
+        for (k, (name, t)) in self.sends.iter().enumerate() {
+            if let Some(r) = t.poll() {
+                done.push(k);
+                self.notice = Some(match r {
+                    Ok(()) => format!("Invite sent to {name}."),
+                    Err(e) => format!("Couldn't invite {name}: {e}"),
+                });
+            }
+        }
+        for k in done.into_iter().rev() {
+            self.sends.remove(k);
+        }
+        // Name lookups, one at a time on the persona connection.
+        if let Some((k, t)) = &self.lookup
+            && let Some(name) = t.poll()
+        {
+            if let Some(n) = name.filter(|n| !n.trim().is_empty()) {
+                self.names.insert(*k, n);
+            }
+            self.lookup = None;
+        }
+        if self.lookup.is_none() && !self.lookups.is_empty() {
+            let k = self.lookups.remove(0);
+            self.lookup = Some((k, self.signet.lookup_name(k)));
+        }
+    }
+}
+
+#[cfg(any(test, debug_assertions))]
+const FAKE_RELAY: &str = fake_signer::FAKE_RELAY;
+#[cfg(not(any(test, debug_assertions)))]
+const FAKE_RELAY: &str = "wss://fake-signet.invalid";
+
+fn fake_config(dir: &Path) -> SignetConfig {
+    let mut cfg = signet_config(dir, &[FAKE_RELAY.to_string()]);
+    cfg.fetch_timeout = std::time::Duration::from_millis(400);
+    // The fake network has only its own relay.
+    cfg.signin_relays = Vec::new();
+    cfg
+}
+
+/// A peer's attestation, checked for the key its handshake proved.
+pub fn verify_peer(peer: &PeerPersona) -> Option<PersonaInfo> {
+    let att = peer.attestation.as_deref()?;
+    let runtime = PublicKey::from_slice(&peer.pubkey).ok()?;
+    verify_attestation(APP_ID, att.as_bytes(), &runtime, unix_now()).ok()
+}
+
+/// The verified persona names of a room's riders, by rider id.
+pub fn roster_names(
+    account: &mut Account,
+    personas: &BTreeMap<u64, PeerPersona>,
+) -> BTreeMap<u64, String> {
+    personas
+        .iter()
+        .filter_map(|(&id, p)| account.check(p).map(|c| (id, c.name)))
+        .collect()
+}
+
+/// A persona name for a menu line: no control characters, at most 24 characters.
+pub fn clean(name: &str) -> String {
+    let name: String = name.chars().filter(|c| !c.is_control()).collect();
+    let name = name.trim();
+    if name.chars().count() <= 24 {
+        name.to_string()
+    } else {
+        format!("{}…", name.chars().take(23).collect::<String>())
+    }
+}
+
+fn sync_text(sync: &ContactsSync) -> String {
+    match sync {
+        ContactsSync::Unchanged => {
+            "Contacts linked. My Signet hasn't shared the list yet; refresh in a moment.".into()
+        }
+        ContactsSync::Updated { contacts: 1 } => "1 contact from My Signet.".into(),
+        ContactsSync::Updated { contacts } => format!("{contacts} contacts from My Signet."),
+        ContactsSync::Revoked => "My Signet withdrew this game's access to your contacts.".into(),
+    }
+}
+
+/// What to write in the log for an event: the kind only. Events carry keys,
+/// and failure reasons can name a relay.
+fn event_kind(ev: &SignInEvent) -> &'static str {
+    match ev {
+        SignInEvent::AwaitingApproval => "awaiting approval",
+        SignInEvent::Connected { .. } => "connected",
+        SignInEvent::AwaitingSignature => "awaiting signature",
+        SignInEvent::Attested { .. } => "attested",
+        SignInEvent::AttestationFailed { .. } => "attestation failed",
+        SignInEvent::NoBunker { .. } => "no bunker",
+        SignInEvent::Failed { .. } => "failed",
+    }
+}
+
+/// A sign-in failure in the player's words (Twang Thang's wording).
+fn friendly(reason: &str) -> String {
+    if reason.starts_with(decented_signet::signin::ALL_RELAYS_FAILED) {
+        return reason.replace(" \u{b7} ", "\n");
+    }
+    if reason.contains("closed the sign-in request") {
+        return reason.to_string();
+    }
+    if reason.contains("didn't answer") || reason.to_lowercase().contains("timeout") {
+        let base = "No answer from My Signet. If you pressed Deny or closed it, start again.";
+        match reason.find("It was listening on") {
+            Some(i) => format!("{base}\n{}", &reason[i..]),
+            None => base.into(),
+        }
+    } else if reason.contains("said no") {
+        "My Signet said no. You can try again any time.".into()
+    } else if reason.contains("install's key") || reason.contains("install key") {
+        "Couldn't start the sign-in on this computer. Try again.".into()
+    } else if reason.contains("relays") {
+        "Couldn't reach the relays. Check your connection and try again.".into()
+    } else {
+        reason.to_string()
+    }
+}
+
+/// Open a link in the system browser.
+pub fn open_url(url: &str) -> Result<(), String> {
+    #[cfg(target_os = "windows")]
+    let r = std::process::Command::new("rundll32")
+        .args(["url.dll,FileProtocolHandler", url])
+        .spawn();
+    #[cfg(target_os = "macos")]
+    let r = std::process::Command::new("open").arg(url).spawn();
+    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+    let r = std::process::Command::new("xdg-open").arg(url).spawn();
+    r.map(|_| ())
+        .map_err(|_| "Couldn't open the browser. Copy the link instead.".into())
+}
+
+/// The deep link My Signet would call back on, or a launch argument naming it.
+pub fn is_signin_link(arg: &str) -> bool {
+    arg.get(..SIGNIN_CALLBACK.len())
+        .is_some_and(|p| p.eq_ignore_ascii_case(SIGNIN_CALLBACK))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::{Duration, Instant};
+
+    fn dir(name: &str) -> PathBuf {
+        let d = std::env::temp_dir().join(format!("peck-account-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    fn sign_in(a: &mut Account, other_way: bool) {
+        a.begin_sign_in(other_way);
+        let deadline = Instant::now() + Duration::from_secs(20);
+        let mut approved = false;
+        while !matches!(a.stage, SignInStage::Done { .. } | SignInStage::Failed(_)) {
+            a.poll();
+            if a.stage == SignInStage::Approve && !approved {
+                approved = a.fake_approve();
+            }
+            assert!(Instant::now() < deadline, "sign-in stuck at {:?}", a.stage);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(a.stage, SignInStage::Done { warning: None });
+    }
+
+    #[test]
+    fn signing_in_attests_the_play_key_and_signing_out_replaces_it() {
+        let d = dir("signin");
+        let net = FakeNetwork::new();
+        let mut a = Account::with_fake_network(&d, net.clone(), Some("Alex"));
+        assert!(!a.signed_in() && a.identity_for_play().is_none());
+        assert!(
+            a.online_allowed(),
+            "internet rooms stay open to everyone by default"
+        );
+        sign_in(&mut a, false);
+        assert!(a.attested());
+        let id = a.identity_for_play().expect("an attested key");
+        // A peer checking what this key showed sees the persona.
+        let shown = PeerPersona {
+            pubkey: id.pubkey().to_bytes(),
+            attestation: id.attestation().map(str::to_owned),
+            inbox_relays: vec![],
+        };
+        let info = verify_peer(&shown).expect("the attestation verifies");
+        assert_eq!(info.persona, fake_signer::persona_keys("Alex").public_key());
+        // Another key presenting it is refused.
+        let stolen = PeerPersona {
+            pubkey: Identity::ephemeral().pubkey().to_bytes(),
+            ..shown.clone()
+        };
+        assert!(verify_peer(&stolen).is_none());
+        // The session survives a restart.
+        drop(a);
+        let mut a = Account::with_fake_network(&d, net.clone(), Some("Alex"));
+        assert!(a.attested());
+        a.sign_out();
+        assert!(!a.signed_in());
+        assert_ne!(
+            Identity::load_or_create(&d).unwrap().pubkey(),
+            id.pubkey(),
+            "a new key after sign-out"
+        );
+        // And a sign-in after that works on the new key, the QR way too.
+        sign_in(&mut a, true);
+        assert!(a.attested());
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn a_shared_match_with_a_signed_in_rider_goes_in_the_played_with_book() {
+        let net = FakeNetwork::new();
+        let (d1, d2) = (dir("book-a"), dir("book-b"));
+        let mut alex = Account::with_fake_network(&d1, net.clone(), Some("Alex"));
+        let mut sam = Account::with_fake_network(&d2, net.clone(), Some("Sam"));
+        sign_in(&mut alex, false);
+        sign_in(&mut sam, false);
+        let sam_id = sam.identity_for_play().unwrap();
+        let peer = PeerPersona {
+            pubkey: sam_id.pubkey().to_bytes(),
+            attestation: sam_id.attestation().map(str::to_owned),
+            inbox_relays: vec!["wss://nos.lol".into()],
+        };
+        // A rider with no attestation is skipped.
+        let anon = PeerPersona {
+            pubkey: Identity::ephemeral().pubkey().to_bytes(),
+            ..Default::default()
+        };
+        alex.record_played_with(&[peer.clone(), anon]);
+        let book = alex.played_with();
+        assert_eq!(book.len(), 1);
+        assert_eq!(
+            book[0].persona_key(),
+            Some(fake_signer::persona_keys("Sam").public_key())
+        );
+        assert_eq!(book[0].games, 1);
+        let names = roster_names(&mut alex, &BTreeMap::from([(3, peer)]));
+        assert!(names.contains_key(&3));
+        for d in [d1, d2] {
+            let _ = std::fs::remove_dir_all(&d);
+        }
+    }
+
+    #[test]
+    fn sign_in_links_and_names_are_recognised_and_cleaned() {
+        assert!(is_signin_link("pecking-order://signin"));
+        assert!(is_signin_link("PECKING-ORDER://SIGNIN?x=1"));
+        assert!(!is_signin_link("pecking-order://join#ABC"));
+        assert!(!is_signin_link("--join"));
+        assert_eq!(clean("  Alex\u{7}  "), "Alex");
+        assert_eq!(clean(&"x".repeat(40)).chars().count(), 24);
+        assert_eq!(
+            friendly("My Signet said no (denied)."),
+            "My Signet said no. You can try again any time."
+        );
+    }
+}

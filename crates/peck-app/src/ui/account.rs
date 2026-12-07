@@ -1,0 +1,856 @@
+//! The My Signet pages: sign-in (Account) and Contacts, the lobby's contact
+//! picker and the invite card on Home. Everything they show comes from an
+//! [`AccountView`] built each frame from `crate::account::Account`.
+
+use super::*;
+use crate::account::{PairStage, SignInStage};
+use std::collections::BTreeMap;
+
+/// One contact, as the Contacts page and the lobby picker list it.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ContactRow {
+    pub name: String,
+    /// "Kin", "Kith", "Ken", or "" when My Signet gives no tier.
+    pub tier: &'static str,
+    /// My Signet lets this game invite them (their tier allows it).
+    pub may_invite: bool,
+    /// In the played-with book, so an invite can reach their game.
+    pub played: bool,
+}
+
+/// An invite someone sent to this game.
+#[derive(Clone, Debug, PartialEq)]
+pub struct InviteRow {
+    pub from: String,
+    pub code: String,
+}
+
+/// What the My Signet pages show this frame.
+#[derive(Clone, Debug)]
+pub struct AccountView {
+    /// The persona's name, while signed in.
+    pub name: Option<String>,
+    /// This install holds a live attestation.
+    pub attested: bool,
+    pub stage: SignInStage,
+    /// The My Signet link to open (Sign in with Signet).
+    pub app_link: Option<String>,
+    /// The `nostrconnect://` URI for the QR (the other way).
+    pub qr: Option<String>,
+    pub pair: PairStage,
+    /// (web link, `signet-grant://` for a phone's QR).
+    pub pair_links: Option<(String, String)>,
+    pub has_grant: bool,
+    pub stale: bool,
+    pub refreshing: bool,
+    pub contacts: Vec<ContactRow>,
+    pub played_with: usize,
+    pub invites: Vec<InviteRow>,
+    pub notice: Option<String>,
+    /// Verified persona names in the hosted room, by rider id.
+    pub roster_names: BTreeMap<u64, String>,
+    /// The lobby's contact picker is open.
+    pub picker: bool,
+}
+
+impl Default for AccountView {
+    fn default() -> Self {
+        Self {
+            name: None,
+            attested: false,
+            stage: SignInStage::Idle,
+            app_link: None,
+            qr: None,
+            pair: PairStage::Idle,
+            pair_links: None,
+            has_grant: false,
+            stale: false,
+            refreshing: false,
+            contacts: Vec::new(),
+            played_with: 0,
+            invites: Vec::new(),
+            notice: None,
+            roster_names: BTreeMap::new(),
+            picker: false,
+        }
+    }
+}
+
+/// A QR code for `data`, drawn as dark modules on a light square of side `size`.
+pub(super) fn qr(p: &Panel<'_>, x: f32, y: f32, size: f32, data: &str) {
+    let Ok(code) = qrcode::QrCode::new(data.as_bytes()) else {
+        p.text(x, y, 14., "Link too long for a QR code", ORANGE, false);
+        return;
+    };
+    let width = code.width();
+    let quiet = 2;
+    let cells = (width + 2 * quiet) as f32;
+    let cell = size / cells;
+    let painter = p.ui.painter();
+    painter.rect_filled(p.rect(x, y, size, size), 0., Color32::WHITE);
+    let colors = code.to_colors();
+    for (i, c) in colors.iter().enumerate() {
+        if *c == qrcode::Color::Dark {
+            let (cx, cy) = ((i % width + quiet) as f32, (i / width + quiet) as f32);
+            painter.rect_filled(
+                p.rect(x + cx * cell, y + cy * cell, cell + 0.05, cell + 0.05),
+                0.,
+                Color32::BLACK,
+            );
+        }
+    }
+    p.accessible_label(
+        p.rect(x, y, size, size),
+        egui::Id::new(("qr", data.len())),
+        "QR code to scan with My Signet",
+    );
+}
+
+/// A copy button whose label says when it has copied.
+fn copy_button(p: &mut Panel<'_>, x: f32, y: f32, w: f32, label: &str, text: &str) {
+    let ctx = p.ui.ctx().clone();
+    let id = egui::Id::new(("copied", label));
+    let now = ctx.input(|i| i.time);
+    let copied = ctx
+        .data(|d| d.get_temp::<f64>(id))
+        .is_some_and(|at| now - at < 2.);
+    if p.button_with_id(id, x, y, w, if copied { "Copied" } else { label }, false)
+        .clicked()
+    {
+        ctx.copy_text(text.to_owned());
+        ctx.data_mut(|d| d.insert_temp(id, now));
+    }
+}
+
+/// Wrapped text inside the panel, `width` wide; returns its height.
+fn para(p: &Panel<'_>, x: f32, y: f32, width: f32, size: f32, text: &str, color: Color32) -> f32 {
+    let galley = p.ui.painter().layout(
+        text.to_owned(),
+        FontId::proportional(size * p.scale),
+        color,
+        width * p.scale,
+    );
+    let h = galley.size().y / p.scale;
+    p.ui.painter().galley(p.xy(x, y), galley, color);
+    h
+}
+
+/// The Account page: sign in with My Signet, or who is signed in.
+pub(super) fn account_menu(
+    p: &mut Panel<'_>,
+    screen: Rect,
+    base: f32,
+    a: &AccountView,
+) -> Option<Choice> {
+    let bw = 297.;
+    let mut y = base + 150.;
+    if let Some(notice) = &a.notice {
+        y += para(p, 40., y, 400., 15., notice, ORANGE) + 10.;
+    }
+    if let Some(name) = &a.name {
+        p.text(40., y, 15., "SIGNED IN AS", MINT, true);
+        p.text(40., y + 19., 34., name, PAPER, true);
+        y += 66.;
+        let line = match &a.stage {
+            SignInStage::Done { warning: Some(w) } => w.clone(),
+            _ if a.attested => "Riders who host or join your rooms can see it's really you.".into(),
+            _ => "This computer isn't confirmed yet. Sign out and in again to confirm it.".into(),
+        };
+        y += para(p, 40., y, 400., 15., &line, PAPER) + 14.;
+        if p.button(40., y, bw, "Contacts", false) {
+            return Some(Choice::Contacts);
+        }
+        if p.confirm_button(40., y + 52., bw, "Sign out", "Again: sign out") {
+            return Some(Choice::SignOut);
+        }
+        para(
+            p,
+            40.,
+            y + 108.,
+            400.,
+            13.,
+            "Signing out forgets this persona and its contacts here, and gives this computer a new key.",
+            MINT,
+        );
+    } else {
+        match &a.stage {
+            SignInStage::Idle | SignInStage::Done { .. } => {
+                y += para(
+                    p,
+                    40.,
+                    y,
+                    400.,
+                    16.,
+                    "Sign in with My Signet to show riders it's really you, see your contacts, and invite them to your rooms. It's optional: rooms work without it.",
+                    PAPER,
+                ) + 18.;
+                if p.primary_button(40., y, bw, "Sign in with My Signet") {
+                    return Some(Choice::SignIn);
+                }
+                if p.button(40., y + 52., bw, "Sign in another way", false) {
+                    return Some(Choice::SignInOtherWay);
+                }
+                p.text(
+                    40.,
+                    y + 100.,
+                    13.,
+                    "A QR code for My Signet on your phone.",
+                    MINT,
+                    false,
+                );
+            }
+            SignInStage::Preparing => {
+                p.text(40., y, 18., "Finding a relay…", MINT, false);
+                if p.button(40., y + 40., bw, "Cancel", false) {
+                    return Some(Choice::CancelSignIn);
+                }
+            }
+            SignInStage::Approve => {
+                if let Some(uri) = &a.qr {
+                    y += para(
+                        p,
+                        40.,
+                        y,
+                        400.,
+                        16.,
+                        "Scan this with My Signet on your phone, then approve.",
+                        PAPER,
+                    ) + 12.;
+                    qr(p, screen.width() / p.scale - 330., base + 146., 290., uri);
+                    copy_button(p, 40., y, bw, "Copy the link", uri);
+                    y += 52.;
+                } else {
+                    y += para(
+                        p,
+                        40.,
+                        y,
+                        400.,
+                        16.,
+                        "Open My Signet in your browser and approve Pecking Order. Then come back here: it carries on by itself.",
+                        PAPER,
+                    ) + 12.;
+                    if p.primary_button(40., y, bw, "Open My Signet") {
+                        return Some(Choice::OpenSignInLink);
+                    }
+                    if let Some(link) = &a.app_link {
+                        copy_button(p, 40., y + 52., bw, "Copy the link", link);
+                    }
+                    y += 104.;
+                }
+                if p.button(40., y, bw, "Cancel", false) {
+                    return Some(Choice::CancelSignIn);
+                }
+            }
+            SignInStage::Signing => {
+                para(
+                    p,
+                    40.,
+                    y,
+                    400.,
+                    18.,
+                    "Approved. My Signet is confirming this computer…",
+                    MINT,
+                );
+                if p.button(40., y + 52., bw, "Cancel", false) {
+                    return Some(Choice::CancelSignIn);
+                }
+            }
+            SignInStage::Failed(reason) => {
+                y += para(p, 40., y, 400., 16., reason, ORANGE) + 14.;
+                if p.primary_button(40., y, bw, "Try again") {
+                    return Some(Choice::SignIn);
+                }
+                if p.button(40., y + 52., bw, "Sign in another way", false) {
+                    return Some(Choice::SignInOtherWay);
+                }
+            }
+        }
+    }
+    if p.button(40., base + 570., bw, "Back", false) {
+        return Some(Choice::Back);
+    }
+    None
+}
+
+/// The Contacts page: the contacts My Signet shares with this game.
+pub(super) fn contacts_menu(
+    p: &mut Panel<'_>,
+    screen: Rect,
+    base: f32,
+    a: &AccountView,
+) -> Option<Choice> {
+    let bw = 297.;
+    let mut y = base + 150.;
+    if let Some(notice) = &a.notice {
+        y += para(p, 40., y, 400., 15., notice, ORANGE) + 10.;
+    }
+    if a.name.is_none() {
+        para(
+            p,
+            40.,
+            y,
+            400.,
+            16.,
+            "Sign in with My Signet first: the contacts it shares belong to your persona.",
+            PAPER,
+        );
+        if p.primary_button(40., y + 70., bw, "Sign in") {
+            return Some(Choice::Account);
+        }
+    } else {
+        match &a.pair {
+            PairStage::Waiting => {
+                y += para(
+                    p,
+                    40.,
+                    y,
+                    400.,
+                    15.,
+                    "Open My Signet and allow Pecking Order to read your contacts, or scan the code with My Signet on your phone. My Signet then shows a code.",
+                    PAPER,
+                ) + 12.;
+                if p.primary_button(40., y, bw, "Open My Signet") {
+                    return Some(Choice::OpenPairLink);
+                }
+                if let Some((web, uri)) = &a.pair_links {
+                    copy_button(p, 40., y + 52., bw, "Copy the link", web);
+                    qr(p, screen.width() / p.scale - 330., base + 146., 290., uri);
+                }
+                if p.button(40., y + 104., bw, "Cancel", false) {
+                    return Some(Choice::CancelPairing);
+                }
+            }
+            PairStage::Code(code) => {
+                p.text(40., y, 15., "TYPE THIS CODE INTO MY SIGNET", MINT, true);
+                p.text(40., y + 20., 44., code, ORANGE, true);
+                p.announce(
+                    p.rect(40., y, 330., 70.),
+                    egui::Id::new("pairing code"),
+                    &format!("Verification code {code}"),
+                );
+                y += 80.;
+                y += para(
+                    p,
+                    40.,
+                    y,
+                    400.,
+                    15.,
+                    "Press Continue only after My Signet says the code matched. If it didn't, cancel and start again.",
+                    PAPER,
+                ) + 12.;
+                if p.primary_button(40., y, bw, "Continue") {
+                    return Some(Choice::ConfirmPairing);
+                }
+                if p.button(40., y + 52., bw, "Cancel", false) {
+                    return Some(Choice::CancelPairing);
+                }
+            }
+            PairStage::Confirming => {
+                p.text(40., y, 18., "Fetching your contacts…", MINT, false);
+            }
+            PairStage::Idle | PairStage::Failed(_) => {
+                if let PairStage::Failed(reason) = &a.pair {
+                    y += para(p, 40., y, 400., 15., reason, ORANGE) + 8.;
+                }
+                if !a.has_grant {
+                    y += para(
+                        p,
+                        40.,
+                        y,
+                        400.,
+                        15.,
+                        "Let My Signet share your contacts with Pecking Order: their names and tiers, and who you've blocked. Your Kin and Kith can be invited to your rooms.",
+                        PAPER,
+                    ) + 14.;
+                    if p.primary_button(40., y, bw, "Link my contacts") {
+                        return Some(Choice::PairContacts);
+                    }
+                } else {
+                    let status = if a.refreshing {
+                        "Refreshing…".to_owned()
+                    } else if a.stale {
+                        "Out of date: refresh to invite anyone.".to_owned()
+                    } else {
+                        format!(
+                            "{} contacts · {} played with",
+                            a.contacts.len(),
+                            a.played_with
+                        )
+                    };
+                    p.text(
+                        40.,
+                        y,
+                        15.,
+                        &status,
+                        if a.stale { ORANGE } else { MINT },
+                        false,
+                    );
+                    if p.button(40., y + 28., 171., "Refresh", false) {
+                        return Some(Choice::RefreshContacts);
+                    }
+                    if p.confirm_button(220., y + 28., 160., "Forget", "Again") {
+                        return Some(Choice::ForgetContacts);
+                    }
+                    contact_list(p, screen, base, &a.contacts, None);
+                }
+            }
+        }
+    }
+    if p.button(40., base + 570., bw, "Back", false) {
+        return Some(Choice::Back);
+    }
+    None
+}
+
+/// The contacts on the right of the screen; with `invite` (the room code),
+/// a button by each one this game may invite.
+fn contact_list(
+    p: &mut Panel<'_>,
+    screen: Rect,
+    base: f32,
+    contacts: &[ContactRow],
+    invite: Option<&str>,
+) -> Option<Choice> {
+    let left = screen.width() / p.scale - 380.;
+    let rect = p.rect(left, base + 146., 356., 420.);
+    p.ui.painter().rect_filled(rect, 3., INK);
+    p.text(
+        left + 15.,
+        base + 155.,
+        21.,
+        if invite.is_some() {
+            "INVITE A CONTACT"
+        } else {
+            "MY SIGNET CONTACTS"
+        },
+        MINT,
+        true,
+    );
+    if contacts.is_empty() {
+        p.text(
+            left + 15.,
+            base + 190.,
+            15.,
+            "No contacts shared yet.",
+            PAPER,
+            false,
+        );
+        return None;
+    }
+    let list = p.rect(left + 10., base + 188., 340., 370.);
+    let scale = p.scale;
+    let mut chosen = None;
+    let mut child = p.ui.new_child(egui::UiBuilder::new().max_rect(list));
+    egui::ScrollArea::vertical()
+        .max_height(list.height())
+        .show(&mut child, |u| {
+            for (i, c) in contacts.iter().enumerate() {
+                u.horizontal(|u| {
+                    u.set_min_height(28. * scale);
+                    let left = egui::Layout::left_to_right(egui::Align::Center);
+                    let name = egui::RichText::new(&c.name).size(16. * scale).color(PAPER);
+                    u.allocate_ui_with_layout(vec2(170., 26.) * scale, left, |u| {
+                        u.set_width(170. * scale);
+                        u.add(egui::Label::new(name).truncate());
+                    });
+                    let tier = if c.tier.is_empty() { "—" } else { c.tier };
+                    let tier = egui::RichText::new(tier).size(14. * scale).color(MINT);
+                    u.allocate_ui_with_layout(vec2(48., 26.) * scale, left, |u| {
+                        u.set_width(48. * scale);
+                        u.label(tier);
+                    });
+                    if invite.is_some() {
+                        if c.may_invite && c.played {
+                            let b = u.add_sized(
+                                vec2(100., 26.) * scale,
+                                egui::Button::new(egui::RichText::new("Invite").size(15. * scale)),
+                            );
+                            accessible_name(b.clone(), &format!("Invite {}", c.name));
+                            if b.clicked() {
+                                chosen = Some(Choice::InviteContact(i));
+                            }
+                        } else {
+                            let why = if !c.may_invite {
+                                "Not invitable"
+                            } else {
+                                "Send the code"
+                            };
+                            u.label(egui::RichText::new(why).size(13. * scale).color(PAPER));
+                        }
+                    } else if c.played {
+                        u.label(egui::RichText::new("Played").size(13. * scale).color(PAPER));
+                    }
+                });
+            }
+        });
+    chosen
+}
+
+/// The lobby's contact picker: invite a contact into this internet room.
+pub(super) fn lobby_picker(
+    p: &mut Panel<'_>,
+    screen: Rect,
+    base: f32,
+    a: &AccountView,
+    code: &str,
+) -> Option<Choice> {
+    let invitable: Vec<ContactRow> = a
+        .contacts
+        .iter()
+        .filter(|c| c.may_invite)
+        .cloned()
+        .collect();
+    let chosen = contact_list(p, screen, base, &a.contacts, Some(code));
+    let left = screen.width() / p.scale - 380.;
+    if invitable.is_empty() {
+        para(
+            p,
+            left + 15.,
+            base + 500.,
+            330.,
+            13.,
+            "Only Kin and Kith can be invited. Share the room code with anyone else.",
+            PAPER,
+        );
+    } else {
+        para(
+            p,
+            left + 15.,
+            base + 500.,
+            330.,
+            13.,
+            "An invite reaches a contact you've played with before. For the rest, copy the room code and send it yourself.",
+            PAPER,
+        );
+    }
+    chosen
+}
+
+/// Invites waiting on Home, bottom right: join or dismiss.
+pub(super) fn invite_cards(
+    p: &mut Panel<'_>,
+    screen: Rect,
+    invites: &[InviteRow],
+) -> Option<Choice> {
+    let mut chosen = None;
+    let w = 340.;
+    let left = screen.width() / p.scale - w - 24.;
+    let bottom = screen.height() / p.scale - 24.;
+    for (i, inv) in invites.iter().enumerate().take(3) {
+        let y = bottom - (i as f32 + 1.) * 98.;
+        p.ui.painter().rect_filled(p.rect(left, y, w, 90.), 3., INK);
+        p.text(left + 14., y + 8., 13., "ROOM INVITE", MINT, true);
+        p.text(
+            left + 14.,
+            y + 25.,
+            18.,
+            &format!("{} invited you", inv.from),
+            PAPER,
+            true,
+        );
+        p.announce(
+            p.rect(left, y, w, 90.),
+            egui::Id::new(("invite", i)),
+            &format!("{} invited you to a room", inv.from),
+        );
+        if p.button_with_id(
+            egui::Id::new(("join invite", i)),
+            left + 14.,
+            y + 46.,
+            150.,
+            "Join",
+            true,
+        )
+        .clicked()
+        {
+            chosen = Some(Choice::JoinInvite(i));
+        }
+        if p.button_with_id(
+            egui::Id::new(("dismiss invite", i)),
+            left + 174.,
+            y + 46.,
+            150.,
+            "Dismiss",
+            false,
+        )
+        .clicked()
+        {
+            chosen = Some(Choice::DismissInvite(i));
+        }
+    }
+    chosen
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use egui::accesskit::Role;
+
+    fn view() -> AccountView {
+        AccountView {
+            name: Some("Alex Rider".into()),
+            attested: true,
+            has_grant: true,
+            contacts: vec![
+                ContactRow {
+                    name: "Sam".into(),
+                    tier: "Kin",
+                    may_invite: true,
+                    played: true,
+                },
+                ContactRow {
+                    name: "Jo".into(),
+                    tier: "Kith",
+                    may_invite: true,
+                    played: false,
+                },
+                ContactRow {
+                    name: "Pat".into(),
+                    tier: "Ken",
+                    may_invite: false,
+                    played: true,
+                },
+            ],
+            played_with: 2,
+            ..Default::default()
+        }
+    }
+
+    fn lobby() -> peck_session::LobbyStatus {
+        peck_session::LobbyStatus {
+            arena: Default::default(),
+            riders: vec![
+                peck_session::LobbyRider {
+                    id: 1,
+                    character: 0,
+                },
+                peck_session::LobbyRider {
+                    id: 2,
+                    character: 3,
+                },
+            ],
+            seats: 4,
+            countdown: None,
+            mode: Default::default(),
+            bots: 0,
+            difficulty: 1,
+            round: 1,
+        }
+    }
+
+    fn shot(page: Page, account: AccountView) -> MenuCapture<'static> {
+        MenuCapture {
+            account,
+            lobby: None,
+            page,
+            frame: None,
+            scores: &[],
+            kills: &[],
+            settings: Settings::default(),
+            heat: false,
+            award: None,
+            xp_seconds: 0.,
+            now: 0,
+            training: Default::default(),
+        }
+    }
+
+    /// The accessible buttons a page offers.
+    fn buttons(shot: &mut MenuCapture<'_>) -> Vec<String> {
+        let ctx = egui::Context::default();
+        let mut fonts = egui::FontDefinitions::default();
+        let proportional = fonts.families[&FontFamily::Proportional].clone();
+        fonts
+            .families
+            .insert(FontFamily::Name("Display".into()), proportional);
+        ctx.set_fonts(fonts);
+        ctx.enable_accesskit();
+        let blank = ctx.load_texture(
+            "blank",
+            egui::ColorImage::new([1, 1], vec![INK]),
+            Default::default(),
+        );
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(1280., 720.));
+        paint_page(&ctx, screen, shot, &blank);
+        let out = paint_page(&ctx, screen, shot, &blank);
+        out.platform_output
+            .accesskit_update
+            .unwrap()
+            .nodes
+            .iter()
+            .filter(|(_, n)| n.role() == Role::Button)
+            .filter_map(|(_, n)| n.label().map(str::to_owned))
+            .collect()
+    }
+
+    #[test]
+    fn signed_out_the_account_page_offers_both_ways_in() {
+        let b = buttons(&mut shot(Page::Account, AccountView::default()));
+        for want in ["Sign in with My Signet", "Sign in another way", "Back"] {
+            assert!(b.iter().any(|l| l == want), "{want} missing from {b:?}");
+        }
+        assert!(!b.iter().any(|l| l == "Sign out"));
+    }
+
+    #[test]
+    fn signed_in_the_account_page_offers_contacts_and_sign_out() {
+        let b = buttons(&mut shot(Page::Account, view()));
+        for want in ["Contacts", "Sign out", "Back"] {
+            assert!(b.iter().any(|l| l == want), "{want} missing from {b:?}");
+        }
+        let b = buttons(&mut shot(Page::Home, view()));
+        assert!(
+            b.iter().any(|l| l == "Alex"),
+            "Home names the persona: {b:?}"
+        );
+        let b = buttons(&mut shot(Page::Home, AccountView::default()));
+        assert!(b.iter().any(|l| l == "My Signet"), "{b:?}");
+    }
+
+    #[test]
+    fn the_lobby_picker_invites_only_kin_and_kith_who_have_played() {
+        let lobby = lobby();
+        let mut s = shot(
+            Page::Waiting,
+            AccountView {
+                picker: true,
+                ..view()
+            },
+        );
+        s.lobby = Some((&lobby, "KMTRWX"));
+        let b = buttons(&mut s);
+        assert!(b.iter().any(|l| l == "Invite Sam"), "{b:?}");
+        assert!(
+            !b.iter().any(|l| l == "Invite Jo" || l == "Invite Pat"),
+            "{b:?}"
+        );
+        assert!(b.iter().any(|l| l == "Show the roster"));
+        // Closed, the lobby offers it (signed in, internet room).
+        let mut s = shot(Page::Waiting, view());
+        s.lobby = Some((&lobby, "KMTRWX"));
+        assert!(buttons(&mut s).iter().any(|l| l == "Invite a contact"));
+        // Signed out: no picker.
+        let mut s = shot(Page::Waiting, AccountView::default());
+        s.lobby = Some((&lobby, "KMTRWX"));
+        assert!(!buttons(&mut s).iter().any(|l| l == "Invite a contact"));
+    }
+
+    #[test]
+    fn an_invite_on_home_can_be_joined_or_dismissed() {
+        let a = AccountView {
+            invites: vec![InviteRow {
+                from: "Sam".into(),
+                code: "KMTRWX".into(),
+            }],
+            ..view()
+        };
+        let b = buttons(&mut shot(Page::Home, a));
+        assert!(
+            b.iter().any(|l| l == "Join") && b.iter().any(|l| l == "Dismiss"),
+            "{b:?}"
+        );
+    }
+
+    /// The My Signet pages as the desktop draws them.
+    /// `PECK_CAPTURE_DIR=/some/dir cargo test --release -p pecking-order capture_account_pages -- --ignored`
+    #[test]
+    #[ignore = "requires a GPU and PECK_CAPTURE_DIR"]
+    fn capture_account_pages() -> Result<(), Box<dyn std::error::Error>> {
+        let dir = std::path::PathBuf::from(std::env::var("PECK_CAPTURE_DIR")?);
+        std::fs::create_dir_all(&dir)?;
+        let lobby = lobby();
+        let qr = "nostrconnect://0f3e2d1c0b0a09080706050403020100ffeeddccbbaa99887766554433221100?relay=wss%3A%2F%2Frelay.primal.net&secret=0000&name=Pecking+Order";
+        let grant = "signet-grant://pair?app=0f3e&relay=wss%3A%2F%2Fnos.lol&t=1&c=abcd";
+        let invite = || {
+            vec![InviteRow {
+                from: "Sam".into(),
+                code: "KMTRWX".into(),
+            }]
+        };
+        let pages: Vec<(&str, Page, AccountView)> = vec![
+            ("account-signed-out", Page::Account, AccountView::default()),
+            (
+                "account-approve",
+                Page::Account,
+                AccountView {
+                    stage: SignInStage::Approve,
+                    app_link: Some("https://mysignet.app/?auth=1".into()),
+                    ..Default::default()
+                },
+            ),
+            (
+                "account-qr",
+                Page::Account,
+                AccountView {
+                    stage: SignInStage::Approve,
+                    qr: Some(qr.into()),
+                    ..Default::default()
+                },
+            ),
+            ("account-signed-in", Page::Account, view()),
+            (
+                "contacts-link",
+                Page::Contacts,
+                AccountView {
+                    has_grant: false,
+                    contacts: vec![],
+                    ..view()
+                },
+            ),
+            (
+                "contacts-pairing",
+                Page::Contacts,
+                AccountView {
+                    pair: PairStage::Waiting,
+                    pair_links: Some(("https://mysignet.app/?pair=1".into(), grant.into())),
+                    ..view()
+                },
+            ),
+            (
+                "contacts-code",
+                Page::Contacts,
+                AccountView {
+                    pair: PairStage::Code("4821".into()),
+                    ..view()
+                },
+            ),
+            ("contacts-list", Page::Contacts, view()),
+            (
+                "home-invite",
+                Page::Home,
+                AccountView {
+                    invites: invite(),
+                    ..view()
+                },
+            ),
+            (
+                "lobby-roster",
+                Page::Waiting,
+                AccountView {
+                    roster_names: BTreeMap::from([(2, "Sam Jones".into())]),
+                    ..view()
+                },
+            ),
+            (
+                "lobby-picker",
+                Page::Waiting,
+                AccountView {
+                    picker: true,
+                    ..view()
+                },
+            ),
+            ("settings", Page::Settings, view()),
+        ];
+        let mut shots: Vec<_> = pages
+            .into_iter()
+            .map(|(name, page, account)| {
+                let mut s = shot(page, account);
+                if page == Page::Waiting {
+                    s.lobby = Some((&lobby, "KMTRWX"));
+                }
+                (dir.join(format!("{name}.png")), 1280u32, 720u32, s)
+            })
+            .collect();
+        capture_menus(&mut shots)
+    }
+}

@@ -5,6 +5,11 @@ edition.workspace = true
 [dependencies]
 peck-session = { path = "../peck-session" }
 character-render.workspace = true
+fray-net.workspace = true
+decented-signet.workspace = true
+nostr.workspace = true
+qrcode = { version = "0.14", default-features = false }
+sha2 = "0.10"
 gltf = { version = "1.4", default-features = false, features = ["utils","names"] }
 glam.workspace = true
 wgpu = "29"

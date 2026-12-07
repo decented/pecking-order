@@ -1,4 +1,5 @@
-use peck_session::{HZ, Host, Result, Rules};
+use peck_session::{HZ, Host, PeerPersona, Result, Rules};
+use std::collections::BTreeMap;
 use std::{
     net::{Ipv4Addr, SocketAddr},
     path::{Path, PathBuf},
@@ -28,6 +29,8 @@ enum Update {
     Recording(PathBuf, Option<String>),
     RecordingFailed(String),
     HostFailed(String),
+    /// What each seated rider showed of itself, by rider id.
+    Personas(BTreeMap<u64, PeerPersona>),
 }
 
 /// What the window asks of the authority thread.
@@ -46,11 +49,26 @@ pub struct DesktopHost {
     pub online: Option<Online>,
     pub recording_path: PathBuf,
     pub recording_error: Option<String>,
+    /// What each seated rider showed of itself (key, persona attestation,
+    /// inbox relays), by rider id. Unchecked: the account checks it.
+    pub personas: BTreeMap<u64, PeerPersona>,
 }
 
 impl DesktopHost {
+    #[cfg(test)]
     pub fn open(directory: &Path, rules: Rules, seed: u64, online: bool) -> Result<Self> {
-        let mut host = Host::open_desktop(directory, rules, seed, online)?;
+        Self::open_as(directory, rules, seed, online, None)
+    }
+    /// Host as `identity` (a signed-in player's key and attestation), else
+    /// this install's own key.
+    pub fn open_as(
+        directory: &Path,
+        rules: Rules,
+        seed: u64,
+        online: bool,
+        identity: Option<fray_net::Identity>,
+    ) -> Result<Self> {
+        let mut host = Host::open_desktop_as(directory, rules, seed, online, identity)?;
         let directory = directory.to_owned();
         let recording_path = host.runner.path.clone();
         let recording_error = host.runner.recording_error().map(str::to_owned);
@@ -71,6 +89,7 @@ impl DesktopHost {
             online: online.then(Online::default),
             recording_path,
             recording_error,
+            personas: BTreeMap::new(),
         })
     }
 
@@ -113,6 +132,7 @@ impl DesktopHost {
                     self.recording_error = error;
                 }
                 Ok(Update::HostFailed(error)) => return Err(error.into()),
+                Ok(Update::Personas(personas)) => self.personas = personas,
                 Err(mpsc::TryRecvError::Empty) => return Ok(()),
                 Err(mpsc::TryRecvError::Disconnected) => return Err("The LAN host stopped.".into()),
             }
@@ -141,6 +161,7 @@ fn drive(
     let mut online = Online::default();
     let mut relays_checked = Instant::now();
     let mut recording_failed = host.runner.recording_error().is_some();
+    let mut personas = BTreeMap::new();
     loop {
         match commands.recv_timeout(next.saturating_duration_since(Instant::now())) {
             Ok(Command::StartGrid) => host.start_grid(),
@@ -175,6 +196,10 @@ fn drive(
                         online = now;
                         let _ = updates.send(Update::Online(online.clone()));
                     }
+                }
+                if host.personas() != &personas {
+                    personas = host.personas().clone();
+                    let _ = updates.send(Update::Personas(personas.clone()));
                 }
                 host.step()?;
                 if !recording_failed && let Some(error) = host.runner.recording_error() {
