@@ -490,18 +490,27 @@ fn ratio_colour(hits: u8, targets: u8) -> Color32 {
     }
 }
 
+fn medal_colour(medal: Medal) -> Color32 {
+    match medal {
+        Medal::Bronze => Color32::from_rgb(205, 127, 70),
+        Medal::Silver => Color32::from_rgb(200, 206, 212),
+        Medal::Gold => Color32::from_rgb(255, 205, 70),
+    }
+}
+
 /// The card after the finish: this run, its sections and every setup.
 pub(super) fn results(p: &Panel<'_>, screen: Rect, scale: f32, g: &GalleryView, m: &Menu<'_>) {
     let w = screen.width() / scale;
-    let x = (w * 0.5 - 330.).max(10.);
-    let y = 136.;
+    let width = 680.;
+    let x = (w * 0.5 - width * 0.5).max(10.);
+    let y = 112.;
     let painter = p.ui.painter();
     let l = g.layout();
-    painter.rect_filled(p.rect(x, y, 660., 420.), 4., CARD);
+    painter.rect_filled(p.rect(x, y, width, 470.), 4., CARD);
     let s = g.stats;
     p.text(
-        x + 20.,
-        y + 14.,
+        x + 22.,
+        y + 16.,
         15.,
         &format!(
             "{}  /  {}",
@@ -511,182 +520,212 @@ pub(super) fn results(p: &Panel<'_>, screen: Rect, scale: f32, g: &GalleryView, 
         MINT,
         false,
     );
-    let medal = g
-        .medal()
-        .map_or(String::new(), |m| format!("   {}", m.label()));
     let headline = match g.blocked_by {
-        Some(i) => format!("BLOCKED AT ROCKFALL {}   {} POINTS", i + 1, g.score()),
-        None if g.shattered => format!("SHATTERED   {} POINTS", g.score()),
-        None if g.caught => format!("CAUGHT BY THE STORM   {} POINTS", g.score()),
-        None if !l.boulders.is_empty() => format!("CLEARED   {} POINTS{medal}", g.score()),
-        None => format!("{} POINTS   {:.2} s{medal}", g.score(), g.elapsed()),
+        Some(i) => format!("BLOCKED AT ROCKFALL {}", i + 1),
+        None if g.shattered => "SHATTERED".to_owned(),
+        None if g.caught => "CAUGHT BY THE STORM".to_owned(),
+        None => "CLEARED".to_owned(),
     };
     p.text(
-        x + 20.,
-        y + 34.,
-        30.,
+        x + 22.,
+        y + 36.,
+        40.,
         &headline,
         if g.cleared() { PAPER } else { POOR },
         true,
     );
-    // The best medal at this level, top right, and the ghost.
-    let key = crate::gallery_runs::medal_key(g);
-    if let Some(best) = m.settings.course_medals.get(&key) {
-        p.text(
-            x + 20.,
-            y + 352.,
-            14.,
-            &format!("Best on {}: {}", g.setup.level.label(), best.label()),
-            MINT,
-            false,
+    // The medal, as a badge on the right.
+    if let Some(medal) = g.medal() {
+        let centre = p.xy(x + width - 62., y + 58.);
+        painter.circle_filled(centre, 38. * scale, medal_colour(medal));
+        painter.circle_stroke(
+            centre,
+            31. * scale,
+            Stroke::new(2. * scale, INK.gamma_multiply(0.5)),
+        );
+        painter.text(
+            centre,
+            Align2::CENTER_CENTER,
+            medal.label(),
+            FontId::new(17. * scale, FontFamily::Name("Display".into())),
+            INK,
         );
     }
-    if !g.shared() {
-        let ghost = if m.ghost.beaten {
-            Some(("New ghost: it rides with you next time".to_owned(), MINT))
-        } else {
-            m.ghost
-                .best
-                .map(|best| (format!("Ghost to beat: {best} points"), PAPER))
-        };
-        if let Some((line, colour)) = ghost {
-            p.text(x + 200., y + 352., 14., &line, colour, false);
+    // Four tiles: score, time, hits and momentum.
+    let momentum = Medal::momentum(s.momentum());
+    let tiles = [
+        ("POINTS", g.score().to_string(), PAPER),
+        ("TIME", format!("{:.1} s", g.elapsed()), PAPER),
+        (
+            "HITS",
+            format!("{} / {}", s.hits, s.hits + s.missed),
+            ratio_colour(s.hits.min(255) as u8, (s.hits + s.missed).min(255) as u8),
+        ),
+        (
+            "MOMENTUM",
+            format!("{:.0}%", s.momentum() * 100.),
+            momentum.map_or(PAPER, medal_colour),
+        ),
+    ];
+    let tile_w = (width - 44. - 3. * 10.) / 4.;
+    for (i, (label, value, colour)) in tiles.into_iter().enumerate() {
+        let tx = x + 22. + i as f32 * (tile_w + 10.);
+        painter.rect_filled(p.rect(tx, y + 104., tile_w, 66.), 3., Color32::from_rgb(33, 46, 52));
+        p.text(tx + 12., y + 110., 12., label, MINT, true);
+        p.text(tx + 12., y + 126., 32., &value, colour, true);
+    }
+    // The rest in one line.
+    let mut parts = Vec::new();
+    if !l.boulders.is_empty() {
+        parts.push(format!("rockfalls {} of {}", s.smashed, l.boulders.len()));
+        if s.weak > 0 {
+            parts.push(format!("eggs too slow {}", s.weak));
         }
     }
-    let rocks = if l.boulders.is_empty() {
-        String::new()
-    } else {
-        format!(
-            "Rockfalls {} of {}   ·   eggs too slow {}   ·   ",
-            s.smashed,
-            l.boulders.len(),
-            s.weak
-        )
-    };
-    let lines = [
-        format!(
-            "{rocks}Hits {} of {}   ·   {:.2} s pop-up to hit   ·   {:.1} m/s average   ·   {:.1} s",
-            s.hits,
-            s.hits + s.missed,
-            s.time_to_hit(),
-            s.average_speed(),
-            g.elapsed()
-        ),
-        {
-            let momentum =
-                Medal::momentum(s.momentum()).map_or(String::new(), |m| format!(" {}", m.label()));
-            let mut parts = vec![format!("Momentum {:.0}%{momentum}", s.momentum() * 100.)];
-            if !l.gates.is_empty() {
-                parts.push(format!("gates {} of {}", s.gates_made, l.gates.len()));
-            }
-            parts.push(format!("bumps {}", s.bumps));
-            parts.push(format!("crashes {}", s.crashes));
-            if s.shots > 0 {
-                parts.push(format!("shot {} of {}", s.shot_hits, s.shots));
-            }
-            let fuses = l
-                .targets
-                .iter()
-                .filter(|t| t.kind == TargetKind::Fuse)
-                .count();
-            if fuses > 0 {
-                parts.push(format!("fuses {} of {fuses}", s.fuses));
-            }
-            if l.targets.iter().any(|t| t.kind.innocent()) {
-                parts.push(format!("prospectors hit {}", s.innocents));
-            }
-            parts.join("   ·   ")
-        },
-    ];
-    for (i, line) in lines.iter().enumerate() {
-        p.text(x + 20., y + 76. + i as f32 * 20., 14., line, PAPER, false);
+    if !l.gates.is_empty() {
+        parts.push(format!("speed gates {} of {}", s.gates_made, l.gates.len()));
     }
-    // Hits by drill: the skills set apart.
-    let mut dx = x + 20.;
+    parts.push(format!("{:.1} m/s average", s.average_speed()));
+    parts.push(format!("{:.2} s to hit", s.time_to_hit()));
+    parts.push(format!("bumps {}", s.bumps));
+    if s.crashes > 0 {
+        parts.push(format!("crashes {}", s.crashes));
+    }
+    if s.shots > 0 {
+        parts.push(format!("shot {} of {}", s.shot_hits, s.shots));
+    }
+    let fuses = l
+        .targets
+        .iter()
+        .filter(|t| t.kind == TargetKind::Fuse)
+        .count();
+    if fuses > 0 {
+        parts.push(format!("fuses {} of {fuses}", s.fuses));
+    }
+    if s.innocents > 0 {
+        parts.push(format!("prospectors hit {}", s.innocents));
+    }
+    let detail = painter.layout(
+        parts.join("   ·   "),
+        FontId::proportional(14. * scale),
+        PAPER,
+        (width - 44.) * scale,
+    );
+    painter.galley(p.xy(x + 22., y + 180.), detail, PAPER);
+    // Hits by skill.
+    p.text(x + 22., y + 222., 12., "SKILLS", MINT, true);
+    let mut dx = x + 22.;
+    let skill_w = (width - 44. - 3. * 8.) / 4.;
     for (i, drill) in Drill::ALL.into_iter().enumerate() {
         let (hits, targets) = (s.drill_hits[i], s.drill_targets[i]);
-        if targets == 0 {
-            continue;
-        }
-        let text = format!("{} {hits}/{targets}", drill.label());
-        let colour = ratio_colour(hits, targets);
-        let r = p.rect(dx, y + 118., 150., 22.);
-        painter.rect_filled(r, 2., colour.gamma_multiply(0.85));
+        let r = p.rect(dx, y + 238., skill_w, 26.);
+        painter.rect_filled(r, 2., ratio_colour(hits, targets).gamma_multiply(0.85));
         painter.text(
             r.center(),
             Align2::CENTER_CENTER,
-            text,
-            FontId::proportional(12. * scale),
+            if targets == 0 {
+                format!("{}  —", drill.label())
+            } else {
+                format!("{}  {hits}/{targets}", drill.label())
+            },
+            FontId::proportional(13. * scale),
             INK,
         );
-        dx += 156.;
+        dx += skill_w + 8.;
     }
     // Hits by section.
-    let cell = 620. / 12.;
+    p.text(x + 22., y + 274., 12., "SECTION BY SECTION", MINT, true);
+    let cell = (width - 44.) / 12.;
     for i in 0..12 {
-        let r = p.rect(x + 20. + i as f32 * cell, y + 148., cell - 4., 26.);
+        let r = p.rect(x + 22. + i as f32 * cell, y + 290., cell - 4., 26.);
         painter.rect_filled(r, 2., ratio_colour(s.section_hits[i], s.section_targets[i]));
         painter.text(
             r.center(),
             Align2::CENTER_CENTER,
-            format!("{} {}/{}", i + 1, s.section_hits[i], s.section_targets[i]),
-            FontId::proportional(11. * scale),
+            format!("{}/{}", s.section_hits[i], s.section_targets[i]),
+            FontId::proportional(12. * scale),
             INK,
         );
     }
-    // Every setup ridden on this course: the median of its last five runs.
+    // Every steering setup ridden here: the median of its last five runs.
     let columns = [
-        (0., "Setup (median of last 5)"),
-        (270., "Runs"),
-        (315., "Score"),
-        (375., "Best"),
-        (430., "Time"),
-        (490., "Hits"),
-        (540., "To hit"),
-        (595., "Bumps"),
+        (0., "YOUR STEERING SETUPS  (median of last 5 runs)"),
+        (330., "Runs"),
+        (380., "Score"),
+        (440., "Best"),
+        (495., "Time"),
+        (545., "Hits"),
+        (590., "Bumps"),
     ];
-    let top = y + 188.;
+    let top = y + 328.;
     for (cx, label) in columns {
-        p.text(x + 20. + cx, top, 12., label, MINT, false);
+        p.text(x + 22. + cx, top, 12., label, MINT, cx == 0.);
     }
     let current = (m.settings.steering, m.settings.drift);
     for (row, sum) in summaries(&m.settings.gallery_runs, g.map, g.setup)
         .iter()
-        .take(8)
+        .take(3)
         .enumerate()
     {
-        let ry = top + 20. + row as f32 * 21.;
+        let ry = top + 20. + row as f32 * 20.;
         let mine = (sum.scheme, sum.drift) == current;
         if mine {
             painter.rect_filled(
-                p.rect(x + 14., ry - 2., 632., 20.),
+                p.rect(x + 16., ry - 2., width - 32., 19.),
                 2.,
                 MINT.gamma_multiply(0.18),
             );
         }
         let cells = [
-            format!("{} · {}", sum.scheme.label(), sum.drift.label()),
+            format!("{}  ·  drift {}", sum.scheme.label(), sum.drift.label()),
             sum.runs.to_string(),
             sum.median_score.to_string(),
             sum.best_score.to_string(),
             format!("{:.1}", sum.median_seconds),
             format!("{:.0}", sum.median_hits),
-            format!("{:.2}", sum.median_time_to_hit),
             format!("{:.0}", sum.median_bumps),
         ];
         for ((cx, _), text) in columns.iter().zip(cells) {
-            p.text(x + 20. + cx, ry, 13., &text, PAPER, false);
+            p.text(x + 22. + cx, ry, 13., &text, PAPER, false);
         }
     }
+    // Your best here and the ghost.
+    let foot = y + 412.;
+    painter.line_segment(
+        [p.xy(x + 22., foot - 6.), p.xy(x + width - 22., foot - 6.)],
+        Stroke::new(scale, Color32::from_rgb(60, 76, 82)),
+    );
+    let key = crate::gallery_runs::medal_key(g);
+    let mut notes = Vec::new();
+    if let Some(best) = m.settings.course_medals.get(&key) {
+        notes.push((
+            format!("Best on {}: {}", g.setup.level.label(), best.label()),
+            MINT,
+        ));
+    }
+    if !g.shared() {
+        if m.ghost.beaten {
+            notes.push(("New ghost: it rides with you next time".to_owned(), MINT));
+        } else if let Some(best) = m.ghost.best {
+            notes.push((format!("Ghost to beat: {best} points"), PAPER));
+        }
+    }
+    let mut nx = x + 22.;
+    for (text, colour) in notes {
+        p.text(nx, foot, 14., &text, colour, false);
+        nx += 230.;
+    }
+    let (again, menu) = if m.settings.controller_active {
+        ("View", "Start")
+    } else {
+        (m.settings.key(9), "Esc")
+    };
     p.text(
-        x + 20.,
-        y + 392.,
-        14.,
-        &format!(
-            "{} rides again  ·  Esc to change steering  ·  every run is saved to gallery-runs.csv",
-            m.settings.key(9)
-        ),
-        MINT,
-        false,
+        x + 22.,
+        foot + 24.,
+        17.,
+        &format!("{again}  ride again        {menu}  change the setup or leave"),
+        PAPER,
+        true,
     );
 }

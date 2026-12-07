@@ -413,6 +413,10 @@ fn arena_vertices(map: ArenaId) -> Result<Vec<Vertex>, String> {
 }
 #[path = "fairground.rs"]
 pub(crate) mod fairground;
+#[path = "gorge_npcs.rs"]
+mod gorge_npcs;
+#[path = "gorge_props.rs"]
+mod gorge_props;
 #[path = "rider_shadow.rs"]
 mod rider_shadow;
 #[path = "stadium.rs"]
@@ -1198,6 +1202,8 @@ pub struct Scene {
     chars: CharacterRenderer,
     mounts: Vec<Mount>,
     gear: crate::equipment::Equipment,
+    /// The gorges' coyotes, feds and prospectors.
+    npcs: gorge_npcs::Npcs,
 
     pub target_markers: Vec<crate::rival_marker::TargetMarker>,
     pub matrix: Mat4,
@@ -1467,8 +1473,10 @@ impl Scene {
             });
         }
         let gear = crate::equipment::Equipment::load(d, q, &mut chars, texture_limit)?;
+        let npcs = gorge_npcs::Npcs::load(d, q, &mut chars)?;
         Ok(Self {
             gear,
+            npcs,
             mounts,
             reactions: Default::default(),
             jockeys: Default::default(),
@@ -1607,6 +1615,10 @@ impl Scene {
         self.target_markers.clear();
         self.strides.retain_visible(clock);
         self.faceoffs.update(f);
+        self.npcs.pose(
+            f.and_then(|s| s.gallery.as_ref()),
+            f.map_or(Vec3::ZERO, |s| graphics(s.own.pos)),
+        );
         self.paddock = f.is_none() && !preview;
         self.show_boards = f.is_some();
         let (eye, focus, fov) = if let Some(s) = f {
@@ -2727,6 +2739,7 @@ impl Scene {
         props.extend(bodies.iter().map(|body| self.gear.posed(body)));
         props.extend(fallen.iter().map(|body| self.gear.fallen(body)));
         draws.extend(props);
+        draws.extend(self.npcs.draws());
         if !self.paddock {
             draws.retain(|draw| {
                 self.mounts

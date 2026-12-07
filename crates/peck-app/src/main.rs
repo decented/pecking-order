@@ -298,6 +298,8 @@ struct GameApp {
     binding: Option<BindingEdit>,
     binding_note: Option<&'static str>,
     guide_return: Page,
+    /// The opening was started from Settings, so leaving it goes back there.
+    opening_from_settings: bool,
     grid_ticks: u16,
     pending_scene: Option<Choice>,
     pickup_track: pickups::Track,
@@ -430,6 +432,7 @@ impl GameApp {
             binding: None,
             binding_note: None,
             guide_return: Page::Home,
+            opening_from_settings: false,
             grid_ticks: 0,
             pending_scene: None,
             pickup_track: Default::default(),
@@ -586,7 +589,7 @@ impl GameApp {
             return false;
         }
         self.pending_scene.is_none()
-            && (matches!(self.page, Page::Home | Page::FieldGuide | Page::Join)
+            && (matches!(self.page, Page::Home | Page::FieldGuide | Page::Courses | Page::Join)
                 || (self.page == Page::ReplayLibrary && self.replay_scan.is_none())
                 || matches!(&self.link, Some(Link::Playback(viewer)) if viewer.resting())
                 || (matches!(self.link, None | Some(Link::Local(_)))
@@ -725,6 +728,7 @@ impl GameApp {
                 self.request_redraw();
             }
             Choice::Opening => {
+                self.opening_from_settings = self.page == Page::Settings;
                 if self.page == Page::Settings {
                     self.save();
                 }
@@ -763,6 +767,37 @@ impl GameApp {
                 self.set_page(Page::FieldGuide);
             }
             Choice::LeaveFieldGuide => self.set_page(self.guide_return),
+            Choice::Courses => self.set_page(Page::Courses),
+            Choice::PickCourse(pick) => {
+                if pick == self.settings.course_pick && self.page == Page::Courses {
+                    return self.choose(Choice::RideCourse);
+                }
+                self.settings.course_pick = pick;
+                self.save();
+            }
+            Choice::RideCourse => {
+                let course = ui::courses::Course::from_pick(self.settings.course_pick);
+                return self.choose(course.choice());
+            }
+            Choice::SetCourseLevel(k) | Choice::SetCourseTwist(k) => {
+                use peck_session::gallery::{Level, RunTwist};
+                let setup = &mut self.settings.course_setup;
+                if matches!(opt, Choice::SetCourseLevel(_)) {
+                    setup.level = Level::ALL[usize::from(k).min(Level::ALL.len() - 1)];
+                } else {
+                    setup.twist = RunTwist::ALL[usize::from(k).min(RunTwist::ALL.len() - 1)];
+                }
+                self.save();
+            }
+            Choice::SetSteering(k) | Choice::SetDrift(k) => {
+                use steering::{Drift, Scheme};
+                if matches!(opt, Choice::SetSteering(_)) {
+                    self.settings.steering = Scheme::ALL[usize::from(k).min(2)];
+                } else {
+                    self.settings.drift = Drift::ALL[usize::from(k).min(2)];
+                }
+                self.save();
+            }
             Choice::Heat => {
                 let id = self.settings.pick();
                 if !self.settings.cup_unlocked(id) {
@@ -942,7 +977,7 @@ impl GameApp {
                 }
                 self.daily = None;
                 self.link = None;
-                self.set_page(Page::FieldGuide);
+                self.set_page(Page::Courses);
             }
             Choice::Host => {
                 self.save();
@@ -1272,7 +1307,12 @@ impl GameApp {
                 self.replay_scan = None;
                 self.from_cup = false;
                 self.replay_from_library = false;
+                let from_intro = self.page == Page::Intro;
                 self.set_page(Page::Home);
+                if from_intro && std::mem::take(&mut self.opening_from_settings) {
+                    self.before_settings = Page::Home;
+                    self.set_page(Page::Settings);
+                }
             }
             Choice::Rematch
                 if let Some(Link::Lan {
@@ -1410,7 +1450,14 @@ impl GameApp {
             Page::Advanced | Page::Accessibility | Page::Controls => Choice::Settings,
             Page::Settings | Page::Garage => Choice::Back,
             Page::FieldGuide => Choice::LeaveFieldGuide,
+            Page::Courses => Choice::Home,
+            Page::Lap if self.from_cup => Choice::CupCard,
             Page::TargetResults => Choice::LeaveTargetPractice,
+            Page::Replay
+                if matches!(&self.link, Some(Link::Playback(viewer)) if viewer.photo.is_some()) =>
+            {
+                Choice::ReplayPhoto
+            }
             Page::Replay if self.from_cup => Choice::CupCard,
             Page::Replay if self.replay_from_library => Choice::ReplayLibrary,
             Page::Results if self.mode == Choice::Heat => Choice::CupCard,
@@ -1541,8 +1588,34 @@ impl GameApp {
                 continue;
             }
             if self.page == Page::Replay {
+                // A presses the focused button, when there is one; X always
+                // plays and pauses.
+                let focused = self
+                    .display
+                    .as_ref()
+                    .is_some_and(|d| d.ctx.memory(|m| m.focused().is_some()));
+                // In photo mode the D-pad turns the camera.
+                if let Some(Link::Playback(viewer)) = &mut self.link
+                    && let Some(rig) = &mut viewer.photo
+                {
+                    let moved = match button {
+                        Button::DPadLeft => Some((-0.12, 0., 1.)),
+                        Button::DPadRight => Some((0.12, 0., 1.)),
+                        Button::DPadUp => Some((0., 0.12, 1.)),
+                        Button::DPadDown => Some((0., -0.12, 1.)),
+                        Button::LeftTrigger => Some((0., 0., 1.15)),
+                        Button::RightTrigger => Some((0., 0., 1. / 1.15)),
+                        _ => None,
+                    };
+                    if let Some((yaw, pitch, zoom)) = moved {
+                        rig.nudge(yaw, pitch, zoom);
+                        self.request_redraw();
+                        continue;
+                    }
+                }
                 let choice = match button {
-                    Button::South => Some(Choice::ReplayToggle),
+                    Button::West => Some(Choice::ReplayToggle),
+                    Button::South if !focused => Some(Choice::ReplayToggle),
                     Button::DPadLeft => Some(Choice::ReplayRewind),
                     Button::DPadRight => Some(Choice::ReplayNext),
                     _ => None,
@@ -2643,7 +2716,7 @@ impl GameApp {
         }
         let menu_backdrop = matches!(
             self.page,
-            Page::FieldGuide | Page::ReplayLibrary | Page::Join
+            Page::FieldGuide | Page::Courses | Page::ReplayLibrary | Page::Join
         ) || (self.page == Page::Home && staged.is_none())
             || (self.link.is_none()
                 && matches!(

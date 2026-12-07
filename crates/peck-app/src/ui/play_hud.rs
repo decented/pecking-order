@@ -383,7 +383,10 @@ pub(super) fn play_hud(p: Panel<'_>, screen: Rect, scale: f32, m: Menu<'_>) -> O
             false,
         );
     } else if let Some(g) = &s.gallery {
-        gallery_hud::status(&p, g, s, &m);
+        // After the finish the results card says it all.
+        if g.finished.is_none() {
+            gallery_hud::status(&p, g, s, &m);
+        }
     } else if s.practice {
         panel(&p, 20., 17., 275., 66.);
         p.text(32., 23., 14., "TRAINING   /   THE COOP", MINT, false);
