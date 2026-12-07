@@ -819,8 +819,62 @@ fn fan(v: &mut Vec<Vertex>, bench: Vec3, tread: f32, h: u32) {
             -Vec3::X,
             FAN_LOW,
         );
+        // Half the fans with an arm up wave a club flag on a stick. It shares the hand's
+        // lift and swing, so the shader waves it with the arm; it reads from across the track.
+        if up && i == 0 && pick(19, 2) == 0 {
+            let top = hand + Vec3::Y * 0.62;
+            let mid = hand + Vec3::Y * 0.30;
+            let fly = Vec3::Z * s * 0.44;
+            let pole = [0.30, 0.22, 0.14];
+            let (field, band) = FLAGS[pick(21, FLAGS.len() as u32)];
+            let (arm, wave) = ([0.2; 4], [0.9; 4]);
+            fan_quad(
+                v,
+                seat_ref,
+                seed,
+                [
+                    hand - Vec3::Z * 0.012,
+                    hand + Vec3::Z * 0.012,
+                    top + Vec3::Z * 0.012,
+                    top - Vec3::Z * 0.012,
+                ],
+                arm,
+                wave,
+                [pole; 4],
+                -Vec3::X,
+                FAN_LOW,
+            );
+            let edge = |f: f32| mid.lerp(top, f);
+            for (lo, hi, col) in [(0., 0.5, band), (0.5, 1., field)] {
+                fan_quad(
+                    v,
+                    seat_ref,
+                    seed,
+                    [
+                        edge(lo) - Vec3::X * 0.006,
+                        edge(lo) + fly - Vec3::X * 0.006 - Vec3::Y * 0.05 * (1. - lo),
+                        edge(hi) + fly - Vec3::X * 0.006 - Vec3::Y * 0.05 * (1. - hi),
+                        edge(hi) - Vec3::X * 0.006,
+                    ],
+                    arm,
+                    wave,
+                    [col; 4],
+                    -Vec3::X,
+                    FAN_LOW,
+                );
+            }
+        }
     }
 }
+/// Club colours for the flags in the stands: field over band.
+const FLAGS: [(Paint, Paint); 6] = [
+    (RUST, LINEN),
+    (SEA, LINEN),
+    ([0.91, 0.80, 0.34], COAL),
+    ([0.24, 0.52, 0.72], [0.95, 0.95, 0.92]),
+    ([0.85, 0.36, 0.25], [0.91, 0.80, 0.34]),
+    ([0.50, 0.22, 0.32], LINEN),
+];
 /// The crowd ordered by detail tier: the quads every preset draws, then Low's, then the
 /// Medium-only quads. Returns how many trailing vertices Ultra low and Low leave out.
 pub(super) fn crowd_tiers(v: &mut Vec<Vertex>) -> [usize; 2] {

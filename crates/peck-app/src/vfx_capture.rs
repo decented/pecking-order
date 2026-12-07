@@ -752,3 +752,57 @@ fn capture_readability() -> Result<()> {
     }
     Ok(())
 }
+
+/// The Coop grandstand crowd from track level at 15, 22 and 30 m, to judge the
+/// fans at the range a rider sees them.
+#[test]
+#[ignore = "requires a GPU and PECK_CAPTURE_DIR"]
+fn capture_stands() -> Result<()> {
+    let Ok(dir) = std::env::var("PECK_CAPTURE_DIR") else {
+        println!("Set PECK_CAPTURE_DIR to save the stands views");
+        return Ok(());
+    };
+    let dir = std::path::PathBuf::from(dir);
+    std::fs::create_dir_all(&dir)?;
+    let mut rig = Rig::new()?;
+    let mut snap = arena();
+    snap.others.clear();
+    for preset in [
+        crate::ui::GraphicsPreset::Low,
+        crate::ui::GraphicsPreset::High,
+    ] {
+        let mut settings = Settings {
+            output: 1,
+            ..Settings::default()
+        };
+        preset.apply(&mut settings);
+        let tier = preset.label().to_lowercase().replace(' ', "-");
+        // Render space: the stands rise from x = 70 m, bays along z.
+        for (range, z) in [(15., 12.), (22., -6.), (30., -24.)] {
+            let target = Vec3::new(75., 5.5, z);
+            let mut eye = Vec3::new(72. - range, 0., z - range * 0.25);
+            // Rider eye height above the ground there (the trace is in game space).
+            let game = Vec3::new(eye.x, 25., -eye.z);
+            let (t, _) = snap
+                .arena
+                .map
+                .trace(game, Vec3::NEG_Y * 40., 0., 0.)
+                .ok_or("no ground below the stands view")?;
+            eye.y = 25. - 40. * t + 1.6;
+            let (frame, _, _) = rig.after_with(
+                &snap,
+                &settings,
+                Camera::Vantage {
+                    eye,
+                    target,
+                    fov: 60.,
+                },
+                false,
+            )?;
+            image::RgbaImage::from_raw(W, H, frame)
+                .ok_or("frame size")?
+                .save(dir.join(format!("stands-{range}-{tier}.png")))?;
+        }
+    }
+    Ok(())
+}
