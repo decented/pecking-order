@@ -966,29 +966,166 @@ fn cut_out(
     beam(out, hinge - right * 0.35, hinge + right * 0.35, 0.04, INK);
 }
 
-/// Each rock of a rockfall, game space, and its radius: a big boulder in
-/// the middle, and two rows of overlapping rocks sunk into the floor from
-/// wall to wall.
-fn pile(b: &Boulder) -> Vec<(Vec3, f32)> {
-    let across = Vec3::new(b.dir.z, 0., -b.dir.x);
-    let mut rocks = vec![(b.at + Vec3::Y * 2.4 + b.dir * 0.8, 3.5)];
-    for row in 0..2 {
-        let count = 9 - row;
-        for k in 0..count {
-            let f = (k as f32 + 0.5 + 0.5 * row as f32) / 9. * 2. - 1.;
-            let seed = (k * 7 + row * 29) as f32;
-            let r = 2.0 + 0.7 * (seed * 1.3).sin().abs() - 0.3 * row as f32;
-            let back = b.dir * (row as f32 * 1.9 - 0.9 + 0.4 * (seed * 0.7).cos());
-            let lift = r * (0.45 + 0.25 * (seed * 2.1).sin().abs()) + row as f32 * 0.8;
-            rocks.push((b.at + across * (f * b.half) + back + Vec3::Y * lift, r));
-        }
-    }
-    rocks
+/// One rock of a rockfall: where it comes to rest (game space), its size,
+/// its look, and how it gets there from the canyon wall.
+#[derive(Clone, Copy)]
+struct Fallen {
+    rest: Vec3,
+    radius: f32,
+    /// Squash and lean: boulders lie flatter than they are wide.
+    shape: Vec3,
+    tone: [f32; 3],
+    seed: usize,
+    /// Where it breaks off the wall.
+    start: Vec3,
+    /// Where it first hits the floor, short of its rest on the wall side.
+    land: Vec3,
+    /// Ticks after the fall begins: leaving the wall, landing, at rest.
+    leave: f32,
+    hit: f32,
+    settle: f32,
 }
 
-/// The rockfalls: coming down, standing with a gold ring to aim at,
-/// shaking off a weak egg, and bursting into rubble when an egg is strong
-/// enough.
+/// Canyon sandstone in a few weathered tones.
+const ROCK_TONES: [[f32; 3]; 5] = [
+    [0.72, 0.40, 0.26],
+    [0.80, 0.53, 0.33],
+    [0.58, 0.33, 0.24],
+    [0.68, 0.46, 0.34],
+    [0.86, 0.62, 0.42],
+];
+const ROCK_DUST: [f32; 3] = [0.88, 0.74, 0.58];
+/// Gravity for falling rock, a little stronger than life so a slide reads.
+const ROCK_G: f32 = 36.;
+
+fn hash(seed: usize, k: usize) -> f32 {
+    ((seed * 131 + k * 977 + 17) as f32 * 1.713).sin().abs().fract()
+}
+
+/// The rockfall: boulders of every size break off one canyon wall, arc
+/// across, bounce and tumble into a pile that blocks the line from wall to
+/// wall. The big rock in the middle (with the gold ring) and the large ones
+/// are down by [`FALL_TICKS`], when the rockfall counts as landed; small
+/// stones and scree settle a moment later.
+fn pile(b: &Boulder, index: usize) -> Vec<Fallen> {
+    let across = Vec3::new(b.dir.z, 0., -b.dir.x);
+    // The slide comes off one wall, the same one every time for this rockfall.
+    let side = if hash(index, 99) < 0.5 { 1. } else { -1. };
+    let mut rests: Vec<(Vec3, f32)> = vec![(b.at + Vec3::Y * 2.2 + b.dir * 0.8, 3.5)];
+    // Two big boulders flank it, then a front row of medium rocks wall to
+    // wall, a back row, and small stones and scree in the gaps.
+    for (f, r) in [(-0.55, 2.7), (0.5, 2.5)] {
+        rests.push((b.at + across * (f * b.half) + b.dir * 0.6 + Vec3::Y * r * 0.62, r));
+    }
+    for k in 0..8 {
+        let f = (k as f32 + 0.5) / 8. * 2. - 1.;
+        let r = 1.5 + 0.7 * hash(k, 3);
+        let back = -0.9 + 0.5 * hash(k, 4);
+        rests.push((b.at + across * (f * b.half * 0.98) + b.dir * back + Vec3::Y * r * 0.55, r));
+    }
+    for k in 0..7 {
+        let f = (k as f32 + 0.2 + 0.6 * hash(k, 5)) / 7. * 2. - 1.;
+        let r = 1.3 + 0.6 * hash(k, 6);
+        rests.push((b.at + across * (f * b.half * 0.9) + b.dir * (1.8 + 0.5 * hash(k, 7)) + Vec3::Y * (r * 0.5 + 0.9), r));
+    }
+    for k in 0..14 {
+        let f = hash(k, 8) * 2. - 1.;
+        let r = 0.45 + 0.6 * hash(k, 9);
+        let back = -3.4 + 2.2 * hash(k, 10);
+        rests.push((b.at + across * (f * b.half * 0.95) + b.dir * back + Vec3::Y * r * 0.45, r));
+    }
+    let wall = side * (b.half + 1.5);
+    rests
+        .into_iter()
+        .enumerate()
+        .map(|(k, (rest, radius))| {
+            let seed = index * 31 + k;
+            let big = radius >= 2.4;
+            let small = radius < 1.2;
+            // Big rocks first, scree last; all within the first third of a second.
+            let leave = if big { 2. * hash(seed, 1) } else { 4. + 14. * hash(seed, 1) };
+            let fly = if big { 30. } else { 26. + 8. * hash(seed, 2) };
+            let hit = leave + fly;
+            let settle = if big {
+                FALL_TICKS as f32 - 1.
+            } else if small {
+                hit + 30. + 30. * hash(seed, 3)
+            } else {
+                (hit + 18.).max(FALL_TICKS as f32 + 4.)
+            };
+            let along = rest - b.at;
+            let lateral = along.dot(across);
+            let start = b.at
+                + across * wall
+                + b.dir * (along.dot(b.dir) - 2. + 4. * hash(seed, 4))
+                + Vec3::Y * (17. + 12. * hash(seed, 5));
+            // It lands part way, on the wall side of its rest, and rolls on.
+            let roll = (wall - lateral).abs().min(if big { 3. } else { 7. }) * (0.35 + 0.4 * hash(seed, 6));
+            let land = rest.with_y(b.at.y + radius * 0.5) + across * side * roll;
+            Fallen {
+                rest,
+                radius,
+                shape: Vec3::new(
+                    1. + 0.25 * (hash(seed, 7) - 0.5),
+                    0.66 + 0.24 * hash(seed, 8),
+                    1. - 0.25 * (hash(seed, 7) - 0.5),
+                ),
+                tone: ROCK_TONES[(hash(seed, 11) * ROCK_TONES.len() as f32) as usize % ROCK_TONES.len()],
+                seed,
+                start,
+                land,
+                leave,
+                hit,
+                settle,
+            }
+        })
+        .collect()
+}
+
+impl Fallen {
+    /// Where it is `age` ticks after the fall began, and how far it has
+    /// tumbled (radians, about `axis`); `None` before it leaves the wall.
+    fn at(&self, age: f32) -> Option<(Vec3, f32, Vec3)> {
+        if age < self.leave {
+            return None;
+        }
+        let travel = (self.land - self.start).with_y(0.).length() + (self.rest - self.land).with_y(0.).length();
+        let heading = (self.rest - self.start).with_y(0.).normalize_or_zero();
+        let axis = Vec3::Y.cross(heading).normalize_or(Vec3::X);
+        if age < self.hit {
+            let t = (age - self.leave) / 60.;
+            let span = (self.hit - self.leave) / 60.;
+            let u = t / span;
+            let vy = (self.land.y - self.start.y + 0.5 * ROCK_G * span * span) / span;
+            let flat = self.start.lerp(self.land, u);
+            let p = flat.with_y(self.start.y + vy * t - 0.5 * ROCK_G * t * t);
+            // Spinning in the air as fast as it will roll.
+            let spin = (travel - u * (self.land - self.start).with_y(0.).length()) / self.radius;
+            return Some((p, spin, axis));
+        }
+        if age >= self.settle {
+            return Some((self.rest, 0., axis));
+        }
+        let u = (age - self.hit) / (self.settle - self.hit);
+        let ease = 1. - (1. - u) * (1. - u);
+        let mut p = self.land.lerp(self.rest, ease);
+        // One bounce off the first hit, then a short skip.
+        let hop = self.radius.min(2.) * 0.55;
+        let bounce = if u < 0.45 {
+            hop * (std::f32::consts::PI * u / 0.45).sin()
+        } else if u < 0.7 {
+            hop * 0.25 * (std::f32::consts::PI * (u - 0.45) / 0.25).sin()
+        } else {
+            0.
+        };
+        p.y = self.land.y + (self.rest.y - self.land.y) * ease + bounce;
+        Some((p, (self.rest - p).with_y(0.).length() / self.radius, axis))
+    }
+}
+
+/// The rockfalls: a slide off the canyon wall, standing with a gold ring
+/// to aim at, shaking off a weak egg, and bursting into rubble when an egg
+/// is strong enough.
 fn rockfalls(view: &GalleryView, out: &mut Vec<Vertex>, eye: Vec3) {
     let tick = view.tick;
     for (index, (b, state)) in view
@@ -1003,8 +1140,6 @@ fn rockfalls(view: &GalleryView, out: &mut Vec<Vertex>, eye: Vec3) {
             BoulderState::Waiting => {}
             BoulderState::Down { since, weak_at, .. } => {
                 let age = tick.saturating_sub(since) as f32;
-                let falling = 1. - (age / FALL_TICKS as f32).min(1.);
-                let drop = Vec3::Y * 34. * falling * falling;
                 let shake_age = tick.saturating_sub(weak_at);
                 let shaking = weak_at != 0 && shake_age < 24;
                 let shake = if shaking {
@@ -1012,18 +1147,40 @@ fn rockfalls(view: &GalleryView, out: &mut Vec<Vertex>, eye: Vec3) {
                 } else {
                     Vec3::ZERO
                 };
-                let colour = if shaking && shake_age < 8 {
-                    [0.95, 0.86, 0.74]
-                } else {
-                    STONE
-                };
-                for (k, (centre, r)) in pile(b).into_iter().enumerate() {
-                    rock(out, centre + drop + shake, r, index * 31 + k, colour);
+                let flash = shaking && shake_age < 8;
+                let rocks = pile(b, index);
+                for f in &rocks {
+                    let Some((p, turn, axis)) = f.at(age) else {
+                        continue;
+                    };
+                    let tone = if flash { [0.95, 0.86, 0.74] } else { f.tone };
+                    boulder(out, p + shake, f.radius, f.shape, turn, axis, f.seed, tone);
+                    // Dust where it hits the floor, and a smaller puff where it skips.
+                    for (when, size) in [(f.hit, 1.0), (f.hit + 0.45 * (f.settle - f.hit), 0.5)] {
+                        let since_hit = age - when;
+                        if (0. ..24.).contains(&since_hit) {
+                            let at = if size > 0.9 { f.land } else { f.land.lerp(f.rest, 0.6) };
+                            dust(out, at.with_y(b.at.y), f.radius * size, since_hit / 24., f.seed, eye);
+                        }
+                    }
                 }
-                if falling <= 0. {
+                // Grit streaming down the wall where the slide broke away.
+                if age < FALL_TICKS as f32 + 20. {
+                    let side = if hash(index, 99) < 0.5 { 1. } else { -1. };
+                    for k in 0..18 {
+                        let t = (age + k as f32 * 4.) % 40. / 40.;
+                        let fade = 1. - (age / (FALL_TICKS as f32 + 20.)).powi(2);
+                        let p = b.at
+                            + across * side * (b.half + 0.6 - 0.8 * t)
+                            + b.dir * (8. * hash(k, 12) - 4.)
+                            + Vec3::Y * (26. * (1. - t * t) * hash(k, 13).max(0.4));
+                        boulder(out, p, 0.18 * fade.max(0.), Vec3::ONE, t * 9., Vec3::X, index * 7 + k, ROCK_TONES[2]);
+                    }
+                }
+                if age >= FALL_TICKS as f32 {
                     // A gold ring on the big rock's face: full gallop, aim here.
                     let pulse = 0.5 + 0.5 * (tick as f32 * 0.15).sin();
-                    let centre = b.at + Vec3::Y * 2.9 - b.dir * 3.0 + shake;
+                    let centre = b.at + Vec3::Y * 2.6 - b.dir * 2.75 + shake;
                     let g = graphics(centre);
                     let mut toward = (eye - g).with_y(0.);
                     if toward.length_squared() < 0.01 {
@@ -1050,15 +1207,17 @@ fn rockfalls(view: &GalleryView, out: &mut Vec<Vertex>, eye: Vec3) {
                 }
             }
             BoulderState::Blocked { .. } => {
-                for (k, (centre, r)) in pile(b).into_iter().enumerate() {
-                    rock(out, centre, r, index * 31 + k, STONE);
+                for f in pile(b, index) {
+                    boulder(out, f.rest, f.radius, f.shape, 0., Vec3::X, f.seed, f.tone);
                 }
             }
             BoulderState::Smashed { at, .. } => {
                 // Every rock bursts into pieces that fly, fall and lie as rubble.
                 let age = tick.saturating_sub(at) as f32 / 60.;
-                for (k, (centre, r)) in pile(b).into_iter().enumerate() {
-                    for piece in 0..5 {
+                for (k, f) in pile(b, index).into_iter().enumerate() {
+                    let (centre, r) = (f.rest, f.radius);
+                    let pieces = if r > 1.2 { 5 } else { 2 };
+                    for piece in 0..pieces {
                         let seed = (index * 131 + k * 17 + piece * 7) as f32;
                         let heading = seed * 2.399;
                         let spread = Vec3::new(heading.cos(), 0., heading.sin());
@@ -1071,11 +1230,118 @@ fn rockfalls(view: &GalleryView, out: &mut Vec<Vertex>, eye: Vec3) {
                         let p = start + spread * speed * t + Vec3::Y * (up * t - 11.5 * t * t);
                         let size = r * (0.22 + 0.12 * (seed * 0.9).sin().abs());
                         let p = p.with_y(p.y.max(b.at.y + size * 0.6));
-                        rock(out, p, size, index * 31 + k * 5 + piece, STONE);
+                        boulder(out, p, size, f.shape, t * 6., spread, f.seed * 5 + piece, f.tone);
+                    }
+                    if age < 0.5 {
+                        dust(out, centre.with_y(b.at.y), r * 1.3, age / 0.5, f.seed, eye);
                     }
                 }
             }
         }
+    }
+}
+
+/// A boulder: a once-subdivided icosahedron, its corners pushed about the
+/// same way for the same seed so faces never crack, squashed, turned by
+/// `turn` about `axis`, each facet shaded lighter facing up.
+#[allow(clippy::too_many_arguments)]
+fn boulder(
+    out: &mut Vec<Vertex>,
+    centre: Vec3,
+    radius: f32,
+    shape: Vec3,
+    turn: f32,
+    axis: Vec3,
+    seed: usize,
+    tone: [f32; 3],
+) {
+    if radius < 0.02 {
+        return;
+    }
+    let (points, faces) = boulder_mesh();
+    let c = graphics(centre);
+    let rest = glam::Quat::from_rotation_y(hash(seed, 20) * std::f32::consts::TAU);
+    let roll = glam::Quat::from_axis_angle(graphics(axis).normalize_or(Vec3::X), -turn);
+    let q = roll * rest;
+    let placed: Vec<Vec3> = points
+        .iter()
+        .enumerate()
+        .map(|(i, p)| {
+            // Low-frequency lumps plus a little per-corner chip.
+            let lump = 0.82
+                + 0.16 * (p.x * 2.1 + seed as f32).sin() * (p.z * 1.7 - seed as f32 * 0.3).cos()
+                + 0.10 * hash(seed * 7 + i, 21);
+            // Flatten the underside so it sits, and trim the top into a face.
+            let mut v = *p * lump;
+            if v.y < -0.45 {
+                v.y = -0.45 + (v.y + 0.45) * 0.3;
+            }
+            if v.y > 0.7 {
+                v.y = 0.7 + (v.y - 0.7) * 0.4;
+            }
+            c + q * (v * shape * radius)
+        })
+        .collect();
+    for &[a, b, d] in faces.iter() {
+        let (pa, mut pb, mut pd) = (placed[a], placed[b], placed[d]);
+        if (pb - pa).cross(pd - pa).dot(pa - c) < 0. {
+            std::mem::swap(&mut pb, &mut pd);
+        }
+        let facing = (pb - pa).cross(pd - pa).normalize_or_zero().y;
+        let shade = 0.80 + 0.22 * facing + 0.07 * ((seed + a * 3 + b) as f32 * 2.3).sin();
+        tri(out, pa, pb, pd, tone.map(|c| (c * shade).min(1.)), 4.);
+    }
+}
+
+/// The unit boulder: an icosahedron subdivided once (42 corners, 80 faces).
+fn boulder_mesh() -> &'static (Vec<Vec3>, Vec<[usize; 3]>) {
+    static MESH: std::sync::OnceLock<(Vec<Vec3>, Vec<[usize; 3]>)> = std::sync::OnceLock::new();
+    MESH.get_or_init(|| {
+        let t = (1. + 5f32.sqrt()) / 2.;
+        let mut points: Vec<Vec3> = [
+            [-1., t, 0.], [1., t, 0.], [-1., -t, 0.], [1., -t, 0.],
+            [0., -1., t], [0., 1., t], [0., -1., -t], [0., 1., -t],
+            [t, 0., -1.], [t, 0., 1.], [-t, 0., -1.], [-t, 0., 1.],
+        ]
+        .iter()
+        .map(|p| Vec3::from_array(*p).normalize())
+        .collect();
+        let base: [[usize; 3]; 20] = [
+            [0, 11, 5], [0, 5, 1], [0, 1, 7], [0, 7, 10], [0, 10, 11],
+            [1, 5, 9], [5, 11, 4], [11, 10, 2], [10, 7, 6], [7, 1, 8],
+            [3, 9, 4], [3, 4, 2], [3, 2, 6], [3, 6, 8], [3, 8, 9],
+            [4, 9, 5], [2, 4, 11], [6, 2, 10], [8, 6, 7], [9, 8, 1],
+        ];
+        let mut mids = std::collections::HashMap::new();
+        let mut mid = |a: usize, b: usize, points: &mut Vec<Vec3>| {
+            *mids.entry((a.min(b), a.max(b))).or_insert_with(|| {
+                points.push(((points[a] + points[b]) * 0.5).normalize());
+                points.len() - 1
+            })
+        };
+        let mut faces = Vec::with_capacity(80);
+        for [a, b, c] in base {
+            let (ab, bc, ca) = (mid(a, b, &mut points), mid(b, c, &mut points), mid(c, a, &mut points));
+            faces.extend([[a, ab, ca], [b, bc, ab], [c, ca, bc], [ab, bc, ca]]);
+        }
+        (points, faces)
+    })
+}
+
+/// A dust puff `progress` (0 to 1) through its life: pale blobs that swell,
+/// rise a little and shrink away.
+fn dust(out: &mut Vec<Vertex>, at: Vec3, size: f32, progress: f32, seed: usize, eye: Vec3) {
+    let _ = eye;
+    let grow = (progress * 3.).min(1.);
+    let fade = 1. - progress;
+    for k in 0..6 {
+        let a = k as f32 / 6. * std::f32::consts::TAU + hash(seed, 30 + k);
+        let spread = size * (0.6 + 1.4 * progress);
+        let p = at
+            + Vec3::new(a.cos(), 0., a.sin()) * spread
+            + Vec3::Y * (0.3 + 1.2 * progress * (0.5 + hash(seed, 40 + k)));
+        let r = size * 0.55 * grow * fade * (0.7 + 0.5 * hash(seed, 50 + k));
+        boulder(out, p, r, Vec3::new(1., 0.8, 1.), 0., Vec3::X, seed + k, ROCK_DUST);
     }
 }
 
