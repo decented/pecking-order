@@ -846,7 +846,7 @@ dependencies = [
 [[package]]
 name = "character-render"
 version = "0.4.16"
-source = "git+https://github.com/decented/stampede?rev=3bf0c044b5def05607307e80b1d4f59d835c3df7#3bf0c044b5def05607307e80b1d4f59d835c3df7"
+source = "git+https://github.com/decented/stampede?rev=fad9d61f62cf2976d568b86b41eaff25623948e1#fad9d61f62cf2976d568b86b41eaff25623948e1"
 dependencies = [
  "bytemuck",
  "glam",

@@ -2757,6 +2757,8 @@ impl Scene {
         }
         draws.sort_by_key(|draw| (draw.asset, draw.outline, draw.parts));
         self.chars.look.toon = !self.paddock && settings.outlines;
+        // A sky rim on the shaded side keeps a rider readable against rock at range.
+        self.chars.look.sky_rim = if self.paddock { 0. } else { 0.7 };
         self.chars.prepare(q, &draws);
         let mut view = CharView::studio(self.matrix, eye, track_shadow::sun_direction(), size);
         view.amb_sky = [0.63, 0.68, 0.77];

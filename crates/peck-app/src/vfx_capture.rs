@@ -695,3 +695,55 @@ fn capture_arenas() -> Result<()> {
     }
     Ok(())
 }
+
+/// Rivals at 15, 30 and 50 m ahead in each match arena, to judge how well a
+/// rider stands out against the ground and the backdrop at range.
+#[test]
+#[ignore = "requires a GPU and PECK_CAPTURE_DIR"]
+fn capture_readability() -> Result<()> {
+    let Ok(dir) = std::env::var("PECK_CAPTURE_DIR") else {
+        println!("Set PECK_CAPTURE_DIR to save the readability views");
+        return Ok(());
+    };
+    let dir = std::path::PathBuf::from(dir);
+    std::fs::create_dir_all(&dir)?;
+    let mut rig = Rig::new()?;
+    let mut settings = Settings {
+        output: 1,
+        ..Settings::default()
+    };
+    crate::ui::GraphicsPreset::High.apply(&mut settings);
+    let ground = |map: ArenaId, p: Vec3| {
+        map.trace(p.with_y(30.), Vec3::NEG_Y * 50., 0., 0.)
+            .map(|(t, _)| p.with_y(30. - 50. * t + 0.16))
+    };
+    for map in [ArenaId::Coop, ArenaId::RedGorge, ArenaId::Thornwatch] {
+        let name = format!("{map:?}").to_lowercase();
+        for (view, start, yaw) in [(0, Vec3::new(0., 0., -60.), 0f32), (1, Vec3::new(-40., 0., 20.), 1.9)] {
+            let mut snap = arena();
+            snap.arena.map = map;
+            let Some(own) = ground(map, start) else { continue };
+            snap.own.pos = own;
+            snap.own.yaw = (yaw / std::f32::consts::PI * 32767.) as _;
+            let ahead = Vec3::new(yaw.sin(), 0., yaw.cos());
+            let side = Vec3::new(ahead.z, 0., -ahead.x);
+            let template = snap.others[0].clone();
+            snap.others.clear();
+            for (k, (d, s)) in [(15., -3.), (30., 4.), (50., -6.)].into_iter().enumerate() {
+                if let Some(p) = ground(map, own + ahead * d + side * s) {
+                    let mut o = template.clone();
+                    o.id = 2000 + k as u64;
+                    o.livery = k as u64 * 7 + 3;
+                    o.xyz = p.to_array().map(|c| (c * 128.) as i16);
+                    o.yaw = ((yaw + 1.2 * k as f32) / std::f32::consts::PI * 32767.) as _;
+                    snap.others.push(o);
+                }
+            }
+            let (frame, _, _) = rig.after(&snap, &settings)?;
+            image::RgbaImage::from_raw(W, H, frame)
+                .ok_or("frame size")?
+                .save(dir.join(format!("read-{name}-{view}.png")))?;
+        }
+    }
+    Ok(())
+}
