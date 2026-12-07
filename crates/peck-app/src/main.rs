@@ -510,10 +510,7 @@ impl GameApp {
                     host: Some(host), ..
                 }),
                 Page::Pause | Page::Waiting,
-            ) => host
-                .address
-                .as_ref()
-                .and_then(|address| address.invitation.clone()),
+            ) => host.invitation(),
             _ => None,
         };
         self.binding = None;
@@ -994,6 +991,7 @@ impl GameApp {
                         ..Default::default()
                     },
                     134,
+                    self.settings.lan_online,
                 )?;
                 self.link = Some(Link::Lan {
                     host: Some(Box::new(host)),
@@ -1031,6 +1029,17 @@ impl GameApp {
                     host: None,
                     client: Some(client),
                 });
+                self.set_page(Page::Waiting);
+            }
+            Choice::Address if peck_session::room_code(&self.address).is_some() => {
+                let code = peck_session::room_code(&self.address).unwrap_or_default();
+                self.lan_door = Some(guest::Door::Code(code.clone()));
+                self.link = Some(Link::Lan {
+                    host: None,
+                    client: Some(Client::code(&data_dir(), &code).with_character(self.character())),
+                });
+                self.mode = opt;
+                self.reset();
                 self.set_page(Page::Waiting);
             }
             Choice::Address => {
@@ -1897,8 +1906,9 @@ impl GameApp {
             if let Some(h) = host {
                 h.poll()?;
                 if let Some(address) = &h.address {
-                    if self.page == Page::Waiting && self.host_invite.is_none() {
-                        self.host_invite = address.invitation.clone();
+                    if self.page == Page::Waiting {
+                        // An internet room's code arrives after its LAN address.
+                        self.host_invite = h.invitation();
                     }
                     if client.is_none() {
                         if std::env::args().nth(1).as_deref() == Some("--host") {
@@ -2943,6 +2953,11 @@ impl GameApp {
         };
         let lobby_players =
             (self.page == Page::Waiting && self.lan_door.is_some()).then(|| 1 + self.guests.len());
+        let hosted_online = match &self.link {
+            Some(Link::Lan { host: Some(h), .. }) => h.online.clone(),
+            _ => None,
+        };
+        let hosted_online = hosted_online.as_ref();
         let large_hud = self.settings.accessibility.large_hud;
         let mut choice = None;
         let output = d.ctx.run_ui(raw, |u| {
@@ -2992,6 +3007,8 @@ impl GameApp {
                     pad_connected: self.pad_connected,
                     pickup_label: pickup_label.as_deref(),
                     invite: self.host_invite.as_ref(),
+                    room_code: hosted_online.and_then(|o| o.code.as_deref()),
+                    relays: hosted_online.map(|o| o.relays),
                     lan_role: match &self.link {
                         Some(Link::Lan { host: Some(_), .. }) => Some(ui::LanRole::Host),
                         Some(Link::Lan { host: None, .. }) => Some(ui::LanRole::Guest),
@@ -3681,7 +3698,10 @@ fn main() -> Result<()> {
             | "--skirmish" | "--host" | "--join",
         ) if args.len() == 2 => {}
         Some("--join") => {
-            parse_invitation(&args[2..].join(" "))?;
+            let typed = args[2..].join(" ");
+            if peck_session::room_code(&typed).is_none() {
+                parse_invitation(&typed)?;
+            }
         }
         Some(option) => {
             return Err(format!("Invalid launch arguments for {option}. See --help.").into());
