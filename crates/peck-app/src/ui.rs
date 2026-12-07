@@ -1569,7 +1569,8 @@ pub fn paint(ui: &mut Ui, m: Menu<'_>) -> Option<Choice> {
                     let mut controls_top = base + 386. + extra;
                     if m.frame.is_some_and(|s| s.twists.breakaway()) {
                         let half = (bw - 8.) * 0.5;
-                        let steer = format!("Steer  {}", courses::steering_short(m.settings.steering));
+                        let steer =
+                            format!("Steer  {}", courses::steering_short(m.settings.steering));
                         if p.button(40., controls_top, half, &steer, false) {
                             selected = Some(Choice::SteeringScheme);
                         }
@@ -3063,7 +3064,13 @@ fn field_guide(p: &mut Panel<'_>, screen: Rect, base: f32, settings: &Settings) 
     if p.primary_button(inset, base + 531., 230., "Basic training") {
         return Some(Choice::BasicTraining);
     }
-    if p.button(inset + 246., base + 531., 284., "Ride the movement course", false) {
+    if p.button(
+        inset + 246.,
+        base + 531.,
+        284.,
+        "Ride the movement course",
+        false,
+    ) {
         return Some(Choice::Practice);
     }
     if p.button(inset + 546., base + 531., 150., "Courses", false) {
@@ -5705,9 +5712,11 @@ mod race_hud_tests {
                     .value()
                     .is_some_and(|value| value.contains("Move the mouse to aim."))
         }));
-        assert!(nodes.iter().any(|(_, node)| {
-            node.role() == Role::Button && node.label() == Some("Courses")
-        }));
+        assert!(
+            nodes.iter().any(|(_, node)| {
+                node.role() == Role::Button && node.label() == Some("Courses")
+            })
+        );
     }
 
     #[test]

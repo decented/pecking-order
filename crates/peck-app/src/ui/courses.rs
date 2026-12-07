@@ -278,7 +278,15 @@ pub(super) fn courses_menu(p: &mut Panel<'_>, screen: Rect, base: f32, m: &Menu)
             selected = Some(Choice::SetCourseLevel(k as u8));
         }
         let note_x = left + 18. + 3. * 94. + 6.;
-        wrap(p, note_x, y + 18., left + card_w - 18. - note_x, 15., level_note(setup.level), carbon);
+        wrap(
+            p,
+            note_x,
+            y + 18.,
+            left + card_w - 18. - note_x,
+            15.,
+            level_note(setup.level),
+            carbon,
+        );
         y += 66.;
         heading(p, y, "TWIST");
         let items: Vec<(&str, bool, f32)> = RunTwist::ALL
@@ -288,7 +296,14 @@ pub(super) fn courses_menu(p: &mut Panel<'_>, screen: Rect, base: f32, m: &Menu)
         if let Some(k) = chip_row(p, y + 20., &items) {
             selected = Some(Choice::SetCourseTwist(k as u8));
         }
-        p.text(left + 18., y + 56., 15., twist_note(setup.twist), carbon, false);
+        p.text(
+            left + 18.,
+            y + 56.,
+            15.,
+            twist_note(setup.twist),
+            carbon,
+            false,
+        );
         y += 84.;
     }
     if matches!(
@@ -347,7 +362,14 @@ pub(super) fn courses_menu(p: &mut Panel<'_>, screen: Rect, base: f32, m: &Menu)
         line(p, inset, y, list_w);
         p.text(inset + 4., y + 10., 14., "YOUR BEST", green, true);
         for (k, row) in best.iter().enumerate() {
-            p.text(inset + 4., y + 32. + k as f32 * 22., 17., row, carbon, false);
+            p.text(
+                inset + 4.,
+                y + 32. + k as f32 * 22.,
+                17.,
+                row,
+                carbon,
+                false,
+            );
         }
     }
 
@@ -369,7 +391,11 @@ mod tests {
     fn every_course_rides_something_of_its_own_and_old_picks_stay_in_range() {
         let rides: Vec<_> = Course::ALL.iter().map(|c| c.choice()).collect();
         for (i, a) in rides.iter().enumerate() {
-            assert!(!rides[i + 1..].contains(a), "{} shares its ride", Course::ALL[i].name());
+            assert!(
+                !rides[i + 1..].contains(a),
+                "{} shares its ride",
+                Course::ALL[i].name()
+            );
         }
         assert!(Course::from_pick(200) == Course::Movement);
         assert!(Course::from_pick(0) == Course::Gorge);

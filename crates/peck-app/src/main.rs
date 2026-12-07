@@ -589,8 +589,10 @@ impl GameApp {
             return false;
         }
         self.pending_scene.is_none()
-            && (matches!(self.page, Page::Home | Page::FieldGuide | Page::Courses | Page::Join)
-                || (self.page == Page::ReplayLibrary && self.replay_scan.is_none())
+            && (matches!(
+                self.page,
+                Page::Home | Page::FieldGuide | Page::Courses | Page::Join
+            ) || (self.page == Page::ReplayLibrary && self.replay_scan.is_none())
                 || matches!(&self.link, Some(Link::Playback(viewer)) if viewer.resting())
                 || (matches!(self.link, None | Some(Link::Local(_)))
                     && matches!(
@@ -1453,9 +1455,7 @@ impl GameApp {
             Page::Courses => Choice::Home,
             Page::Lap if self.from_cup => Choice::CupCard,
             Page::TargetResults => Choice::LeaveTargetPractice,
-            Page::Replay
-                if matches!(&self.link, Some(Link::Playback(viewer)) if viewer.photo.is_some()) =>
-            {
+            Page::Replay if matches!(&self.link, Some(Link::Playback(viewer)) if viewer.photo.is_some()) => {
                 Choice::ReplayPhoto
             }
             Page::Replay if self.from_cup => Choice::CupCard,

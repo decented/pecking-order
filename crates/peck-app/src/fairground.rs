@@ -487,7 +487,15 @@ pub(super) fn targets(view: &GalleryView, out: &mut Vec<Vertex>, eye: Vec3) {
                     let toward = (eye - flash).normalize_or_zero();
                     let right = Vec3::Y.cross(toward).normalize_or_zero();
                     let blink = if (age / 3) % 2 == 0 { GOLD } else { WHITE };
-                    disc(out, flash + toward * reach, right, Vec3::Y, 0.3, blink, true);
+                    disc(
+                        out,
+                        flash + toward * reach,
+                        right,
+                        Vec3::Y,
+                        0.3,
+                        blink,
+                        true,
+                    );
                 }
             }
             continue;

@@ -632,3 +632,66 @@ fn capture_preset_views() -> Result<()> {
     }
     Ok(())
 }
+
+/// Review frames of each match arena: a ring of rider-height views and the
+/// trackside overview, for the art pass.
+#[test]
+#[ignore = "requires a GPU and PECK_CAPTURE_DIR"]
+fn capture_arenas() -> Result<()> {
+    let Ok(dir) = std::env::var("PECK_CAPTURE_DIR") else {
+        println!("Set PECK_CAPTURE_DIR to save the arena views");
+        return Ok(());
+    };
+    let dir = std::path::PathBuf::from(dir);
+    std::fs::create_dir_all(&dir)?;
+    let mut rig = Rig::new()?;
+    let mut settings = Settings {
+        output: 1,
+        ..Settings::default()
+    };
+    crate::ui::GraphicsPreset::High.apply(&mut settings);
+    for map in [ArenaId::Coop, ArenaId::RedGorge, ArenaId::Thornwatch] {
+        let mut snap = arena();
+        snap.arena.map = map;
+        snap.others.clear();
+        let name = format!("{map:?}").to_lowercase();
+        let (frame, _, _) = rig.after_with(&snap, &settings, Camera::Trackside, false)?;
+        image::RgbaImage::from_raw(W, H, frame)
+            .ok_or("frame size")?
+            .save(dir.join(format!("{name}-overview.png")))?;
+        for k in 0..8 {
+            let a = k as f32 * std::f32::consts::TAU / 8.;
+            let radius = if k % 2 == 0 { 25. } else { 50. };
+            let spot = Vec3::new(a.cos() * radius, 0., a.sin() * radius);
+            let Some((t, _)) = map.trace(spot.with_y(40.), Vec3::NEG_Y * 60., 0., 0.) else {
+                continue;
+            };
+            snap.own.pos = spot.with_y(40. - 60. * t + 0.16);
+            // Face across the arena, past its centre.
+            let look = -spot.normalize() + Vec3::new(-a.sin(), 0., a.cos()) * 0.4;
+            let yaw = look.x.atan2(look.z);
+            snap.own.yaw = (yaw / std::f32::consts::PI * 32767.) as _;
+            let (frame, _, _) = rig.after(&snap, &settings)?;
+            image::RgbaImage::from_raw(W, H, frame)
+                .ok_or("frame size")?
+                .save(dir.join(format!("{name}-{k}.png")))?;
+        }
+        // Out over the edge net, toward the outskirts.
+        for (k, spot, yaw) in [
+            (8, Vec3::new(62., 0., 30.), 0.5f32),
+            (9, Vec3::new(-62., 0., -40.), -2.2),
+        ] {
+            if let Some((t, _)) = map.trace(spot.with_y(40.), Vec3::NEG_Y * 60., 0., 0.) {
+                snap.own.pos = spot.with_y(40. - 60. * t + 0.16);
+                snap.own.yaw = ((std::f32::consts::FRAC_PI_2 * yaw.signum() + yaw * 0.3)
+                    / std::f32::consts::PI
+                    * 32767.) as _;
+                let (frame, _, _) = rig.after(&snap, &settings)?;
+                image::RgbaImage::from_raw(W, H, frame)
+                    .ok_or("frame size")?
+                    .save(dir.join(format!("{name}-{k}.png")))?;
+            }
+        }
+    }
+    Ok(())
+}
