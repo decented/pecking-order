@@ -76,8 +76,81 @@ pub struct LobbyRider {
 struct GridLobby {
     ticks_left: Option<u32>,
 }
+/// Public Nostr relays an internet room's code is announced on: Fray's own
+/// three and some more, since a relay can refuse some networks or time out.
+/// Only the encrypted offer and answer pass through them, never the game.
+pub const DEFAULT_RELAYS: [&str; 6] = [
+    "wss://relay.damus.io",
+    "wss://nos.lol",
+    "wss://relay.primal.net",
+    "wss://nostr.mom",
+    "wss://relay.nostr.net",
+    "wss://offchain.pub",
+];
+/// The relay file in the data folder: one `wss://` address per line, `#`
+/// starts a comment. It replaces the defaults.
+pub const RELAY_FILE: &str = "relays.txt";
+
+/// The relay list in `text` (a relays.txt or a comma-separated list): every
+/// `wss://` or `ws://` address, in order, without repeats.
+pub fn parse_relays(text: &str) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for line in text.lines() {
+        let line = line.split('#').next().unwrap_or("");
+        for item in line.split(',') {
+            let url = item.trim().trim_end_matches('/');
+            if (url.starts_with("wss://") || url.starts_with("ws://"))
+                && !url.ends_with("://")
+                && !out.iter().any(|u| u == url)
+            {
+                out.push(url.to_owned());
+            }
+        }
+    }
+    out
+}
+/// The relays to use: `PECK_RELAYS` (comma-separated), else `relays.txt` in
+/// the data folder, else [`DEFAULT_RELAYS`].
+pub fn relays(path: &Path) -> Vec<String> {
+    if let Ok(list) = std::env::var("PECK_RELAYS") {
+        let list = parse_relays(&list);
+        if !list.is_empty() {
+            return list;
+        }
+    }
+    if let Ok(text) = std::fs::read_to_string(path.join(RELAY_FILE)) {
+        let list = parse_relays(&text);
+        if !list.is_empty() {
+            return list;
+        }
+    }
+    DEFAULT_RELAYS.iter().map(|s| (*s).to_owned()).collect()
+}
+/// A typed room code, cleaned to Fray's six letters, if it is one.
+pub fn room_code(text: &str) -> Option<String> {
+    net::room::normalize_code(text)
+}
+/// A room code as shown: two groups of three (`KMT RWX`).
+pub fn show_code(code: &str) -> String {
+    net::room::display_code(code)
+}
+/// [`config`] for an internet room: the code goes out on the relays (and the
+/// LAN beacon too, if `beacon`), and STUN finds this machine's public address.
+pub fn online_config(path: &Path, seats: u8, beacon: bool) -> net::NetConfig {
+    let mut cfg = net::NetConfig::new(path, app_tag());
+    cfg.relays = relays(path);
+    cfg.relay_fallback = false;
+    cfg.max_room_players = seats;
+    cfg.lossy_send_queue_bytes = 2112;
+    cfg.host_has_player = false;
+    cfg.lan_beacon = beacon;
+    cfg
+}
+fn app_tag() -> String {
+    format!("pecking-order/{VERSION}")
+}
 pub fn config(path: &Path, seats: u8, beacon: bool) -> net::NetConfig {
-    let mut cfg = net::NetConfig::new(path, format!("pecking-order/{VERSION}")).lan_only();
+    let mut cfg = net::NetConfig::new(path, app_tag()).lan_only();
     cfg.max_room_players = seats;
     cfg.lossy_send_queue_bytes = 2112;
     cfg.host_has_player = false;
@@ -183,34 +256,47 @@ pub struct Host {
     characters: BTreeMap<u64, u8>,
     round: u16,
     pub notices: Vec<String>,
+    /// An internet room: its code is announced on the relays.
+    online: bool,
+    /// The room code, once the host is listening.
+    code: Option<String>,
 }
 impl Host {
     pub fn open(path: &Path, rules: Rules, beacon: bool, seed: u64) -> Result<Self> {
         let runner = Runner::new(path, rules, seed)?;
         let identity = net::Identity::load_or_create(path)?;
         Ok(Self::open_with_runner(
-            path, rules, beacon, runner, &identity,
+            path, rules, beacon, false, runner, &identity,
         ))
     }
-    pub fn open_desktop(path: &Path, rules: Rules, seed: u64) -> Result<Self> {
+    /// A room hosted from the game window, on the LAN, and with `online` on
+    /// the internet too, by its room code.
+    pub fn open_desktop(path: &Path, rules: Rules, seed: u64, online: bool) -> Result<Self> {
         let runner = Runner::new_optional(path, rules, seed)?;
         let identity =
             net::Identity::load_or_create(path).unwrap_or_else(|_| net::Identity::ephemeral());
-        Ok(Self::open_with_runner(path, rules, true, runner, &identity)
-            .single_match()
-            .with_grid_lobby())
+        Ok(
+            Self::open_with_runner(path, rules, true, online, runner, &identity)
+                .single_match()
+                .with_grid_lobby(),
+        )
     }
     fn open_with_runner(
         path: &Path,
         rules: Rules,
         beacon: bool,
+        online: bool,
         runner: Runner,
         identity: &net::Identity,
     ) -> Self {
         // Bots fill seats too: only the rest are open to people. The
         // transport needs room for at least two.
         let humans = rules.seats.saturating_sub(rules.bots).max(2);
-        let cfg = config(path, humans, beacon);
+        let cfg = if online {
+            online_config(path, humans, beacon)
+        } else {
+            config(path, humans, beacon)
+        };
         let handle = net::host(
             &cfg,
             identity,
@@ -219,6 +305,10 @@ impl Host {
                 max_players: humans,
             },
         );
+        Self::with_handle(rules, runner, handle, online)
+    }
+    fn with_handle(rules: Rules, runner: Runner, handle: net::HostHandle, online: bool) -> Self {
+        let humans = rules.seats.saturating_sub(rules.bots).max(2);
         Self {
             runner,
             handle,
@@ -233,7 +323,17 @@ impl Host {
             characters: BTreeMap::new(),
             round: 1,
             notices: vec![],
+            online,
+            code: None,
         }
+    }
+    /// An internet room's code, once it is live.
+    pub fn room_code(&self) -> Option<&str> {
+        self.code.as_deref().filter(|_| self.online)
+    }
+    /// For an internet room: relays reached, of those tried.
+    pub fn relays_connected(&self) -> Option<(usize, usize)> {
+        self.online.then(|| self.handle.relays_connected())
     }
     /// Desktop rooms host one match. Dedicated rooms keep their existing lifecycle.
     pub fn single_match(mut self) -> Self {
@@ -325,7 +425,14 @@ impl Host {
         let finished = self.finished();
         while let Some(event) = self.handle.poll() {
             match event {
-                HostEvent::Ready { .. } => self.notices.push("LAN room open".into()),
+                HostEvent::Ready { code } => {
+                    self.notices.push(if self.online {
+                        format!("Internet room open: code {}", show_code(&code))
+                    } else {
+                        "LAN room open".into()
+                    });
+                    self.code = Some(code);
+                }
                 HostEvent::Failed { reason } => return Err(format!("Host closed: {reason}").into()),
                 HostEvent::PeerJoined { peer, .. } if finished => {
                     self.handle
@@ -546,6 +653,16 @@ impl Client {
             token,
         ))
     }
+    /// Join an internet room by its code, through the relays.
+    pub fn code(path: &Path, code: &str) -> Self {
+        let mut client = Self::from_handle(net::join(
+            &online_config(path, 16, false),
+            &net::Identity::ephemeral(),
+            code,
+        ));
+        client.status = "Looking for the room on the relays…".into();
+        client
+    }
     pub fn from_handle(handle: net::ClientHandle) -> Self {
         Self {
             handle,
@@ -568,7 +685,7 @@ impl Client {
             match e {
                 ClientEvent::Progress { stage } => {
                     self.status = match stage {
-                        net::JoinStage::Preparing => "Preparing the LAN connection…",
+                        net::JoinStage::Preparing => "Preparing the connection…",
                         net::JoinStage::FindingHost => "Looking for the host…",
                         net::JoinStage::Connecting => "Connecting to the host…",
                         net::JoinStage::Handshake => "Checking the room invite…",
@@ -643,6 +760,22 @@ impl Client {
                         net::FailReason::Network(detail) if detail.starts_with("endpoint: ") => {
                             eprintln!("LAN socket setup failed: {detail}");
                             "LAN play couldn’t start on this device. Check network settings or choose Main menu for a local race.".into()
+                        }
+                        net::FailReason::BadCode => {
+                            "That isn’t a room code. Codes are six letters, like KMT RWX.".into()
+                        }
+                        net::FailReason::RelayUnreachable => {
+                            "Couldn’t reach any relay. Check the internet connection, or list other relays in relays.txt.".into()
+                        }
+                        net::FailReason::NoAnswer => {
+                            "No room answered that code. Check it with the host: a code changes when its room closes.".into()
+                        }
+                        net::FailReason::RoomFull => "Room full: no seat is free.".into(),
+                        net::FailReason::RoomClosed => {
+                            "That room’s match has started. Join when it’s back in its lobby.".into()
+                        }
+                        net::FailReason::VersionMismatch => {
+                            "The host runs another version of Pecking Order. Both need the same one.".into()
                         }
                         other => other.to_string().into(),
                     });
@@ -743,6 +876,91 @@ impl Browse {
 mod tests {
     use super::*;
 
+    #[test]
+    fn relay_lists_parse_from_a_file_or_a_comma_list() {
+        let file = "# my relays\nwss://relay.example.org/\n\n  wss://two.example.net # backup\nhttps://not.a.relay\nwss://relay.example.org\n";
+        assert_eq!(
+            parse_relays(file),
+            ["wss://relay.example.org", "wss://two.example.net"]
+        );
+        assert_eq!(
+            parse_relays("wss://a.example, ws://b.example ,wss://"),
+            ["wss://a.example", "ws://b.example"]
+        );
+        assert!(parse_relays("").is_empty());
+        assert!(DEFAULT_RELAYS.len() > 3);
+        let dir = std::env::temp_dir().join(format!("peck-relays-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        assert_eq!(relays(&dir).len(), DEFAULT_RELAYS.len());
+        std::fs::write(dir.join(RELAY_FILE), "wss://mine.example\n").unwrap();
+        if std::env::var("PECK_RELAYS").is_err() {
+            assert_eq!(relays(&dir), ["wss://mine.example"]);
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+    /// Host and join an internet room by its code, through an in-memory relay
+    /// (no internet), as two machines would through the public ones.
+    #[test]
+    fn a_rider_joins_an_internet_room_by_its_code() {
+        let dir = std::env::temp_dir().join(format!("peck-code-room-{}", std::process::id()));
+        let hub = net::relay::FakeRelayHub::new();
+        let rules = Rules::default();
+        let mut cfg = online_config(&dir, 4, false);
+        cfg.relays.clear();
+        cfg.stun.clear();
+        let handle = net::host_with_relay(
+            &cfg,
+            &net::Identity::ephemeral(),
+            net::RoomInfo {
+                name: "Code room".into(),
+                max_players: 4,
+            },
+            Some(Box::new(hub.client())),
+        );
+        let runner = Runner::new_optional(&dir, rules, 7).unwrap();
+        let mut host = Host::with_handle(rules, runner, handle, true);
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let code = loop {
+            host.poll().unwrap();
+            if let Some(code) = host.room_code() {
+                break code.to_owned();
+            }
+            assert!(Instant::now() < deadline, "the room never opened");
+            std::thread::sleep(Duration::from_millis(2));
+        };
+        assert_eq!(
+            room_code(&show_code(&code).to_lowercase()),
+            Some(code.clone())
+        );
+        assert!(host.notices.iter().any(|n| n.contains(&show_code(&code))));
+        let mut client = Client::from_handle(net::join_with_relay(
+            &cfg,
+            &net::Identity::ephemeral(),
+            &code,
+            Box::new(hub.client()),
+        ));
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while client.id.is_none() {
+            host.poll().unwrap();
+            client.poll().unwrap();
+            assert!(
+                Instant::now() < deadline,
+                "no seat by code: {}",
+                client.status
+            );
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        assert_eq!(host.riders(), 1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+    #[test]
+    fn typed_room_codes_are_cleaned_and_shown_in_two_groups() {
+        let code = room_code(" kmt-rwx ").expect("a code");
+        assert_eq!(code.len(), 6);
+        assert_eq!(show_code(&code).len(), 7);
+        assert!(room_code("12.34.56.78:9000").is_none());
+        assert!(room_code("KMT").is_none());
+    }
     #[test]
     fn repeated_lan_inputs_keep_the_canonical_recording_bytes() {
         let bytes = encode(&Inputs {

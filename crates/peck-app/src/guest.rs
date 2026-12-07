@@ -17,6 +17,8 @@ pub enum Door {
     Dial(SocketAddr, String),
     /// A room found on the LAN.
     Room(SocketAddr),
+    /// An internet room, by its code.
+    Code(String),
     /// A seat in the game on this machine (a course), as this rider id.
     Local(u64),
 }
@@ -77,6 +79,7 @@ impl Guest {
             Door::Room(addr) => {
                 Link::Searching(Browse::new(data).map_err(|e| e.to_string())?, *addr)
             }
+            Door::Code(code) => Link::Joined(Client::code(data, code).with_character(character)),
             Door::Local(id) => Link::Local {
                 id: *id,
                 view: ClientView::default(),
