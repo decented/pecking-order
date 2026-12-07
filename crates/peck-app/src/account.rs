@@ -35,13 +35,9 @@ pub const SIGNIN_ORIGIN: &str = "https://decented.org";
 /// follows only `https://` callbacks today, so this one is dropped and the
 /// player comes back by hand; the sign-in completes over the relay anyway.
 pub const SIGNIN_CALLBACK: &str = "pecking-order://signin";
-/// Sign in with Signet tries these first, in order (relay.primal.net is My
-/// Signet's own), then the player's relays. As Twang Thang and Stampede.
-pub const SIGNIN_RELAYS: [&str; 3] = [
-    "wss://relay.primal.net",
-    "wss://nos.lol",
-    "wss://relay.damus.io",
-];
+/// Sign in with Signet tries these first by default, then the player's game
+/// relays. The player chooses both on Settings → Relays.
+pub use crate::relays::DEFAULT_SIGNIN as SIGNIN_RELAYS;
 /// Internet rooms need a signed-in, attested player. Off: anyone with the
 /// code may host or join, as before. Turn on to match Twang Thang and
 /// Stampede, which both require it.
@@ -93,6 +89,11 @@ pub struct Checked {
 pub struct Account {
     data_dir: PathBuf,
     relays: Vec<String>,
+    /// Where Sign in with My Signet looks first (Settings → Relays).
+    signin_relays: Vec<String>,
+    /// The relay lists changed while a sign-in or pairing was under way:
+    /// re-open on them once it ends.
+    relays_pending: bool,
     identity: Identity,
     signet: Signet,
     fake_net: Option<FakeNetwork>,
@@ -118,7 +119,7 @@ pub struct Account {
     lookup: Option<(PublicKey, Task<Option<String>>)>,
 }
 
-fn signet_config(dir: &Path, relays: &[String]) -> SignetConfig {
+fn signet_config(dir: &Path, relays: &[String], signin_relays: &[String]) -> SignetConfig {
     let mut c = SignetConfig::new(
         dir.join("signet"),
         APP_ID,
@@ -126,7 +127,7 @@ fn signet_config(dir: &Path, relays: &[String]) -> SignetConfig {
         Some(SIGNIN_CALLBACK.to_string()),
     );
     c.signin_origin = Some(SIGNIN_ORIGIN.to_string());
-    c.signin_relays = SIGNIN_RELAYS.map(String::from).to_vec();
+    c.signin_relays = signin_relays.to_vec();
     if !relays.is_empty() {
         c.relays = relays.to_vec();
     }
@@ -141,12 +142,57 @@ fn load_identity(dir: &Path) -> Identity {
 }
 
 impl Account {
-    /// Live: the player's relays (relays.txt, else the defaults).
-    pub fn open(data_dir: &Path) -> Account {
-        let relays = peck_session::relays(data_dir);
+    /// Live, on the player's relays (Settings → Relays).
+    pub fn open(data_dir: &Path, relays: &crate::relays::Relays) -> Account {
         let identity = load_identity(data_dir);
-        let signet = Signet::open(signet_config(data_dir, &relays), identity.keys().clone());
-        Self::assemble(data_dir, relays, identity, signet, None)
+        let signet = Signet::open(
+            signet_config(data_dir, relays.game(), relays.signin()),
+            identity.keys().clone(),
+        );
+        let mut a = Self::assemble(data_dir, relays.game().to_vec(), identity, signet, None);
+        a.signin_relays = relays.signin().to_vec();
+        a
+    }
+
+    /// The player changed the relay lists: use them from now on. Re-opens the
+    /// My Signet connection on them (the session resumes), or waits until a
+    /// sign-in or contacts pairing under way has ended.
+    pub fn use_relays(&mut self, game: &[String], signin: &[String]) {
+        if self.relays == game && self.signin_relays == signin {
+            return;
+        }
+        self.relays = game.to_vec();
+        self.signin_relays = signin.to_vec();
+        self.relays_pending = true;
+        self.reopen_if_idle();
+    }
+
+    fn reopen_if_idle(&mut self) {
+        if !self.relays_pending || self.sign_in.is_some() || self.pairing.is_some() {
+            return;
+        }
+        self.relays_pending = false;
+        let keys = self.identity.keys().clone();
+        self.signet = match &self.fake_net {
+            // The stand-in network has only its own relay.
+            Some(net) => {
+                Signet::with_connector(fake_config(&self.data_dir), keys, Arc::new(net.clone()))
+            }
+            None => Signet::open(
+                signet_config(&self.data_dir, &self.relays, &self.signin_relays),
+                keys,
+            ),
+        };
+        self.inbox = None;
+        self.profile_task = None;
+        self.contacts_task = None;
+        self.sends.clear();
+        self.lookup = None;
+        if self.signed_in() {
+            self.signed_in_now();
+        } else {
+            self.publish_inbox_relays();
+        }
     }
 
     /// On an in-memory relay network, with a stand-in My Signet serving
@@ -183,6 +229,8 @@ impl Account {
         let mut a = Account {
             data_dir: data_dir.to_owned(),
             relays,
+            signin_relays: SIGNIN_RELAYS.map(String::from).to_vec(),
+            relays_pending: false,
             identity,
             signet,
             fake_net,
@@ -411,7 +459,10 @@ impl Account {
             Some(net) => {
                 Signet::with_connector(fake_config(&self.data_dir), keys, Arc::new(net.clone()))
             }
-            None => Signet::open(signet_config(&self.data_dir, &self.relays), keys),
+            None => Signet::open(
+                signet_config(&self.data_dir, &self.relays, &self.signin_relays),
+                keys,
+            ),
         };
     }
 
@@ -649,6 +700,7 @@ impl Account {
     pub fn poll(&mut self) {
         self.poll_sign_in();
         self.poll_pairing();
+        self.reopen_if_idle();
         if let Some(t) = &self.profile_task
             && t.poll().is_some()
         {
@@ -721,7 +773,7 @@ const FAKE_RELAY: &str = fake_signer::FAKE_RELAY;
 const FAKE_RELAY: &str = "wss://fake-signet.invalid";
 
 fn fake_config(dir: &Path) -> SignetConfig {
-    let mut cfg = signet_config(dir, &[FAKE_RELAY.to_string()]);
+    let mut cfg = signet_config(dir, &[FAKE_RELAY.to_string()], &[]);
     cfg.fetch_timeout = std::time::Duration::from_millis(400);
     // The fake network has only its own relay.
     cfg.signin_relays = Vec::new();
@@ -801,7 +853,7 @@ fn friendly(reason: &str) -> String {
     } else if reason.contains("install's key") || reason.contains("install key") {
         "Couldn't start the sign-in on this computer. Try again.".into()
     } else if reason.contains("relays") {
-        "Couldn't reach the relays. Check your connection and try again.".into()
+        "Couldn't reach the relays. Check your connection, or choose other relays in Settings → Relays.".into()
     } else {
         reason.to_string()
     }
@@ -895,6 +947,29 @@ mod tests {
         // And a sign-in after that works on the new key, the QR way too.
         sign_in(&mut a, true);
         assert!(a.attested());
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn new_relays_apply_at_once_and_keep_the_player_signed_in() {
+        let d = dir("relays");
+        let net = FakeNetwork::new();
+        let mut a = Account::with_fake_network(&d, net.clone(), Some("Alex"));
+        sign_in(&mut a, false);
+        let id = a.identity_for_play().expect("attested").pubkey();
+        let game = vec!["wss://relay.example.com".to_owned()];
+        a.use_relays(&game, &[]);
+        assert!(!a.relays_pending, "re-opened at once while idle");
+        assert!(a.attested(), "the session resumes on the new relays");
+        assert_eq!(a.identity_for_play().unwrap().pubkey(), id, "same key");
+        // During a sign-in, the change waits for it to end.
+        a.sign_out();
+        a.begin_sign_in(false);
+        a.use_relays(&["wss://other.example.com".to_owned()], &[]);
+        assert!(a.relays_pending);
+        a.cancel_sign_in();
+        a.poll();
+        assert!(!a.relays_pending, "applied once the sign-in ended");
         let _ = std::fs::remove_dir_all(&d);
     }
 

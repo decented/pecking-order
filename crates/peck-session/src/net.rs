@@ -125,6 +125,7 @@ pub fn parse_relays(text: &str) -> Vec<String> {
             let url = item.trim().trim_end_matches('/');
             if (url.starts_with("wss://") || url.starts_with("ws://"))
                 && !url.ends_with("://")
+                && !is_private_relay(url)
                 && !out.iter().any(|u| u == url)
             {
                 out.push(url.to_owned());
@@ -132,6 +133,17 @@ pub fn parse_relays(text: &str) -> Vec<String> {
         }
     }
     out
+}
+/// The owner's private signer relay takes only the signer's own kinds: it
+/// must never be in a game's relay list, even a hand-edited one.
+fn is_private_relay(url: &str) -> bool {
+    let rest = url.split_once("://").map_or(url, |(_, r)| r);
+    let authority = rest.split('/').next().unwrap_or(rest);
+    let host = authority
+        .rsplit_once(':')
+        .map_or(authority, |(h, _)| h)
+        .to_ascii_lowercase();
+    host == "relay.decented.org" || host.ends_with(".relay.decented.org")
 }
 /// The relays to use: `PECK_RELAYS` (comma-separated), else `relays.txt` in
 /// the data folder, else [`DEFAULT_RELAYS`].
@@ -861,7 +873,7 @@ impl Client {
                             "That isn’t a room code. Codes are six letters, like KMT RWX.".into()
                         }
                         net::FailReason::RelayUnreachable => {
-                            "Couldn’t reach any relay. Check the internet connection, or list other relays in relays.txt.".into()
+                            "Couldn’t reach any relay. Check the internet connection, or choose other relays in Settings → Relays.".into()
                         }
                         net::FailReason::NoAnswer => {
                             "No room answered that code. Check it with the host: a code changes when its room closes.".into()
