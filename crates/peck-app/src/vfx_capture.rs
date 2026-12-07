@@ -719,10 +719,15 @@ fn capture_readability() -> Result<()> {
     };
     for map in [ArenaId::Coop, ArenaId::RedGorge, ArenaId::Thornwatch] {
         let name = format!("{map:?}").to_lowercase();
-        for (view, start, yaw) in [(0, Vec3::new(0., 0., -60.), 0f32), (1, Vec3::new(-40., 0., 20.), 1.9)] {
+        for (view, start, yaw) in [
+            (0, Vec3::new(0., 0., -60.), 0f32),
+            (1, Vec3::new(-40., 0., 20.), 1.9),
+        ] {
             let mut snap = arena();
             snap.arena.map = map;
-            let Some(own) = ground(map, start) else { continue };
+            let Some(own) = ground(map, start) else {
+                continue;
+            };
             snap.own.pos = own;
             snap.own.yaw = (yaw / std::f32::consts::PI * 32767.) as _;
             let ahead = Vec3::new(yaw.sin(), 0., yaw.cos());

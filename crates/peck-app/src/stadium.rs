@@ -839,6 +839,7 @@ pub(super) fn trackside(v: &mut Vec<Vertex>) {
     cover_skins(v);
     sponsor_boards(v);
     outside_life(v);
+    salt_flats_outskirts(v);
 }
 /// Fill the bleachers with fans, leaving gaps. Returns the number of figures.
 pub(super) fn crowd(v: &mut Vec<Vertex>) -> usize {
@@ -5084,8 +5085,44 @@ pub(super) fn dressing(v: &mut Vec<Vertex>, map: peck_session::ArenaId) {
         }
         // Every detail level draws the courses: see `landscape`.
         ArenaId::Gallery | ArenaId::GorgeRun | ArenaId::Narrows => {}
+        // The Coop's tail is `trackside`, which brings its own outskirts.
         ArenaId::Coop => {}
     }
+}
+
+/// The salt flats round the Coop: saguaros, scrub, rock piles and dead trees
+/// well out past the outer oval, the towers and the paddock, so the desert
+/// beyond the stands isn't bare sand.
+fn salt_flats_outskirts(v: &mut Vec<Vertex>) {
+    use super::gorge_props::Prop;
+    const KINDS: [(Prop, f32, f32); 8] = [
+        (Prop::SaguaroA, 2.2, 3.4),
+        (Prop::SaguaroB, 2.2, 3.4),
+        (Prop::SaguaroA, 1.8, 2.6),
+        (Prop::Scrub, 2.6, 3.8),
+        (Prop::RocksB, 3.0, 5.0),
+        (Prop::RocksA, 2.4, 3.6),
+        (Prop::DeadTree, 2.0, 2.8),
+        (Prop::PricklyPear, 2.4, 3.2),
+    ];
+    let mut spots: Vec<(Prop, Vec3, f32, f32)> = Vec::new();
+    for i in 0..220u32 {
+        let a = rnd3(i, 1, 131) * std::f32::consts::TAU;
+        // An ellipse round the stadium: 175 m across the sides, 230 m past the ends.
+        let r = 1. + 0.65 * rnd3(i, 2, 131);
+        let p = Vec3::new(a.cos() * 175. * r, -0.2, a.sin() * 230. * r);
+        if p.length() > 400. || spots.iter().any(|s| (s.1 - p).length() < 9.) {
+            continue;
+        }
+        let (prop, lo, hi) = KINDS[mix32(i ^ 0x3C3C) as usize % KINDS.len()];
+        spots.push((
+            prop,
+            p,
+            rnd3(i, 3, 131) * 6.28,
+            lerp(lo, hi, rnd3(i, 4, 131)),
+        ));
+    }
+    super::gorge_props::scatter(v, &spots);
 }
 
 #[cfg(test)]
