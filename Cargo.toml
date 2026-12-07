@@ -2,7 +2,7 @@
 members = ["crates/peck-core", "crates/peck-session", "crates/peck-app"]
 resolver = "2"
 [workspace.package]
-version = "0.9.52"
+version = "0.9.53"
 edition = "2024"
 [workspace.dependencies]
 fray-net = { git = "https://github.com/forgesworn/fray", rev = "7943b249bebcb32c6e7d892dbd4f554a8715ca23" }
