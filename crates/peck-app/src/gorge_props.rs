@@ -246,3 +246,42 @@ pub(super) fn scatter(v: &mut Vec<Vertex>, spots: &[(Prop, Vec3, f32, f32)]) {
         }
     }
 }
+
+/// Red Gorge's landmark formations, built in Blender by
+/// `tools/red_gorge_landmarks.py`: an arch, a balanced rock, a butte, a
+/// cluster of spires and a fin.
+#[derive(Clone, Copy)]
+pub(super) enum Landmark {
+    Arch,
+    BalancedRock,
+    Butte,
+    Spires,
+    Fin,
+}
+const LANDMARKS: [&[u8]; 5] = [
+    include_bytes!("../../../assets/runtime/landmarks/arch.glb"),
+    include_bytes!("../../../assets/runtime/landmarks/balanced-rock.glb"),
+    include_bytes!("../../../assets/runtime/landmarks/butte.glb"),
+    include_bytes!("../../../assets/runtime/landmarks/spires.glb"),
+    include_bytes!("../../../assets/runtime/landmarks/fin.glb"),
+];
+
+/// Stand landmark formations at render-space spots (`which`, foot, yaw, scale).
+pub(super) fn landmarks(v: &mut Vec<Vertex>, spots: &[(Landmark, Vec3, f32, f32)]) {
+    for &(which, at, yaw, scale) in spots {
+        let m = Mat4::from_scale_rotation_translation(
+            Vec3::splat(scale),
+            Quat::from_rotation_y(yaw),
+            at,
+        );
+        for (p, n, rgb) in load(LANDMARKS[which as usize]) {
+            v.push(Vertex {
+                crease: [255, 255, 255, 0],
+                p: m.transform_point3(p).to_array(),
+                n: m.transform_vector3(n).normalize_or_zero().to_array(),
+                rgb,
+                kind: 4.,
+            });
+        }
+    }
+}

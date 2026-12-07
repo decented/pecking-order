@@ -4454,6 +4454,21 @@ fn gorge_outside(v: &mut Vec<Vertex>) {
         }
         super::gorge_props::scatter(v, &spots);
     }
+    // Landmark formations between the hoodoo ring and the cliffs (which start ~135 m out).
+    {
+        use super::gorge_props::Landmark;
+        super::gorge_props::landmarks(
+            v,
+            &[
+                (Landmark::Arch, Vec3::new(-122., -3., 8.), 1.57, 0.75),
+                (Landmark::Fin, Vec3::new(122., -3., -20.), 1.57, 0.55),
+                (Landmark::Spires, Vec3::new(104., -3., 78.), 2.2, 0.8),
+                (Landmark::BalancedRock, Vec3::new(108., -3., -84.), 0.9, 0.8),
+                (Landmark::Fin, Vec3::new(-104., -3., -86.), 2.4, 0.5),
+                (Landmark::Spires, Vec3::new(-100., -3., 88.), 4.0, 0.7),
+            ],
+        );
+    }
     for i in 0..16u32 {
         let z = lerp(-112., 112., rnd3(i, 1, 71));
         let x = (73. + 22. * rnd3(i, 2, 71)) * if i % 2 == 0 { 1. } else { -1. };
