@@ -3382,11 +3382,15 @@ fn ground_noise(p: Vec3, cell: f32, salt: u32) -> f32 {
         sz,
     )
 }
-/// Weathered slickrock over a top face: a grid of cells tinted by two octaves of noise into
-/// pale dust, bare rock and dark varnish, with drifted sand in the low patches and loose
-/// stones lying flat. Everything stays within 4.5 cm of the face.
-fn slickrock_cap(v: &mut Vec<Vertex>, poly: &Poly, shale: bool, salt: u32) {
-    const CELL: f32 = 1.3;
+/// Cover a face with a grid of cells `cell` metres across, `lift` proud of it, each corner
+/// coloured by `tint`, inset 6 cm from the edges.
+fn tinted_cells(
+    v: &mut Vec<Vertex>,
+    poly: &Poly,
+    cell: f32,
+    lift: f32,
+    tint: &dyn Fn(Vec3) -> Paint,
+) {
     let n = poly.n;
     let rim = inset(&poly.pts, n, 0.06);
     let u = n.cross(Vec3::Z).normalize_or(Vec3::X);
@@ -3402,6 +3406,44 @@ fn slickrock_cap(v: &mut Vec<Vertex>, poly: &Poly, shale: bool, salt: u32) {
             )
         },
     );
+    let mut a = u0;
+    while a < u1 {
+        let strip = clip(&clip(&rim, &|p| p.dot(u) - a), &|p| a + cell - p.dot(u));
+        let mut b = w0;
+        while b < w1 && strip.len() >= 3 {
+            let piece = clip(&clip(&strip, &|p| p.dot(w) - b), &|p| b + cell - p.dot(w));
+            if piece.len() >= 3 {
+                let pts: Vec<Vec3> = piece.iter().map(|p| *p + n * lift).collect();
+                let cols: Vec<Paint> = piece.iter().map(|p| tint(*p)).collect();
+                gpoly(v, &pts, &cols, GROUND, n);
+            }
+            b += cell;
+        }
+        a += cell;
+    }
+}
+/// Rammed earth on a ridden ramp: faint courses and rain streaks in colour only, flush to
+/// 1.5 cm, so the riding surface reads as clean as before.
+fn earth_face(v: &mut Vec<Vertex>, poly: &Poly) {
+    let base = [0.80, 0.64, 0.45];
+    let along = Vec3::Y.cross(poly.n).normalize_or(Vec3::X);
+    tinted_cells(v, poly, 1.1, 0.015, &|p| {
+        let course = (p.y * 2.6 + 0.6 * ground_noise(p, 3., 31)).fract();
+        let band = if course < 0.12 { 0.9 } else { 1.0 };
+        let streak = ground_noise(Vec3::new(p.dot(along), 0., p.y * 0.15), 0.9, 32);
+        let patch = ground_noise(p, 5., 33);
+        shade(
+            mixc(base, [0.70, 0.50, 0.36], 0.5 * patch),
+            band * (0.9 + 0.14 * streak),
+        )
+    });
+}
+/// Weathered slickrock over a top face: a grid of cells tinted by two octaves of noise into
+/// pale dust, bare rock and dark varnish, with drifted sand in the low patches and loose
+/// stones lying flat. Everything stays within 4.5 cm of the face.
+fn slickrock_cap(v: &mut Vec<Vertex>, poly: &Poly, shale: bool, salt: u32) {
+    const CELL: f32 = 1.3;
+    let n = poly.n;
     let (dust, bare, varnish) = if shale {
         ([0.90, 0.76, 0.58], [0.78, 0.60, 0.46], [0.58, 0.42, 0.34])
     } else {
@@ -3420,21 +3462,7 @@ fn slickrock_cap(v: &mut Vec<Vertex>, poly: &Poly, shale: bool, salt: u32) {
         };
         (shade(c, 0.95 + 0.1 * fine), t)
     };
-    let mut a = u0;
-    while a < u1 {
-        let strip = clip(&clip(&rim, &|p| p.dot(u) - a), &|p| a + CELL - p.dot(u));
-        let mut b = w0;
-        while b < w1 && strip.len() >= 3 {
-            let cell = clip(&clip(&strip, &|p| p.dot(w) - b), &|p| b + CELL - p.dot(w));
-            if cell.len() >= 3 {
-                let pts: Vec<Vec3> = cell.iter().map(|p| *p + n * 0.024).collect();
-                let cols: Vec<Paint> = cell.iter().map(|p| tint(*p).0).collect();
-                gpoly(v, &pts, &cols, GROUND, n);
-            }
-            b += CELL;
-        }
-        a += CELL;
-    }
+    tinted_cells(v, poly, 1.3, 0.024, &|p| tint(p).0);
     // Loose stones and sand-blown plates, kept off the edges.
     let inner = inset(&poly.pts, n, 0.6);
     let inside = |p: Vec3| {
@@ -4842,6 +4870,15 @@ fn savanna_skins(v: &mut Vec<Vertex>) {
     rock_skins(v, map);
     let hulls = map.hulls();
     for (i, h) in hulls.iter().enumerate() {
+        if h.kind == "dune" && h.name.starts_with("Outpost_surf") {
+            // The aqueduct approaches carry the route paint, a gameplay cue: they stay bare.
+            for poly in exposed(hulls, i) {
+                if poly.n.y > -0.5 {
+                    earth_face(v, &poly);
+                }
+            }
+            continue;
+        }
         let masonry = h.kind == "masonry" && !h.name.starts_with("Kopje");
         let tin = h.kind == "tin";
         if h.name.starts_with("COL_") || !(masonry || tin) {
