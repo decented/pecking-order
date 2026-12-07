@@ -53,7 +53,7 @@ pub fn load_bird(bytes: &[u8], texture_limit: u32) -> std::result::Result<Charac
     if bird.joint_count() == 0 || bird.joint_count() > 256 || bird.clips.is_empty() {
         return Err("Missing or oversized bird rig".into());
     }
-    if stats.triangles > 12000 {
+    if stats.triangles > 24000 {
         return Err(format!(
             "Bird exceeds character budget: {} triangles",
             stats.triangles

@@ -108,6 +108,25 @@ fn capture_gorge() -> Result<()> {
     )
 }
 
+/// The first gorge rockfall coming down, frame by frame from the saddle:
+/// it falls as the ride passes 250 m, at 22 m/s (about 2.7 ticks a metre).
+/// `PECK_CAPTURE_DIR=... cargo test --release -p pecking-order capture_rockfall -- --ignored`
+#[test]
+#[ignore = "requires a GPU and PECK_CAPTURE_DIR"]
+fn capture_rockfall() -> Result<()> {
+    let marks: Vec<(f32, String)> = [0., 3., 6., 9., 12., 15., 18., 22., 28., 36., 48.]
+        .into_iter()
+        .map(|m| (250.2 + m, format!("rockfall-{:03}", (m * 2.73) as u32)))
+        .collect();
+    let marks: Vec<(f32, &str)> = marks.iter().map(|(m, n)| (*m, n.as_str())).collect();
+    ride_and_capture(
+        ArenaId::GorgeRun,
+        (Vec3::new(-3., 40., 250.), Vec3::new(-3., 0., 197.)),
+        &marks,
+        &[],
+    )
+}
+
 /// Ride `map`'s line at 22 m/s, shooting a view at each mark, after an
 /// overview from `overview` (eye, target, game space). Rockfalls listed in
 /// `smash` break as the ride passes the given progress.
@@ -276,6 +295,27 @@ fn ride(
         }
         let time = authority::Time::at_tick(u64::from(game.tick_no) + 1, HZ).unwrap();
         game.tick(time).unwrap();
+        // With PECK_ROCK_SIDE set, the first rockfall from a fixed spot
+        // beside the line, every few ticks as it comes down.
+        if std::env::var_os("PECK_ROCK_SIDE").is_some()
+            && let BoulderState::Down { since, .. } = game.gallery_view().unwrap().boulders[0]
+        {
+            let age = game.tick_no - since;
+            if age % 6 == 0 && age <= 96 {
+                let b = &l.boulders[0];
+                let across = Vec3::new(b.dir.z, 0., -b.dir.x);
+                let snap_now = snap(&game);
+                shoot(
+                    &snap_now,
+                    Camera::Vantage {
+                        eye: graphics(b.at - b.dir * 30. + across * 4. + Vec3::Y * 4.),
+                        target: graphics(b.at + Vec3::Y * 6.),
+                        fov: 60.,
+                    },
+                    &format!("rock-side-{age:03}"),
+                )?;
+            }
+        }
         // Knock down the first target in the sweeper, to see it fall.
         let view = game.gallery_view().unwrap();
         if !killed
@@ -332,6 +372,21 @@ fn ride(
                     },
                     &format!("npc-{}-{i:02}-{kind}-{label}", map_name(map)),
                 )?;
+                // How the baddie reads at play range, from the rider's side.
+                if label == "up-18" {
+                    for range in [8., 20.] {
+                        let eye = place + from * range + side * range * 0.15 + Vec3::Y * 1.6;
+                        shoot(
+                            &s,
+                            Camera::Vantage {
+                                eye: graphics(eye),
+                                target: graphics(place + Vec3::Y * 0.8),
+                                fov: 60.,
+                            },
+                            &format!("npc-{}-{i:02}-{kind}-range-{range:02}", map_name(map)),
+                        )?;
+                    }
+                }
             }
         }
         let Some(&(mark, name)) = marks.get(next) else {
