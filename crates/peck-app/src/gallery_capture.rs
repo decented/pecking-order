@@ -332,6 +332,21 @@ fn ride(
                     },
                     &format!("npc-{}-{i:02}-{kind}-{label}", map_name(map)),
                 )?;
+                // How the baddie reads at play range, from the rider's side.
+                if label == "up-18" {
+                    for range in [8., 20.] {
+                        let eye = place + from * range + side * range * 0.15 + Vec3::Y * 1.6;
+                        shoot(
+                            &s,
+                            Camera::Vantage {
+                                eye: graphics(eye),
+                                target: graphics(place + Vec3::Y * 0.8),
+                                fov: 60.,
+                            },
+                            &format!("npc-{}-{i:02}-{kind}-range-{range:02}", map_name(map)),
+                        )?;
+                    }
+                }
             }
         }
         let Some(&(mark, name)) = marks.get(next) else {
