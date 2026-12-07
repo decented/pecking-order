@@ -103,10 +103,7 @@ struct GridLobby {
 /// Public Nostr relays an internet room's code is announced on: Fray's own
 /// three and some more, since a relay can refuse some networks or time out.
 /// Only the encrypted offer and answer pass through them, never the game.
-pub const DEFAULT_RELAYS: [&str; 7] = [
-    // The Forgesworn Node edge's Fray relay: carries room codes and joins
-    // (kinds 20910/20911) only. The public relays below stay as fallbacks.
-    "wss://edge.decented.org/fray/relay",
+pub const DEFAULT_RELAYS: [&str; 6] = [
     "wss://relay.damus.io",
     "wss://nos.lol",
     "wss://relay.primal.net",
