@@ -511,6 +511,7 @@ mod tests {
                 720u32,
                 MenuCapture {
                     account: AccountView::default(),
+                    relays: RelaysView::default(),
                     lobby: None,
                     page,
                     frame: Some(&frame),

@@ -41,6 +41,8 @@ mod garage;
 use garage::garage_menu;
 pub mod account;
 pub use account::{AccountView, ContactRow, InviteRow};
+pub mod relays;
+pub use relays::RelaysView;
 const PICKUP_MARKER_HEIGHT: f32 = 1.65;
 /// How long a leave or restart button waits for its second press.
 const CONFIRM_SECONDS: f64 = 3.;
@@ -72,6 +74,8 @@ pub enum Page {
     Account,
     /// The contacts My Signet shares with this game.
     Contacts,
+    /// The player's Nostr relays.
+    Relays,
 }
 #[derive(Copy, Clone, PartialEq)]
 pub enum Choice {
@@ -185,6 +189,17 @@ pub enum Choice {
     InviteContact(usize),
     /// Join the room of the invite at this place in the list.
     JoinInvite(usize),
+    /// The Relays page.
+    Relays,
+    /// Show the game or the sign-in list there.
+    RelayTab(crate::relays::Which),
+    /// Add what's typed in the relay field.
+    RelayAdd,
+    RelayRemove(usize),
+    /// Move a relay up (`true`) or down the list.
+    RelayMove(usize, bool),
+    RelayRestore,
+    RelayCheck,
     DismissInvite(usize),
     Home,
     Rematch,
@@ -1031,6 +1046,9 @@ pub struct Menu<'a> {
     pub settings: &'a mut Settings,
     /// My Signet: who is signed in, contacts, invites.
     pub account: &'a AccountView,
+    pub relay_view: &'a RelaysView,
+    /// What's typed in the Relays page's "Add a relay" field.
+    pub relay_input: &'a mut String,
 }
 impl Menu<'_> {
     /// Rows that carry each rider's team: the live standings, or the replay roster.
@@ -1484,6 +1502,7 @@ pub fn paint(ui: &mut Ui, m: Menu<'_>) -> Option<Choice> {
                 Page::Join => "JOIN A ROOM",
                 Page::Account => "MY SIGNET",
                 Page::Contacts => "CONTACTS",
+                Page::Relays => "RELAYS",
                 Page::Waiting => "ROOM LOBBY",
                 Page::Results if m.heat => "HEAT COMPLETE",
                 Page::Results => "MATCH COMPLETE",
@@ -1953,8 +1972,11 @@ pub fn paint(ui: &mut Ui, m: Menu<'_>) -> Option<Choice> {
                         egui::Slider::new(&mut m.settings.bots, 1..=15),
                     );
                     accessible_name(bots, "Skirmish bots");
-                    if p.button(40., base + 426., bw, "Game options", false) {
+                    if p.button(40., base + 426., 166., "Game options", false) {
                         return Some(Choice::Advanced);
+                    }
+                    if p.button(215., base + 426., 122., "Relays", false) {
+                        return Some(Choice::Relays);
                     }
                     if p.button(40., base + 473., 122., "Controls", false) {
                         return Some(Choice::Controls);
@@ -1984,6 +2006,9 @@ pub fn paint(ui: &mut Ui, m: Menu<'_>) -> Option<Choice> {
                 }
                 Page::Account => return account::account_menu(&mut p, screen, base, m.account),
                 Page::Contacts => return account::contacts_menu(&mut p, screen, base, m.account),
+                Page::Relays => {
+                    return relays::relays_menu(&mut p, screen, base, m.relay_view, m.relay_input);
+                }
                 Page::Join => {
                     if m.rooms.is_empty() {
                         p.text(
@@ -2056,6 +2081,9 @@ pub fn paint(ui: &mut Ui, m: Menu<'_>) -> Option<Choice> {
                         && !m.address.trim().is_empty();
                     if p.button(40., base + 431., bw, join, true) || entered {
                         return Some(Choice::Address);
+                    }
+                    if p.button(40., base + 490., 171., "Relays", false) {
+                        return Some(Choice::Relays);
                     }
                     if p.button(40., base + 549., bw, "Main menu", false) {
                         return Some(Choice::Home);
@@ -7137,6 +7165,7 @@ struct MenuCapture<'a> {
     now: u64,
     training: training::View,
     account: AccountView,
+    relays: RelaysView,
     /// A hosted internet room's lobby, for the Waiting page.
     lobby: Option<(&'a peck_session::LobbyStatus, &'a str)>,
 }
@@ -7290,7 +7319,8 @@ fn paint_page_with(
     blank: &egui::TextureHandle,
     events: Vec<egui::Event>,
 ) -> egui::FullOutput {
-    let (mut replay_path, mut address) = (String::new(), String::new());
+    let (mut replay_path, mut address, mut relay_input) =
+        (String::new(), String::new(), String::new());
     ctx.run_ui(
         egui::RawInput {
             screen_rect: Some(screen),
@@ -7368,6 +7398,8 @@ fn paint_page_with(
                     address: &mut address,
                     settings: &mut shot.settings,
                     account: &shot.account,
+                    relay_view: &shot.relays,
+                    relay_input: &mut relay_input,
                 },
             );
         },
@@ -7429,6 +7461,7 @@ fn capture_results_medal_list() -> Result<(), Box<dyn std::error::Error>> {
             height,
             MenuCapture {
                 account: AccountView::default(),
+                relays: RelaysView::default(),
                 lobby: None,
                 page: Page::Results,
                 frame: Some(&frame),
@@ -7484,6 +7517,7 @@ fn capture_team_frag_pages() -> Result<(), Box<dyn std::error::Error>> {
             720,
             MenuCapture {
                 account: AccountView::default(),
+                relays: RelaysView::default(),
                 lobby: None,
                 page: Page::SkirmishSelect,
                 frame: None,
@@ -7503,6 +7537,7 @@ fn capture_team_frag_pages() -> Result<(), Box<dyn std::error::Error>> {
             720,
             MenuCapture {
                 account: AccountView::default(),
+                relays: RelaysView::default(),
                 lobby: None,
                 page: Page::Results,
                 frame: Some(&frame),
@@ -7522,6 +7557,7 @@ fn capture_team_frag_pages() -> Result<(), Box<dyn std::error::Error>> {
             440,
             MenuCapture {
                 account: AccountView::default(),
+                relays: RelaysView::default(),
                 lobby: None,
                 page: Page::Results,
                 frame: Some(&frame),
@@ -7683,6 +7719,7 @@ fn capture_progression_pages() -> Result<(), Box<dyn std::error::Error>> {
             height,
             MenuCapture {
                 account: AccountView::default(),
+                relays: RelaysView::default(),
                 lobby: None,
                 page,
                 frame: Some(frame),
@@ -7724,6 +7761,7 @@ fn the_mode_selector_is_a_keyboard_radio_pair_on_the_skirmish_page_only() {
     let screen = Rect::from_min_size(Pos2::ZERO, vec2(1280., 720.));
     let mut shot = MenuCapture {
         account: AccountView::default(),
+        relays: RelaysView::default(),
         lobby: None,
         page: Page::SkirmishSelect,
         frame: None,

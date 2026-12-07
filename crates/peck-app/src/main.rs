@@ -28,6 +28,7 @@ mod pickups;
 mod practice_pace;
 mod profile;
 mod progression;
+mod relays;
 mod rival_marker;
 mod rumble;
 mod scene;
@@ -370,6 +371,11 @@ struct GameApp {
     training_award: Option<(u32, u32)>,
     /// The optional My Signet account: sign-in, contacts, invites.
     account: account::Account,
+    /// The player's relays (Settings → Relays), and what's typed to add one.
+    relays: relays::Relays,
+    relay_input: String,
+    /// Where Back goes from the Relays page.
+    before_relays: Page,
     /// Where Back goes from the Account and Contacts pages.
     before_account: Page,
     /// The lobby's contact picker is open.
@@ -385,6 +391,7 @@ struct GameApp {
 impl GameApp {
     fn new() -> Self {
         let (settings, profile_warning) = profile::load(&data_dir());
+        let relay_lists = relays::Relays::load(&data_dir());
         let args: Vec<_> = std::env::args_os().collect();
         let initial = match args.get(1).and_then(|arg| arg.to_str()) {
             Some("--practice") => Some(Choice::Practice),
@@ -505,7 +512,10 @@ impl GameApp {
             training_offer: None,
             training_after: None,
             training_award: None,
-            account: open_account(),
+            account: open_account(&relay_lists),
+            relays: relay_lists,
+            relay_input: String::new(),
+            before_relays: Page::Home,
             before_account: Page::Home,
             invite_picker: false,
             roster_names: Default::default(),
@@ -1339,9 +1349,53 @@ impl GameApp {
                 }
                 self.set_page(Page::Settings);
             }
+            Choice::Back if matches!(self.page, Page::Account | Page::Contacts | Page::Relays) => {
+                return self.go_back();
+            }
             Choice::Back => {
                 self.save();
                 self.set_page(self.before_settings);
+            }
+            Choice::Relays => {
+                if self.page != Page::Relays {
+                    self.before_relays = self.page;
+                }
+                self.relays.notice = None;
+                self.relays.check_all(self.relays.tab);
+                self.set_page(Page::Relays);
+            }
+            Choice::RelayTab(which) => {
+                self.relays.tab = which;
+                self.relays.notice = None;
+                self.relays.check_all(which);
+            }
+            Choice::RelayCheck => {
+                self.relays.notice = None;
+                self.relays.check_all(self.relays.tab);
+            }
+            Choice::RelayAdd
+            | Choice::RelayRemove(_)
+            | Choice::RelayMove(..)
+            | Choice::RelayRestore => {
+                let tab = self.relays.tab;
+                let done = match opt {
+                    Choice::RelayAdd => self.relays.add(tab, &self.relay_input).map(|url| {
+                        self.relay_input.clear();
+                        Some(format!("Added {}.", url.trim_start_matches("wss://")))
+                    }),
+                    Choice::RelayRemove(i) => self.relays.remove(tab, i).map(|()| None),
+                    Choice::RelayMove(i, up) => self.relays.move_relay(tab, i, up).map(|()| None),
+                    _ => self
+                        .relays
+                        .restore(tab)
+                        .map(|()| Some("Default relays restored.".to_owned())),
+                };
+                self.relays.notice = match done {
+                    Ok(line) => line.map(|l| (l, false)),
+                    Err(e) => Some((e, true)),
+                };
+                self.account
+                    .use_relays(self.relays.game(), self.relays.signin());
             }
             Choice::Resume => self.set_page(Page::Play),
             Choice::Quit => self.exit = true,
@@ -1585,6 +1639,11 @@ impl GameApp {
             Page::Results if self.mode == Choice::Heat => Choice::CupCard,
             Page::Waiting if matches!(self.link, Some(Link::Lan { host: None, .. })) => {
                 Choice::Browse
+            }
+            Page::Relays => {
+                self.relays.notice = None;
+                self.set_page(self.before_relays);
+                return Ok(());
             }
             Page::Account | Page::Contacts => {
                 if self.page == Page::Account {
@@ -3131,6 +3190,7 @@ impl GameApp {
         let hosted_online = hosted_online.as_ref();
         let large_hud = self.settings.accessibility.large_hud;
         let account_view = account_view(&mut self.account, &self.roster_names, self.invite_picker);
+        let relays_view = ui::RelaysView::of(&self.relays);
         let mut choice = None;
         let output = d.ctx.run_ui(raw, |u| {
             choice = ui::paint_in(
@@ -3228,6 +3288,8 @@ impl GameApp {
                     address: &mut self.address,
                     settings: &mut self.settings,
                     account: &account_view,
+                    relay_view: &relays_view,
+                    relay_input: &mut self.relay_input,
                 },
             );
             if split {
@@ -3959,13 +4021,13 @@ fn account_view(
 
 /// The My Signet account. Debug builds can stand in a fake My Signet with
 /// `PECK_FAKE_SIGNET=NAME` (an in-memory relay, nothing goes online).
-fn open_account() -> account::Account {
+fn open_account(relays: &relays::Relays) -> account::Account {
     #[cfg(debug_assertions)]
     if let Ok(name) = std::env::var("PECK_FAKE_SIGNET") {
         let net = decented_signet::relay::FakeNetwork::new();
         return account::Account::with_fake_network(&data_dir(), net, Some(&name));
     }
-    account::Account::open(&data_dir())
+    account::Account::open(&data_dir(), relays)
 }
 
 fn run_desktop() -> Result<()> {
@@ -4150,6 +4212,28 @@ mod training_flow_tests {
         app.choose(Choice::Account)?;
         app.go_back()?;
         assert!(app.page == Page::Home);
+        Ok(())
+    }
+
+    #[test]
+    fn the_relays_page_goes_back_to_where_it_was_opened() -> Result<()> {
+        let mut app = app();
+        app.set_page(Page::Settings);
+        app.choose(Choice::Relays)?;
+        assert!(app.page == Page::Relays);
+        app.choose(Choice::RelayTab(relays::Which::SignIn))?;
+        assert!(app.relays.tab == relays::Which::SignIn);
+        app.choose(Choice::Back)?;
+        assert!(app.page == Page::Settings, "the Back button");
+        app.choose(Choice::Account)?;
+        app.choose(Choice::Relays)?;
+        app.go_back()?;
+        assert!(app.page == Page::Account, "Escape");
+        app.choose(Choice::Back)?;
+        assert!(
+            app.page == Page::Settings,
+            "My Signet's Back button returns to Settings"
+        );
         Ok(())
     }
 

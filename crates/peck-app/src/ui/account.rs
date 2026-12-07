@@ -123,7 +123,15 @@ fn copy_button(p: &mut Panel<'_>, x: f32, y: f32, w: f32, label: &str, text: &st
 }
 
 /// Wrapped text inside the panel, `width` wide; returns its height.
-fn para(p: &Panel<'_>, x: f32, y: f32, width: f32, size: f32, text: &str, color: Color32) -> f32 {
+pub(super) fn para(
+    p: &Panel<'_>,
+    x: f32,
+    y: f32,
+    width: f32,
+    size: f32,
+    text: &str,
+    color: Color32,
+) -> f32 {
     let galley = p.ui.painter().layout(
         text.to_owned(),
         FontId::proportional(size * p.scale),
@@ -265,6 +273,9 @@ pub(super) fn account_menu(
                 }
             }
         }
+    }
+    if p.button(40., base + 520., 171., "Relays", false) {
+        return Some(Choice::Relays);
     }
     if p.button(40., base + 570., bw, "Back", false) {
         return Some(Choice::Back);
@@ -582,7 +593,7 @@ pub(super) fn invite_cards(
 }
 
 #[cfg(test)]
-mod tests {
+pub(in crate::ui) mod tests {
     use super::*;
     use egui::accesskit::Role;
 
@@ -638,9 +649,10 @@ mod tests {
         }
     }
 
-    fn shot(page: Page, account: AccountView) -> MenuCapture<'static> {
+    pub(in crate::ui) fn shot(page: Page, account: AccountView) -> MenuCapture<'static> {
         MenuCapture {
             account,
+            relays: super::RelaysView::default(),
             lobby: None,
             page,
             frame: None,
@@ -656,7 +668,7 @@ mod tests {
     }
 
     /// The accessible buttons a page offers.
-    fn buttons(shot: &mut MenuCapture<'_>) -> Vec<String> {
+    pub(in crate::ui) fn buttons(shot: &mut MenuCapture<'_>) -> Vec<String> {
         let ctx = egui::Context::default();
         let mut fonts = egui::FontDefinitions::default();
         let proportional = fonts.families[&FontFamily::Proportional].clone();
