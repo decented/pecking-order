@@ -53,6 +53,11 @@ Section "${APP}" SecGame
     WriteRegStr HKCU "${UNINSTALL_KEY}" "URLInfoAbout" "https://github.com/decented/pecking-order"
     WriteRegDWORD HKCU "${UNINSTALL_KEY}" "NoModify" 1
     WriteRegDWORD HKCU "${UNINSTALL_KEY}" "NoRepair" 1
+    ; pecking-order:// links (My Signet's sign-in callback) open the game.
+    WriteRegStr HKCU "Software\Classes\pecking-order" "" "URL:Pecking Order"
+    WriteRegStr HKCU "Software\Classes\pecking-order" "URL Protocol" ""
+    WriteRegStr HKCU "Software\Classes\pecking-order\DefaultIcon" "" "$INSTDIR\pecking-order.exe,0"
+    WriteRegStr HKCU "Software\Classes\pecking-order\shell\open\command" "" '"$INSTDIR\pecking-order.exe" "%1"'
 SectionEnd
 
 Section "Desktop shortcut" SecDesktop
@@ -66,5 +71,6 @@ Section "Uninstall"
     Delete "$DESKTOP\${APP}.lnk"
     RMDir /r "$INSTDIR"
     DeleteRegKey HKCU "${UNINSTALL_KEY}"
+    DeleteRegKey HKCU "Software\Classes\pecking-order"
     ; Settings and recordings in %LOCALAPPDATA%\pecking-order are kept.
 SectionEnd

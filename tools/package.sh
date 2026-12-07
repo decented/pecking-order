@@ -45,7 +45,8 @@ cat > "$stage/usr/share/applications/org.peckingorder.Game.desktop" <<'ENTRY'
 Type=Application
 Name=Pecking Order
 Comment=Ride a Nostrich into three arenas in solo or LAN matches
-Exec=/usr/games/pecking-order
+Exec=/usr/games/pecking-order %u
+MimeType=x-scheme-handler/pecking-order;
 Icon=pecking-order
 StartupWMClass=org.peckingorder.Game
 Terminal=false
