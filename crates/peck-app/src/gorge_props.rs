@@ -248,20 +248,18 @@ pub(super) fn scatter(v: &mut Vec<Vertex>, spots: &[(Prop, Vec3, f32, f32)]) {
 }
 
 /// Red Gorge's landmark formations, built in Blender by
-/// `tools/red_gorge_landmarks.py`: an arch, a balanced rock, a butte, a
-/// cluster of spires and a fin.
+/// `tools/red_gorge_landmarks.py`: an arch, a balanced rock, a cluster
+/// of spires and a fin.
 #[derive(Clone, Copy)]
 pub(super) enum Landmark {
     Arch,
     BalancedRock,
-    Butte,
     Spires,
     Fin,
 }
-const LANDMARKS: [&[u8]; 5] = [
+const LANDMARKS: [&[u8]; 4] = [
     include_bytes!("../../../assets/runtime/landmarks/arch.glb"),
     include_bytes!("../../../assets/runtime/landmarks/balanced-rock.glb"),
-    include_bytes!("../../../assets/runtime/landmarks/butte.glb"),
     include_bytes!("../../../assets/runtime/landmarks/spires.glb"),
     include_bytes!("../../../assets/runtime/landmarks/fin.glb"),
 ];

@@ -3443,7 +3443,6 @@ fn earth_face(v: &mut Vec<Vertex>, poly: &Poly) {
 /// pale dust, bare rock and dark varnish, with drifted sand in the low patches and loose
 /// stones lying flat. Everything stays within 4.5 cm of the face.
 fn slickrock_cap(v: &mut Vec<Vertex>, poly: &Poly, shale: bool, salt: u32) {
-    const CELL: f32 = 1.3;
     let n = poly.n;
     let (dust, bare, varnish) = if shale {
         ([0.90, 0.76, 0.58], [0.78, 0.60, 0.46], [0.58, 0.42, 0.34])
