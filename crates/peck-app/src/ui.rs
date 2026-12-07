@@ -1448,7 +1448,7 @@ pub fn paint(ui: &mut Ui, m: Menu<'_>) -> Option<Choice> {
                 Page::Advanced => "GAME OPTIONS",
                 Page::Accessibility => "ACCESSIBILITY",
                 Page::Controls => "CONTROLS",
-                Page::Pause if m.lan_role.is_some() => "LIVE LAN MATCH",
+                Page::Pause if m.lan_role.is_some() => "LIVE MATCH",
                 Page::Pause => "PAUSED",
                 Page::Settings => "SETTINGS",
                 Page::Join => "JOIN A ROOM",

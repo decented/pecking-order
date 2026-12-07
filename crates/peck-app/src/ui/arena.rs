@@ -108,7 +108,7 @@ pub(super) fn arena_menu(
         base + 16.,
         15.,
         if hosting {
-            "HOST LAN MATCH"
+            "HOST A MATCH"
         } else {
             "ARENA SKIRMISH"
         },
