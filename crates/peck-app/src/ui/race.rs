@@ -103,6 +103,19 @@ pub(super) fn race_program(
         ("Settings", Choice::Settings),
         ("Quit", Choice::Quit),
     ];
+    // Signed in: the persona's first name; else the way in.
+    let account_label = match &m.account.name {
+        Some(name) => {
+            let first = name.split_whitespace().next().unwrap_or(name);
+            let first = crate::account::clean(first);
+            if first.chars().count() > 10 {
+                format!("{}…", first.chars().take(9).collect::<String>())
+            } else {
+                first
+            }
+        }
+        None => "My Signet".to_owned(),
+    };
     let row_step = if m.status.is_empty() { 48. } else { 42. };
     for (i, (label, choice)) in entries.into_iter().enumerate() {
         let y = base + 305. + i as f32 * row_step;
@@ -155,6 +168,10 @@ pub(super) fn race_program(
                 171.,
                 Some((220., 129., "Basic training", Choice::BasicTraining)),
             ),
+            Choice::Settings => (
+                171.,
+                Some((220., 129., account_label.as_str(), Choice::Account)),
+            ),
             _ => (309., None),
         };
         if row(40., width, label, false) {
@@ -165,6 +182,9 @@ pub(super) fn race_program(
         {
             selected = Some(action);
         }
+    }
+    if let Some(choice) = account::invite_cards(p, screen, &m.account.invites) {
+        selected = Some(choice);
     }
     progress::challenges_panel(p, screen, m.settings, m.now);
     if p.fullscreen_button(screen, m.settings) {

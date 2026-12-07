@@ -39,6 +39,8 @@ pub mod courses;
 use courses::courses_menu;
 mod garage;
 use garage::garage_menu;
+pub mod account;
+pub use account::{AccountView, ContactRow, InviteRow};
 const PICKUP_MARKER_HEIGHT: f32 = 1.65;
 /// How long a leave or restart button waits for its second press.
 const CONFIRM_SECONDS: f64 = 3.;
@@ -66,6 +68,10 @@ pub enum Page {
     Join,
     Waiting,
     Results,
+    /// Sign in with My Signet, or who is signed in.
+    Account,
+    /// The contacts My Signet shares with this game.
+    Contacts,
 }
 #[derive(Copy, Clone, PartialEq)]
 pub enum Choice {
@@ -158,6 +164,28 @@ pub enum Choice {
     Back,
     Resume,
     Quit,
+    /// The Account page (My Signet sign-in).
+    Account,
+    /// The Contacts page.
+    Contacts,
+    SignIn,
+    SignInOtherWay,
+    OpenSignInLink,
+    CancelSignIn,
+    SignOut,
+    PairContacts,
+    OpenPairLink,
+    ConfirmPairing,
+    CancelPairing,
+    RefreshContacts,
+    ForgetContacts,
+    /// Open or close the lobby's contact picker.
+    InvitePicker,
+    /// Invite the contact at this place in the list into the hosted room.
+    InviteContact(usize),
+    /// Join the room of the invite at this place in the list.
+    JoinInvite(usize),
+    DismissInvite(usize),
     Home,
     Rematch,
 }
@@ -1001,6 +1029,8 @@ pub struct Menu<'a> {
     pub started: Option<u32>,
     pub address: &'a mut String,
     pub settings: &'a mut Settings,
+    /// My Signet: who is signed in, contacts, invites.
+    pub account: &'a AccountView,
 }
 impl Menu<'_> {
     /// Rows that carry each rider's team: the live standings, or the replay roster.
@@ -1452,6 +1482,8 @@ pub fn paint(ui: &mut Ui, m: Menu<'_>) -> Option<Choice> {
                 Page::Pause => "PAUSED",
                 Page::Settings => "SETTINGS",
                 Page::Join => "JOIN A ROOM",
+                Page::Account => "MY SIGNET",
+                Page::Contacts => "CONTACTS",
                 Page::Waiting => "ROOM LOBBY",
                 Page::Results if m.heat => "HEAT COMPLETE",
                 Page::Results => "MATCH COMPLETE",
@@ -1933,10 +1965,25 @@ pub fn paint(ui: &mut Ui, m: Menu<'_>) -> Option<Choice> {
                     if p.button(40., base + 570., bw, "Save and return", true) {
                         return Some(Choice::Back);
                     }
-                    if m.frame.is_none() && p.button(40., base + 525., bw, "Watch opening", false) {
+                    let opening_w = if m.frame.is_none() { 171. } else { bw };
+                    if m.frame.is_none()
+                        && p.button(40., base + 525., opening_w, "Watch opening", false)
+                    {
                         return Some(Choice::Opening);
                     }
+                    if m.frame.is_none() {
+                        let who = match &m.account.name {
+                            Some(name) => format!("My Signet: {}", crate::account::clean(name)),
+                            None => "My Signet: not signed in".to_owned(),
+                        };
+                        p.text(40., base + 621., 14., &who, MINT, false);
+                        if p.button(220., base + 525., 140., "My Signet", false) {
+                            return Some(Choice::Account);
+                        }
+                    }
                 }
+                Page::Account => return account::account_menu(&mut p, screen, base, m.account),
+                Page::Contacts => return account::contacts_menu(&mut p, screen, base, m.account),
                 Page::Join => {
                     if m.rooms.is_empty() {
                         p.text(
@@ -2017,7 +2064,24 @@ pub fn paint(ui: &mut Ui, m: Menu<'_>) -> Option<Choice> {
                 Page::Waiting => {
                     let hosting = m.lan_role == Some(LanRole::Host);
                     if let Some(lobby) = m.lobby {
-                        room_roster(&p, screen, base, &lobby.riders, m.lobby_rider);
+                        if m.account.picker
+                            && let Some(code) = m.room_code
+                        {
+                            if let Some(c) =
+                                account::lobby_picker(&mut p, screen, base, m.account, code)
+                            {
+                                return Some(c);
+                            }
+                        } else {
+                            room_roster(
+                                &p,
+                                screen,
+                                base,
+                                &lobby.riders,
+                                m.lobby_rider,
+                                &m.account.roster_names,
+                            );
+                        }
                         p.announce(
                             p.rect(40., base + 151., bw, 92.),
                             egui::Id::new("lobby occupancy"),
@@ -2086,6 +2150,24 @@ pub fn paint(ui: &mut Ui, m: Menu<'_>) -> Option<Choice> {
                     }
                     if let Some((address, invite)) = m.invite {
                         room_invite(&mut p, base + 376., bw, address, invite);
+                    }
+                    if hosting && m.room_code.is_some() && m.account.name.is_some() {
+                        let label = if m.account.picker {
+                            "Show the roster"
+                        } else {
+                            "Invite a contact"
+                        };
+                        if p.button(40., base + 446., bw, label, false) {
+                            return Some(Choice::InvitePicker);
+                        }
+                    }
+                    if let Some(notice) = m
+                        .account
+                        .notice
+                        .as_deref()
+                        .filter(|_| hosting && m.account.picker)
+                    {
+                        p.text(40., base + 545., 14., notice, ORANGE, false);
                     }
                     let back = if hosting {
                         "Close room"
@@ -2676,6 +2758,7 @@ fn room_roster(
     base: f32,
     riders: &[peck_session::LobbyRider],
     local: Option<u64>,
+    personas: &std::collections::BTreeMap<u64, String>,
 ) {
     let left = screen.width() / p.scale - 304.;
     let shown = riders.len().min(16);
@@ -2693,6 +2776,11 @@ fn room_roster(
             .iter()
             .any(|other| other.id != id && other.character == entry.character);
         let rider = character_label(id, character, shared).into_owned();
+        // A signed-in rider whose My Signet attestation this host checked.
+        let rider = match personas.get(&id) {
+            Some(name) => format!("{} · {rider}", crate::account::clean(name)),
+            None => rider,
+        };
         p.accessible_label(
             p.rect(left + 15., y, 249., 23.),
             egui::Id::new(("lobby rider", id)),
@@ -7048,6 +7136,9 @@ struct MenuCapture<'a> {
     xp_seconds: f32,
     now: u64,
     training: training::View,
+    account: AccountView,
+    /// A hosted internet room's lobby, for the Waiting page.
+    lobby: Option<(&'a peck_session::LobbyStatus, &'a str)>,
 }
 
 /// Render pages offscreen at each size and save them as PNG files.
@@ -7245,10 +7336,10 @@ fn paint_page_with(
                     pad_connected: false,
                     pickup_label: None,
                     invite: None,
-                    room_code: None,
+                    room_code: shot.lobby.map(|(_, code)| code),
                     relays: None,
-                    lan_role: None,
-                    lobby: None,
+                    lan_role: shot.lobby.map(|_| LanRole::Host),
+                    lobby: shot.lobby.map(|(lobby, _)| lobby),
                     lobby_rider: None,
                     searching: false,
                     debug: None,
@@ -7276,6 +7367,7 @@ fn paint_page_with(
                     started: Some(0),
                     address: &mut address,
                     settings: &mut shot.settings,
+                    account: &shot.account,
                 },
             );
         },
@@ -7336,6 +7428,8 @@ fn capture_results_medal_list() -> Result<(), Box<dyn std::error::Error>> {
             width,
             height,
             MenuCapture {
+                account: AccountView::default(),
+                lobby: None,
                 page: Page::Results,
                 frame: Some(&frame),
                 scores: &scores,
@@ -7389,6 +7483,8 @@ fn capture_team_frag_pages() -> Result<(), Box<dyn std::error::Error>> {
             1280,
             720,
             MenuCapture {
+                account: AccountView::default(),
+                lobby: None,
                 page: Page::SkirmishSelect,
                 frame: None,
                 scores: &[],
@@ -7406,6 +7502,8 @@ fn capture_team_frag_pages() -> Result<(), Box<dyn std::error::Error>> {
             1280,
             720,
             MenuCapture {
+                account: AccountView::default(),
+                lobby: None,
                 page: Page::Results,
                 frame: Some(&frame),
                 scores: &scores,
@@ -7423,6 +7521,8 @@ fn capture_team_frag_pages() -> Result<(), Box<dyn std::error::Error>> {
             660,
             440,
             MenuCapture {
+                account: AccountView::default(),
+                lobby: None,
                 page: Page::Results,
                 frame: Some(&frame),
                 scores: &scores,
@@ -7582,6 +7682,8 @@ fn capture_progression_pages() -> Result<(), Box<dyn std::error::Error>> {
             width,
             height,
             MenuCapture {
+                account: AccountView::default(),
+                lobby: None,
                 page,
                 frame: Some(frame),
                 scores,
@@ -7621,6 +7723,8 @@ fn the_mode_selector_is_a_keyboard_radio_pair_on_the_skirmish_page_only() {
     );
     let screen = Rect::from_min_size(Pos2::ZERO, vec2(1280., 720.));
     let mut shot = MenuCapture {
+        account: AccountView::default(),
+        lobby: None,
         page: Page::SkirmishSelect,
         frame: None,
         scores: &[],

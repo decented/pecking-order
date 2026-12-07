@@ -510,6 +510,8 @@ mod tests {
                 1280u32,
                 720u32,
                 MenuCapture {
+                    account: AccountView::default(),
+                    lobby: None,
                     page,
                     frame: Some(&frame),
                     scores: &[],
