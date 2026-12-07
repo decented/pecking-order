@@ -13,8 +13,17 @@ pub struct Address {
     pub invitation: Option<(String, String)>,
 }
 
+/// An internet room's code and its relays, as the window shows them.
+#[derive(Clone, Default)]
+pub struct Online {
+    pub code: Option<String>,
+    /// Relays reached, of those tried.
+    pub relays: (usize, usize),
+}
+
 enum Update {
     Ready(Address),
+    Online(Online),
     /// A rematch opened a new recording.
     Recording(PathBuf, Option<String>),
     RecordingFailed(String),
@@ -33,13 +42,15 @@ pub struct DesktopHost {
     worker: Option<JoinHandle<()>>,
     updates: Receiver<Update>,
     pub address: Option<Address>,
+    /// Set for an internet room.
+    pub online: Option<Online>,
     pub recording_path: PathBuf,
     pub recording_error: Option<String>,
 }
 
 impl DesktopHost {
-    pub fn open(directory: &Path, rules: Rules, seed: u64) -> Result<Self> {
-        let mut host = Host::open_desktop(directory, rules, seed)?;
+    pub fn open(directory: &Path, rules: Rules, seed: u64, online: bool) -> Result<Self> {
+        let mut host = Host::open_desktop(directory, rules, seed, online)?;
         let directory = directory.to_owned();
         let recording_path = host.runner.path.clone();
         let recording_error = host.runner.recording_error().map(str::to_owned);
@@ -57,9 +68,26 @@ impl DesktopHost {
             worker: Some(worker),
             updates,
             address: None,
+            online: online.then(Online::default),
             recording_path,
             recording_error,
         })
+    }
+
+    /// What the lobby offers to copy: an internet room's code once it is
+    /// live, else the LAN invite.
+    pub fn invitation(&self) -> Option<(String, String)> {
+        let lan = self.address.as_ref().and_then(|a| a.invitation.clone());
+        match self.online.as_ref().and_then(|o| o.code.as_deref()) {
+            Some(code) => Some((
+                lan.map_or_else(
+                    || "Also open on this LAN".to_owned(),
+                    |(address, _)| format!("Also on this LAN at {address}"),
+                ),
+                peck_session::show_code(code),
+            )),
+            None => lan,
+        }
     }
 
     pub fn start_grid(&self) {
@@ -78,6 +106,7 @@ impl DesktopHost {
         loop {
             match self.updates.try_recv() {
                 Ok(Update::Ready(address)) => self.address = Some(address),
+                Ok(Update::Online(online)) => self.online = Some(online),
                 Ok(Update::RecordingFailed(error)) => self.recording_error = Some(error),
                 Ok(Update::Recording(path, error)) => {
                     self.recording_path = path;
@@ -109,6 +138,8 @@ fn drive(
     let period = Duration::from_secs_f64(1.0 / f64::from(HZ));
     let mut next = Instant::now();
     let mut announced = false;
+    let mut online = Online::default();
+    let mut relays_checked = Instant::now();
     let mut recording_failed = host.runner.recording_error().is_some();
     loop {
         match commands.recv_timeout(next.saturating_duration_since(Instant::now())) {
@@ -131,6 +162,19 @@ fn drive(
                         token: host.handle.lan_token(),
                         invitation: host.invitation(),
                     }));
+                }
+                if host.relays_connected().is_some()
+                    && (online.code.is_none() || relays_checked.elapsed() >= Duration::from_secs(1))
+                {
+                    relays_checked = Instant::now();
+                    let now = Online {
+                        code: host.room_code().map(str::to_owned),
+                        relays: host.relays_connected().unwrap_or_default(),
+                    };
+                    if now.code != online.code || now.relays != online.relays {
+                        online = now;
+                        let _ = updates.send(Update::Online(online.clone()));
+                    }
                 }
                 host.step()?;
                 if !recording_failed && let Some(error) = host.runner.recording_error() {
@@ -168,7 +212,7 @@ mod tests {
     fn a_desktop_room_keeps_stepping_while_the_window_is_idle() -> Result<()> {
         let directory =
             std::env::temp_dir().join(format!("peck-host-clock-{}", std::process::id()));
-        let mut host = DesktopHost::open(&directory, Rules::default(), 42)?;
+        let mut host = DesktopHost::open(&directory, Rules::default(), 42, false)?;
         until(|| {
             host.poll()?;
             Ok(host.address.is_some())

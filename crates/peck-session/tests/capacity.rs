@@ -181,7 +181,7 @@ fn a_desktop_room_opens_and_accepts_a_guest_when_recording_storage_is_blocked() 
     std::fs::File::create_new(&path)?;
     assert!(Host::open(&path, Rules::default(), false, 42).is_err());
     let mut room = Room {
-        host: Host::open_desktop(&path, Rules::default(), 42)?,
+        host: Host::open_desktop(&path, Rules::default(), 42, false)?,
         clients: Vec::new(),
     };
     assert!(room.host.runner.recording_error().is_some());

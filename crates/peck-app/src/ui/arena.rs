@@ -108,7 +108,7 @@ pub(super) fn arena_menu(
         base + 16.,
         15.,
         if hosting {
-            "HOST LAN MATCH"
+            "HOST A MATCH"
         } else {
             "ARENA SKIRMISH"
         },
@@ -253,11 +253,11 @@ pub(super) fn arena_menu(
             p.rect(131., base + 467., 227., 28.),
             egui::Slider::new(&mut m.settings.lan_bots, 0..=14),
         );
-        p.text(28., base + 503., 16., "Bot skill", INK, true);
+        p.text(28., base + 497., 16., "Bot skill", INK, true);
         for (i, label) in ["Rookie", "Club", "Pro"].into_iter().enumerate() {
             if chip(
                 p,
-                [116. + i as f32 * 84., base + 496., 79., 33.],
+                [116. + i as f32 * 84., base + 490., 79., 28.],
                 label,
                 m.settings.difficulty == i as u8,
             ) {
@@ -265,16 +265,31 @@ pub(super) fn arena_menu(
             }
         }
         let people = 16 - m.settings.lan_bots.min(14);
+        for (i, (online, label)) in [(false, "LAN only"), (true, "Internet room")]
+            .into_iter()
+            .enumerate()
+        {
+            if chip(
+                p,
+                [28. + i as f32 * 126., base + 521., 120., 26.],
+                label,
+                m.settings.lan_online == online,
+            ) {
+                m.settings.lan_online = online;
+            }
+        }
         p.text(
-            28.,
-            base + 532.,
-            14.,
-            &format!("Up to {people} people on your local network."),
+            286.,
+            base + 528.,
+            12.,
+            &format!("{people} people"),
             INK,
             false,
         );
     }
-    let action = if hosting {
+    let action = if hosting && m.settings.lan_online {
+        "Open internet room"
+    } else if hosting {
         "Open LAN room"
     } else if m.settings.skirmish_mode == peck_session::Mode::Teams {
         "Start Team Frag"

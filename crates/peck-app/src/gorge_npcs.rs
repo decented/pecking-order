@@ -75,8 +75,8 @@ impl Npcs {
         let mut models = Vec::new();
         for (name, bytes) in MODELS {
             crate::assets::document(bytes)?;
-            let (asset, _) = CharacterAsset::load_bytes(bytes, 256)
-                .map_err(|e| format!("{name}: {e}"))?;
+            let (asset, _) =
+                CharacterAsset::load_bytes(bytes, 256).map_err(|e| format!("{name}: {e}"))?;
             let clips = CLIPS.map(|clip| asset.clip_index(clip));
             let handle = renderer.load(d, q, &asset);
             models.push(Model {
@@ -170,19 +170,15 @@ impl Npcs {
             };
             let mut palette = Vec::new();
             m.asset.pose(index, time, &mut palette);
-            self.posed.push(Posed {
-                model,
-                at,
-                palette,
-            });
+            self.posed.push(Posed { model, at, palette });
         }
     }
 
     /// This frame's draws, after [`Self::pose`].
     pub fn draws(&self) -> impl Iterator<Item = CharDraw<'_>> {
-        self.posed.iter().map(|p| {
-            CharDraw::new(self.models[p.model].handle, p.at, &p.palette)
-        })
+        self.posed
+            .iter()
+            .map(|p| CharDraw::new(self.models[p.model].handle, p.at, &p.palette))
     }
 }
 

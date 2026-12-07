@@ -570,7 +570,11 @@ pub(super) fn results(p: &Panel<'_>, screen: Rect, scale: f32, g: &GalleryView, 
     let tile_w = (width - 44. - 3. * 10.) / 4.;
     for (i, (label, value, colour)) in tiles.into_iter().enumerate() {
         let tx = x + 22. + i as f32 * (tile_w + 10.);
-        painter.rect_filled(p.rect(tx, y + 104., tile_w, 66.), 3., Color32::from_rgb(33, 46, 52));
+        painter.rect_filled(
+            p.rect(tx, y + 104., tile_w, 66.),
+            3.,
+            Color32::from_rgb(33, 46, 52),
+        );
         p.text(tx + 12., y + 110., 12., label, MINT, true);
         p.text(tx + 12., y + 126., 32., &value, colour, true);
     }

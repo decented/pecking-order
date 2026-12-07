@@ -839,6 +839,7 @@ pub(super) fn trackside(v: &mut Vec<Vertex>) {
     cover_skins(v);
     sponsor_boards(v);
     outside_life(v);
+    salt_flats_outskirts(v);
 }
 /// Fill the bleachers with fans, leaving gaps. Returns the number of figures.
 pub(super) fn crowd(v: &mut Vec<Vertex>) -> usize {
@@ -3369,6 +3370,127 @@ fn chips(v: &mut Vec<Vertex>, poly: &Poly, salt: u32) {
         }
     }
 }
+/// Smooth value noise in 0..1 over the ground plane, `cell` metres across.
+fn ground_noise(p: Vec3, cell: f32, salt: u32) -> f32 {
+    let (x, z) = (p.x / cell, p.z / cell);
+    let (ix, iz) = (x.floor(), z.floor());
+    let (fx, fz) = (x - ix, z - iz);
+    let (sx, sz) = (fx * fx * (3. - 2. * fx), fz * fz * (3. - 2. * fz));
+    let at = |dx: f32, dz: f32| rnd3(((ix + dx) as i32) as u32, ((iz + dz) as i32) as u32, salt);
+    lerp(
+        lerp(at(0., 0.), at(1., 0.), sx),
+        lerp(at(0., 1.), at(1., 1.), sx),
+        sz,
+    )
+}
+/// Cover a face with a grid of cells `cell` metres across, `lift` proud of it, each corner
+/// coloured by `tint`, inset 6 cm from the edges.
+fn tinted_cells(
+    v: &mut Vec<Vertex>,
+    poly: &Poly,
+    cell: f32,
+    lift: f32,
+    tint: &dyn Fn(Vec3) -> Paint,
+) {
+    let n = poly.n;
+    let rim = inset(&poly.pts, n, 0.06);
+    let u = n.cross(Vec3::Z).normalize_or(Vec3::X);
+    let w = n.cross(u);
+    let (u0, u1, w0, w1) = rim.iter().fold(
+        (f32::MAX, f32::MIN, f32::MAX, f32::MIN),
+        |(a, b, c, d), p| {
+            (
+                a.min(p.dot(u)),
+                b.max(p.dot(u)),
+                c.min(p.dot(w)),
+                d.max(p.dot(w)),
+            )
+        },
+    );
+    let mut a = u0;
+    while a < u1 {
+        let strip = clip(&clip(&rim, &|p| p.dot(u) - a), &|p| a + cell - p.dot(u));
+        let mut b = w0;
+        while b < w1 && strip.len() >= 3 {
+            let piece = clip(&clip(&strip, &|p| p.dot(w) - b), &|p| b + cell - p.dot(w));
+            if piece.len() >= 3 {
+                let pts: Vec<Vec3> = piece.iter().map(|p| *p + n * lift).collect();
+                let cols: Vec<Paint> = piece.iter().map(|p| tint(*p)).collect();
+                gpoly(v, &pts, &cols, GROUND, n);
+            }
+            b += cell;
+        }
+        a += cell;
+    }
+}
+/// Rammed earth on a ridden ramp: faint courses and rain streaks in colour only, flush to
+/// 1.5 cm, so the riding surface reads as clean as before.
+fn earth_face(v: &mut Vec<Vertex>, poly: &Poly) {
+    let base = [0.80, 0.64, 0.45];
+    let along = Vec3::Y.cross(poly.n).normalize_or(Vec3::X);
+    tinted_cells(v, poly, 1.1, 0.015, &|p| {
+        let course = (p.y * 2.6 + 0.6 * ground_noise(p, 3., 31)).fract();
+        let band = if course < 0.12 { 0.9 } else { 1.0 };
+        let streak = ground_noise(Vec3::new(p.dot(along), 0., p.y * 0.15), 0.9, 32);
+        let patch = ground_noise(p, 5., 33);
+        shade(
+            mixc(base, [0.70, 0.50, 0.36], 0.5 * patch),
+            band * (0.9 + 0.14 * streak),
+        )
+    });
+}
+/// Weathered slickrock over a top face: a grid of cells tinted by two octaves of noise into
+/// pale dust, bare rock and dark varnish, with drifted sand in the low patches and loose
+/// stones lying flat. Everything stays within 4.5 cm of the face.
+fn slickrock_cap(v: &mut Vec<Vertex>, poly: &Poly, shale: bool, salt: u32) {
+    let n = poly.n;
+    let (dust, bare, varnish) = if shale {
+        ([0.90, 0.76, 0.58], [0.78, 0.60, 0.46], [0.58, 0.42, 0.34])
+    } else {
+        ([0.94, 0.79, 0.58], [0.83, 0.57, 0.40], [0.55, 0.32, 0.23])
+    };
+    let tint = |p: Vec3| -> (Paint, f32) {
+        let broad = ground_noise(p, 6.5, 11);
+        let fine = ground_noise(p, 1.7, 12);
+        let t = 0.6 * broad + 0.4 * fine;
+        let c = if t < 0.45 {
+            mixc(dust, bare, (t / 0.45).powf(2.))
+        } else if t > 0.6 {
+            mixc(bare, varnish, ((t - 0.6) / 0.25).min(1.))
+        } else {
+            bare
+        };
+        (shade(c, 0.95 + 0.1 * fine), t)
+    };
+    tinted_cells(v, poly, 1.3, 0.024, &|p| tint(p).0);
+    // Loose stones and sand-blown plates, kept off the edges.
+    let inner = inset(&poly.pts, n, 0.6);
+    let inside = |p: Vec3| {
+        (0..inner.len()).all(|i| {
+            let (a, b) = (inner[i], inner[(i + 1) % inner.len()]);
+            (b - a).cross(p - a).dot(n) >= 0.
+        })
+    };
+    let count = (area(&poly.pts) * 0.35) as u32;
+    for k in 0..count.min(400) {
+        let p = poly.pts[0].lerp(
+            poly.pts[1 + (mix32(salt ^ k) as usize % (poly.pts.len() - 1))],
+            rnd3(salt, k, 21),
+        );
+        let p = p.lerp(centroid(&poly.pts), rnd3(salt, k, 22));
+        if !inside(p) {
+            continue;
+        }
+        let (c, t) = tint(p);
+        let r = 0.06 + 0.22 * rnd3(salt, k, 23).powi(3);
+        if t < 0.38 && k % 3 == 0 {
+            // A ripple of drifted sand in a hollow.
+            plate(v, p + n * 0.004, r * 1.8, salt ^ k, shade(dust, 1.03));
+        } else {
+            pebble(v, p, r.min(0.12), salt ^ k, shade(c, 0.8));
+        }
+    }
+}
 /// A dusted cap over a top face, or a shadowed soffit under an arch.
 fn cap_face(v: &mut Vec<Vertex>, poly: &Poly, soffit: bool, salt: u32) {
     let c = centroid(&poly.pts);
@@ -3588,7 +3710,9 @@ fn skin_hull(v: &mut Vec<Vertex>, hulls: &[Hull], i: usize, rock: &Rock) {
     let salt = name_salt(hulls[i].name);
     for (f, poly) in exposed(hulls, i).iter().enumerate() {
         let key = salt ^ mix32(f as u32);
-        if poly.n.y > 0.8 {
+        if poly.n.y > 0.8 && matches!(hulls[i].kind, "sandstone" | "shale") {
+            slickrock_cap(v, poly, hulls[i].kind == "shale", key);
+        } else if poly.n.y > 0.8 {
             cap_face(v, poly, false, key);
         } else if poly.n.y < -0.5 {
             cap_face(v, poly, true, key);
@@ -3603,6 +3727,17 @@ fn rock_skins(v: &mut Vec<Vertex>, map: peck_session::ArenaId) {
     for i in 0..hulls.len() {
         if let Some(rock) = rock_for(&hulls[i], map) {
             skin_hull(v, hulls, i, rock);
+        } else if map == peck_session::ArenaId::RedGorge
+            && (hulls[i].name.contains("surf") || hulls[i].name.contains("shelf"))
+        {
+            // Surf ramps and shelves keep their riding faces clean; only the flat tops weather.
+            let salt = name_salt(hulls[i].name);
+            for (f, poly) in exposed(hulls, i).iter().enumerate() {
+                if poly.n.y > 0.95 {
+                    let shale = hulls[i].kind == "shale";
+                    slickrock_cap(v, poly, shale, salt ^ mix32(f as u32));
+                }
+            }
         }
     }
 }
@@ -4276,6 +4411,63 @@ fn gorge_outside(v: &mut Vec<Vertex>) {
             height,
         );
     }
+    // Saguaros, prickly pear, scrub and rock piles from the gorge set, out past the nets.
+    {
+        use super::gorge_props::Prop;
+        const KINDS: [(Prop, f32, f32); 8] = [
+            (Prop::SaguaroA, 1.7, 2.5),
+            (Prop::SaguaroB, 1.7, 2.5),
+            (Prop::SaguaroA, 1.4, 2.0),
+            (Prop::PricklyPear, 1.8, 2.6),
+            (Prop::Scrub, 2.0, 3.0),
+            (Prop::RocksB, 2.0, 3.4),
+            (Prop::RocksA, 1.6, 2.6),
+            (Prop::DeadTree, 1.5, 2.1),
+        ];
+        let mut spots = Vec::new();
+        for i in 0..140u32 {
+            let side = if i % 2 == 0 { 1. } else { -1. };
+            let (x, z) = if i % 5 == 4 {
+                // Beyond the ends.
+                (
+                    lerp(-70., 70., rnd3(i, 1, 91)),
+                    side * (114. + 14. * rnd3(i, 2, 91)),
+                )
+            } else {
+                (
+                    side * (71. + 34. * rnd3(i, 1, 91)),
+                    lerp(-120., 120., rnd3(i, 2, 91)),
+                )
+            };
+            let p = Vec3::new(x, -2., z);
+            let (prop, lo, hi) = KINDS[mix32(i ^ 0x5A5A) as usize % KINDS.len()];
+            if clear_of_hoodoos(p, 2.5)
+                && clear_of_stands(p, 2.5)
+                && (p - hut).length() > 9.
+                && spots
+                    .iter()
+                    .all(|s: &(Prop, Vec3, f32, f32)| (s.1 - p).length() > 5.)
+            {
+                spots.push((prop, p, rnd3(i, 3, 91) * 6.28, lerp(lo, hi, rnd3(i, 4, 91))));
+            }
+        }
+        super::gorge_props::scatter(v, &spots);
+    }
+    // Landmark formations between the hoodoo ring and the cliffs (which start ~135 m out).
+    {
+        use super::gorge_props::Landmark;
+        super::gorge_props::landmarks(
+            v,
+            &[
+                (Landmark::Arch, Vec3::new(-122., -3., 8.), 1.57, 0.75),
+                (Landmark::Fin, Vec3::new(122., -3., -20.), 1.57, 0.55),
+                (Landmark::Spires, Vec3::new(104., -3., 78.), 2.2, 0.8),
+                (Landmark::BalancedRock, Vec3::new(108., -3., -84.), 0.9, 0.8),
+                (Landmark::Fin, Vec3::new(-104., -3., -86.), 2.4, 0.5),
+                (Landmark::Spires, Vec3::new(-100., -3., 88.), 4.0, 0.7),
+            ],
+        );
+    }
     for i in 0..16u32 {
         let z = lerp(-112., 112., rnd3(i, 1, 71));
         let x = (73. + 22. * rnd3(i, 2, 71)) * if i % 2 == 0 { 1. } else { -1. };
@@ -4693,6 +4885,15 @@ fn savanna_skins(v: &mut Vec<Vertex>) {
     rock_skins(v, map);
     let hulls = map.hulls();
     for (i, h) in hulls.iter().enumerate() {
+        if h.kind == "dune" && h.name.starts_with("Outpost_surf") {
+            // The aqueduct approaches carry the route paint, a gameplay cue: they stay bare.
+            for poly in exposed(hulls, i) {
+                if poly.n.y > -0.5 {
+                    earth_face(v, &poly);
+                }
+            }
+            continue;
+        }
         let masonry = h.kind == "masonry" && !h.name.starts_with("Kopje");
         let tin = h.kind == "tin";
         if h.name.starts_with("COL_") || !(masonry || tin) {
@@ -4898,8 +5099,44 @@ pub(super) fn dressing(v: &mut Vec<Vertex>, map: peck_session::ArenaId) {
         }
         // Every detail level draws the courses: see `landscape`.
         ArenaId::Gallery | ArenaId::GorgeRun | ArenaId::Narrows => {}
+        // The Coop's tail is `trackside`, which brings its own outskirts.
         ArenaId::Coop => {}
     }
+}
+
+/// The salt flats round the Coop: saguaros, scrub, rock piles and dead trees
+/// well out past the outer oval, the towers and the paddock, so the desert
+/// beyond the stands isn't bare sand.
+fn salt_flats_outskirts(v: &mut Vec<Vertex>) {
+    use super::gorge_props::Prop;
+    const KINDS: [(Prop, f32, f32); 8] = [
+        (Prop::SaguaroA, 2.2, 3.4),
+        (Prop::SaguaroB, 2.2, 3.4),
+        (Prop::SaguaroA, 1.8, 2.6),
+        (Prop::Scrub, 2.6, 3.8),
+        (Prop::RocksB, 3.0, 5.0),
+        (Prop::RocksA, 2.4, 3.6),
+        (Prop::DeadTree, 2.0, 2.8),
+        (Prop::PricklyPear, 2.4, 3.2),
+    ];
+    let mut spots: Vec<(Prop, Vec3, f32, f32)> = Vec::new();
+    for i in 0..220u32 {
+        let a = rnd3(i, 1, 131) * std::f32::consts::TAU;
+        // An ellipse round the stadium: 175 m across the sides, 230 m past the ends.
+        let r = 1. + 0.65 * rnd3(i, 2, 131);
+        let p = Vec3::new(a.cos() * 175. * r, -0.2, a.sin() * 230. * r);
+        if p.length() > 400. || spots.iter().any(|s| (s.1 - p).length() < 9.) {
+            continue;
+        }
+        let (prop, lo, hi) = KINDS[mix32(i ^ 0x3C3C) as usize % KINDS.len()];
+        spots.push((
+            prop,
+            p,
+            rnd3(i, 3, 131) * 6.28,
+            lerp(lo, hi, rnd3(i, 4, 131)),
+        ));
+    }
+    super::gorge_props::scatter(v, &spots);
 }
 
 #[cfg(test)]

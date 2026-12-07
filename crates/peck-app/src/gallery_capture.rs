@@ -62,7 +62,13 @@ fn capture_narrows() -> Result<()> {
 #[ignore = "requires a GPU and PECK_CAPTURE_DIR"]
 fn capture_npcs() -> Result<()> {
     for (map, end) in [(ArenaId::GorgeRun, 890.), (ArenaId::Narrows, 700.)] {
-        ride(map, (Vec3::new(0., 300., 300.), Vec3::ZERO), &[], &[], Some(end))?;
+        ride(
+            map,
+            (Vec3::new(0., 300., 300.), Vec3::ZERO),
+            &[],
+            &[],
+            Some(end),
+        )?;
     }
     Ok(())
 }

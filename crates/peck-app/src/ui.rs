@@ -371,6 +371,8 @@ pub struct Settings {
     /// A hosted LAN room's rules: free-for-all or Team Frag. King of the
     /// Cake is local only, because the cake isn't sent to guests.
     pub lan_mode: peck_session::Mode,
+    /// A hosted room is also an internet room, joined by its code.
+    pub lan_online: bool,
     /// Whether Basic training has been offered and finished.
     pub training: crate::basic_training::Record,
     /// Experimental rules for skirmishes and hosted LAN rooms (v44).
@@ -446,6 +448,7 @@ impl Default for Settings {
             lan_bots: 0,
             aim_assist: true,
             lan_mode: peck_session::Mode::FreeForAll,
+            lan_online: false,
             training: Default::default(),
             twists: Default::default(),
             steering: Default::default(),
@@ -959,6 +962,10 @@ pub struct Menu<'a> {
     pub pad_connected: bool,
     pub pickup_label: Option<&'a str>,
     pub invite: Option<&'a (String, String)>,
+    /// A hosted internet room's code, shown as two groups of three.
+    pub room_code: Option<&'a str>,
+    /// An internet room's relays: reached, of those tried.
+    pub relays: Option<(usize, usize)>,
     pub lan_role: Option<LanRole>,
     pub lobby: Option<&'a peck_session::LobbyStatus>,
     pub lobby_rider: Option<u64>,
@@ -1441,11 +1448,11 @@ pub fn paint(ui: &mut Ui, m: Menu<'_>) -> Option<Choice> {
                 Page::Advanced => "GAME OPTIONS",
                 Page::Accessibility => "ACCESSIBILITY",
                 Page::Controls => "CONTROLS",
-                Page::Pause if m.lan_role.is_some() => "LIVE LAN MATCH",
+                Page::Pause if m.lan_role.is_some() => "LIVE MATCH",
                 Page::Pause => "PAUSED",
                 Page::Settings => "SETTINGS",
-                Page::Join => "LAN ROOMS",
-                Page::Waiting => "LAN LOBBY",
+                Page::Join => "JOIN A ROOM",
+                Page::Waiting => "ROOM LOBBY",
                 Page::Results if m.heat => "HEAT COMPLETE",
                 Page::Results => "MATCH COMPLETE",
                 _ => "",
@@ -1569,7 +1576,8 @@ pub fn paint(ui: &mut Ui, m: Menu<'_>) -> Option<Choice> {
                     let mut controls_top = base + 386. + extra;
                     if m.frame.is_some_and(|s| s.twists.breakaway()) {
                         let half = (bw - 8.) * 0.5;
-                        let steer = format!("Steer  {}", courses::steering_short(m.settings.steering));
+                        let steer =
+                            format!("Steer  {}", courses::steering_short(m.settings.steering));
                         if p.button(40., controls_top, half, &steer, false) {
                             selected = Some(Choice::SteeringScheme);
                         }
@@ -1974,22 +1982,32 @@ pub fn paint(ui: &mut Ui, m: Menu<'_>) -> Option<Choice> {
                             return chosen;
                         }
                     }
-                    p.text(40., base + 304., 19., "ROOM INVITE", PAPER, true);
+                    p.text(40., base + 304., 19., "ROOM CODE OR INVITE", PAPER, true);
                     p.text(
                         40.,
                         base + 341.,
                         15.,
-                        "Ask the host to copy an invite from their room.",
+                        "Type an internet room's code, or paste a LAN invite.",
                         PAPER,
                         false,
                     );
                     let invite = p.ui.put(
                         p.rect(40., base + 373., 330., 34.),
                         egui::TextEdit::singleline(m.address)
-                            .hint_text("Paste address and access token"),
+                            .hint_text("KMT RWX, or address and token"),
                     );
-                    accessible_name(invite, "Room invite");
-                    if p.button(40., base + 431., bw, "Join with invite", true) {
+                    let left = invite.lost_focus();
+                    accessible_name(invite, "Room code or invite");
+                    let typed_code = peck_session::room_code(m.address).is_some();
+                    let join = if typed_code {
+                        "Join by code"
+                    } else {
+                        "Join with invite"
+                    };
+                    let entered = left
+                        && p.ui.input(|i| i.key_pressed(egui::Key::Enter))
+                        && !m.address.trim().is_empty();
+                    if p.button(40., base + 431., bw, join, true) || entered {
                         return Some(Choice::Address);
                     }
                     if p.button(40., base + 549., bw, "Main menu", false) {
@@ -2062,6 +2080,9 @@ pub fn paint(ui: &mut Ui, m: Menu<'_>) -> Option<Choice> {
                             progress,
                         );
                         p.text(40., base + 168., 18., progress, MINT, false);
+                    }
+                    if let Some(code) = m.room_code {
+                        room_code_card(&p, base + 318., code, m.relays);
                     }
                     if let Some((address, invite)) = m.invite {
                         room_invite(&mut p, base + 376., bw, address, invite);
@@ -2701,6 +2722,26 @@ fn room_roster(
     }
 }
 
+/// An internet room's code, large, with how many relays carry it.
+fn room_code_card(p: &Panel<'_>, y: f32, code: &str, relays: Option<(usize, usize)>) {
+    let shown = peck_session::show_code(code);
+    p.announce(
+        p.rect(40., y, 330., 52.),
+        egui::Id::new("internet room code"),
+        &format!("Internet room code {shown}"),
+    );
+    p.text(40., y, 13., "INTERNET ROOM CODE", MINT, true);
+    p.text(40., y + 15., 34., &shown, ORANGE, true);
+    if let Some((up, of)) = relays {
+        let line = if up == 0 {
+            "Reaching the relays…".to_owned()
+        } else {
+            format!("On {up} of {of} relays")
+        };
+        p.text(214., y + 30., 13., &line, PAPER, false);
+    }
+}
+
 fn room_invite(p: &mut Panel<'_>, y: f32, width: f32, address: &str, invite: &str) {
     let ctx = p.ui.ctx().clone();
     let id = egui::Id::new("room invite copied");
@@ -3063,7 +3104,13 @@ fn field_guide(p: &mut Panel<'_>, screen: Rect, base: f32, settings: &Settings) 
     if p.primary_button(inset, base + 531., 230., "Basic training") {
         return Some(Choice::BasicTraining);
     }
-    if p.button(inset + 246., base + 531., 284., "Ride the movement course", false) {
+    if p.button(
+        inset + 246.,
+        base + 531.,
+        284.,
+        "Ride the movement course",
+        false,
+    ) {
         return Some(Choice::Practice);
     }
     if p.button(inset + 546., base + 531., 150., "Courses", false) {
@@ -5705,9 +5752,11 @@ mod race_hud_tests {
                     .value()
                     .is_some_and(|value| value.contains("Move the mouse to aim."))
         }));
-        assert!(nodes.iter().any(|(_, node)| {
-            node.role() == Role::Button && node.label() == Some("Courses")
-        }));
+        assert!(
+            nodes.iter().any(|(_, node)| {
+                node.role() == Role::Button && node.label() == Some("Courses")
+            })
+        );
     }
 
     #[test]
@@ -7196,6 +7245,8 @@ fn paint_page_with(
                     pad_connected: false,
                     pickup_label: None,
                     invite: None,
+                    room_code: None,
+                    relays: None,
                     lan_role: None,
                     lobby: None,
                     lobby_rider: None,

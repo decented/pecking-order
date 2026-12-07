@@ -17,7 +17,7 @@ macro_rules! prop {
 }
 
 #[derive(Clone, Copy)]
-enum Prop {
+pub(super) enum Prop {
     SaguaroA,
     SaguaroB,
     PricklyPear,
@@ -69,7 +69,10 @@ fn load(bytes: &[u8]) -> Mesh {
         let at = Mat4::from_cols_array_2d(&node.transform().matrix());
         for primitive in mesh.primitives() {
             let reader = primitive.reader(|_| blob);
-            let colour = primitive.material().pbr_metallic_roughness().base_color_factor();
+            let colour = primitive
+                .material()
+                .pbr_metallic_roughness()
+                .base_color_factor();
             let colour = [colour[0], colour[1], colour[2]];
             let (Some(points), Some(normals)) = (reader.read_positions(), reader.read_normals())
             else {
@@ -113,7 +116,9 @@ fn ground(map: ArenaId, point: Vec3) -> Option<f32> {
 /// Nothing stands where the course needs room.
 fn clear(l: &Layout, q: Vec3) -> bool {
     let flat = |a: Vec3| a.with_y(0.).distance(q.with_y(0.));
-    l.targets.iter().all(|t| flat(t.at) > 3.5 && flat(t.to) > 3.5)
+    l.targets
+        .iter()
+        .all(|t| flat(t.at) > 3.5 && flat(t.to) > 3.5)
         && l.boulders.iter().all(|b| flat(b.at) > b.half + 4.)
         && l.gates.iter().all(|g| flat(g.at) > g.half + 3.)
 }
@@ -194,7 +199,12 @@ pub(super) fn dress(v: &mut Vec<Vertex>, map: ArenaId) {
                     && y > p.y + 3.
                 {
                     let size = low + (high - low) * next();
-                    put(prop, q.with_y(y - 0.05), next() * std::f32::consts::TAU, size);
+                    put(
+                        prop,
+                        q.with_y(y - 0.05),
+                        next() * std::f32::consts::TAU,
+                        size,
+                    );
                 }
             }
         }
@@ -211,6 +221,65 @@ pub(super) fn dress(v: &mut Vec<Vertex>, map: ArenaId) {
         let q = p + off;
         if let Some(y) = ground(map, q) {
             put(prop, q.with_y(y), yaw, 1.);
+        }
+    }
+}
+
+/// Stand props at render-space spots (`prop`, foot, yaw, scale), for the
+/// match arenas' outskirts.
+pub(super) fn scatter(v: &mut Vec<Vertex>, spots: &[(Prop, Vec3, f32, f32)]) {
+    let meshes: Vec<Mesh> = FILES.iter().map(|bytes| load(bytes)).collect();
+    for &(prop, at, yaw, scale) in spots {
+        let m = Mat4::from_scale_rotation_translation(
+            Vec3::splat(scale),
+            Quat::from_rotation_y(yaw),
+            at,
+        );
+        for &(p, n, rgb) in &meshes[prop as usize] {
+            v.push(Vertex {
+                crease: [255, 255, 255, 0],
+                p: m.transform_point3(p).to_array(),
+                n: m.transform_vector3(n).normalize_or_zero().to_array(),
+                rgb,
+                kind: 4.,
+            });
+        }
+    }
+}
+
+/// Red Gorge's landmark formations, built in Blender by
+/// `tools/red_gorge_landmarks.py`: an arch, a balanced rock, a cluster
+/// of spires and a fin.
+#[derive(Clone, Copy)]
+pub(super) enum Landmark {
+    Arch,
+    BalancedRock,
+    Spires,
+    Fin,
+}
+const LANDMARKS: [&[u8]; 4] = [
+    include_bytes!("../../../assets/runtime/landmarks/arch.glb"),
+    include_bytes!("../../../assets/runtime/landmarks/balanced-rock.glb"),
+    include_bytes!("../../../assets/runtime/landmarks/spires.glb"),
+    include_bytes!("../../../assets/runtime/landmarks/fin.glb"),
+];
+
+/// Stand landmark formations at render-space spots (`which`, foot, yaw, scale).
+pub(super) fn landmarks(v: &mut Vec<Vertex>, spots: &[(Landmark, Vec3, f32, f32)]) {
+    for &(which, at, yaw, scale) in spots {
+        let m = Mat4::from_scale_rotation_translation(
+            Vec3::splat(scale),
+            Quat::from_rotation_y(yaw),
+            at,
+        );
+        for (p, n, rgb) in load(LANDMARKS[which as usize]) {
+            v.push(Vertex {
+                crease: [255, 255, 255, 0],
+                p: m.transform_point3(p).to_array(),
+                n: m.transform_vector3(n).normalize_or_zero().to_array(),
+                rgb,
+                kind: 4.,
+            });
         }
     }
 }

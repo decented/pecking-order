@@ -2,13 +2,13 @@
 members = ["crates/peck-core", "crates/peck-session", "crates/peck-app"]
 resolver = "2"
 [workspace.package]
-version = "0.9.50"
+version = "0.9.51"
 edition = "2024"
 [workspace.dependencies]
 fray-net = { git = "https://github.com/forgesworn/fray", rev = "7943b249bebcb32c6e7d892dbd4f554a8715ca23" }
 fray-session = { git = "https://github.com/forgesworn/fray", rev = "7943b249bebcb32c6e7d892dbd4f554a8715ca23", default-features = false, features = ["authority"] }
 fray-netlab = { git = "https://github.com/forgesworn/fray", rev = "7943b249bebcb32c6e7d892dbd4f554a8715ca23" }
-character-render = { git = "https://github.com/decented/stampede", rev = "3bf0c044b5def05607307e80b1d4f59d835c3df7" }
+character-render = { git = "https://github.com/decented/stampede", rev = "fad9d61f62cf2976d568b86b41eaff25623948e1" }
 glam = { version = "0.29", features = ["libm", "serde"] }
 serde = { version = "1", features = ["derive"] }
 bincode = "1.3"
@@ -22,4 +22,5 @@ incremental = false
 opt-level = 2
 [profile.dev.package.sha2]
 opt-level = 2
+
 

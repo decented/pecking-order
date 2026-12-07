@@ -98,8 +98,8 @@ pub(super) fn race_program(
         ("Arena skirmish", Choice::SelectSkirmish),
         ("Courses", Choice::Courses),
         ("Rider garage", Choice::Garage),
-        ("Host LAN match", Choice::SelectHost),
-        ("Join LAN match", Choice::Browse),
+        ("Host a match", Choice::SelectHost),
+        ("Join a match", Choice::Browse),
         ("Settings", Choice::Settings),
         ("Quit", Choice::Quit),
     ];
