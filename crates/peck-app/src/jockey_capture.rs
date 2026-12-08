@@ -122,6 +122,28 @@ fn scripts() -> Vec<(&'static str, Script, Vec<u32>, Vec3)> {
             vec![10, 20, 30],
             Vec3::new(-13.5, 3.0, 6.0),
         ),
+        // Close on the left flank at a canter, once per rider (see below): the
+        // boot must sit in the flank's cut-out, neither through the body nor afloat.
+        (
+            "seat",
+            |t| Beat {
+                mounted: true,
+                ..travel(t, 5, 400, 7., 0.)
+            },
+            vec![30, 33],
+            Vec3::new(2.3, 0.25, -0.15),
+        ),
+        // The same from ahead and to the left, low: shows the gap (or not)
+        // between boot and flank that a side view hides.
+        (
+            "seat-front",
+            |t| Beat {
+                mounted: true,
+                ..travel(t, 5, 400, 7., 0.)
+            },
+            vec![30],
+            Vec3::new(0.0, 0.1, -3.4),
+        ),
         // Looks from straight down to straight up.
         (
             "aim",
@@ -189,109 +211,138 @@ fn capture_jockey_animation() -> Result<()> {
         if only.as_deref().is_some_and(|only| only != name) {
             continue;
         }
-        scene.clear_motion_history();
-        let mut snap = game.snapshot(1001).unwrap();
-        snap.arena.map = ArenaId::Coop;
-        snap.arena.objects.clear();
-        let last = shots.iter().copied().max().unwrap_or(0);
-        let mut index = 0;
-        for t in 0..=last {
-            let beat = script(t);
-            snap.tick = 2000 + t;
-            let from = beat.pos + Vec3::Y * 20.;
-            let (fraction, _) = snap
-                .arena
-                .map
-                .trace(from, Vec3::NEG_Y * 24., RADIUS, HEIGHT)
-                .unwrap();
-            let mut me = snap.own;
-            me.pos = from - Vec3::Y * (24. * fraction - 0.002);
-            me.vel = beat.vel;
-            me.yaw = (beat.yaw * 10430.378) as i16;
-            me.pitch =
-                (beat.pitch / std::f32::consts::FRAC_PI_2 * 32768.).clamp(-32767., 32767.) as i16;
-            me.kit.foot_ticks = if beat.mounted { 0 } else { 60 };
-            me.kit.selected = 0;
-            me.hurt_tick = beat.hit.map_or(0, |(at, _)| 2000 + at);
-            me.hurt_side = beat.hit.map_or(1, |(_, side)| side);
-            me.hp = if beat.dead { 0 } else { 100 };
-            if beat.dead {
-                me.hit_by = Weapon::Laser;
-                me.dead = 120 - (snap.tick - me.hurt_tick).min(119) as u8;
-            }
-            me.crouched = beat.crouched;
-            me.grounded = beat.grounded;
-            snap.own = me;
-            let mut remote = Remote::from_rider(snap.id, me, snap.tick);
-            remote.speed = (beat.vel.length() * 7.) as u8;
-            snap.others = vec![remote];
-            let focus = crate::scene::graphics(snap.own.pos) + Vec3::Y * 0.85;
-            scene.prepare(
-                &queue,
-                Some(&snap),
-                (w, h),
-                snap.tick as f32 / 60.,
-                Camera::Vantage {
-                    eye: focus + offset,
-                    target: focus,
-                    fov: 38.,
-                },
-                &settings,
-            );
-            if !shots.contains(&t) {
-                continue;
-            }
-            let mut enc = device.create_command_encoder(&Default::default());
-            {
-                let mut pass = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
-                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                        view: &color,
-                        resolve_target: None,
-                        depth_slice: None,
-                        ops: wgpu::Operations {
-                            load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
-                            store: wgpu::StoreOp::Store,
-                        },
-                    })],
-                    depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
-                        view: &depth,
-                        depth_ops: Some(wgpu::Operations {
-                            load: wgpu::LoadOp::Clear(crate::scene::DEPTH_CLEAR),
-                            store: wgpu::StoreOp::Discard,
-                        }),
-                        stencil_ops: None,
-                    }),
-                    ..Default::default()
-                });
-                scene.draw(&mut pass);
-            }
-            enc.copy_texture_to_buffer(
-                target.as_image_copy(),
-                wgpu::TexelCopyBufferInfo {
-                    buffer: &staging,
-                    layout: wgpu::TexelCopyBufferLayout {
-                        offset: 0,
-                        bytes_per_row: Some(w * 4),
-                        rows_per_image: Some(h),
-                    },
-                },
-                target.size(),
-            );
-            queue.submit([enc.finish()]);
-            let (tx, rx) = std::sync::mpsc::channel();
-            staging
-                .slice(..)
-                .map_async(wgpu::MapMode::Read, move |result| {
-                    let _ = tx.send(result);
-                });
-            device.poll(wgpu::PollType::wait_indefinitely())?;
-            rx.recv()??;
-            let img =
-                image::RgbaImage::from_raw(w, h, staging.slice(..).get_mapped_range().to_vec())
+        // The seat check runs once per rider; the other scripts keep the default one.
+        let riders: Vec<Option<u64>> = if name.starts_with("seat") {
+            (0..peck_session::RIDERS)
+                .map(|rider| {
+                    Some(
+                        peck_session::Appearance {
+                            rider,
+                            ..Default::default()
+                        }
+                        .pack(),
+                    )
+                })
+                .collect()
+        } else {
+            vec![None]
+        };
+        for livery in riders {
+            scene.clear_motion_history();
+            let mut snap = game.snapshot(1001).unwrap();
+            snap.arena.map = ArenaId::Coop;
+            snap.arena.objects.clear();
+            let last = shots.iter().copied().max().unwrap_or(0);
+            let mut index = 0;
+            for t in 0..=last {
+                let beat = script(t);
+                snap.tick = 2000 + t;
+                let from = beat.pos + Vec3::Y * 20.;
+                let (fraction, _) = snap
+                    .arena
+                    .map
+                    .trace(from, Vec3::NEG_Y * 24., RADIUS, HEIGHT)
                     .unwrap();
-            img.save(dir.join(format!("{name}-{index:02}-t{t:03}.png")))?;
-            staging.unmap();
-            index += 1;
+                let mut me = snap.own;
+                me.pos = from - Vec3::Y * (24. * fraction - 0.002);
+                me.vel = beat.vel;
+                me.yaw = (beat.yaw * 10430.378) as i16;
+                me.pitch = (beat.pitch / std::f32::consts::FRAC_PI_2 * 32768.)
+                    .clamp(-32767., 32767.) as i16;
+                me.kit.foot_ticks = if beat.mounted { 0 } else { 60 };
+                me.kit.selected = 0;
+                me.hurt_tick = beat.hit.map_or(0, |(at, _)| 2000 + at);
+                me.hurt_side = beat.hit.map_or(1, |(_, side)| side);
+                me.hp = if beat.dead { 0 } else { 100 };
+                if beat.dead {
+                    me.hit_by = Weapon::Laser;
+                    me.dead = 120 - (snap.tick - me.hurt_tick).min(119) as u8;
+                }
+                if let Some(livery) = livery {
+                    me.livery = livery;
+                }
+                me.crouched = beat.crouched;
+                me.grounded = beat.grounded;
+                snap.own = me;
+                let mut remote = Remote::from_rider(snap.id, me, snap.tick);
+                remote.speed = (beat.vel.length() * 7.) as u8;
+                snap.others = vec![remote];
+                let lift = if name.starts_with("seat") { 1.45 } else { 0.85 };
+                let focus = crate::scene::graphics(snap.own.pos) + Vec3::Y * lift;
+                scene.prepare(
+                    &queue,
+                    Some(&snap),
+                    (w, h),
+                    snap.tick as f32 / 60.,
+                    Camera::Vantage {
+                        eye: focus + offset,
+                        target: focus,
+                        fov: 38.,
+                    },
+                    &settings,
+                );
+                if !shots.contains(&t) {
+                    continue;
+                }
+                let mut enc = device.create_command_encoder(&Default::default());
+                {
+                    let mut pass = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
+                        color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                            view: &color,
+                            resolve_target: None,
+                            depth_slice: None,
+                            ops: wgpu::Operations {
+                                load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                                store: wgpu::StoreOp::Store,
+                            },
+                        })],
+                        depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                            view: &depth,
+                            depth_ops: Some(wgpu::Operations {
+                                load: wgpu::LoadOp::Clear(crate::scene::DEPTH_CLEAR),
+                                store: wgpu::StoreOp::Discard,
+                            }),
+                            stencil_ops: None,
+                        }),
+                        ..Default::default()
+                    });
+                    scene.draw(&mut pass);
+                }
+                enc.copy_texture_to_buffer(
+                    target.as_image_copy(),
+                    wgpu::TexelCopyBufferInfo {
+                        buffer: &staging,
+                        layout: wgpu::TexelCopyBufferLayout {
+                            offset: 0,
+                            bytes_per_row: Some(w * 4),
+                            rows_per_image: Some(h),
+                        },
+                    },
+                    target.size(),
+                );
+                queue.submit([enc.finish()]);
+                let (tx, rx) = std::sync::mpsc::channel();
+                staging
+                    .slice(..)
+                    .map_async(wgpu::MapMode::Read, move |result| {
+                        let _ = tx.send(result);
+                    });
+                device.poll(wgpu::PollType::wait_indefinitely())?;
+                rx.recv()??;
+                let img =
+                    image::RgbaImage::from_raw(w, h, staging.slice(..).get_mapped_range().to_vec())
+                        .unwrap();
+                let file = match livery {
+                    Some(livery) => format!(
+                        "{name}-r{:02}-t{t:03}.png",
+                        peck_session::Appearance::unpack(livery).rider
+                    ),
+                    None => format!("{name}-{index:02}-t{t:03}.png"),
+                };
+                img.save(dir.join(file))?;
+                staging.unmap();
+                index += 1;
+            }
         }
     }
     Ok(())
