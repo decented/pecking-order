@@ -46,6 +46,8 @@ enum Command {
     AddedYou([u8; 32], String),
     /// Send rider `.0` a pass back to this Keep (its secret).
     KeepPass(u64, [u8; 32]),
+    /// The window's own client sits in this seat.
+    OwnSeat(u64),
 }
 
 pub struct DesktopHost {
@@ -67,6 +69,8 @@ pub struct DesktopHost {
     pub added_you: Vec<String>,
     /// The pass that let each seated rider in, by rider id.
     pub admitted: BTreeMap<u64, InviteId>,
+    /// The seat of the window's own client, once told to the room.
+    own_seat: Option<u64>,
 }
 
 impl DesktopHost {
@@ -138,6 +142,7 @@ impl DesktopHost {
             host_key,
             added_you: Vec::new(),
             admitted: BTreeMap::new(),
+            own_seat: None,
         })
     }
 
@@ -172,6 +177,17 @@ impl DesktopHost {
     pub fn rematch(&self, seed: u64) {
         if let Some(start) = &self.start {
             let _ = start.try_send(Command::Rematch(seed));
+        }
+    }
+
+    /// The window's own client sits in seat `id`: guests see it as the
+    /// host's player, under the room's key.
+    pub fn set_own_seat(&mut self, id: u64) {
+        if self.own_seat != Some(id)
+            && let Some(start) = &self.start
+            && start.try_send(Command::OwnSeat(id)).is_ok()
+        {
+            self.own_seat = Some(id);
         }
     }
 
@@ -237,6 +253,7 @@ fn drive(
     loop {
         match commands.recv_timeout(next.saturating_duration_since(Instant::now())) {
             Ok(Command::StartGrid) => host.start_grid(),
+            Ok(Command::OwnSeat(id)) => host.set_own_seat(id),
             Ok(Command::AddedYou(to, statement)) => {
                 host.send_added_you(to, &statement);
             }

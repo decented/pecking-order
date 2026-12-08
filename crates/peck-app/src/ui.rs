@@ -47,6 +47,8 @@ pub mod friends;
 pub use friends::{FriendRow, KeepRow, MetRow, PlayedRow, PlayedStatus, SocialView};
 pub mod relays;
 pub use relays::RelaysView;
+mod roster;
+pub use roster::{LinkQuality, LossWindow, SeatPings};
 const PICKUP_MARKER_HEIGHT: f32 = 1.65;
 /// How long a leave or restart button waits for its second press.
 const CONFIRM_SECONDS: f64 = 3.;
@@ -979,6 +981,44 @@ impl Panel<'_> {
             color,
         );
     }
+    /// [`Panel::text`] shortened with an ellipsis to fit `width`, then
+    /// `suffix` in full (such as "  (you)").
+    #[allow(clippy::too_many_arguments)]
+    fn fit_text(
+        &self,
+        x: f32,
+        y: f32,
+        size: f32,
+        (text, suffix): (&str, &str),
+        color: Color32,
+        display: bool,
+        width: f32,
+    ) {
+        let font = FontId::new(
+            size * self.scale,
+            if display {
+                FontFamily::Name("Display".into())
+            } else {
+                FontFamily::Proportional
+            },
+        );
+        let painter = self.ui.painter();
+        let tail = painter.layout_no_wrap(suffix.to_owned(), font.clone(), color);
+        let tail_width = tail.size().x;
+        let head = fitted(
+            painter,
+            text,
+            &font,
+            color,
+            (width * self.scale - tail_width).max(size * self.scale),
+        );
+        let at = self.xy(x, y);
+        let head_width = head.size().x;
+        painter.galley(at, head, color);
+        if !suffix.is_empty() {
+            painter.galley(at + vec2(head_width, 0.), tail, color);
+        }
+    }
     fn fullscreen_button(&mut self, screen: Rect, settings: &Settings) -> bool {
         self.button(
             screen.width() / self.scale - 266.,
@@ -1394,6 +1434,11 @@ pub struct Menu<'a> {
     pub relay_input: &'a mut String,
     /// What's pasted in the My Signet page's bunker:// field (a secret).
     pub bunker_input: &'a mut String,
+    /// In a LAN or internet room: each seat's round trip, as the host
+    /// measured it (empty elsewhere, and with a host older than 0.9.59).
+    pub seat_pings: &'a SeatPings,
+    /// A guest's own link to the host, for the connection glyph.
+    pub link_quality: Option<LinkQuality>,
 }
 impl Menu<'_> {
     /// Rows that carry each rider's team: the live standings, or the replay roster.
@@ -1588,6 +1633,7 @@ mod wording {
 }
 
 pub fn paint(ui: &mut Ui, m: Menu<'_>) -> Option<Choice> {
+    roster::set(&m.account.roster_names, m.seat_pings);
     wording::set(match (m.page, m.frame) {
         (Page::SkirmishSelect | Page::HostSelect, _) | (_, None) => {
             let ffa = m.settings.skirmish_mode == peck_session::Mode::FreeForAll;
@@ -2899,6 +2945,7 @@ pub fn paint(ui: &mut Ui, m: Menu<'_>) -> Option<Choice> {
                             m.kills,
                             s.id,
                             "HEAT STANDINGS",
+                            false,
                         );
                         if let Some(report) = m.award {
                             progress::xp_card(
@@ -3038,6 +3085,7 @@ pub fn paint(ui: &mut Ui, m: Menu<'_>) -> Option<Choice> {
                             m.kills,
                             s,
                             "FINAL STANDINGS",
+                            false,
                         );
                         let bottom = match_line(&p, left, bottom + 6., m.scores, m.kills, s.id);
                         if let Some(report) = m.award {
@@ -4070,6 +4118,30 @@ fn match_result(scores: &[ScoreEntry], id: u64, version: u8) -> Option<MatchResu
     })
 }
 
+/// The standings boards' ping column: in a room whose host names its seats,
+/// on the live board only. It widens the board, which stays centred.
+fn ping_column(live: bool, left: f32) -> (bool, f32, f32) {
+    if live && roster::has_pings() {
+        (true, left - PING_WIDTH * 0.5, 314. + PING_WIDTH)
+    } else {
+        (false, left, 314.)
+    }
+}
+const PING_WIDTH: f32 = 48.;
+/// The ping header and one rider's cell, right of the board's last column.
+fn ping_cells(p: &Panel<'_>, left: f32, top: f32, rows: &[(f32, u64, Color32)]) {
+    p.text(left + 302., top, 12., "PING", PAPER, false);
+    for &(y, id, ink) in rows {
+        if let Some(cell) = roster::ping_cell(id) {
+            let size = if cell == "HOST" { 11. } else { 15. };
+            p.text(left + 304., y + (15. - size) * 0.5, size, &cell, ink, false);
+        }
+    }
+}
+/// Width of the standings' rider column before the first score column.
+const NAME_WIDTH: f32 = 136.;
+
+#[allow(clippy::too_many_arguments)]
 fn standings_board(
     p: &Panel<'_>,
     left: f32,
@@ -4079,14 +4151,17 @@ fn standings_board(
     kills: &[KillRecord],
     rider: u64,
     title: &str,
+    live: bool,
 ) -> f32 {
     if scores.iter().any(|entry| entry.team().is_some()) {
-        return team_standings(p, left, top, capacity, scores, kills, rider, title);
+        return team_standings(p, left, top, capacity, scores, kills, rider, title, live);
     }
+    let (pings, left, width) = ping_column(live, left);
     let rows = scores.len().min(capacity);
     let own = scores.iter().position(|entry| entry.id == rider);
+    let mut ping_rows = Vec::new();
     p.ui.painter()
-        .rect_filled(p.rect(left, top, 314., 58. + rows as f32 * 22.), 2., INK);
+        .rect_filled(p.rect(left, top, width, 58. + rows as f32 * 22.), 2., INK);
     p.text(left + 16., top + 9., 24., title, MINT, true);
     p.accessible_label(
         p.rect(left + 16., top + 9., 282., 25.),
@@ -4120,17 +4195,22 @@ fn standings_board(
             ),
         );
         p.text(left + 18., y, 15., &position.to_string(), ink, false);
-        p.text(
+        p.fit_text(
             left + 58.,
             y,
             15.,
-            &format!("{}{}", name, if entry.id == rider { "  (you)" } else { "" }),
+            (&name, if entry.id == rider { "  (you)" } else { "" }),
             ink,
             false,
+            NAME_WIDTH,
         );
         p.text(left + 212., y, 15., &entry.frags.to_string(), ink, true);
         let deaths = stats::deaths(kills, entry.id).to_string();
         p.text(left + 267., y, 15., &deaths, ink, false);
+        ping_rows.push((y, entry.id, ink));
+    }
+    if pings {
+        ping_cells(p, left, top + 35., &ping_rows);
     }
     top + 58. + rows as f32 * 22.
 }
@@ -4189,6 +4269,7 @@ fn finishes_line(kills: &[KillRecord]) -> Option<String> {
 }
 /// Team Frag standings: the team totals on top, then each side's riders under
 /// its own heading, leading side first. `scores` is sorted by frags.
+#[allow(clippy::too_many_arguments)]
 fn team_standings(
     p: &Panel<'_>,
     left: f32,
@@ -4198,7 +4279,10 @@ fn team_standings(
     kills: &[KillRecord],
     rider: u64,
     title: &str,
+    live: bool,
 ) -> f32 {
+    let (pings, left, width) = ping_column(live, left);
+    let mut ping_rows = Vec::new();
     let (mint, copper) = team_totals(scores.iter().copied());
     let order = if copper > mint {
         [Team::Copper, Team::Mint]
@@ -4223,7 +4307,7 @@ fn team_standings(
     }
     let height = 92. + lines.len() as f32 * 22.;
     p.ui.painter()
-        .rect_filled(p.rect(left, top, 314., height), 2., INK);
+        .rect_filled(p.rect(left, top, width, height), 2., INK);
     p.text(left + 16., top + 9., 24., title, MINT, true);
     p.accessible_label(
         p.rect(left + 16., top + 9., 282., 25.),
@@ -4291,17 +4375,22 @@ fn team_standings(
             *team,
         );
         p.text(left + 36., y, 15., &position.to_string(), ink, false);
-        p.text(
+        p.fit_text(
             left + 58.,
             y,
             15.,
-            &format!("{}{}", name, if mine { "  (you)" } else { "" }),
+            (&name, if mine { "  (you)" } else { "" }),
             ink,
             mine,
+            NAME_WIDTH,
         );
         p.text(left + 212., y, 15., &entry.frags.to_string(), ink, true);
         let deaths = stats::deaths(kills, entry.id).to_string();
         p.text(left + 267., y, 15., &deaths, ink, false);
+        ping_rows.push((y, entry.id, ink));
+    }
+    if pings {
+        ping_cells(p, left, top + 70., &ping_rows);
     }
     top + height
 }
@@ -5719,7 +5808,13 @@ pub(crate) fn backdrop_pan(page: Page, points: egui::Vec2) -> f32 {
     }
 }
 
+/// A rider as the standings, the death card and the killer marker name
+/// them: "Sam Jones · arbadacarba" when the room's roster knows the person,
+/// else the character (numbered when two riders share it).
 fn race_name(scores: &[ScoreEntry], id: u64, character: usize) -> std::borrow::Cow<'static, str> {
+    if let Some(person) = roster::name(id) {
+        return format!("{person} · {}", crate::garage::COUNCIL[character].name).into();
+    }
     let shared = scores
         .iter()
         .any(|entry| entry.id != id && usize::from(entry.rider) == character);
@@ -5741,7 +5836,12 @@ const FEED_ROWS: usize = 5;
 const FEED_WIDTH: f32 = 231.;
 const FEED_ROW: f32 = 20.;
 
+/// A rider in the tight kill feed: the person's name when the room's roster
+/// knows it, else as [`race_name`].
 fn feed_name(roster: &[ScoreEntry], id: u64, rider: u8) -> std::borrow::Cow<'static, str> {
+    if let Some(person) = roster::name(id) {
+        return person.into();
+    }
     let character = usize::from(rider);
     if character < crate::garage::COUNCIL.len() {
         race_name(roster, id, character)
@@ -8006,6 +8106,11 @@ struct TestCamera {
 #[cfg(test)]
 thread_local! {
     static TEST_CAMERA: std::cell::Cell<Option<TestCamera>> = const { std::cell::Cell::new(None) };
+    /// The Tab board held open, for a test of the riding HUD.
+    static TEST_SCOREBOARD: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// The room's seats and the guest's link, for a test of the riding HUD.
+    static TEST_ROOM: std::cell::RefCell<(SeatPings, Option<LinkQuality>)> =
+        std::cell::RefCell::new(Default::default());
 }
 
 /// Render pages offscreen at each size and save them as PNG files.
@@ -8164,6 +8269,7 @@ fn paint_page_with(
     let (mut replay_path, mut address, mut relay_input, mut bunker_input) =
         (String::new(), String::new(), String::new(), String::new());
     let camera = TEST_CAMERA.with(std::cell::Cell::get);
+    let (seat_pings, link_quality) = TEST_ROOM.with(|r| r.borrow().clone());
     ctx.run_ui(
         egui::RawInput {
             screen_rect: Some(screen),
@@ -8236,7 +8342,7 @@ fn paint_page_with(
                     replay_scan: false,
                     replay_available: true,
                     replay: None,
-                    scoreboard: false,
+                    scoreboard: TEST_SCOREBOARD.with(std::cell::Cell::get),
                     scores: shot.scores,
                     kills: shot.kills,
                     roster: shot.scores,
@@ -8247,6 +8353,8 @@ fn paint_page_with(
                     relay_view: &shot.relays,
                     relay_input: &mut relay_input,
                     bunker_input: &mut bunker_input,
+                    seat_pings: &seat_pings,
+                    link_quality,
                 },
             );
         },

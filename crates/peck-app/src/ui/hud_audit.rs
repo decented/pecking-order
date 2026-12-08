@@ -88,6 +88,23 @@ pub(crate) fn draw_with(
     settings: &Settings,
     training: super::training::View,
 ) -> Drawn {
+    draw_page(
+        frame,
+        (scores, kills),
+        settings,
+        (Page::Play, training),
+        AccountView::default(),
+    )
+}
+
+/// [`draw_with`] for any page, with a My Signet view (its roster names).
+pub(crate) fn draw_page(
+    frame: &Snapshot,
+    (scores, kills): (&[ScoreEntry], &[KillRecord]),
+    settings: &Settings,
+    (page, training): (Page, super::training::View),
+    account: AccountView,
+) -> Drawn {
     let ctx = audit_context();
     let blank = ctx.load_texture(
         "blank",
@@ -97,10 +114,10 @@ pub(crate) fn draw_with(
     let screen = Rect::from_min_size(Pos2::ZERO, vec2(1280., 720.));
     let mut shot = MenuCapture {
         next_ride: None,
-        account: AccountView::default(),
+        account,
         relays: RelaysView::default(),
         lobby: None,
-        page: Page::Play,
+        page,
         frame: Some(frame),
         scores,
         kills,

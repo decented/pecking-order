@@ -412,6 +412,8 @@ fn cake_line(e: &peck_session::CakeEvent, roster: &[ScoreEntry]) -> String {
 }
 
 /// Standings for the frame's match: cake points first in a cake match.
+/// `live`: the board during the match, with the room's ping column.
+#[allow(clippy::too_many_arguments)]
 pub(super) fn standings(
     p: &Panel<'_>,
     left: f32,
@@ -421,16 +423,19 @@ pub(super) fn standings(
     kills: &[KillRecord],
     s: &Snapshot,
     title: &str,
+    live: bool,
 ) -> f32 {
     let Some(cake) = &s.cake else {
-        return standings_board(p, left, top, capacity, scores, kills, s.id, title);
+        return standings_board(p, left, top, capacity, scores, kills, s.id, title, live);
     };
+    let (pings, left, width) = ping_column(live, left);
+    let mut ping_rows = Vec::new();
     let rider = s.id;
     let rows_sorted = ranked(scores, cake);
     let rows = rows_sorted.len().min(capacity);
     let own = rows_sorted.iter().position(|entry| entry.id == rider);
     p.ui.painter()
-        .rect_filled(p.rect(left, top, 314., 58. + rows as f32 * 22.), 2., INK);
+        .rect_filled(p.rect(left, top, width, 58. + rows as f32 * 22.), 2., INK);
     p.text(left + 16., top + 9., 24., title, MINT, true);
     p.accessible_label(
         p.rect(left + 16., top + 9., 282., 25.),
@@ -464,14 +469,16 @@ pub(super) fn standings(
             ),
         );
         p.text(left + 18., y, 15., &position.to_string(), ink, false);
-        p.text(
+        p.fit_text(
             left + 58.,
             y,
             15.,
-            &format!("{}{}", name, if entry.id == rider { "  (you)" } else { "" }),
+            (&name, if entry.id == rider { "  (you)" } else { "" }),
             ink,
             false,
+            NAME_WIDTH - 8.,
         );
+        ping_rows.push((y, entry.id, ink));
         if cake.carrier == Some(entry.id) {
             cake_glyph(p.ui.painter(), p.xy(left + 196., y + 9.), 11. * p.scale);
         }
@@ -484,6 +491,9 @@ pub(super) fn standings(
             true,
         );
         p.text(left + 267., y, 15., &entry.frags.to_string(), ink, false);
+    }
+    if pings {
+        ping_cells(p, left, top + 35., &ping_rows);
     }
     top + 58. + rows as f32 * 22.
 }
