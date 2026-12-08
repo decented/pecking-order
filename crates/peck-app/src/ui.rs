@@ -1866,11 +1866,9 @@ pub fn paint(ui: &mut Ui, m: Menu<'_>) -> Option<Choice> {
                                 m.settings.key(2),
                                 m.settings.key(1),
                                 m.settings.key(3),
-                                if m.frame.is_some_and(|s| s.twists.breakaway()) {
-                                    "Run and steer"
-                                } else {
-                                    "Move and strafe"
-                                }
+                                movement_label(
+                                    m.frame.map_or(m.settings.twists, |s| s.twists)
+                                )
                             ),
                             format!(
                                 "Mouse  •  Aim       {}  •  Fire / charge",
@@ -1914,7 +1912,7 @@ pub fn paint(ui: &mut Ui, m: Menu<'_>) -> Option<Choice> {
                         );
                     }
                     if !practice && !m.target_practice {
-                        combat_basics(&p, screen, m.settings);
+                        combat_basics(&p, screen, m.settings, m.frame.map(|s| s.twists));
                     }
                     if let Some((address, invite)) = m.invite {
                         room_invite(&mut p, base + 551., bw, address, invite);
@@ -4360,6 +4358,23 @@ fn combat_tips(settings: &Settings) -> [CombatTip; 3] {
     combat_tips_for(settings, settings.twists)
 }
 
+/// The pause page's tips: for the match on screen (`playing`, its rules),
+/// else the house rules. Basic training's pause then teaches the training
+/// rules, not whatever the skirmish page was last set to.
+fn pause_tips(settings: &Settings, playing: Option<peck_session::Twists>) -> [CombatTip; 3] {
+    combat_tips_for(settings, playing.unwrap_or(settings.twists))
+}
+
+/// How the movement keys move the bird under `twists`: the pause page's
+/// controls list, which must agree with [`pause_tips`].
+fn movement_label(twists: peck_session::Twists) -> &'static str {
+    if twists.breakaway() {
+        "Run and steer"
+    } else {
+        "Move and strafe"
+    }
+}
+
 /// [`combat_tips`] for a match on `twists`, such as Basic training's.
 fn combat_tips_for(settings: &Settings, twists: peck_session::Twists) -> [CombatTip; 3] {
     let fire = settings.bound_key(crate::controls::PRIMARY_FIRE);
@@ -4477,7 +4492,12 @@ fn combat_tips_for(settings: &Settings, twists: peck_session::Twists) -> [Combat
     ]
 }
 
-fn combat_basics(p: &Panel<'_>, screen: Rect, settings: &Settings) {
+fn combat_basics(
+    p: &Panel<'_>,
+    screen: Rect,
+    settings: &Settings,
+    playing: Option<peck_session::Twists>,
+) {
     let canvas_width = screen.width() / p.scale;
     let w = (canvas_width - 520.).min(424.);
     let h = 252.;
@@ -4490,7 +4510,7 @@ fn combat_basics(p: &Panel<'_>, screen: Rect, settings: &Settings) {
         Color32::from_rgba_unmultiplied(20, 30, 35, 240),
     );
     p.text(x + 16., y + 10., 21., "COMBAT BASICS", MINT, true);
-    for (i, tip) in combat_tips(settings).into_iter().enumerate() {
+    for (i, tip) in pause_tips(settings, playing).into_iter().enumerate() {
         let top = y + 43. + i as f32 * 68.;
         painter.line_segment(
             [p.xy(x + 16., top - 4.), p.xy(x + w - 16., top - 4.)],

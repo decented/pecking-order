@@ -4797,7 +4797,8 @@ mod training_flow_tests {
         app.settings.map = peck_session::ArenaId::RedGorge;
         app.settings.skirmish_mode = peck_session::Mode::Teams;
         let rules = basic_training::rules();
-        assert_eq!((rules.bots, rules.difficulty), (1, 0));
+        assert_eq!((rules.bots, rules.difficulty), (1, peck_session::TRAINER));
+        assert_eq!(rules.twists.0 & !peck_session::Twists::JOUST, peck_session::Twists::STANDARD.0 & !peck_session::Twists::JOUST);
         assert_eq!(rules.map, peck_session::ArenaId::Coop);
         assert_eq!(rules.mode, peck_session::Mode::FreeForAll);
     }

@@ -1,45 +1,57 @@
-//! Basic training: a short guided session against one Rookie on The Coop.
+//! Basic training: a short guided session against one cooperative Rookie on
+//! The Coop, on the standard rules, speed kills.
 //!
 //! The session runs on ordinary rules, so nothing here touches the
 //! simulation. This module only watches the rider's own snapshots and the kill
 //! records, one sim tick at a time, and decides when each of the five steps has
 //! really happened:
 //!
-//! 1. A laser hit while riding at 12 m/s or more.
-//! 2. A peck that lands.
-//! 3. A weapon collected from a pad, then fired.
-//! 4. Knocked off the ostrich, then back in the saddle.
+//! 1. Steer the oval: [`STEER_DISTANCE`] metres ridden at a trot or faster.
+//! 2. Run to fire: a Laser Eyes hit, which under speed kills needs a trot.
+//! 3. Charge an egg: the egg launcher collected, then an egg fired with at
+//!    least [`EGG_CHARGED`] of its charge.
+//! 4. Joust: a pass with the beak down that throws or kills the Rookie.
 //! 5. A frag on the Rookie.
 //!
 //! Every event counts only if it happened after the step became active, so a
-//! hit thrown during step 1 never completes step 2. A step that stalls shows
-//! a hint, and after a longer wait the pause menu offers to skip it.
+//! hit thrown during step 2 never completes a later step. A step that stalls
+//! shows a hint, and after a longer wait the pause menu offers to skip it.
 use glam::Vec3;
-use peck_session::{ArenaId, KillRecord, Mode, Rules, Slot, Snapshot, Weapon};
+use peck_session::{
+    ArenaId, KillRecord, Mode, Rules, Slot, Snapshot, SpeedBand, TRAINER, Twists, Weapon,
+    kill_flags,
+};
 use serde::{Deserialize, Serialize};
 
-/// Ground speed, in metres per second, a laser hit needs to count for step 1.
-pub const LASER_SPEED: f32 = 12.;
+/// Ground speed, in metres per second, that Laser Eyes need under speed
+/// kills: a trot. Step 2's note quotes it.
+pub const LASER_SPEED: f32 = SpeedBand::TROT;
+/// Metres ridden at a trot or faster that clear step 1: about half a lap
+/// of The Coop's oval.
+pub const STEER_DISTANCE: f32 = 220.;
+/// The egg charge, out of 100, an egg needs to clear step 3.
+pub const EGG_CHARGED: u8 = 60;
 /// A step with no progress shows a hint after this many ticks.
 pub const HINT_TICKS: u32 = 25 * 60;
 /// The pause menu offers to skip a step after this many ticks without progress.
 pub const SKIP_TICKS: u32 = 75 * 60;
 /// How long the "step cleared" confirmation stays up.
 pub const CLEARED_TICKS: u32 = 150;
-/// How long the note about a too-slow hit stays up.
-const SLOW_TICKS: u32 = 8 * 60;
+/// How long the note about a weak egg stays up.
+const NOTE_TICKS: u32 = 8 * 60;
 
-/// The rules every training session uses, whatever the skirmish settings say:
-/// one Rookie on The Coop, free-for-all, a live match.
+/// The rules every training session uses, whatever the skirmish settings
+/// say: the standard rules with the joust, against Basic training's
+/// cooperative Rookie ([`TRAINER`]) on The Coop.
 pub fn rules() -> Rules {
     Rules {
         map: ArenaId::Coop,
-        difficulty: 0,
+        difficulty: TRAINER,
         practice: false,
         bots: 1,
         seats: 16,
         mode: Mode::FreeForAll,
-        twists: Default::default(),
+        twists: Twists(Twists::STANDARD.0 | Twists::JOUST),
     }
 }
 
@@ -61,18 +73,18 @@ impl Record {
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Step {
-    Laser,
-    Peck,
-    Weapon,
-    Remount,
+    Steer,
+    RunToFire,
+    Egg,
+    Joust,
     Frag,
 }
 impl Step {
     pub const ALL: [Self; 5] = [
-        Self::Laser,
-        Self::Peck,
-        Self::Weapon,
-        Self::Remount,
+        Self::Steer,
+        Self::RunToFire,
+        Self::Egg,
+        Self::Joust,
         Self::Frag,
     ];
     pub fn number(self) -> usize {
@@ -80,10 +92,10 @@ impl Step {
     }
     pub fn title(self) -> &'static str {
         match self {
-            Self::Laser => "Hit at speed",
-            Self::Peck => "Peck up close",
-            Self::Weapon => "Grab a weapon",
-            Self::Remount => "Remount",
+            Self::Steer => "Steer the oval",
+            Self::RunToFire => "Run to fire",
+            Self::Egg => "Charge an egg",
+            Self::Joust => "Joust",
             Self::Frag => "Frag the Rookie",
         }
     }
@@ -94,19 +106,15 @@ impl Step {
 pub enum Phase {
     /// The step's first (or only) half.
     Main,
-    /// Step 3: a weapon is in hand and has not been fired yet.
+    /// Step 3: the egg launcher is collected and its egg not yet fired.
     Fire(Weapon),
-    /// Step 4: knocked off, waiting for the rider to climb back on.
-    Climb,
 }
 
 /// Why a hint is showing.
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub enum Hint {
-    /// A laser hit landed below the speed threshold, at this many m/s.
-    Slow(u8),
-    /// The Rookie finished the rider on foot instead of leaving it to remount.
-    Fragged,
+    /// An egg left with this much charge, out of 100: too little.
+    Weak(u8),
     /// The step has stalled.
     Stalled,
 }
@@ -131,30 +139,33 @@ pub struct Objective {
     pub cleared: Option<(Step, u32)>,
     /// The pause menu offers to skip this step.
     pub can_skip: bool,
-    /// A world position to mark, such as the weapon pad.
+    /// A world position to mark, such as the egg launcher's stand.
     pub marker: Option<Vec3>,
-    /// Step 3, once a weapon is collected: how to bring it into hand.
+    /// Step 3, once the launcher is collected: how to bring it into hand.
     pub equip: Option<Equip>,
+    /// Step 1: metres ridden so far, of [`STEER_DISTANCE`]. Step 3 with the
+    /// egg in hand: its charge, out of 100.
+    pub progress: Option<u8>,
 }
 
 /// The parts of one snapshot that a step compares tick against tick.
 #[derive(Clone, Copy, Debug)]
 struct Mark {
     tick: u32,
-    hit: u32,
-    on_foot: bool,
-    alive: bool,
-    spawn: u32,
+    pos: Vec3,
+    speed: f32,
+    mounted: bool,
+    charge: u8,
     slots: [Slot; 2],
 }
 impl Mark {
     fn of(s: &Snapshot) -> Self {
         Self {
             tick: s.tick,
-            hit: s.own.confirmed_hit,
-            on_foot: s.own.kit.foot_ticks > 0,
-            alive: s.own.hp > 0 && s.own.dead == 0,
-            spawn: s.own.spawn_tick,
+            pos: s.own.pos,
+            speed: s.own.speed(),
+            mounted: s.own.kit.foot_ticks == 0 && s.own.hp > 0 && s.own.dead == 0,
+            charge: s.own.kit.charge,
             slots: s.own.kit.slots,
         }
     }
@@ -172,25 +183,20 @@ fn collected(before: &[Slot; 2], after: &[Slot; 2]) -> Option<Weapon> {
         .map(|(_, new)| new.weapon)
 }
 
-/// A weapon pad that is ready to use, nearest to `from`. The Zap Cannon needs
-/// a charge, so an Egg Launcher or Seed Shotgun pad is preferred.
+/// The nearest stand with the egg launcher ready on it. Under speed kills
+/// the other stands stay empty, so this is where the egg is.
 pub fn pad_marker(s: &Snapshot) -> Option<Vec3> {
-    let ready = s
-        .arena
+    s.arena
         .map
         .pads()
         .iter()
         .zip(s.arena.timers)
-        .filter(|((item, _), timer)| *timer == 0 && item.weapon().is_some())
-        .map(|((item, at), _)| (item.weapon() == Some(Weapon::Zap), *at));
-    ready
+        .filter(|((item, _), timer)| *timer == 0 && item.weapon() == Some(Weapon::Egg))
+        .map(|((_, at), _)| *at)
         .min_by(|a, b| {
-            a.0.cmp(&b.0).then_with(|| {
-                a.1.distance_squared(s.own.pos)
-                    .total_cmp(&b.1.distance_squared(s.own.pos))
-            })
+            a.distance_squared(s.own.pos)
+                .total_cmp(&b.distance_squared(s.own.pos))
         })
-        .map(|(_, at)| at)
 }
 
 #[derive(Clone, Debug)]
@@ -202,11 +208,11 @@ pub struct Training {
     /// The tick the current step began, for its hint and skip timers.
     began: u32,
     prev: Option<Mark>,
-    slow: Option<(u8, u32)>,
-    fragged: bool,
+    /// Step 1: metres ridden at a trot or faster.
+    ridden: f32,
+    /// Step 3: an egg fired with too little charge, and when.
+    weak: Option<(u8, u32)>,
     cleared: Option<(Step, u32)>,
-    /// The `spawn_tick` of the life that was knocked off, in step 4.
-    unseated_life: u32,
 }
 impl Default for Training {
     fn default() -> Self {
@@ -221,10 +227,9 @@ impl Training {
             since: 0,
             began: 0,
             prev: None,
-            slow: None,
-            fragged: false,
+            ridden: 0.,
+            weak: None,
             cleared: None,
-            unseated_life: 0,
         }
     }
     pub fn step(&self) -> Option<Step> {
@@ -246,29 +251,12 @@ impl Training {
         self.phase = Phase::Main;
         self.since = now.tick;
         self.began = now.tick;
-        self.slow = None;
-        self.fragged = false;
-        match self.step() {
-            // Already holding a weapon: the pickup has happened, so only the shot is left.
-            Some(Step::Weapon) => {
-                if let Some(slot) = now
-                    .own
-                    .kit
-                    .slots
-                    .iter()
-                    .find(|slot| slot.ammo > 0 && slot.weapon != Weapon::Laser)
-                {
-                    self.phase = Phase::Fire(slot.weapon);
-                }
-            }
-            // Already on foot after a real knock-off: only the climb back is left.
-            Some(Step::Remount) => {
-                if now.own.kit.foot_ticks > 0 && now.own.hp > 0 && now.own.dead == 0 {
-                    self.phase = Phase::Climb;
-                    self.unseated_life = now.own.spawn_tick;
-                }
-            }
-            _ => {}
+        self.ridden = 0.;
+        self.weak = None;
+        // Already holding the egg launcher: the pickup has happened, so only
+        // the charged shot is left.
+        if self.step() == Some(Step::Egg) && holds(&now.own.kit.slots, Weapon::Egg) {
+            self.phase = Phase::Fire(Weapon::Egg);
         }
     }
     /// Skip the current step. The pause menu offers this only after a long stall.
@@ -303,65 +291,65 @@ impl Training {
         let step = self.step()?;
         let own = &now.own;
         let fresh_shot = own.shot > self.since;
+        let mine = |flag: Option<u8>| {
+            kills.iter().any(|r| {
+                r.killer == now.id
+                    && r.victim != now.id
+                    && r.tick > self.since
+                    && flag.is_none_or(|flag| r.has(flag))
+                    && (flag.is_some() || r.is_frag())
+            })
+        };
         let done = match step {
-            Step::Laser => {
-                let landed = own.confirmed_hit > self.since
+            Step::Steer => {
+                if prev.mounted && mark.mounted && mark.speed >= SpeedBand::TROT {
+                    // A respawn's jump across the arena is not riding.
+                    let step = (mark.pos - prev.pos).with_y(0.).length();
+                    if step < 2. {
+                        self.ridden += step;
+                    }
+                }
+                self.ridden >= STEER_DISTANCE
+            }
+            Step::RunToFire => {
+                own.confirmed_hit > self.since
                     && own.confirmed_hit == own.shot
-                    && own.kit.last_weapon == Weapon::Laser;
-                if landed && own.confirmed_hit != prev.hit {
-                    let speed = own.speed();
-                    if speed >= LASER_SPEED {
-                        true
+                    && own.kit.last_weapon == Weapon::Laser
+            }
+            Step::Egg => match self.phase {
+                Phase::Fire(weapon) => {
+                    if fresh_shot && own.kit.last_weapon == weapon {
+                        // The shot leaves with the charge it had a tick before.
+                        let charge = prev.charge.max(own.kit.charge);
+                        if charge >= EGG_CHARGED {
+                            true
+                        } else {
+                            self.weak = Some((charge, now.tick));
+                            self.since = now.tick;
+                            if !holds(&own.kit.slots, weapon) {
+                                self.phase = Phase::Main;
+                            }
+                            false
+                        }
                     } else {
-                        self.slow = Some((speed.round().clamp(0., 255.) as u8, now.tick));
+                        if !holds(&own.kit.slots, weapon) {
+                            // Lost it: knocked off, or out of eggs.
+                            self.phase = Phase::Main;
+                        }
                         false
                     }
-                } else {
-                    false
                 }
-            }
-            Step::Peck => now.confirmed_peck && fresh_shot && own.confirmed_hit == own.shot,
-            Step::Weapon => match self.phase {
-                Phase::Fire(weapon) => fresh_shot && own.kit.last_weapon == weapon,
-                _ => {
-                    if let Some(weapon) = collected(&prev.slots, &mark.slots)
-                        && weapon != Weapon::Laser
-                    {
-                        self.phase = Phase::Fire(weapon);
+                Phase::Main => {
+                    if collected(&prev.slots, &mark.slots) == Some(Weapon::Egg) {
+                        self.phase = Phase::Fire(Weapon::Egg);
                         self.since = now.tick;
                         self.began = now.tick;
                     }
                     false
                 }
             },
-            Step::Remount => {
-                let alive = mark.alive;
-                match self.phase {
-                    Phase::Climb => {
-                        if !alive || mark.spawn != self.unseated_life {
-                            // Finished on foot: back to waiting for a knock-off.
-                            self.phase = Phase::Main;
-                            self.fragged = true;
-                            self.began = now.tick;
-                            false
-                        } else {
-                            prev.on_foot && !mark.on_foot
-                        }
-                    }
-                    _ => {
-                        if !prev.on_foot && mark.on_foot && alive && mark.spawn == prev.spawn {
-                            self.phase = Phase::Climb;
-                            self.unseated_life = mark.spawn;
-                            self.fragged = false;
-                            self.began = now.tick;
-                        }
-                        false
-                    }
-                }
-            }
-            Step::Frag => kills
-                .iter()
-                .any(|r| r.killer == now.id && r.is_frag() && r.tick > self.since),
+            Step::Joust => mine(Some(kill_flags::JOUST)),
+            Step::Frag => mine(None),
         };
         if done {
             return self.advance(now);
@@ -373,19 +361,17 @@ impl Training {
     pub fn objective(&self, now: &Snapshot) -> Option<Objective> {
         let step = self.step()?;
         let age = now.tick.saturating_sub(self.began);
-        let hint = if self.fragged {
-            Some(Hint::Fragged)
-        } else if let Some((speed, at)) = self.slow
-            && now.tick.saturating_sub(at) < SLOW_TICKS
+        let hint = if let Some((charge, at)) = self.weak
+            && now.tick.saturating_sub(at) < NOTE_TICKS
         {
-            Some(Hint::Slow(speed))
+            Some(Hint::Weak(charge))
         } else if age >= HINT_TICKS {
             Some(Hint::Stalled)
         } else {
             None
         };
         let equip = match (step, self.phase) {
-            (Step::Weapon, Phase::Fire(weapon)) => now
+            (Step::Egg, Phase::Fire(weapon)) => now
                 .own
                 .kit
                 .slots
@@ -397,6 +383,13 @@ impl Training {
                 }),
             _ => None,
         };
+        let progress = match (step, self.phase) {
+            (Step::Steer, _) => Some((self.ridden.min(STEER_DISTANCE) / STEER_DISTANCE * 100.) as u8),
+            (Step::Egg, Phase::Fire(_)) if equip.is_some_and(|e| e.selected) => {
+                Some(now.own.kit.charge.min(100))
+            }
+            _ => None,
+        };
         Some(Objective {
             step,
             phase: self.phase,
@@ -406,18 +399,24 @@ impl Training {
                 .map(|(done, at)| (done, now.tick.saturating_sub(at)))
                 .filter(|(_, age)| *age <= CLEARED_TICKS),
             can_skip: age >= SKIP_TICKS,
-            marker: (step == Step::Weapon && self.phase == Phase::Main)
+            marker: (step == Step::Egg && self.phase == Phase::Main)
                 .then(|| pad_marker(now))
                 .flatten(),
             equip,
+            progress,
         })
     }
+}
+
+/// Whether a slot holds `weapon` with ammunition.
+fn holds(slots: &[Slot; 2], weapon: Weapon) -> bool {
+    slots.iter().any(|slot| slot.weapon == weapon && slot.ammo > 0)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use peck_session::{Exhibition, kill_flags};
+    use peck_session::Exhibition;
 
     /// A snapshot the tests edit: a mounted, healthy rider, id 1, at tick 100.
     fn frame(tick: u32) -> Snapshot {
@@ -431,10 +430,12 @@ mod tests {
         s.own.kit.slots = [Slot::default(); 2];
         s.own.kit.selected = 0;
         s.own.kit.last_weapon = Weapon::Laser;
+        s.own.kit.charge = 0;
         s.own.shot = 0;
         s.own.confirmed_hit = 0;
         s.own.spawn_tick = 10;
         s.own.vel = Vec3::ZERO;
+        s.own.pos = Vec3::ZERO;
         s.confirmed_peck = false;
         s
     }
@@ -472,29 +473,53 @@ mod tests {
         s.own.kit.last_weapon = Weapon::Laser;
         s
     }
+    /// Riding along x at `speed` m/s, at `x` metres, on tick `tick`.
+    fn riding(tick: u32, x: f32, speed: f32) -> Snapshot {
+        let mut s = frame(tick);
+        s.own.vel = Vec3::new(speed, 0., 0.);
+        s.own.pos = Vec3::new(x, 0., 0.);
+        s
+    }
 
     #[test]
-    fn a_fresh_run_starts_at_the_laser_step() {
+    fn a_fresh_run_starts_at_the_steering_step() {
         let t = at(0);
-        assert_eq!(t.step(), Some(Step::Laser));
+        assert_eq!(t.step(), Some(Step::Steer));
         assert!(!t.is_complete());
     }
 
     #[test]
-    fn a_laser_hit_below_twelve_metres_a_second_does_not_clear_step_one() {
+    fn step_one_counts_only_ground_ridden_at_a_trot_or_faster() {
         let mut t = at(0);
-        assert_eq!(t.observe(&laser_hit(110, 11.9), &[]), None);
-        assert_eq!(t.step(), Some(Step::Laser));
-        // The rider is told how fast the hit was.
-        let hint = t.objective(&laser_hit(111, 11.9)).unwrap().hint;
-        assert_eq!(hint, Some(Hint::Slow(12)));
-        assert_eq!(t.observe(&laser_hit(130, 12.0), &[]), Some(Step::Laser));
-        assert_eq!(t.step(), Some(Step::Peck));
+        // Ambling below a trot: nothing counts.
+        let mut x = 0.;
+        for tick in 101..400 {
+            x += 0.1;
+            assert_eq!(t.observe(&riding(tick, x, 6.), &[]), None);
+        }
+        assert_eq!(t.objective(&riding(400, x, 6.)).unwrap().progress, Some(0));
+        // A respawn's jump is not riding either.
+        x += 80.;
+        t.observe(&riding(400, x, 15.), &[]);
+        assert_eq!(t.objective(&riding(401, x, 15.)).unwrap().progress, Some(0));
+        // At a trot, 0.25 m a tick: 880 ticks to ride 220 m.
+        let mut cleared = None;
+        for tick in 401..2000 {
+            x += 0.25;
+            if let Some(step) = t.observe(&riding(tick, x, 15.), &[]) {
+                cleared = Some((step, tick));
+                break;
+            }
+        }
+        let (step, tick) = cleared.expect("cleared");
+        assert_eq!(step, Step::Steer);
+        assert!((1270..=1290).contains(&tick), "{tick}");
+        assert_eq!(t.step(), Some(Step::RunToFire));
     }
 
     #[test]
-    fn step_one_ignores_a_peck_and_a_miss() {
-        let mut t = at(0);
+    fn step_two_needs_a_laser_hit_and_ignores_a_peck_a_miss_and_an_old_hit() {
+        let mut t = at(1);
         // A fast peck hit is not a laser hit.
         let mut peck = laser_hit(110, 20.);
         peck.own.kit.last_weapon = Weapon::Peck;
@@ -505,196 +530,121 @@ mod tests {
         miss.own.vel = Vec3::new(20., 0., 0.);
         miss.own.shot = 120;
         assert_eq!(t.observe(&miss, &[]), None);
-        // A hit from an earlier, different shot (confirmation older than the shot).
+        // A hit from an earlier, different shot.
         let mut stale = laser_hit(130, 20.);
         stale.own.shot = 131;
         assert_eq!(t.observe(&stale, &[]), None);
-        assert_eq!(t.step(), Some(Step::Laser));
+        assert_eq!(t.step(), Some(Step::RunToFire));
+        assert_eq!(t.observe(&laser_hit(140, 12.), &[]), Some(Step::RunToFire));
+        assert_eq!(t.step(), Some(Step::Egg));
     }
 
     #[test]
     fn a_hit_confirmed_before_the_step_began_does_not_count() {
         let mut t = Training::new();
-        // The first look at the match already shows an old confirmed hit.
         let old = laser_hit(100, 20.);
         assert_eq!(t.observe(&old, &[]), None);
+        t.advance(&old);
         let mut later = old.clone();
         later.tick = 101;
         assert_eq!(t.observe(&later, &[]), None);
-        assert_eq!(t.step(), Some(Step::Laser));
+        assert_eq!(t.step(), Some(Step::RunToFire));
     }
 
-    #[test]
-    fn a_peck_thrown_in_step_one_does_not_complete_step_two() {
-        let mut t = at(0);
-        let mut peck = laser_hit(110, 20.);
-        peck.own.kit.last_weapon = Weapon::Peck;
-        peck.confirmed_peck = true;
-        t.observe(&peck, &[]);
-        t.observe(&laser_hit(120, 14.), &[]);
-        assert_eq!(t.step(), Some(Step::Peck));
-        // The old peck is still "confirmed" on the snapshot; it must not count.
-        let mut again = peck.clone();
-        again.tick = 121;
-        assert_eq!(t.observe(&again, &[]), None);
-        assert_eq!(t.step(), Some(Step::Peck));
-    }
-
-    #[test]
-    fn a_peck_hit_after_step_two_began_completes_it_and_a_laser_hit_does_not() {
-        let mut t = at(1);
-        assert_eq!(t.step(), Some(Step::Peck));
-        assert_eq!(t.observe(&laser_hit(110, 20.), &[]), None);
-        let mut peck = laser_hit(120, 3.);
-        peck.own.kit.last_weapon = Weapon::Peck;
-        peck.confirmed_peck = true;
-        assert_eq!(t.observe(&peck, &[]), Some(Step::Peck));
-        assert_eq!(t.step(), Some(Step::Weapon));
-    }
-
-    fn holding(tick: u32, weapon: Weapon, ammo: u8) -> Snapshot {
+    fn holding(tick: u32, weapon: Weapon, ammo: u8, charge: u8) -> Snapshot {
         let mut s = frame(tick);
         s.own.kit.slots[0] = Slot { weapon, ammo };
         s.own.kit.selected = 1;
+        s.own.kit.charge = charge;
+        s
+    }
+    fn egg_shot(tick: u32, ammo: u8) -> Snapshot {
+        let mut s = holding(tick, Weapon::Egg, ammo, 0);
+        s.own.shot = tick;
+        s.own.kit.last_weapon = Weapon::Egg;
         s
     }
 
     #[test]
-    fn step_three_needs_a_pickup_and_then_a_shot_with_that_weapon() {
+    fn step_three_needs_the_egg_then_a_charged_shot() {
         let mut t = at(2);
-        assert_eq!(t.step(), Some(Step::Weapon));
+        assert_eq!(t.step(), Some(Step::Egg));
         // Firing the laser is not it.
         assert_eq!(t.observe(&laser_hit(105, 20.), &[]), None);
-        // Collect an egg launcher.
-        assert_eq!(t.observe(&holding(110, Weapon::Egg, 10), &[]), None);
+        // Collect the egg launcher.
+        assert_eq!(t.observe(&holding(110, Weapon::Egg, 3, 0), &[]), None);
+        let o = t.objective(&holding(110, Weapon::Egg, 3, 0)).unwrap();
+        assert_eq!(o.phase, Phase::Fire(Weapon::Egg));
+        assert_eq!(o.progress, Some(0));
+        // A weak egg: noted, not cleared.
+        t.observe(&holding(114, Weapon::Egg, 3, 30), &[]);
+        assert_eq!(t.observe(&egg_shot(115, 2), &[]), None);
         assert_eq!(
-            t.objective(&holding(110, Weapon::Egg, 10)).unwrap().phase,
-            Phase::Fire(Weapon::Egg)
+            t.objective(&holding(116, Weapon::Egg, 2, 0)).unwrap().hint,
+            Some(Hint::Weak(30))
         );
-        // A peck is not firing the egg.
-        let mut peck = holding(115, Weapon::Egg, 10);
-        peck.own.shot = 115;
-        peck.own.kit.last_weapon = Weapon::Peck;
-        assert_eq!(t.observe(&peck, &[]), None);
-        // The egg itself.
-        let mut egg = holding(120, Weapon::Egg, 9);
-        egg.own.shot = 120;
-        egg.own.kit.last_weapon = Weapon::Egg;
-        assert_eq!(t.observe(&egg, &[]), Some(Step::Weapon));
-        assert_eq!(t.step(), Some(Step::Remount));
+        // Run until it glows, then fire.
+        t.observe(&holding(150, Weapon::Egg, 2, 85), &[]);
+        assert_eq!(t.observe(&egg_shot(151, 1), &[]), Some(Step::Egg));
+        assert_eq!(t.step(), Some(Step::Joust));
     }
 
     #[test]
-    fn topping_up_a_held_weapon_counts_as_collecting_it() {
+    fn losing_the_egg_goes_back_to_fetching_it() {
         let mut t = at(2);
-        t.observe(&holding(110, Weapon::Seed, 4), &[]);
-        assert_eq!(
-            t.objective(&holding(111, Weapon::Seed, 4)).unwrap().phase,
-            Phase::Fire(Weapon::Seed)
-        );
-        let mut t = at(2);
-        t.observe(&holding(110, Weapon::Seed, 4), &[]);
-        // Re-grab a different pad: stays on the weapon in hand.
-        assert_eq!(t.observe(&holding(120, Weapon::Seed, 12), &[]), None);
+        t.observe(&holding(110, Weapon::Egg, 1, 10), &[]);
+        assert_eq!(t.observe(&egg_shot(111, 0), &[]), None);
+        assert_eq!(t.objective(&frame(112)).unwrap().phase, Phase::Main);
+        assert!(t.objective(&frame(112)).unwrap().marker.is_some());
     }
 
     #[test]
-    fn a_rider_already_holding_a_weapon_only_has_the_shot_left() {
+    fn a_rider_already_holding_the_egg_only_has_the_shot_left() {
         let mut t = Training::new();
-        let mut s = holding(100, Weapon::Egg, 10);
-        s.own.confirmed_hit = 0;
+        let s = holding(100, Weapon::Egg, 3, 0);
         t.observe(&s, &[]);
-        // Finish step one and two with the egg in hand.
         for _ in 0..2 {
             t.advance(&s);
         }
-        assert_eq!(t.step(), Some(Step::Weapon));
+        assert_eq!(t.step(), Some(Step::Egg));
         assert_eq!(t.objective(&s).unwrap().phase, Phase::Fire(Weapon::Egg));
-        let mut shot = holding(130, Weapon::Egg, 9);
-        shot.own.shot = 130;
-        shot.own.kit.last_weapon = Weapon::Egg;
-        t.observe(&frame(101), &[]);
-        assert_eq!(t.observe(&shot, &[]), Some(Step::Weapon));
-    }
-
-    fn on_foot(tick: u32, life: u32) -> Snapshot {
-        let mut s = frame(tick);
-        s.own.kit.foot_ticks = 5;
-        s.own.spawn_tick = life;
-        s
+        t.observe(&holding(101, Weapon::Egg, 3, 100), &[]);
+        assert_eq!(t.observe(&egg_shot(130, 2), &[]), Some(Step::Egg));
     }
 
     #[test]
-    fn step_four_needs_the_knock_off_and_then_the_remount() {
+    fn only_the_riders_own_joust_completes_step_four() {
         let mut t = at(3);
-        assert_eq!(t.step(), Some(Step::Remount));
-        // Still riding: nothing.
-        assert_eq!(t.observe(&frame(110), &[]), None);
-        // Knocked off.
-        assert_eq!(t.observe(&on_foot(120, 10), &[]), None);
-        assert_eq!(t.objective(&on_foot(121, 10)).unwrap().phase, Phase::Climb);
-        // Still on foot.
-        assert_eq!(t.observe(&on_foot(130, 10), &[]), None);
-        // Back in the saddle.
-        assert_eq!(t.observe(&frame(140), &[]), Some(Step::Remount));
+        assert_eq!(t.step(), Some(Step::Joust));
+        // A laser frag is not a joust; nor is the Rookie's joust on the rider.
+        let frag = record(1, 1001, 110, 0);
+        let jousted = record(1001, 1, 115, kill_flags::JOUST);
+        assert_eq!(t.observe(&frame(115), &[frag, jousted]), None);
+        // A joust from before the step began.
+        let old = record(1, 1001, 90, kill_flags::JOUST | kill_flags::UNSEAT);
+        assert_eq!(t.observe(&frame(116), &[old]), None);
+        // A pass that only throws the Rookie counts.
+        let throw = record(1, 1001, 120, kill_flags::JOUST | kill_flags::UNSEAT);
+        assert_eq!(t.observe(&frame(120), &[throw]), Some(Step::Joust));
         assert_eq!(t.step(), Some(Step::Frag));
-    }
-
-    #[test]
-    fn dying_on_foot_and_respawning_mounted_is_not_a_remount() {
-        let mut t = at(3);
-        t.observe(&on_foot(120, 10), &[]);
-        // Fragged on foot: down, then a new life in the saddle (v39 respawn).
-        let mut dead = on_foot(130, 10);
-        dead.own.hp = 0;
-        dead.own.dead = 100;
-        assert_eq!(t.observe(&dead, &[]), None);
-        assert_eq!(t.objective(&dead).unwrap().hint, Some(Hint::Fragged));
-        let mut respawn = frame(240);
-        respawn.own.spawn_tick = 230;
-        assert_eq!(t.observe(&respawn, &[]), None);
-        assert_eq!(t.step(), Some(Step::Remount));
-        assert_eq!(t.objective(&respawn).unwrap().phase, Phase::Main);
-        // A real knock-off in the new life, then a remount, finishes it.
-        assert_eq!(t.observe(&on_foot(300, 230), &[]), None);
-        assert_eq!(t.objective(&on_foot(301, 230)).unwrap().phase, Phase::Climb);
-        let mut back = frame(330);
-        back.own.spawn_tick = 230;
-        assert_eq!(t.observe(&back, &[]), Some(Step::Remount));
-    }
-
-    #[test]
-    fn a_rider_already_on_foot_when_step_four_begins_only_has_the_climb_left() {
-        let mut t = Training::new();
-        let s = on_foot(100, 10);
-        t.observe(&s, &[]);
-        for _ in 0..3 {
-            t.advance(&s);
-        }
-        assert_eq!(t.objective(&s).unwrap().phase, Phase::Climb);
-        t.observe(&on_foot(101, 10), &[]);
-        assert_eq!(t.observe(&frame(110), &[]), Some(Step::Remount));
     }
 
     #[test]
     fn only_a_frag_by_the_rider_completes_step_five() {
         let mut t = at(4);
         assert_eq!(t.step(), Some(Step::Frag));
-        // The Rookie frags someone else, or the rider.
-        let rookie = record(1002, 1, 110, 0);
+        // The Rookie frags the rider.
+        let rookie = record(1001, 1, 110, 0);
         assert_eq!(t.observe(&frame(110), &[rookie]), None);
         // The rider only unseats the Rookie.
-        let unseat = record(1, 1002, 120, kill_flags::UNSEAT);
+        let unseat = record(1, 1001, 120, kill_flags::UNSEAT);
         assert_eq!(t.observe(&frame(120), &[rookie, unseat]), None);
         // A frag from before the step began.
-        let old = record(1, 1002, 90, 0);
+        let old = record(1, 1001, 90, 0);
         assert_eq!(t.observe(&frame(125), &[old]), None);
-        // The real thing.
-        let frag = record(1, 1002, 130, 0);
-        assert_eq!(
-            t.observe(&frame(130), &[rookie, unseat, frag]),
-            Some(Step::Frag)
-        );
+        // A joust kill is a frag too.
+        let frag = record(1, 1001, 130, kill_flags::JOUST);
+        assert_eq!(t.observe(&frame(130), &[rookie, unseat, frag]), Some(Step::Frag));
         assert!(t.is_complete());
         assert_eq!(t.observe(&frame(131), &[frag]), None);
         assert!(t.objective(&frame(131)).is_none());
@@ -712,16 +662,16 @@ mod tests {
         let skip_at = frame(100 + SKIP_TICKS);
         assert!(t.objective(&skip_at).unwrap().can_skip);
         assert!(t.skip(&skip_at));
-        assert_eq!(t.step(), Some(Step::Weapon));
+        assert_eq!(t.step(), Some(Step::Egg));
         assert!(t.objective(&skip_at).unwrap().cleared.is_none());
     }
 
     #[test]
     fn a_clear_shows_a_confirmation_that_fades() {
-        let mut t = at(0);
-        assert_eq!(t.observe(&laser_hit(110, 15.), &[]), Some(Step::Laser));
+        let mut t = at(1);
+        assert_eq!(t.observe(&laser_hit(110, 15.), &[]), Some(Step::RunToFire));
         let during = t.objective(&frame(120)).unwrap();
-        assert_eq!(during.cleared, Some((Step::Laser, 10)));
+        assert_eq!(during.cleared, Some((Step::RunToFire, 10)));
         let after = t.objective(&frame(110 + CLEARED_TICKS + 1)).unwrap();
         assert_eq!(after.cleared, None);
     }
@@ -732,39 +682,43 @@ mod tests {
         let mut late = frame(5000);
         late.own.confirmed_hit = 4990;
         t.observe(&late, &[]);
-        // A new match: ticks start over, a peck confirmed on the old clock is meaningless.
-        let mut fresh = frame(3);
+        // A new match: ticks start over; a hit confirmed on the old clock means nothing.
+        let mut fresh = laser_hit(3, 15.);
         fresh.own.shot = 2;
         fresh.own.confirmed_hit = 2;
-        fresh.confirmed_peck = true;
         assert_eq!(t.observe(&fresh, &[]), None);
-        assert_eq!(t.step(), Some(Step::Peck));
-        let mut peck = frame(40);
-        peck.own.shot = 40;
-        peck.own.confirmed_hit = 40;
-        peck.confirmed_peck = true;
-        assert_eq!(t.observe(&peck, &[]), Some(Step::Peck));
+        assert_eq!(t.step(), Some(Step::RunToFire));
+        assert_eq!(t.observe(&laser_hit(40, 15.), &[]), Some(Step::RunToFire));
     }
 
     #[test]
-    fn the_weapon_step_marks_a_ready_weapon_pad() {
+    fn the_egg_step_marks_a_ready_egg_launcher() {
         let mut s = frame(100);
-        s.arena.map = ArenaId::Coop;
-        let marker = pad_marker(&s).expect("a pad");
-        assert!(s.arena.map.pads().iter().any(|(_, at)| *at == marker));
-        // A pad on cooldown is not offered.
+        let marker = pad_marker(&s).expect("an egg launcher");
+        assert!(
+            s.arena
+                .map
+                .pads()
+                .iter()
+                .any(|(item, at)| *at == marker && item.weapon() == Some(Weapon::Egg))
+        );
+        // One on cooldown is not offered.
         s.arena.timers = [60; 9];
         assert!(pad_marker(&s).is_none());
     }
 
     #[test]
-    fn the_session_rules_are_a_rookie_on_the_coop_and_nothing_else() {
+    fn the_session_rules_are_the_standard_against_the_trainer_on_the_coop() {
         let rules = rules();
         assert_eq!(
             (rules.map, rules.difficulty, rules.practice, rules.bots),
-            (ArenaId::Coop, 0, false, 1)
+            (ArenaId::Coop, TRAINER, false, 1)
         );
         assert_eq!(rules.mode, Mode::FreeForAll);
+        assert!(rules.twists.speed_kills());
+        assert!(rules.twists.breakaway());
+        assert!(rules.twists.joust_at(peck_session::VERSION));
+        assert!(!rules.twists.nobody_dies());
     }
 
     #[test]
@@ -791,11 +745,16 @@ mod tests {
         )
     }
 
-    /// A scripted rider on the real simulation: charges the Rookie and fires,
-    /// sits still to be knocked off, then runs to the loose ostrich and climbs
-    /// on. Returns the steps the detector cleared, in order, and the tick of each.
+    /// A scripted rider on the real simulation, playing each step the way
+    /// the panel says: it chases the Rookie at full speed (steering the way
+    /// a bot does), fires, fetches the egg and runs until it glows, and
+    /// holds the beak down for the joust. Returns the steps the detector
+    /// cleared, in order, and the tick of each.
     fn play(seed: u64, ticks: u32, start: usize, scripted: bool) -> Vec<(Step, u32)> {
-        use peck_session::{Action, ClientView, Input, Offline, Runner, USE};
+        use peck_session::{
+            Action, ClientView, FIRE, Input, JUMP, MELEE, Offline, Runner, USE,
+            bot_breakaway_input,
+        };
         let dir =
             std::env::temp_dir().join(format!("peck-train-play-{}-{seed}", std::process::id()));
         let mut o = Offline {
@@ -808,6 +767,8 @@ mod tests {
         let mut t = Training::new();
         let mut cleared = Vec::new();
         let mut input = Input::default();
+        let mut trail = std::collections::VecDeque::new();
+        let (mut stalled, mut backing) = (0u32, 0u32);
         for _ in 0..ticks {
             o.step(input).unwrap();
             let Some(s) = o.view.latest.clone() else {
@@ -836,8 +797,16 @@ mod tests {
             if !scripted {
                 continue;
             }
-            let sitting = t.step() == Some(Step::Remount) && t.phase == Phase::Main;
-            if t.step() == Some(Step::Remount) && t.phase == Phase::Climb {
+            // Follow the Rookie's own line round the oval, a second behind
+            // it, so the chase never cuts across the infield wall.
+            if let Some(r) = rookie {
+                trail.push_back(r.pos);
+                if trail.len() > 60 {
+                    trail.pop_front();
+                }
+            }
+            // On foot: back to the bird and climb on.
+            if s.own.kit.foot_ticks > 0 {
                 let bird = s
                     .arena
                     .objects
@@ -851,41 +820,61 @@ mod tests {
                 if let Some(bird) = bird {
                     (input.yaw, input.pitch) = aim(s.own.eye(), bird + Vec3::Y);
                     input.forward = 127;
-                    input.buttons = USE | peck_session::JUMP;
+                    input.buttons = USE | JUMP;
                 }
-            } else if t.step() == Some(Step::Weapon)
-                && let Some(pad) = pad_marker(&s)
-                && t.phase == Phase::Main
-            {
-                (input.yaw, input.pitch) = aim(s.own.eye(), pad);
-                input.forward = 127;
-                input.buttons = peck_session::JUMP;
-            } else if t.step() == Some(Step::Weapon) {
-                (input.yaw, input.pitch) =
-                    aim(s.own.eye(), rookie.map_or(Vec3::Z, |r| r.pos + Vec3::Y));
-                if let Some(equip) = t.objective(&s).and_then(|o| o.equip) {
-                    input.slot = (equip.action - 12 + 1) as u8;
-                    // Fire only once the weapon is in hand.
-                    if equip.selected {
-                        input.buttons = peck_session::FIRE;
+                continue;
+            }
+            // Wedged nose-first: back off, as the HUD's cue says, then go on.
+            if s.own.speed() < 2. {
+                stalled += 1;
+            } else {
+                stalled = 0;
+            }
+            if stalled > 45 {
+                backing = 50;
+                stalled = 0;
+            }
+            let objective = t.objective(&s);
+            let fetching = objective.and_then(|o| o.marker);
+            let near = rookie.is_some_and(|r| r.pos.distance(s.own.pos) < 18.);
+            let chase = if near {
+                rookie.map(|r| r.pos + r.vel * 0.3)
+            } else {
+                trail.front().copied()
+            };
+            let goal = fetching.or(chase);
+            let Some(goal) = goal else { continue };
+            (input.yaw, input.pitch) = aim(s.own.eye(), goal + Vec3::Y * 1.2);
+            if backing > 0 {
+                backing -= 1;
+                input.forward = -127;
+                input.side = 127;
+                continue;
+            }
+            input.forward = 127;
+            let shielded = s.others.iter().any(|r| r.id != s.id && r.motion.shielded());
+            match t.step() {
+                Some(Step::Egg) => {
+                    if let Some(equip) = objective.and_then(|o| o.equip) {
+                        input.slot = (equip.action - 12 + 1) as u8;
+                        if equip.selected && s.own.kit.charge >= 90 && !shielded {
+                            input.buttons = FIRE;
+                        }
                     }
                 }
-            } else if !sitting && let Some(rookie) = rookie {
-                (input.yaw, input.pitch) = aim(s.own.eye(), rookie.pos + Vec3::Y * 1.2);
-                // Like a player, hold fire and keep building speed while the Rookie
-                // shows its v43 opening shield.
-                let shielded = s.others.iter().any(|r| r.id != s.id && r.motion.shielded());
-                let far = shielded || rookie.pos.distance(s.own.pos) > 14.;
-                // Gallop at the Rookie to build speed, then circle it while firing.
-                input.forward = if far { 127 } else { 60 };
-                input.side = if far { 0 } else { 127 };
-                input.buttons = if shielded { 0 } else { peck_session::FIRE }
-                    | if s.own.grounded {
-                        peck_session::JUMP
-                    } else {
-                        0
-                    };
+                Some(Step::Joust) => input.buttons = MELEE,
+                Some(Step::Steer) => {}
+                _ => {
+                    if !shielded {
+                        input.buttons = FIRE;
+                    }
+                }
             }
+            // Steer the bird towards the goal the way a bot does; keep the aim.
+            let steered = bot_breakaway_input(&s.own, input);
+            input.side = steered.side;
+            input.forward = steered.forward;
+            input.slot |= steered.slot;
         }
         let _ = std::fs::remove_dir_all(dir);
         cleared
@@ -901,26 +890,24 @@ mod tests {
                 run.first().map(|(s, _)| *s) == Some(step)
             })
         };
-        assert!(clears(0, Step::Laser), "a laser hit at 12 m/s or more");
-        assert!(clears(2, Step::Weapon), "a pad pickup then a shot");
-        assert!(clears(3, Step::Remount), "knocked off, then back on");
+        assert!(clears(0, Step::Steer), "220 m at a trot or faster");
+        assert!(clears(1, Step::RunToFire), "a laser hit");
+        assert!(clears(2, Step::Egg), "the egg, charged, then fired");
+        assert!(clears(3, Step::Joust), "a joust on the Rookie");
         assert!(clears(4, Step::Frag), "a frag on the Rookie");
-        // A peck follows the laser hit in the same run. The scripted rider is crude,
-        // so only a few seeds manage it: about one in four, as before the v43 opening.
-        assert!((1..=12).any(|seed| {
-            play(seed, 8_000, 0, true)
-                .iter()
-                .map(|(s, _)| *s)
-                .take(2)
-                .eq([Step::Laser, Step::Peck])
-        }));
+        // The whole course in one run, on at least one seed.
+        assert!(
+            (1..=6).any(|seed| play(seed, 30_000, 0, true).len() == Step::ALL.len()),
+            "all five steps in one session"
+        );
     }
 
     #[test]
     fn a_rider_who_only_sits_there_clears_nothing_however_the_rookie_plays() {
-        // The Rookie unseats and frags an idle rider, and gets none of the steps
-        // credited: no hit, no pickup, no remount, and its own frags are not ours.
-        for start in [0, 1, 2, 4] {
+        // The Rookie shoots an idle rider now and then, and none of the steps
+        // is credited: no riding, no hit, no egg, no joust, and its own frags
+        // are not ours.
+        for start in 0..5 {
             for seed in 1..=3 {
                 assert_eq!(
                     play(seed, 6_000, start, false),

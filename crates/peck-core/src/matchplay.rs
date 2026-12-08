@@ -369,6 +369,25 @@ pub fn team_totals(scores: impl IntoIterator<Item = ScoreEntry>) -> (i32, i32) {
             None => (mint, copper),
         })
 }
+/// [`Rules::difficulty`] on an arena: a field of Rookies and Club bots in
+/// turn, Rookie first. Players meet it between three Rookies and seven
+/// Club bots. Earlier builds read any value above 2 as Pro, and none ever
+/// sent one, so no recording changes.
+pub const MIXED_FIELD: u8 = 3;
+/// [`Rules::difficulty`] on an arena: Basic training's cooperative Rookie.
+/// It trots round, shoots now and then, never shoots a rider on foot, and
+/// never pecks, jousts or grabs a gadget, so a newcomer can try each move
+/// on it.
+pub const TRAINER: u8 = 4;
+/// The level a field's target is sized for (see [`score_target_at`]):
+/// 0 Rookie, 1 Club, 2 Pro. A mixed field and the trainer play to the
+/// Rookie target.
+pub fn field_level(map: ArenaId, difficulty: u8) -> u8 {
+    match difficulty {
+        MIXED_FIELD | TRAINER if !gallery::is_course(map) => 0,
+        d => d.min(2),
+    }
+}
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct Rules {
     pub map: ArenaId,
@@ -1366,7 +1385,24 @@ impl Game {
     /// The bots' level (0 Rookie, 1 Club, 2 Pro), if the match has bots:
     /// it sizes the speed-kills target from v58.
     pub fn bot_level(&self) -> Option<u8> {
-        (self.rules.bots > 0).then_some(self.rules.difficulty.min(2))
+        (self.rules.bots > 0).then_some(field_level(self.rules.map, self.rules.difficulty))
+    }
+    /// Bot `id`'s skill: 0 Rookie, 1 Club, 2 Pro. In a [`MIXED_FIELD`] the
+    /// bots take turns, Rookie first; the [`TRAINER`] is a Rookie.
+    pub(crate) fn bot_skill(&self, id: u64) -> u32 {
+        let d = self.rules.difficulty;
+        if gallery::is_course(self.rules.map) {
+            return u32::from(d.min(2));
+        }
+        match d {
+            MIXED_FIELD => u32::from(id.saturating_sub(1001) % 2 == 1),
+            TRAINER => 0,
+            _ => u32::from(d.min(2)),
+        }
+    }
+    /// Whether this match's bots are Basic training's cooperative Rookie.
+    pub(crate) fn trainer(&self) -> bool {
+        self.rules.difficulty == TRAINER && !gallery::is_course(self.rules.map)
     }
     /// Diagnostics: bot `id` never fires or pecks from now on. For design
     /// probes; it isn't recorded.
@@ -2380,6 +2416,9 @@ mod joust_tests;
 #[cfg(test)]
 #[path = "round_11_tests.rs"]
 mod round_11_tests;
+#[cfg(test)]
+#[path = "field_tests.rs"]
+mod field_tests;
 #[cfg(test)]
 #[path = "mischief_tests.rs"]
 mod mischief_tests;

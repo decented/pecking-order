@@ -226,7 +226,7 @@ pub(super) fn arena_menu(
     // Frag with an optional bot fill; King of the Cake stays local.
     let (button_y, back_y) = (base + 550., base + 600.);
     if m.page == Page::SkirmishSelect {
-        combat_basics(p, screen, m.settings);
+        combat_basics(p, screen, m.settings, None);
         rules_line(p, base + 426., false, m.settings);
         p.text(28., base + 482., 16., "Opponents", INK, true);
         p.ui.put(
