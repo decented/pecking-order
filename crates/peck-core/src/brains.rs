@@ -812,8 +812,14 @@ impl Game {
         // A dismounted jockey falls to any hit, so spend a pickup on the finish
         // and keep the starter for mounted riders.
         let finishing = modern && knows && mind.vitality <= 1;
+        // Speed kills (v57): an egg grows only in hand and at a run, so a
+        // bot takes it up at a canter or once it has grown, and keeps Laser
+        // Eyes for slow moments.
+        let charged_eggs = self.schema >= SPEED_KILLS_VERSION && self.breakaway_on();
+        let cold_egg = charged_eggs && !finishing && r.kit.charge < 50 && r.speed() < 14.;
         for (i, item) in r.kit.slots.iter().enumerate() {
             let value = match item.weapon {
+                Weapon::Egg if cold_egg => 0.,
                 Weapon::Zap if finishing && zap_clear => 3.6,
                 Weapon::Zap if zap_hold && !zap_needs_alignment => 3.4,
                 // Club riders snipe with a full charge from range. Pros unseat
@@ -1107,6 +1113,8 @@ impl Game {
         // A rider racing to a pickup looks along their escape route. Gunners keep their target in view.
         let attack = match armed {
             Weapon::Seed => range < 17.,
+            // A charging egg waits until it is worth the throw.
+            Weapon::Egg if charged_eggs => range < 42. && (r.kit.charge >= 60 || finishing),
             Weapon::Egg => range < 42.,
             Weapon::Zap => true,
             _ => range < 42. + 10. * skill as f32,

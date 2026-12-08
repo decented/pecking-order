@@ -3871,7 +3871,7 @@ fn main() -> Result<()> {
     let args: Vec<_> = std::env::args().collect();
     if matches!(args.get(1).map(String::as_str), Some("-h" | "--help")) {
         println!(
-            "pecking-order [--practice | --target-practice | --gallery | --gorge | --narrows | --daily | --skirmish | --host | --join [ADDRESS:PORT TOKEN]]\n\
+            "pecking-order [--practice | --target-practice | --gallery | --gorge | --narrows | --daily | --ride | --skirmish | --host | --join [ADDRESS:PORT TOKEN]]\n\
              pecking-order --replay RECORDING.peck\n\
              pecking-order --benchmark [SECONDS] [--arena coop|red-gorge|thornwatch] [--bots N] [--1080p] [--scale PERCENT] [--recommended] [--high-shadows] [--antialias]\n\
              pecking-order --asset-check [DIRECTORY]"
@@ -3950,7 +3950,7 @@ fn main() -> Result<()> {
         }
         Some(
             "--practice" | "--target-practice" | "--gallery" | "--gorge" | "--narrows" | "--daily"
-            | "--skirmish" | "--host" | "--join",
+            | "--skirmish" | "--ride" | "--host" | "--join",
         ) if args.len() == 2 => {}
         Some("--join") => {
             let typed = args[2..].join(" ");

@@ -918,7 +918,12 @@ impl Game {
                     continue;
                 }
                 // Breakaway (v52): weapons come by airdrop, not from pads.
-                if breakaway && item.weapon().is_some() {
+                // The egg pads came back in v55, but until v57 nobody could
+                // take the launcher off them.
+                if breakaway
+                    && item.weapon().is_some()
+                    && !(self.schema >= SPEED_KILLS_VERSION && item == Item::Egg)
+                {
                     continue;
                 }
                 // Bunting (v49): any live pad hands a mounted rider a kit.

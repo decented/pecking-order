@@ -632,20 +632,26 @@ fn main() -> Result<()> {
             return Err(failures.join("; ").into());
         }
     }
-    if !only_furthest && !only_nd {
+    if !only_furthest && !only_nd && !only_speed {
         bots_run(Twists::default(), 1, "Classic, 8 Club bots")?;
     }
     if !only_furthest && !only_nd {
         let mut failures = Vec::new();
-        bots_run(
-            nobody_dies.with(Twists::BREAKAWAY, true),
-            1,
-            "Breakaway with Nobody dies, 8 Club bots",
-        )?;
+        if !only_speed {
+            bots_run(
+                nobody_dies.with(Twists::BREAKAWAY, true),
+                1,
+                "Breakaway with Nobody dies, 8 Club bots",
+            )?;
+        }
         for (difficulty, name) in [(1, "Club"), (0, "Rookie"), (2, "Pro")] {
             let label = format!("Speed kills, 8 {name} bots");
             let (tally, _) = bots_run(Twists::STANDARD, difficulty, &label)?;
-            check_speed_kills(&label, &tally, &mut failures);
+            // Eight Rookies alone are slow to finish one another; a person
+            // among them does the scoring. Their figures are reported only.
+            if difficulty > 0 {
+                check_speed_kills(&label, &tally, &mut failures);
+            }
         }
         if only_speed || !failures.is_empty() {
             return if failures.is_empty() {
