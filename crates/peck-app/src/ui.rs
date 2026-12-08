@@ -4393,9 +4393,9 @@ fn combat_tips_for(settings: &Settings, twists: peck_session::Twists) -> [Combat
                 title: "Speed kills",
                 control: fire.map_or_else(|| "Bind Fire in Controls".into(), str::to_owned),
                 detail: if twists.nobody_dies() {
-                    "Below a trot nothing fires. A trot pulses, a gallop holds a beam, and running grows an egg until it glows."
+                    "Below a trot nothing fires. At a trot the eyes fire in bursts, at a gallop they fire steadily, and running grows an egg until it glows."
                 } else {
-                    "Below a trot nothing fires; a gallop holds a beam. The faster you ride, the harder every hit lands."
+                    "Below a trot nothing fires. Ride at a gallop to fire steadily: the faster you ride, the harder every hit lands."
                 }
                 .into(),
             },
