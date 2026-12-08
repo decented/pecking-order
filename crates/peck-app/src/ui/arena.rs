@@ -128,12 +128,24 @@ pub(super) fn arena_menu(
         INK,
         false,
     );
+    let rules_open_id = egui::Id::new(("house rules open", hosting));
+    let rules_open =
+        p.ui.data(|data| data.get_temp::<bool>(rules_open_id).unwrap_or(false));
     let ids = ArenaId::ALL.map(|arena| egui::Id::new(("arena-card", arena as u8)));
-    let (mut selected, launch_key) = arena_keyboard(p.ui, &ids, m.settings.map as usize);
+    let (mut selected, launch_key) = if rules_open {
+        (m.settings.map as usize, false)
+    } else {
+        arena_keyboard(p.ui, &ids, m.settings.map as usize)
+    };
     let cards = ArenaId::ALL.map(|arena| {
         let i = arena as usize;
         let rect = p.rect(27., base + 146. + i as f32 * 83., 336., 70.);
-        let response = p.ui.interact(rect, ids[i], egui::Sense::click());
+        let sense = if rules_open {
+            egui::Sense::hover()
+        } else {
+            egui::Sense::click()
+        };
+        let response = p.ui.interact(rect, ids[i], sense);
         if response.clicked() {
             selected = i;
         }
@@ -148,6 +160,7 @@ pub(super) fn arena_menu(
             "Savannah relay station",
         ])
         .enumerate()
+        .filter(|_| !rules_open)
     {
         let y = base + 146. + i as f32 * 83.;
         let hot = i == selected;
@@ -197,20 +210,24 @@ pub(super) fn arena_menu(
             false,
         );
     }
-    p.text(
-        28.,
-        base + 402.,
-        16.,
-        crate::cup::LINES[selected],
-        INK,
-        true,
-    );
+    if rules_open {
+        house_rules_panel(p, base, hosting, m.settings);
+    } else {
+        p.text(
+            28.,
+            base + 402.,
+            16.,
+            crate::cup::LINES[selected],
+            INK,
+            true,
+        );
+    }
     // The LAN host shares this page. Its rooms offer free-for-all and Team
     // Frag with an optional bot fill; King of the Cake stays local.
     let (button_y, back_y) = (base + 550., base + 600.);
     if m.page == Page::SkirmishSelect {
         combat_basics(p, screen, m.settings);
-        mode_selector(p, base + 426., m.settings);
+        rules_line(p, base + 426., false, m.settings);
         p.text(28., base + 482., 16., "Opponents", INK, true);
         p.ui.put(
             p.rect(131., base + 479., 227., 28.),
@@ -228,26 +245,10 @@ pub(super) fn arena_menu(
             }
         }
     } else {
-        use peck_session::Mode;
-        if m.settings.lan_mode == Mode::Cake {
-            m.settings.lan_mode = Mode::FreeForAll;
+        if m.settings.lan_mode == peck_session::Mode::Cake {
+            m.settings.lan_mode = peck_session::Mode::FreeForAll;
         }
-        for (i, (mode, label)) in [
-            (Mode::FreeForAll, "Free-for-all"),
-            (Mode::Teams, "Team Frag"),
-        ]
-        .into_iter()
-        .enumerate()
-        {
-            if chip(
-                p,
-                [28. + i as f32 * 168., base + 426., 162., 30.],
-                label,
-                m.settings.lan_mode == mode,
-            ) {
-                m.settings.lan_mode = mode;
-            }
-        }
+        rules_line(p, base + 426., true, m.settings);
         p.text(28., base + 470., 16., "Bot fill", INK, true);
         p.ui.put(
             p.rect(131., base + 467., 227., 28.),
@@ -291,6 +292,8 @@ pub(super) fn arena_menu(
         "Open internet room"
     } else if hosting {
         "Open LAN room"
+    } else if !m.settings.house_rules(false) {
+        "Ride speed kills"
     } else if m.settings.skirmish_mode == peck_session::Mode::Teams {
         "Start Team Frag"
     } else if m.settings.skirmish_mode == peck_session::Mode::Cake {
@@ -302,7 +305,7 @@ pub(super) fn arena_menu(
     if p.button(28., button_y, 336., &action_label, true) || launch_key {
         return Some(launch);
     }
-    // Back is a narrow chip so the four rules switches fit beside it.
+    // Back is a narrow chip; the house rules chip fills the row beside it.
     let back = chip_response(
         p,
         [28., back_y, 34., 34.],
@@ -312,16 +315,174 @@ pub(super) fn arena_menu(
     );
     accessible_button(&back, "Back");
     if back.clicked() {
-        return Some(Choice::Home);
+        if rules_open {
+            p.ui.data_mut(|data| data.insert_temp(rules_open_id, false));
+        } else {
+            return Some(Choice::Home);
+        }
     }
-    twist_switch(p, [68., back_y, 278., 34.], m.settings);
+    let house = m.settings.house_rules(hosting);
+    let width = if house { 196. } else { 296. };
+    let label = if rules_open {
+        "Done"
+    } else if house {
+        "House rules on"
+    } else {
+        "House rules"
+    };
+    if chip(p, [68., back_y, width, 34.], label, rules_open || house) {
+        p.ui.data_mut(|data| data.insert_temp(rules_open_id, !rules_open));
+    }
+    if house && chip(p, [270., back_y, 94., 34.], "Standard", false) {
+        m.settings.standard_rules();
+    }
     None
 }
 
-/// The experimental rules, shared by the skirmish and LAN host pages. The
-/// first chip picks the scoring: off, Nobody dies (knock-offs), or Furthest
-/// run (metres, free-for-all only). Any saddle and Bunting need Nobody dies
-/// and so turn it on.
+/// The rules a skirmish or hosted room will use, in a title and a line:
+/// "Speed kills" when no house rule is on.
+pub(super) fn rules_summary(settings: &Settings, hosting: bool) -> (&'static str, String) {
+    use peck_session::Mode;
+    if !settings.house_rules(hosting) {
+        return (
+            "SPEED KILLS",
+            "Run to fire. The faster you ride, the harder you hit.".into(),
+        );
+    }
+    let twists = settings.twists;
+    let mode = if hosting {
+        settings.lan_mode
+    } else {
+        settings.skirmish_mode
+    };
+    let mut parts: Vec<&str> = Vec::new();
+    match mode {
+        Mode::Teams => parts.push("Team Frag"),
+        Mode::Cake => parts.push("King of the Cake"),
+        Mode::FreeForAll => {}
+    }
+    if twists.furthest_run() && mode == Mode::FreeForAll {
+        parts.push("Furthest run");
+    } else if twists.nobody_dies() {
+        parts.push("Nobody dies");
+    }
+    if twists.any_saddle() {
+        parts.push("Any saddle");
+    }
+    if twists.bunting() {
+        parts.push("Bunting");
+    } else if !twists.breakaway() {
+        parts.push("classic, no Breakaway");
+    }
+    ("HOUSE RULES", parts.join("  ·  "))
+}
+
+/// The rules in a title and a line on the setup pages.
+fn rules_line(p: &mut Panel<'_>, y: f32, hosting: bool, settings: &Settings) {
+    let (title, line) = rules_summary(settings, hosting);
+    let house = settings.house_rules(hosting);
+    p.text(
+        28.,
+        y - 2.,
+        24.,
+        title,
+        if house {
+            ORANGE
+        } else {
+            Color32::from_rgb(164, 56, 34)
+        },
+        true,
+    );
+    let painter = p.ui.painter();
+    let galley = painter.layout(
+        line.clone(),
+        FontId::proportional(13. * p.scale),
+        INK,
+        330. * p.scale,
+    );
+    painter.galley(p.xy(28., y + 26.), galley, INK);
+    p.accessible_label(
+        p.rect(28., y, 336., 40.),
+        egui::Id::new(("rules line", hosting)),
+        &format!("Rules: {}. {line}", title.to_lowercase()),
+    );
+}
+
+/// House rules: the experiments, off by default. The match mode and the
+/// twists, with a way back to the standard rules.
+fn house_rules_panel(p: &mut Panel<'_>, base: f32, hosting: bool, settings: &mut Settings) {
+    use peck_session::Mode;
+    p.ui.painter().rect_filled(
+        p.rect(27., base + 146., 336., 262.),
+        2.,
+        Color32::from_rgb(226, 213, 188),
+    );
+    p.text(40., base + 152., 26., "HOUSE RULES", INK, true);
+    p.text(
+        41.,
+        base + 184.,
+        13.,
+        "Experiments, off by default. Speed kills is the standard.",
+        INK,
+        false,
+    );
+    if hosting {
+        for (i, (mode, label)) in [
+            (Mode::FreeForAll, "Free-for-all"),
+            (Mode::Teams, "Team Frag"),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            if chip(
+                p,
+                [40. + i as f32 * 158., base + 212., 152., 30.],
+                label,
+                settings.lan_mode == mode,
+            ) {
+                settings.lan_mode = mode;
+            }
+        }
+        p.text(
+            41.,
+            base + 248.,
+            13.,
+            "King of the Cake is local only.",
+            INK,
+            false,
+        );
+    } else {
+        // The selector spans the panel from x 28; inset its card a little.
+        mode_selector(p, base + 212., settings);
+    }
+    p.text(41., base + 282., 15., "Twists", INK, true);
+    twist_switch(p, [40., base + 302., 312., 34.], settings);
+    let twists = settings.twists;
+    let note = if twists.bunting() {
+        "Bunting needs Nobody dies and stands in for Breakaway."
+    } else if !twists.breakaway() {
+        "Breakaway off: the classic rules, no run-to-fire."
+    } else if twists.nobody_dies() {
+        "Nobody dies: knock-offs score and riders run back."
+    } else {
+        "Each chip steps through its choices."
+    };
+    p.text(41., base + 344., 13., note, INK, false);
+    if p.button(
+        40.,
+        base + 362.,
+        312.,
+        "Back to standard  ·  Speed kills",
+        false,
+    ) {
+        settings.standard_rules();
+    }
+}
+
+/// The twists in the house rules panel, shared by the skirmish and host
+/// pages. The first chip picks the scoring: kills, Nobody dies (knock-offs),
+/// or Furthest run (metres, free-for-all only). Any saddle and Bunting need
+/// Nobody dies and so turn it on.
 fn twist_switch(p: &mut Panel<'_>, bounds: [f32; 4], settings: &mut Settings) {
     use peck_session::Twists;
     let [x, y, width, height] = bounds;
@@ -348,14 +509,19 @@ fn twist_switch(p: &mut Panel<'_>, bounds: [f32; 4], settings: &mut Settings) {
         } else if !furthest && ffa {
             settings.twists.with(Twists::FURTHEST_RUN, true)
         } else {
-            settings.twists.with(
-                Twists::NOBODY_DIES
-                    | Twists::ANY_SADDLE
-                    | Twists::FURTHEST_RUN
-                    | Twists::BUNTING
-                    | Twists::BREAKAWAY,
-                false,
-            )
+            // From v57 Breakaway stands on its own: only the twists that
+            // need Nobody dies go with it. Bunting gives way to Breakaway.
+            let bunting = settings.twists.bunting();
+            settings
+                .twists
+                .with(
+                    Twists::NOBODY_DIES
+                        | Twists::ANY_SADDLE
+                        | Twists::FURTHEST_RUN
+                        | Twists::BUNTING,
+                    false,
+                )
+                .with(Twists::BREAKAWAY, bunting || settings.twists.breakaway())
         };
     }
     let saddle = settings.twists.any_saddle();
@@ -368,8 +534,9 @@ fn twist_switch(p: &mut Panel<'_>, bounds: [f32; 4], settings: &mut Settings) {
                 .with(Twists::NOBODY_DIES | Twists::ANY_SADDLE, true)
         };
     }
-    // The third chip: off, Breakaway, Bunting, then off again. Both need
-    // Nobody dies, and both use Use (F), so only one is on at a time.
+    // The third chip: Breakaway (the standard), Bunting, then off (the
+    // classic rules), then Breakaway again. Bunting needs Nobody dies, and
+    // both use Use (F), so only one is on at a time.
     let breakaway = settings.twists.breakaway();
     let bunting = settings.twists.bunting();
     let label = if bunting { "Bunting" } else { "Breakaway" };
@@ -383,14 +550,14 @@ fn twist_switch(p: &mut Panel<'_>, bounds: [f32; 4], settings: &mut Settings) {
             settings
                 .twists
                 .with(Twists::BREAKAWAY, false)
-                .with(Twists::BUNTING, true)
+                .with(Twists::NOBODY_DIES | Twists::BUNTING, true)
         } else if bunting {
             settings.twists.with(Twists::BUNTING, false)
         } else {
             settings
                 .twists
                 .with(Twists::BUNTING, false)
-                .with(Twists::NOBODY_DIES | Twists::BREAKAWAY, true)
+                .with(Twists::BREAKAWAY, true)
         };
     }
 }

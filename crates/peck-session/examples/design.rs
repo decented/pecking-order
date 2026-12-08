@@ -51,6 +51,9 @@ struct Tally {
     joust_attempts: u32,
     jousts: u32,
     knock_offs: u32,
+    /// Scoring kills or knock-offs by the scorer's speed: below a trot, a
+    /// trot, a gallop and the redline.
+    kill_bands: [u32; 4],
     /// Knock-offs by bunting, line crossings, catches among them, and
     /// catches by a line set under 30 m ahead (v49).
     traps: u32,
@@ -100,6 +103,12 @@ impl Tally {
         for k in g.kill_records().filter(|k| k.seq > from) {
             *last = k.seq;
             if k.is_frag() {
+                let speed = f32::from(k.speed) / 10.;
+                let band = [SpeedBand::TROT, SpeedBand::GALLOP, SpeedBand::REDLINE]
+                    .iter()
+                    .filter(|floor| speed >= **floor)
+                    .count();
+                self.kill_bands[band] += 1;
                 self.knock_offs += 1;
                 if k.flags & kill_flags::JOUST != 0 {
                     self.jousts += 1;
@@ -109,6 +118,19 @@ impl Tally {
                 }
             }
         }
+    }
+    /// Shares of scoring kills by the scorer's speed band, in percent.
+    fn kill_shares(&self) -> [f32; 4] {
+        let total = self.kill_bands.iter().sum::<u32>().max(1) as f32;
+        self.kill_bands.map(|n| 100. * n as f32 / total)
+    }
+    fn report_kill_bands(&self) {
+        let [slow, trot, gallop, redline] = self.kill_shares();
+        let minutes = self.minutes.iter().sum::<f32>().max(0.01);
+        println!(
+            "  scoring hits by the scorer's speed: walk {slow:.0}%, trot {trot:.0}%, gallop {gallop:.0}%, redline {redline:.0}%; {:.1} a minute",
+            self.kill_bands.iter().sum::<u32>() as f32 / minutes
+        );
     }
     fn cross(&mut self, crossings: Vec<Crossing>) {
         for c in crossings {
@@ -320,6 +342,7 @@ struct Summary {
 fn bots_run(twists: Twists, difficulty: u8, label: &str) -> Result<(Tally, Summary)> {
     let mut tally = Tally::default();
     let mut kills = [0u32; 6];
+    let mut shots = [0u32; 6];
     for map in ArenaId::ALL {
         for (n, seed) in [19u64, 142, 318].into_iter().enumerate() {
             let rules = Rules {
@@ -348,11 +371,15 @@ fn bots_run(twists: Twists, difficulty: u8, label: &str) -> Result<(Tally, Summa
             for (k, v) in kills.iter_mut().zip(g.kills) {
                 *k += v;
             }
+            for (k, v) in shots.iter_mut().zip(g.shots) {
+                *k += v;
+            }
             let _ = n;
         }
     }
     tally.kills = kills;
     let summary = tally.report(label, None);
+    println!("  shots by weapon [laser, egg, seed, zap, peck, sling] {shots:?}");
     if tally.crossings > 0 || tally.traps > 0 {
         let (share, dodged) = tally.trap_rates();
         println!(
@@ -360,6 +387,7 @@ fn bots_run(twists: Twists, difficulty: u8, label: &str) -> Result<(Tally, Summa
             tally.lines_set, tally.traps, tally.crossings, tally.early_catches
         );
     }
+    tally.report_kill_bands();
     if tally.joust_attempts > 0 {
         let (rate, share) = tally.joust_rates();
         println!(
@@ -579,7 +607,9 @@ fn main() -> Result<()> {
     let only_nd = std::env::var("PROBE").as_deref() == Ok("nd");
     // `PROBE=bunting` runs only the Bunting matches.
     let only_bunting = std::env::var("PROBE").as_deref() == Ok("bunting");
-    if !only_furthest && !only_nd {
+    // `PROBE=speed` runs only the standard rules, speed kills (v57).
+    let only_speed = std::env::var("PROBE").as_deref() == Ok("speed");
+    if !only_furthest && !only_nd && !only_speed {
         let bunting = nobody_dies.with(Twists::BUNTING, true);
         let mut failures = Vec::new();
         for (difficulty, name, share, dodge) in [
@@ -602,8 +632,34 @@ fn main() -> Result<()> {
             return Err(failures.join("; ").into());
         }
     }
-    if !only_furthest && !only_nd {
+    if !only_furthest && !only_nd && !only_speed {
         bots_run(Twists::default(), 1, "Classic, 8 Club bots")?;
+    }
+    if !only_furthest && !only_nd {
+        let mut failures = Vec::new();
+        if !only_speed {
+            bots_run(
+                nobody_dies.with(Twists::BREAKAWAY, true),
+                1,
+                "Breakaway with Nobody dies, 8 Club bots",
+            )?;
+        }
+        for (difficulty, name) in [(1, "Club"), (0, "Rookie"), (2, "Pro")] {
+            let label = format!("Speed kills, 8 {name} bots");
+            let (tally, _) = bots_run(Twists::STANDARD, difficulty, &label)?;
+            // Eight Rookies alone are slow to finish one another; a person
+            // among them does the scoring. Their figures are reported only.
+            if difficulty > 0 {
+                check_speed_kills(&label, &tally, &mut failures);
+            }
+        }
+        if only_speed || !failures.is_empty() {
+            return if failures.is_empty() {
+                Ok(())
+            } else {
+                Err(failures.join("; ").into())
+            };
+        }
     }
     let mut failures = Vec::new();
     let others = [
@@ -647,6 +703,38 @@ fn main() -> Result<()> {
         Ok(())
     } else {
         Err(failures.join("; ").into())
+    }
+}
+
+/// The standard rules: every match ends on its frag target in four to nine
+/// minutes, riders die, and riding at a gallop or faster wins a larger share
+/// of kills than it takes of riding time.
+fn check_speed_kills(label: &str, tally: &Tally, failures: &mut Vec<String>) {
+    let mut minutes = tally.minutes.clone();
+    minutes.sort_by(f32::total_cmp);
+    let median = minutes.get(minutes.len() / 2).copied().unwrap_or(0.);
+    if tally.on_target < tally.matches {
+        failures.push(format!(
+            "{label}: {} of {} matches ran out of time",
+            tally.matches - tally.on_target,
+            tally.matches
+        ));
+    }
+    if !(4. ..=9.).contains(&median) {
+        failures.push(format!("{label}: median match {median:.1} min, wanted 4–9"));
+    }
+    let deaths: u32 = tally.riders.values().map(|r| r.deaths).sum();
+    if deaths == 0 {
+        failures.push(format!("{label}: nobody died"));
+    }
+    let [.., gallop, redline] = tally.kill_shares();
+    let bands = tally.band_shares();
+    let fast_time = bands.iter().map(|b| b.1).sum::<f32>() / bands.len().max(1) as f32;
+    if gallop + redline <= fast_time {
+        failures.push(format!(
+            "{label}: {:.0}% of kills at a gallop or faster, against {fast_time:.1}% of riding time",
+            gallop + redline
+        ));
     }
 }
 

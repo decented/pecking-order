@@ -936,6 +936,22 @@ pub(super) fn play_hud(p: Panel<'_>, screen: Rect, scale: f32, m: Menu<'_>) -> O
         true,
     );
     p.text(112., h - 52., 13., "m/s", PAPER, false);
+    // Speed kills: how hard a hit lands at this speed, shaded by band.
+    if speed_hits(s) && s.own.kit.foot_ticks == 0 {
+        let scale = peck_session::hit_scale(s.own.speed());
+        p.text(
+            142.,
+            h - 55.,
+            16.,
+            &format!("{scale:.1}x"),
+            if band == peck_session::SpeedBand::Walk {
+                PAPER
+            } else {
+                band_shade(band)
+            },
+            true,
+        );
+    }
     if s.own.kit.foot_ticks == 0 {
         let rail = p.rect(31., h - 32., 127., 5.);
         p.ui.painter().rect_filled(rail, 1., Color32::from_gray(77));
@@ -1382,6 +1398,37 @@ pub(super) fn play_hud(p: Panel<'_>, screen: Rect, scale: f32, m: Menu<'_>) -> O
             &medals,
             frag && !m.target_practice,
         );
+        // Speed kills: a kill at a gallop or faster gets a big word above
+        // the banner, popping in and fading out.
+        if frag
+            && !m.target_practice
+            && let Some(word) = frag_speed(m.kills, s.id, frag_tick).and_then(speed_word)
+        {
+            let pop = 1. + 0.35 * (1. - age as f32 / 10.).max(0.);
+            let fade = (1. - (age as f32 - 50.).max(0.) / 25.).clamp(0., 1.);
+            let shade = if word == "REDLINE" {
+                band_shade(peck_session::SpeedBand::Redline)
+            } else {
+                band_shade(peck_session::SpeedBand::Gallop)
+            };
+            let text = format!("{word} KILL");
+            let font = FontId::new(40. * pop * p.scale, FontFamily::Name("Display".into()));
+            let at = screen.center() + vec2(0., -2. * p.scale);
+            p.ui.painter().text(
+                at + vec2(2., 2.) * p.scale,
+                Align2::CENTER_BOTTOM,
+                &text,
+                font.clone(),
+                INK.gamma_multiply(0.8 * fade),
+            );
+            p.ui.painter().text(
+                at,
+                Align2::CENTER_BOTTOM,
+                &text,
+                font,
+                shade.gamma_multiply(fade),
+            );
+        }
     }
     if let Some(info) = &m.debug {
         let height = if info.contains('\n') { 41. } else { 26. };

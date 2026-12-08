@@ -798,3 +798,73 @@ fn egg_pads_come_back_from_v55() {
         }
     }
 }
+
+fn speed_kills() -> Game {
+    let mut game = game();
+    game.twists = Some(Twists::STANDARD);
+    game.rules.twists = Twists::STANDARD;
+    game
+}
+
+#[test]
+fn speed_kills_is_breakaway_with_kills_from_v57() {
+    let mut g = speed_kills();
+    assert!(g.breakaway_on() && g.speed_hits_on());
+    assert!(Twists::STANDARD.standard() && Twists::STANDARD.speed_kills());
+    assert!(!Twists(TWISTS).speed_kills() && !Twists::default().standard());
+    // Before v57 Breakaway needed Nobody dies: the bit alone did nothing.
+    g.schema = SPEED_KILLS_VERSION - 1;
+    assert!(!g.breakaway_on() && !g.speed_hits_on());
+}
+
+#[test]
+fn under_speed_kills_a_galloping_rider_hits_harder_and_riders_die() {
+    let hit = |speed: f32| {
+        let mut g = speed_kills();
+        place(&mut g, 1, FIELD, Vec3::Z * speed);
+        g.damage(1, 2, 40, false, Weapon::Egg, FIELD, true);
+        100 - g.rider(2).unwrap().hp
+    };
+    let (slow, fast) = (hit(5.), hit(MAX_RIDE_SPEED));
+    assert_eq!((slow, fast), (32, 56), "a walk hits 0.8x, flat out 1.4x");
+    // A hit that empties a mounted rider throws them; the next one kills,
+    // and the kill scores.
+    let mut g = speed_kills();
+    g.damage(1, 2, 200, false, Weapon::Egg, FIELD, true);
+    assert!(thrown(&g, 2) && g.rider(2).unwrap().dead == 0);
+    assert_eq!(g.rider(1).unwrap().score, 0, "a throw is not a kill");
+    g.tick_no += 30;
+    g.seats.get_mut(&2).unwrap().r.kit.foot_ticks = 30;
+    g.damage(1, 2, 200, false, Weapon::Egg, FIELD, true);
+    assert!(g.rider(2).unwrap().dead > 0, "a rider on foot dies");
+    assert_eq!(g.rider(1).unwrap().score, 1);
+}
+
+#[test]
+fn a_rider_takes_the_egg_launcher_off_its_pad_from_v57() {
+    for (schema, takes) in [(SPEED_KILLS_VERSION - 1, false), (VERSION, true)] {
+        let mut g = game();
+        g.schema = schema;
+        run(&mut g, 1);
+        let (i, at) = g
+            .rules
+            .map
+            .pads()
+            .iter()
+            .enumerate()
+            .find(|(_, (item, _))| *item == Item::Egg)
+            .map(|(i, (_, at))| (i, *at))
+            .unwrap();
+        assert!(g.field.pads[i] <= g.tick_no, "the egg pad is live");
+        place(&mut g, 1, at, Vec3::ZERO);
+        g.interact(&[]);
+        let held = g
+            .rider(1)
+            .unwrap()
+            .kit
+            .slots
+            .iter()
+            .any(|s| s.weapon == Weapon::Egg && s.ammo > 0);
+        assert_eq!(held, takes, "v{schema}");
+    }
+}

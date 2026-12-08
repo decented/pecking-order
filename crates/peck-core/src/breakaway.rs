@@ -379,7 +379,9 @@ impl Game {
         self.gallery()
             || self.schema >= BREAKAWAY_VERSION
                 && !self.rules.practice
-                && self.twists.is_some_and(Twists::breakaway)
+                && self.twists.is_some_and(|t| {
+                    t.breakaway() && (t.nobody_dies() || self.schema >= SPEED_KILLS_VERSION)
+                })
     }
 
     /// `id`'s Breakaway HUD state.

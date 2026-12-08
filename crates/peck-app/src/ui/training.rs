@@ -37,7 +37,8 @@ fn movement(settings: &Settings) -> String {
 pub fn lines(settings: &Settings, objective: &Objective) -> Lines {
     let fire = settings.key(crate::controls::PRIMARY_FIRE);
     let jump = settings.key(4);
-    let tips = combat_tips(settings);
+    // Training rides the classic rules, whatever the skirmish settings say.
+    let tips = combat_tips_for(settings, crate::basic_training::rules().twists);
     let peck = tips[0].control.as_str();
     let remount = tips[1].control.as_str();
     let hint = objective.hint;
@@ -45,7 +46,7 @@ pub fn lines(settings: &Settings, objective: &Objective) -> Lines {
     let (body, help) = match (step, objective.phase) {
         (Step::Laser, _) => (
             format!(
-                "Build speed to {LASER_SPEED:.0} m/s, then hit the Rookie with Laser Eyes. Move: {}. Hop: {jump}. Fire: {fire}. Faster hits do more damage.",
+                "Build speed to {LASER_SPEED:.0} m/s, then hit the Rookie with Laser Eyes. Move: {}. Hop: {jump}. Fire: {fire}. Speed kills: the faster you ride, the harder you hit.",
                 movement(settings)
             ),
             format!(
@@ -286,7 +287,7 @@ pub(super) fn offer(p: &mut Panel<'_>, screen: Rect) -> Option<Choice> {
         MINT,
         false,
     );
-    let blurb = "A guided ride on The Coop against one Rookie. Hit at speed, peck, grab a weapon, get unseated and remount, then score your first frag. Leave from the pause menu any time. You can return to it from the Field guide and the main menu.";
+    let blurb = "A guided ride on The Coop against one Rookie, where speed kills. Hit at speed, peck, grab a weapon, get unseated and remount, then score your first frag. Leave from the pause menu any time. You can return to it from the Field guide and the main menu.";
     let galley = wrapped(p, blurb, 17., PAPER, width - 60.);
     p.ui.painter()
         .galley(p.xy(x + 30., y + 114.), galley, PAPER);
