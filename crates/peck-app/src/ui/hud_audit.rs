@@ -100,6 +100,27 @@ fn draw_for(
     training: super::training::View,
     account: AccountView,
 ) -> (Drawn, egui::Context) {
+    draw_page_ctx(frame, (scores, kills), settings, (Page::Play, training), account)
+}
+
+/// [`draw_with`] for any page, with a My Signet view (its roster names).
+pub(crate) fn draw_page(
+    frame: &Snapshot,
+    (scores, kills): (&[ScoreEntry], &[KillRecord]),
+    settings: &Settings,
+    (page, training): (Page, super::training::View),
+    account: AccountView,
+) -> Drawn {
+    draw_page_ctx(frame, (scores, kills), settings, (page, training), account).0
+}
+
+fn draw_page_ctx(
+    frame: &Snapshot,
+    (scores, kills): (&[ScoreEntry], &[KillRecord]),
+    settings: &Settings,
+    (page, training): (Page, super::training::View),
+    account: AccountView,
+) -> (Drawn, egui::Context) {
     let ctx = audit_context();
     let blank = ctx.load_texture(
         "blank",
@@ -112,7 +133,7 @@ fn draw_for(
         account,
         relays: RelaysView::default(),
         lobby: None,
-        page: Page::Play,
+        page,
         frame: Some(frame),
         scores,
         kills,

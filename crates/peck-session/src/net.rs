@@ -11,7 +11,9 @@ use std::{
     time::{Duration, Instant},
 };
 mod keep_net;
+mod seats;
 pub use keep_net::{NoRelay, pass_days, utc_day};
+pub use seats::{MAX_SEATS_SHARED, SeatLink};
 const HELLO: &[u8] = &[b'P', b'E', b'C', b'K', VERSION, b'J', b'O', b'I', b'N'];
 const FINAL_FRAME: &[u8] = b"PECKFIN";
 const GRID_STATUS: &[u8] = b"PECKGRD";
@@ -519,6 +521,8 @@ pub struct Host {
     /// "I have added you" statements for this room's own player (the host's
     /// key), unchecked: the game checks them.
     pub added_you: Vec<String>,
+    /// What goes in the seats message ([`seats::ROOM_SEATS`]).
+    seat_share: seats::SeatShare,
 }
 /// What one seat has been told of the other riders.
 #[derive(Default)]
@@ -632,6 +636,7 @@ impl Host {
             shared: BTreeMap::new(),
             added_sent: BTreeMap::new(),
             added_you: Vec::new(),
+            seat_share: seats::SeatShare::default(),
         }
     }
     /// This room's runtime public key, as a Keep pass names it. It is this
@@ -876,6 +881,7 @@ impl Host {
             }
         }
         self.joining.retain(|p, _| self.pending.contains_key(p));
+        self.share_seats();
         self.pending.retain(|&p, t| {
             if t.elapsed() > Duration::from_secs(5) {
                 self.handle.disconnect_with_reason(p, "Join timed out");
@@ -1109,6 +1115,8 @@ pub struct Client {
     /// Passes back to a Keep the host sent: (its key, the secret). Only
     /// for the key the host proved.
     pub keep_passes: Vec<([u8; 32], [u8; 32])>,
+    /// Each seat as the host last told of it ([`seats::ROOM_SEATS`]).
+    seats: Vec<SeatLink>,
     /// Leave a host that does not prove this key (a pass join on the LAN).
     pin: Option<[u8; 32]>,
     advanced: u32,
@@ -1179,6 +1187,7 @@ impl Client {
             riders: RiderBook::default(),
             added_you: Vec::new(),
             keep_passes: Vec::new(),
+            seats: Vec::new(),
             pin: None,
             advanced: 0,
             retry_ticks: 0,
@@ -1239,6 +1248,12 @@ impl Client {
                             && self.added_you.len() < ADDED_YOU_QUEUE
                         {
                             self.added_you.push(statement);
+                        }
+                    } else if let Some(list) = b.strip_prefix(seats::ROOM_SEATS) {
+                        if self.id.is_some()
+                            && let Some(list) = seats::read_room_seats(list)
+                        {
+                            self.seats = list;
                         }
                     } else if let Some(grid) = b.strip_prefix(GRID_STATUS) {
                         let Some(id) = self.id else { continue };
@@ -1715,6 +1730,7 @@ mod tests {
             client.id.is_some()
         });
         assert!(!client.host_shares_riders);
+        assert!(client.seats().is_empty(), "an old host names no seats");
         assert!(
             !client.send_added_you([7; 32], "statement"),
             "never to an old host"

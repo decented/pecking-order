@@ -19,6 +19,11 @@ fn riding_hud(p: Panel<'_>, screen: Rect, scale: f32, m: Menu<'_>) -> Option<Cho
         rect
     };
     let s = m.frame?;
+    if let Some(link) = m.link_quality.filter(|_| !s.practice) {
+        // A guest's link to the host, beside the equipment panel.
+        let (w, h) = (screen.width() / scale, screen.height() / scale);
+        roster::connection_glyph(&p, w - 290., h - 24., link);
+    }
     if s.own.dead > 0 {
         let w = screen.width() / scale;
         let x = w * 0.5 - 150.;
@@ -47,7 +52,12 @@ fn riding_hud(p: Panel<'_>, screen: Rect, scale: f32, m: Menu<'_>) -> Option<Cho
             },
             None => format!("Eliminated by {weapon}"),
         };
-        p.text(x + 12., y + 7., 15., &cause, ORANGE, false);
+        p.fit_text(x + 12., y + 7., 15., (&cause, ""), ORANGE, false, 276.);
+        p.accessible_label(
+            p.rect(x + 12., y + 7., 276., 20.),
+            egui::Id::new("eliminated by"),
+            &cause,
+        );
         let event = if m.heat { "Heat" } else { "Match" };
         let headline = match (m.connection_stalled, finish) {
             (true, _) => "Waiting for host updates".into(),
@@ -101,6 +111,7 @@ fn riding_hud(p: Panel<'_>, screen: Rect, scale: f32, m: Menu<'_>) -> Option<Cho
                 m.kills,
                 s,
                 "MATCH STANDINGS",
+                true,
             );
         }
         return None;
@@ -581,13 +592,14 @@ fn riding_hud(p: Panel<'_>, screen: Rect, scale: f32, m: Menu<'_>) -> Option<Cho
                 Rect::from_min_max(pos2(u, v), pos2(u + 0.125, v + 0.25)),
                 Color32::WHITE,
             );
-            p.text(
+            p.fit_text(
                 58.,
                 portrait_y + 3.,
                 19.,
-                &race_name(m.scores, s.id, own.rider),
+                (&race_name(m.scores, s.id, own.rider), ""),
                 PAPER,
                 true,
+                120.,
             );
         }
         if m.debug.is_none() && !peck_session::gallery::is_course(s.arena.map) {
@@ -1502,6 +1514,7 @@ fn riding_hud(p: Panel<'_>, screen: Rect, scale: f32, m: Menu<'_>) -> Option<Cho
             m.kills,
             s,
             "MATCH STANDINGS",
+            true,
         );
     } else if let Some((label, opacity)) =
         camera_notice(m.settings.ride_camera, m.first_person, m.camera_notice_left)

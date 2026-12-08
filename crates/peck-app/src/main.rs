@@ -408,11 +408,13 @@ struct GameApp {
     before_account: Page,
     /// The lobby's contact picker is open.
     invite_picker: bool,
-    /// Verified persona names of the hosted room's riders, by rider id,
-    /// and the personas they were checked from.
+    /// Verified persona names of the room's riders, by rider id (this
+    /// player's own among them), and the personas they were checked from.
     roster_names: std::collections::BTreeMap<u64, String>,
     roster_checked: std::collections::BTreeMap<u64, peck_session::PeerPersona>,
     roster_at: Option<Instant>,
+    /// A guest's packets lost lately, for the connection glyph.
+    loss_window: ui::LossWindow,
     /// This match's riders went in the played-with book.
     played_recorded: bool,
     /// Friends, My Keeps and this player's own Keep passes.
@@ -578,6 +580,7 @@ impl GameApp {
             roster_names: Default::default(),
             roster_checked: Default::default(),
             roster_at: None,
+            loss_window: Default::default(),
             played_recorded: false,
             social: social::Social::open(&data_dir()),
             script,
@@ -2724,8 +2727,44 @@ impl GameApp {
                 self.social.meet(new);
             }
         }
-        let personas = match &self.link {
-            Some(Link::Lan { host: Some(h), .. }) => &h.personas,
+        // Each seat's persona: at the host, what each seat showed; at a
+        // guest, the persona the host passed on for the key it names a seat
+        // by (the host's own player carries the room's key).
+        if let Some(Link::Lan {
+            host: Some(h),
+            client: Some(c),
+        }) = &mut self.link
+            && let Some(id) = c.id
+        {
+            h.set_own_seat(id);
+        }
+        let hosting = matches!(self.link, Some(Link::Lan { host: Some(_), .. }));
+        let (personas, own) = match &self.link {
+            Some(Link::Lan {
+                host: Some(h),
+                client,
+            }) => (
+                std::borrow::Cow::Borrowed(&h.personas),
+                client.as_ref().and_then(|c| c.id),
+            ),
+            Some(Link::Lan {
+                host: None,
+                client: Some(c),
+            }) => {
+                let known: Vec<peck_session::PeerPersona> =
+                    c.host.iter().cloned().chain(c.riders()).collect();
+                let seated = c
+                    .seats()
+                    .iter()
+                    .filter(|s| Some(s.id) != c.id)
+                    .filter_map(|s| {
+                        let key = s.key?;
+                        let persona = known.iter().find(|p| p.pubkey == key)?;
+                        Some((s.id, persona.clone()))
+                    })
+                    .collect();
+                (std::borrow::Cow::Owned(seated), c.id)
+            }
             _ => {
                 self.roster_checked.clear();
                 self.roster_names.clear();
@@ -2737,10 +2776,30 @@ impl GameApp {
             .roster_at
             .is_none_or(|at| at.elapsed() >= std::time::Duration::from_secs(1));
         if *personas != self.roster_checked || (due && !personas.is_empty()) {
-            self.social.meet(personas.values().cloned());
-            self.roster_checked = personas.clone();
+            if hosting {
+                self.social.meet(personas.values().cloned());
+            }
+            self.roster_checked = personas.into_owned();
             self.roster_names = account::roster_names(&mut self.account, &self.roster_checked);
             self.roster_at = Some(Instant::now());
+        }
+        // This player's own seat: their own name, while signed in.
+        if let Some(id) = own {
+            match self
+                .account
+                .signed_in()
+                .then(|| self.account.display_name())
+                .flatten()
+                .map(|n| account::clean(&n))
+                .filter(|n| !n.is_empty())
+            {
+                Some(name) => {
+                    self.roster_names.insert(id, name);
+                }
+                None => {
+                    self.roster_names.remove(&id);
+                }
+            }
         }
     }
     /// A match started: the signed-in riders in it go in the played-with book.
@@ -4014,6 +4073,28 @@ impl GameApp {
         );
         account_view.notice_age = notice_age;
         let relays_view = ui::RelaysView::of(&self.relays);
+        // The room's seats for the standings' ping column, and a guest's own
+        // link for the connection glyph.
+        let seat_pings = match &self.link {
+            Some(Link::Lan {
+                client: Some(c), ..
+            }) => ui::SeatPings::from_seats(c.seats()),
+            _ => ui::SeatPings::default(),
+        };
+        let link_quality = match &self.link {
+            Some(Link::Lan {
+                host: None,
+                client: Some(c),
+            }) if c.view.latest.is_some() && c.closed.is_none() => Some(ui::LinkQuality {
+                rtt_ms: c.view.rtt_ms,
+                jitter_ms: c.view.jitter_ms,
+                lost_recently: self.loss_window.observe(Instant::now(), c.view.lost),
+            }),
+            _ => {
+                self.loss_window.clear();
+                None
+            }
+        };
         let mut choice = None;
         let output = d.ctx.run_ui(raw, |u| {
             choice = ui::paint_in(
@@ -4116,6 +4197,8 @@ impl GameApp {
                     relay_view: &relays_view,
                     relay_input: &mut self.relay_input,
                     bunker_input: &mut self.bunker_input,
+                    seat_pings: &seat_pings,
+                    link_quality,
                 },
             );
             if split {
