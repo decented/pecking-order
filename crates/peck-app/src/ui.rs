@@ -940,6 +940,17 @@ impl HudLoad {
     }
 }
 
+/// Where a menu button or chip under the pointer leaves its id each frame,
+/// for the hover tick.
+pub const HOVERED: &str = "ui hovered control";
+fn note_hover(response: &egui::Response) {
+    if response.hovered() {
+        response
+            .ctx
+            .data_mut(|data| data.insert_temp(egui::Id::new(HOVERED), response.id));
+    }
+}
+
 pub struct Panel<'a> {
     ui: &'a mut Ui,
     origin: Pos2,
@@ -1038,6 +1049,7 @@ impl Panel<'_> {
         let r = self.rect(x, y, w, 41.);
         let resp = self.ui.interact(r, id, egui::Sense::click());
         accessible_button(&resp, label);
+        note_hover(&resp);
         let color = if resp.hovered() || resp.has_focus() {
             MINT
         } else if hot {
@@ -3846,6 +3858,7 @@ fn chip_response(
     let [x, y, w, h] = bounds;
     let rect = p.rect(x, y, w, h);
     let response = p.ui.interact(rect, id, egui::Sense::click());
+    note_hover(&response);
     let on = response.hovered() || response.has_focus() || active;
     p.ui.painter().rect_filled(
         rect,

@@ -1,3 +1,4 @@
+use crate::sound_cues::{self, MenuPad, Moments, Sting, UiCue};
 use crate::{scene::Viewpoint, ui::Settings};
 use peck_session::{
     ArenaId, BLAST_TICKS, HZ, KillRecord, MATCH_TICKS, Medal, ObjectKind, ObjectView, ScoreEntry,
@@ -25,7 +26,7 @@ fn samples(bytes: &[u8]) -> Vec<f32> {
 /// A clip that plays once: faded in and out so it never starts or stops on
 /// a click, and with the sample-to-sample spikes above the hearing range
 /// taken off, which otherwise crack on small speakers when hits pile up.
-fn oneshot(mut s: Vec<f32>, rate: u32) -> Vec<f32> {
+pub(crate) fn oneshot(mut s: Vec<f32>, rate: u32) -> Vec<f32> {
     // Butterworth low-pass at 8 kHz: the sounds keep their body, which sits
     // well below, and lose the single-sample spikes that crack.
     let cutoff = 8_000_f32.min(rate as f32 * 0.4);
@@ -271,6 +272,26 @@ macro_rules! fire_set {
         ]
     };
 }
+/// Interface cues sit well under the match: a menu is quiet.
+const UI_GAIN: f32 = 0.42;
+/// Stingers sit under the frag and hit sounds.
+const STING_GAIN: f32 = 0.5;
+fn cue_clip(samples: Vec<f32>) -> Clip {
+    SamplesBuffer::new(1, sound_cues::CUE_RATE, samples)
+}
+/// Which of `Sound::ui` a cue plays; `None` is the start bell.
+fn ui_clip(cue: UiCue) -> Option<usize> {
+    Some(match cue {
+        UiCue::Focus => 0,
+        UiCue::Slider => 1,
+        UiCue::Toggle => 2,
+        UiCue::Back => 3,
+        UiCue::Confirm => 4,
+        UiCue::Error => 5,
+        UiCue::Start => return None,
+    })
+}
+
 /// Indices into `Sound::effects`.
 const BLAST: usize = 0;
 const HOOF: usize = 1;
@@ -334,10 +355,14 @@ fn open_stems() -> Option<[StemDecoder; 3]> {
     Some([open_stem(a)?, open_stem(b)?, open_stem(c)?])
 }
 
-type StemGains = Arc<[AtomicU32; 3]>;
+/// The three play stems' gains, then the menu pad's.
+type StemGains = Arc<[AtomicU32; 4]>;
+/// Index of the menu pad in [`StemGains`].
+const MENU_PAD: usize = 3;
 
 /// The three tempo-locked stems streamed from their embedded Ogg files and mixed in
-/// lockstep as one endless stereo source.
+/// lockstep as one endless stereo source, with the menu pad (see `sound_cues::MenuPad`)
+/// mixed in on its own gain: menus hear the pad, a match hears the stems.
 ///
 /// Streaming keeps memory to a few decoder windows instead of minutes of decoded audio.
 /// All three decoders restart together when the first one ends, so the stems stay
@@ -345,19 +370,21 @@ type StemGains = Arc<[AtomicU32; 3]>;
 /// read from `target` and smoothed per sample.
 struct MusicBed {
     decoders: [StemDecoder; 3],
+    pad: MenuPad,
     count: usize,
     target: StemGains,
-    goal: [f32; 3],
-    level: [f32; 3],
+    goal: [f32; 4],
+    level: [f32; 4],
 }
 impl MusicBed {
     fn new(target: StemGains) -> Option<Self> {
         Some(Self {
             decoders: open_stems()?,
+            pad: MenuPad::default(),
             count: 0,
             target,
-            goal: [0.; 3],
-            level: [0.; 3],
+            goal: [0.; 4],
+            level: [0.; 4],
         })
     }
     fn pull(&mut self) -> Option<[i16; 3]> {
@@ -386,7 +413,17 @@ impl Iterator for MusicBed {
             *level += (goal - *level) * 0.0007;
             sum += *level * f32::from(*sample);
         }
-        Some(sum / 32768.)
+        // The pad crossfades a little slower than the stems, and costs
+        // nothing while it is silent.
+        let pad = &mut self.level[MENU_PAD];
+        *pad += (self.goal[MENU_PAD] - *pad) * 0.00004;
+        let pad = if *pad > 1e-4 {
+            *pad * self.pad.next().unwrap_or(0.)
+        } else {
+            self.pad.pass();
+            0.
+        };
+        Some(sum / 32768. + pad)
     }
 }
 impl Source for MusicBed {
@@ -1371,6 +1408,11 @@ pub struct Sound {
     fire: [[Clip; FIRE_VARIANTS]; 6],
     variants: Variants,
     effects: [Clip; 4],
+    /// The interface cues, by [`ui_clip`], and when each last sounded.
+    ui: [Clip; 6],
+    /// Lead taken, lead lost, last frag, final minute; then won and lost.
+    stings: [Clip; 6],
+    moments: Moments,
     contact: Clip,
     unseat: Clip,
     rack: Clip,
@@ -1438,7 +1480,7 @@ impl Sound {
         let (controller, mixed) = rodio::dynamic_mixer::mixer::<f32>(2, MUSIC_RATE);
         handle.play_raw(SoftClip(mixed)).ok()?;
         let bus = Bus { controller };
-        let stem_gains: StemGains = Arc::new([const { AtomicU32::new(0) }; 3]);
+        let stem_gains: StemGains = Arc::new([const { AtomicU32::new(0) }; 4]);
         let bed = bus.sink();
         bed.append(MusicBed::new(stem_gains.clone())?);
         let wind = bus.sink();
@@ -1487,6 +1529,25 @@ impl Sound {
             ],
             variants: Variants::new(),
             effects: [clip!("blast"), clip!("hoof"), clip!("buck"), clip!("bell")],
+            ui: [
+                sound_cues::ui_focus(),
+                sound_cues::ui_slider(),
+                sound_cues::ui_toggle(),
+                sound_cues::ui_back(),
+                sound_cues::ui_confirm(),
+                sound_cues::ui_error(),
+            ]
+            .map(cue_clip),
+            stings: [
+                sound_cues::sting_lead(),
+                sound_cues::sting_lead_lost(),
+                sound_cues::sting_last_frag(),
+                sound_cues::sting_final_minute(),
+                sound_cues::sting_win(),
+                sound_cues::sting_lose(),
+            ]
+            .map(cue_clip),
+            moments: Moments::default(),
             contact: clip!("contact"),
             unseat: clip!("unseat"),
             rack: clip!("pickup-rack"),
@@ -1558,8 +1619,44 @@ impl Sound {
             .bus
             .play_raw(self.voice[index].clone().amplify(volume.clamp(0., 1.)));
     }
-    pub fn click(&self, volume: f32) {
+    /// A menu action's cue. Only [`UiCue::Start`] is the start bell.
+    pub fn ui(&self, cue: UiCue, volume: f32) {
+        match ui_clip(cue) {
+            None => self.effect(&self.effects[BELL], volume, 1.),
+            Some(i) => {
+                let _ = self
+                    .bus
+                    .play_raw(self.ui[i].clone().amplify(volume.clamp(0., 1.) * UI_GAIN));
+            }
+        }
+    }
+    /// A course gate passed: the bell, as before (a match cue, not a menu one).
+    pub fn gate(&self, volume: f32) {
         self.effect(&self.effects[BELL], volume, 1.);
+    }
+    /// The Results sting, won or lost, after the finish call.
+    pub fn result_sting(&self, won: bool, volume: f32) {
+        self.sting(if won { 4 } else { 5 }, volume, 1.5);
+    }
+    fn sting(&self, index: usize, volume: f32, after: f32) {
+        let _ = self.bus.play_raw(
+            self.stings[index]
+                .clone()
+                .amplify(volume.clamp(0., 1.) * STING_GAIN)
+                .delay(std::time::Duration::from_secs_f32(after)),
+        );
+    }
+    /// Menus without an arena loaded yet: the menu bed, nothing else.
+    pub fn idle(&mut self, cfg: &Settings) {
+        self.set_music(cfg, false, 0., 0.);
+    }
+    fn set_music(&self, cfg: &Settings, active: bool, speed: f32, pressure: f32) {
+        let music = cfg.master_volume.clamp(0., 1.) * cfg.music.clamp(0., 1.);
+        let mix = sound_cues::music_mix(music, active, speed, pressure);
+        for (stem, gain) in mix.stems.into_iter().enumerate() {
+            self.set_stem(stem, gain);
+        }
+        self.set_stem(MENU_PAD, mix.menu);
     }
     /// A target hit on a practice course: a tock and a bright ping, its own
     /// sound rather than the start bell.
@@ -1585,9 +1682,10 @@ impl Sound {
         self.effect(self.fire_clip(weapon), volume, 1. + laser_power * 0.17);
     }
     pub fn suspend(&mut self) {
-        for stem in 0..3 {
+        for stem in 0..4 {
             self.set_stem(stem, 0.);
         }
+        self.moments.forget();
         self.wind.set_volume(0.);
         self.whine.set_volume(0.);
         if let Some(venue) = self.active_venue.take() {
@@ -1657,33 +1755,13 @@ impl Sound {
         let active = mode != AudioMode::Menu;
         let now = self.clock.elapsed().as_secs_f32();
         let frame = s;
-        let master = cfg.master_volume.clamp(0., 1.);
         let effects = cfg.effects_volume();
         let race_calls = cfg.race_calls_volume();
-        let music = master * cfg.music.clamp(0., 1.);
         let ambience = crowd_ambience(cfg);
         let speed = s.map_or(0., |f| f.own.speed());
-        self.set_stem(0, music * if active { 0.42 } else { 0.19 });
-        self.set_stem(
-            1,
-            music
-                * if active {
-                    0.12 + (speed / 25.).min(1.) * 0.44 + s.map_or(0., combat_pressure) * 0.36
-                } else {
-                    0.
-                },
-        );
         // The speed layer is tempo-locked to the other stems, so it follows ride speed by
         // volume alone; changing its playback speed would detune it and drift it off the beat.
-        self.set_stem(
-            2,
-            music
-                * if active {
-                    0.02 + (speed / peck_session::MAX_RIDE_SPEED).min(1.) * 0.20
-                } else {
-                    0.
-                },
-        );
+        self.set_music(cfg, active, speed, s.map_or(0., combat_pressure));
         // The wind bed is a short noise loop, so it still speeds up with the rider.
         self.wind
             .set_speed(0.79 + speed.min(peck_session::MAX_RIDE_SPEED) * 0.021);
@@ -1743,6 +1821,8 @@ impl Sound {
             if !finished {
                 self.crowd_voices.clear();
             }
+            // Pause or Results: the next match frame is taken in quietly.
+            self.moments.forget();
             self.observed = 0;
             self.slide.pause();
             self.slide.set_volume(0.);
@@ -1980,6 +2060,28 @@ impl Sound {
         if let Some(cue) = self.crowd.observe(now, s, &feed, near_miss, true) {
             self.start_reaction(cue, s.arena.map, view, ambience, now);
         }
+        // Lead taken or lost, the last frag, the final minute: one stinger
+        // a frame at most, the most telling, just after the frag's own crack.
+        let stings = self
+            .moments
+            .observe(s, feed.scores, feed.started, feed.heat_ticks);
+        let pick = [
+            Sting::LastFrag,
+            Sting::LeadTaken,
+            Sting::LeadLost,
+            Sting::FinalMinute,
+        ]
+        .into_iter()
+        .find(|k| stings.contains(k));
+        if let Some(sting) = pick {
+            let (index, after) = match sting {
+                Sting::LeadTaken => (0, 0.3),
+                Sting::LeadLost => (1, 0.3),
+                Sting::LastFrag => (2, 0.3),
+                Sting::FinalMinute => (3, 0.),
+            };
+            self.sting(index, effects, after);
+        }
         if s.tick == self.observed {
             return;
         }
@@ -2196,6 +2298,7 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let wav = |name: &str, clip: Clip| {
             let rate = clip.sample_rate();
+            let channels = clip.channels();
             let data: Vec<u8> = clip
                 .flat_map(|s| ((s.clamp(-1., 1.) * 32767.) as i16).to_le_bytes())
                 .collect();
@@ -2205,10 +2308,10 @@ mod tests {
             out.extend_from_slice(b"WAVEfmt ");
             out.extend_from_slice(&16u32.to_le_bytes());
             out.extend_from_slice(&1u16.to_le_bytes());
-            out.extend_from_slice(&1u16.to_le_bytes());
+            out.extend_from_slice(&channels.to_le_bytes());
             out.extend_from_slice(&rate.to_le_bytes());
-            out.extend_from_slice(&(rate * 2).to_le_bytes());
-            out.extend_from_slice(&2u16.to_le_bytes());
+            out.extend_from_slice(&(rate * 2 * u32::from(channels)).to_le_bytes());
+            out.extend_from_slice(&(2 * channels).to_le_bytes());
             out.extend_from_slice(&16u16.to_le_bytes());
             out.extend_from_slice(b"data");
             out.extend_from_slice(&(data.len() as u32).to_le_bytes());
@@ -2222,6 +2325,42 @@ mod tests {
         wav("contact", clip!("contact"));
         for (redline, name) in [(false, "kill-gallop-layer"), (true, "kill-redline-layer")] {
             wav(name, SamplesBuffer::new(1, 24000, oneshot(speed_snap(redline), 24000)));
+        }
+        // The interface cues and the stingers, each held to the one-shot checks.
+        for (name, samples) in sound_cues::tests::all_cues() {
+            sound_cues::tests::assert_clean(name, &samples);
+            wav(name, cue_clip(samples));
+        }
+        // Thirty seconds of the menu bed at its default level.
+        let music = sound_cues::music_mix(Settings::default().music, false, 0., 0.).menu;
+        let bed: Vec<f32> = MenuPad::default()
+            .take(sound_cues::MENU_RATE as usize * 2 * 30)
+            .map(|s| s * music)
+            .collect();
+        wav(
+            "menu-bed",
+            SamplesBuffer::new(2, sound_cues::MENU_RATE, bed),
+        );
+    }
+
+    /// The start bell is only for starting a match: every other cue is its own clip.
+    #[test]
+    fn only_the_start_cue_plays_the_bell() {
+        use crate::sound_cues::UiCue::*;
+        for cue in [Focus, Slider, Toggle, Back, Confirm, Error] {
+            assert!(ui_clip(cue).is_some(), "{cue:?} plays the bell");
+        }
+        assert_eq!(ui_clip(Start), None);
+        let mut seen: Vec<usize> = [Focus, Slider, Toggle, Back, Confirm, Error]
+            .into_iter()
+            .filter_map(ui_clip)
+            .collect();
+        seen.sort_unstable();
+        seen.dedup();
+        assert_eq!(seen.len(), 6, "two cues share a clip");
+        let bell = clip!("bell");
+        for (name, samples) in sound_cues::tests::all_cues() {
+            assert!(!same(&cue_clip(samples), &bell), "{name} is the bell");
         }
     }
 
@@ -2722,21 +2861,22 @@ mod tests {
 
     #[test]
     fn music_bed_streams_in_lockstep_and_wraps_seamlessly() {
-        let gains: StemGains = Arc::new([const { AtomicU32::new(0) }; 3]);
+        let gains: StemGains = Arc::new([const { AtomicU32::new(0) }; 4]);
         let mut bed = MusicBed::new(gains.clone()).unwrap();
         assert_eq!((bed.channels(), bed.sample_rate()), (2, MUSIC_RATE));
         assert!(bed.by_ref().take(64).all(|sample| sample == 0.));
-        for gain in gains.iter() {
+        // The play stems only; the menu pad stays silent.
+        for gain in &gains[..MENU_PAD] {
             gain.store(1f32.to_bits(), Ordering::Relaxed);
         }
         let total = open_stem(STEM_FILES[0]).unwrap().count();
         // Pass one with the gains settled, then the start of pass two: equal samples mean
         // all three decoders restarted together at the loop point.
-        bed.level = [1.; 3];
-        bed.goal = [1.; 3];
+        bed.level = [1., 1., 1., 0.];
+        bed.goal = [1., 1., 1., 0.];
         let mut reference = MusicBed::new(gains).unwrap();
-        reference.level = [1.; 3];
-        reference.goal = [1.; 3];
+        reference.level = [1., 1., 1., 0.];
+        reference.goal = [1., 1., 1., 0.];
         let head: Vec<f32> = reference.by_ref().take(4_000).collect();
         let pass_two: Vec<f32> = bed.by_ref().skip(total - 64).take(4_000).collect();
         assert_eq!(pass_two.len(), 4_000);
