@@ -92,7 +92,9 @@ impl Tally {
         let (mounted, redline) = self
             .bands
             .values()
-            .fold((0, 0), |(m, r), [mounted, _, redline]| (m + mounted, r + redline));
+            .fold((0, 0), |(m, r), [mounted, _, redline]| {
+                (m + mounted, r + redline)
+            });
         100. * redline as f32 / mounted.max(1) as f32
     }
 
@@ -603,10 +605,116 @@ fn recordings(paths: &[String]) -> Result<()> {
     Ok(())
 }
 
+/// The newcomer's Ride ramp (round 12): each step's field, with a stand-in
+/// for the newcomer that rides like a Rookie and never attacks. Returns
+/// the stand-in's deaths a minute, the matches that ended on target, and
+/// the median match length in minutes.
+fn ramp_step(bots: u8, difficulty: u8, label: &str) -> Result<(f32, u32, f32)> {
+    let (mut deaths, mut on_target) = (0u32, 0u32);
+    let mut minutes = Vec::new();
+    for map in ArenaId::ALL {
+        for seed in [19u64, 142, 318] {
+            let rules = Rules {
+                map,
+                bots: bots + 1,
+                seats: bots + 1,
+                difficulty,
+                twists: Twists::STANDARD,
+                ..Rules::default()
+            };
+            let mut g = Game::new(rules, seed);
+            // The real field keeps ids 1001.. as in a Ride; the stand-in
+            // takes the seat after them.
+            let standin = 1001 + u64::from(bots);
+            g.hold_fire(standin);
+            g.ride_at(standin, 0);
+            let mut was_dead = false;
+            while g.outcome().is_none() && g.tick_no <= MATCH_TICKS {
+                g.tick(Time::at_tick(u64::from(g.tick_no + 1), HZ)?)?;
+                if let Some(r) = g.rider(standin) {
+                    let dead = r.hp <= 0;
+                    deaths += u32::from(dead && !was_dead);
+                    was_dead = dead;
+                }
+            }
+            minutes.push(g.tick_no as f32 / (60. * HZ as f32));
+            on_target += u32::from(g.tick_no < MATCH_TICKS);
+        }
+    }
+    minutes.sort_by(f32::total_cmp);
+    let total: f32 = minutes.iter().sum();
+    let median = minutes[minutes.len() / 2];
+    let rate = deaths as f32 / total;
+    let target = Game::new(
+        Rules {
+            bots: bots + 1,
+            seats: bots + 1,
+            difficulty,
+            twists: Twists::STANDARD,
+            ..Rules::default()
+        },
+        1,
+    )
+    .frag_target();
+    println!(
+        "{label}: first to {target}, {on_target} of {} on target, median {median:.1} min, stand-in dies {rate:.2} a minute",
+        minutes.len()
+    );
+    Ok((rate, on_target, median))
+}
+
+/// `PROBE=ramp`: the newcomer's ramp, 3 Rookies → 5 mixed → 7 Club. Each
+/// step ends on target in at least 8 of 9 matches in 4–8 minutes, and the
+/// stand-in's deaths rise by at most half a death a minute per step.
+fn ramp() -> Result<()> {
+    let mut failures = Vec::new();
+    let mut last: Option<(f32, &str)> = None;
+    for (bots, difficulty, label) in [
+        (3, 0, "Ramp step 1: 3 Rookies + newcomer"),
+        (
+            5,
+            MIXED_FIELD,
+            "Ramp step 2: 5 mixed (Club, Rookie in turn) + newcomer",
+        ),
+        (
+            7,
+            MIXED_FIELD,
+            "Ramp step 3: 7 mixed (Club, Rookie in turn) + newcomer",
+        ),
+        (7, 1, "Ramp step 4: 7 Club + newcomer"),
+    ] {
+        let (rate, on_target, median) = ramp_step(bots, difficulty, label)?;
+        if on_target < 8 {
+            failures.push(format!("{label}: {on_target} of 9 on target"));
+        }
+        if !(4. ..=8.).contains(&median) {
+            failures.push(format!("{label}: median {median:.1} min"));
+        }
+        if let Some((before, from)) = last
+            && rate - before > 0.5
+        {
+            failures.push(format!(
+                "{label}: deaths rise {:.2} a minute from {from}",
+                rate - before
+            ));
+        }
+        last = Some((rate, label));
+    }
+    if failures.is_empty() {
+        Ok(())
+    } else {
+        Err(failures.join("; ").into())
+    }
+}
+
 fn main() -> Result<()> {
     let paths: Vec<String> = std::env::args().skip(1).collect();
     if !paths.is_empty() {
         return recordings(&paths);
+    }
+    // `PROBE=ramp` runs the newcomer's Ride ramp gate.
+    if std::env::var("PROBE").as_deref() == Ok("ramp") {
+        return ramp();
     }
     let nobody_dies = Twists::default().with(Twists::NOBODY_DIES, true);
     // `PROBE=furthest` runs only the Furthest run matches.
@@ -669,10 +777,7 @@ fn main() -> Result<()> {
             "Speed kills without the joust (house rule), 8 Club bots"
         };
         let (tally, _) = bots_run(other, 1, label)?;
-        println!(
-            "  Laser Eyes {:.0}% of scoring hits",
-            laser_share(&tally)
-        );
+        println!("  Laser Eyes {:.0}% of scoring hits", laser_share(&tally));
         if only_speed || !failures.is_empty() {
             return if failures.is_empty() {
                 Ok(())
@@ -801,7 +906,9 @@ fn check_kills_jousts(label: &str, tally: &Tally, failures: &mut Vec<String>) {
     let (rate, share) = tally.joust_rates();
     let per_bot = rate / 8.;
     let laser = laser_share(tally);
-    println!("  {per_bot:.2} beaks lowered per bot a minute; Laser Eyes {laser:.0}% of scoring hits");
+    println!(
+        "  {per_bot:.2} beaks lowered per bot a minute; Laser Eyes {laser:.0}% of scoring hits"
+    );
     if per_bot < 1. {
         failures.push(format!(
             "{label}: {per_bot:.2} beaks lowered per bot a minute, wanted 1+"

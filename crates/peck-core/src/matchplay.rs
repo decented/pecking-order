@@ -41,7 +41,8 @@ pub use furthest::{
     FURLONG_CLOCK_TICKS, FURLONG_SHARE, FURTHEST_VERSION, RunView, TROT_SPEED, distance_target,
 };
 pub use joust::{
-    COUCH_TICKS, COUCHED_TURN_VERSION, JOUST_KILL_SPEED, JOUST_MARGIN, JOUST_REACH, JOUST_SPEED, JOUST_VERSION,
+    COUCH_TICKS, COUCHED_TURN_VERSION, JOUST_KILL_SPEED, JOUST_MARGIN, JOUST_REACH, JOUST_SPEED,
+    JOUST_VERSION,
 };
 use mischief::beside;
 pub use mischief::{
@@ -249,14 +250,26 @@ pub fn score_target(version: u8, twists: Twists, riders: usize) -> i16 {
 /// as eight Club bots, and at the full target most of their matches ran the
 /// ten-minute clock.
 pub const ROOKIE_TARGET_SCALE: (i16, i16) = (5, 8);
+/// The level [`Game::bot_level`] reports for a [`MIXED_FIELD`].
+pub const MIXED_LEVEL: u8 = 3;
+/// A [`MIXED_FIELD`] plays to this share of the frag target: between the
+/// Rookie and the Club targets, so its matches run four to eight minutes.
+pub const MIXED_TARGET_SCALE: (i16, i16) = (2, 3);
 /// [`score_target`] for a match with bots of level `bots` (0 Rookie, 1 Club,
-/// 2 Pro), or `None` without bots. From v58 under speed kills, Rookie bots
-/// play to a smaller target: [`ROOKIE_TARGET_SCALE`].
+/// 2 Pro, [`MIXED_LEVEL`] a mixed field), or `None` without bots. From v58
+/// under speed kills, Rookie bots play to a smaller target:
+/// [`ROOKIE_TARGET_SCALE`], and a mixed field to [`MIXED_TARGET_SCALE`].
 pub fn score_target_at(version: u8, twists: Twists, riders: usize, bots: Option<u8>) -> i16 {
     let frags = frag_target(version, riders);
-    if version >= ROUND_11_VERSION && twists.speed_kills() && bots == Some(0) {
-        let scaled = frags * ROOKIE_TARGET_SCALE.0 / ROOKIE_TARGET_SCALE.1;
-        return scaled.max(frags.min(5));
+    if version >= ROUND_11_VERSION && twists.speed_kills() {
+        let scale = match bots {
+            Some(0) => Some(ROOKIE_TARGET_SCALE),
+            Some(MIXED_LEVEL) => Some(MIXED_TARGET_SCALE),
+            _ => None,
+        };
+        if let Some((num, den)) = scale {
+            return (frags * num / den).max(frags.min(5));
+        }
     }
     if version >= FURTHEST_VERSION && twists.furthest_run() {
         distance_target(riders)
@@ -380,11 +393,12 @@ pub const MIXED_FIELD: u8 = 3;
 /// on it.
 pub const TRAINER: u8 = 4;
 /// The level a field's target is sized for (see [`score_target_at`]):
-/// 0 Rookie, 1 Club, 2 Pro. A mixed field and the trainer play to the
+/// 0 Rookie, 1 Club, 2 Pro, or [`MIXED_LEVEL`]. The trainer plays to the
 /// Rookie target.
 pub fn field_level(map: ArenaId, difficulty: u8) -> u8 {
     match difficulty {
-        MIXED_FIELD | TRAINER if !gallery::is_course(map) => 0,
+        TRAINER if !gallery::is_course(map) => 0,
+        MIXED_FIELD if !gallery::is_course(map) => MIXED_LEVEL,
         d => d.min(2),
     }
 }
@@ -808,6 +822,10 @@ struct Seat {
     // Diagnostics only: a bot that never attacks. Outside the checkpoint.
     #[serde(skip)]
     holding_fire: bool,
+    // Diagnostics only: this bot rides at this skill whatever the field.
+    // Outside the checkpoint.
+    #[serde(skip)]
+    skill: Option<u8>,
 }
 impl Seat {
     fn trim_input_burst(&mut self, schema: u8) {
@@ -870,6 +888,7 @@ impl Seat {
             bunting: Some(Default::default()),
             gear: Some(Default::default()),
             holding_fire: false,
+            skill: None,
         }
     }
 }
@@ -1390,12 +1409,15 @@ impl Game {
     /// Bot `id`'s skill: 0 Rookie, 1 Club, 2 Pro. In a [`MIXED_FIELD`] the
     /// bots take turns, Rookie first; the [`TRAINER`] is a Rookie.
     pub(crate) fn bot_skill(&self, id: u64) -> u32 {
+        if let Some(skill) = self.seats.get(&id).and_then(|s| s.skill) {
+            return u32::from(skill.min(2));
+        }
         let d = self.rules.difficulty;
         if gallery::is_course(self.rules.map) {
             return u32::from(d.min(2));
         }
         match d {
-            MIXED_FIELD => u32::from(id.saturating_sub(1001) % 2 == 1),
+            MIXED_FIELD => u32::from(id.saturating_sub(1001) % 2 == 0),
             TRAINER => 0,
             _ => u32::from(d.min(2)),
         }
@@ -1409,6 +1431,14 @@ impl Game {
     pub fn hold_fire(&mut self, id: u64) {
         if let Some(seat) = self.seats.get_mut(&id) {
             seat.holding_fire = true;
+        }
+    }
+    /// Diagnostics: bot `id` rides at `skill` (0 Rookie, 1 Club, 2 Pro)
+    /// whatever the field. For design probes, such as a stand-in for a
+    /// newcomer; it isn't recorded.
+    pub fn ride_at(&mut self, id: u64, skill: u8) {
+        if let Some(seat) = self.seats.get_mut(&id) {
+            seat.skill = Some(skill);
         }
     }
     pub fn bot_count(&self) -> u8 {
@@ -1781,17 +1811,16 @@ impl Game {
         let carrier = self.cake_carrier();
         // The slipstream (v58): every rider's wake as this tick begins, read
         // as a snapshot carries it so a client predicts the same wake.
-        let wakes: Vec<(u64, Wake)> =
-            if breakaway && !gallery && self.schema >= ROUND_11_VERSION {
-                self.seats
-                    .iter()
-                    .filter_map(|(&id, s)| {
-                        Wake::of(&Remote::from_rider(id, s.r, tick)).map(|w| (id, w))
-                    })
-                    .collect()
-            } else {
-                Vec::new()
-            };
+        let wakes: Vec<(u64, Wake)> = if breakaway && !gallery && self.schema >= ROUND_11_VERSION {
+            self.seats
+                .iter()
+                .filter_map(|(&id, s)| {
+                    Wake::of(&Remote::from_rider(id, s.r, tick)).map(|w| (id, w))
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
         for (&id, s) in &mut self.seats {
             s.trim_input_burst(self.schema);
             if !s.bot
@@ -2408,23 +2437,23 @@ mod cake_tests;
 #[path = "combat_tests.rs"]
 mod combat_tests;
 #[cfg(test)]
+#[path = "field_tests.rs"]
+mod field_tests;
+#[cfg(test)]
 #[path = "furthest_tests.rs"]
 mod furthest_tests;
 #[cfg(test)]
 #[path = "joust_tests.rs"]
 mod joust_tests;
 #[cfg(test)]
-#[path = "round_11_tests.rs"]
-mod round_11_tests;
-#[cfg(test)]
-#[path = "field_tests.rs"]
-mod field_tests;
-#[cfg(test)]
 #[path = "mischief_tests.rs"]
 mod mischief_tests;
 #[cfg(test)]
 #[path = "nobody_dies_tests.rs"]
 mod nobody_dies_tests;
+#[cfg(test)]
+#[path = "round_11_tests.rs"]
+mod round_11_tests;
 #[cfg(test)]
 #[path = "team_tests.rs"]
 mod team_tests;

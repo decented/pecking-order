@@ -3,7 +3,7 @@ use super::*;
 use fray_session::authority::Time;
 
 #[test]
-fn a_mixed_field_takes_turns_rookie_first_and_plays_to_the_rookie_target() {
+fn a_mixed_field_takes_turns_club_first_and_plays_to_its_own_target() {
     let rules = Rules {
         bots: 5,
         difficulty: MIXED_FIELD,
@@ -12,8 +12,11 @@ fn a_mixed_field_takes_turns_rookie_first_and_plays_to_the_rookie_target() {
     };
     let game = Game::new(rules, 3);
     let skills: Vec<u32> = (1001..1006).map(|id| game.bot_skill(id)).collect();
-    assert_eq!(skills, [0, 1, 0, 1, 0]);
-    assert_eq!(game.bot_level(), Some(0));
+    assert_eq!(skills, [1, 0, 1, 0, 1]);
+    assert_eq!(game.bot_level(), Some(MIXED_LEVEL));
+    // Between the Rookie and Club targets for six riders.
+    let target = |level| score_target_at(VERSION, Twists::STANDARD, 6, Some(level));
+    assert!(target(0) < target(MIXED_LEVEL) && target(MIXED_LEVEL) < target(1));
     // The three levels are untouched.
     for d in 0..=2u8 {
         let game = Game::new(
