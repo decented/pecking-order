@@ -297,10 +297,11 @@ pub(super) fn sign_intersection(
         .min_by(|a, b| a.1.total_cmp(&b.1))
 }
 impl Game {
-    fn speed_hits_on(&self) -> bool {
+    pub(crate) fn speed_hits_on(&self) -> bool {
         self.schema >= SPEED_HITS_VERSION
             && !self.rules.practice
-            && self.twists.is_some_and(Twists::nobody_dies)
+            && (self.twists.is_some_and(Twists::nobody_dies)
+                || (self.schema >= SPEED_KILLS_VERSION && self.breakaway_on() && !self.gallery()))
     }
     #[allow(clippy::too_many_arguments)]
     pub(super) fn damage(
@@ -883,6 +884,10 @@ impl Game {
         let any_saddle = self.mischief_on() && self.twists.is_some_and(Twists::any_saddle);
         let bunting = self.bunting_on();
         let breakaway = self.breakaway_on();
+        // The run-back cap: from v57 under speed kills too, so a rider the
+        // EMP flings far from their bird isn't stranded.
+        let bird_returns =
+            nobody_dies || (self.schema >= SPEED_KILLS_VERSION && breakaway && !self.gallery());
         // From v51 a stranded bird is set down clear of every rider's body.
         let bodies: Vec<(u64, Vec3, f32)> = if self.schema >= STRANDED_BESIDE_VERSION {
             self.seats
@@ -1057,7 +1062,7 @@ impl Game {
                         // Back in the saddle with the two-second shield.
                         r.spawn_tick = tick;
                     }
-                } else if nobody_dies
+                } else if bird_returns
                     && self.schema >= MISCHIEF_VERSION
                     && r.kit.foot_ticks >= RUN_BACK_CAP_TICKS + STRANDED_TICKS
                 {
@@ -1101,7 +1106,7 @@ impl Game {
                         bird.launch = Vec3::ZERO;
                         bird.ammo = 0;
                     }
-                } else if nobody_dies
+                } else if bird_returns
                     && r.kit.foot_ticks >= RUN_BACK_CAP_TICKS
                     && !self
                         .field

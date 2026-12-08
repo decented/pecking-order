@@ -60,7 +60,11 @@ pub use cake::{
     CAKE_TARGET_TICKS, CAKE_TOUCH, CAKE_VERSION, CakeEvent, CakeEventKind, CakeView,
     cake_reset_ticks, cake_spawns, cake_target_points, cake_target_ticks,
 };
-pub const VERSION: u8 = 56;
+pub const VERSION: u8 = 57;
+/// From rules v57 Breakaway stands without Nobody dies: the standard mode,
+/// "speed kills". Riders are killed, not only thrown, and under Breakaway a
+/// faster rider hits harder with every weapon, as under Nobody dies.
+pub const SPEED_KILLS_VERSION: u8 = 57;
 /// The first rules version where, under Nobody dies, a faster rider hits
 /// harder with every weapon: see [`hit_scale`].
 pub const SPEED_HITS_VERSION: u8 = 47;
@@ -85,9 +89,13 @@ impl Twists {
     /// Bunting (from v49, with Nobody dies): pads hand out a kit that strings
     /// a line across the lane ahead, throwing riders who meet it.
     pub const BUNTING: u16 = 8;
-    /// Breakaway (from v52, with Nobody dies): split steering, Laser Eyes
-    /// that run on speed, the EMP on crowds and airdropped gadgets.
+    /// Breakaway (from v52, with Nobody dies; from v57 on its own): split
+    /// steering, Laser Eyes that run on speed, the EMP on crowds and
+    /// airdropped gadgets.
     pub const BREAKAWAY: u16 = 16;
+    /// The standard rules from v57, "speed kills": Breakaway with kills.
+    /// Every other bit is an experiment.
+    pub const STANDARD: Self = Self(Self::BREAKAWAY);
     /// Every bit this build understands.
     pub const KNOWN: u16 =
         Self::NOBODY_DIES | Self::ANY_SADDLE | Self::FURTHEST_RUN | Self::BUNTING | Self::BREAKAWAY;
@@ -120,9 +128,19 @@ impl Twists {
     pub fn bunting(self) -> bool {
         self.nobody_dies() && self.0 & Self::BUNTING != 0 && !self.breakaway()
     }
-    /// Breakaway takes effect only under Nobody dies, and replaces Bunting.
+    /// Breakaway replaces Bunting. Before v57 it took effect only under
+    /// Nobody dies, and no build set it without; the game checks the
+    /// version too.
     pub fn breakaway(self) -> bool {
-        self.nobody_dies() && self.0 & Self::BREAKAWAY != 0
+        self.0 & Self::BREAKAWAY != 0
+    }
+    /// The standard mode: Breakaway with kills.
+    pub fn speed_kills(self) -> bool {
+        self.breakaway() && !self.nobody_dies()
+    }
+    /// Whether these are the standard rules with no experiment on.
+    pub fn standard(self) -> bool {
+        self == Self::STANDARD
     }
     pub fn with(self, bit: u16, on: bool) -> Self {
         Self(if on { self.0 | bit } else { self.0 & !bit })
