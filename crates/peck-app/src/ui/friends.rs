@@ -12,6 +12,18 @@ pub struct FriendRow {
     pub name: String,
     /// Shared matches (0: added by a friend link, not played yet).
     pub games: u32,
+    /// They have added you too (said so in a room, invited you, or added you
+    /// from your friend link): invites go both ways.
+    pub both_ways: bool,
+}
+
+/// How a friend row says whether they have added you too.
+pub fn both_ways_text(both_ways: bool) -> &'static str {
+    if both_ways {
+        "Friends both ways"
+    } else {
+        "Waiting for them to add you"
+    }
 }
 
 /// A signed-in rider in this room or match.
@@ -20,6 +32,8 @@ pub struct MetRow {
     pub name: String,
     /// Already a friend.
     pub friend: bool,
+    /// They have added you: the button says Add back.
+    pub added_you: bool,
 }
 
 /// Someone on Played with: shared a match, friend or not.
@@ -39,6 +53,8 @@ pub enum PlayedStatus {
     Friend,
     /// They used your friend link and wait for you (the hello at this place).
     AskedYou(usize),
+    /// They have added you and you haven't added them: Add back.
+    AddBack,
 }
 
 /// A saved Keep, as My Keeps lists it.
@@ -240,15 +256,21 @@ pub(super) fn friends_menu(
         s.friends.len(),
         |u, i, scale| {
             let f = &s.friends[i];
-            name_cell(u, scale, 110., &crate::account::clean(&f.name), PAPER);
             let games = match f.games {
                 0 => "new".to_owned(),
                 1 => "1 match".to_owned(),
                 n => format!("{n} matches"),
             };
-            u.allocate_ui_with_layout(vec2(64., 26.) * scale, egui::Layout::left_to_right(egui::Align::Center), |u| {
-                u.set_width(64. * scale);
-                u.label(egui::RichText::new(games).size(13. * scale).color(MINT));
+            u.set_min_height(42. * scale);
+            u.vertical(|u| {
+                u.set_width(174. * scale);
+                u.horizontal(|u| {
+                    name_cell(u, scale, 106., &crate::account::clean(&f.name), PAPER);
+                    u.label(egui::RichText::new(games).size(12. * scale).color(MINT));
+                });
+                let status = both_ways_text(f.both_ways);
+                let color = if f.both_ways { MINT } else { ORANGE };
+                u.add(egui::Label::new(egui::RichText::new(status).size(12. * scale).color(color)).truncate());
             });
             if invite && row_button(u, scale, 54., "Invite", &f.name) {
                 return Some(Choice::InviteFriend(i));
@@ -340,6 +362,9 @@ pub(super) fn played_menu(p: &mut Panel<'_>, screen: Rect, base: f32, a: &Accoun
                 }
                 PlayedStatus::AskedYou(h) => {
                     row_button(u, scale, 110., "Add back", &name).then_some(Choice::AcceptHello(h))
+                }
+                PlayedStatus::AddBack => {
+                    row_button(u, scale, 110., "Add back", &name).then_some(Choice::AddPlayed(i))
                 }
                 PlayedStatus::Add => row_button(u, scale, 110., "Add friend", &name).then_some(Choice::AddPlayed(i)),
             };
@@ -436,10 +461,11 @@ pub(super) fn met_card(
         let ry = y + 38. + i as f32 * 46.;
         let name = crate::account::clean(&r.name);
         p.text(x + 12., ry + 10., 16., &name, PAPER, false);
+        let label = if r.added_you { "Add back" } else { "Add friend" };
         if r.friend {
             p.text(x + w - 110., ry + 10., 15., "Friend", MINT, true);
         } else if p
-            .button_with_id(egui::Id::new(("add friend", i)), x + w - 130., ry, 118., "Add friend", false)
+            .button_with_id(egui::Id::new(("add friend", i)), x + w - 130., ry, 118., label, r.added_you)
             .clicked()
         {
             chosen = Some(Choice::AddFriend(i));
