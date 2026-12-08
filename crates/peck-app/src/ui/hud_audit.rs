@@ -9,6 +9,11 @@ pub(super) const SPEED_WORDS: [&str; 4] = ["WALK", "TROT", "GALLOP", "REDLINE"];
 /// The laser's own tier words, which once sat beside the bands.
 const TIER_WORDS: [&str; 3] = ["PULSE", "BEAM", "BLINK"];
 
+/// The most panels a newcomer's riding HUD shows at once.
+const FIRST_MATCH_PANELS: u32 = 7;
+/// The most world labels (crates, pads, guide markers) a newcomer sees at once.
+const FIRST_MATCH_LABELS: u32 = 2;
+
 /// What one HUD frame put on screen.
 pub(super) struct Drawn {
     pub texts: Vec<String>,
@@ -231,4 +236,72 @@ fn the_field_guide_names_every_hud_noun() {
         let name = gadget.name().to_uppercase();
         assert!(glossary.contains(&name), "{name}");
     }
+}
+
+/// A capture with no page behind it but the HUD.
+fn hud_shot<'a>(
+    dir: &std::path::Path,
+    name: &str,
+    page: Page,
+    frame: Option<&'a Snapshot>,
+    settings: &Settings,
+) -> (std::path::PathBuf, u32, u32, MenuCapture<'a>) {
+    (
+        dir.join(name),
+        1280,
+        720,
+        MenuCapture {
+            account: AccountView::default(),
+            relays: RelaysView::default(),
+            lobby: None,
+            page,
+            frame,
+            scores: &[],
+            kills: &[],
+            settings: settings.clone(),
+            heat: false,
+            award: None,
+            xp_seconds: 0.,
+            now: 0,
+            training: Default::default(),
+        },
+    )
+}
+
+/// A newcomer's first-match HUD at a few moments (the file names carry the
+/// panel and world-label counts) and the Field guide's HUD tab.
+/// `PECK_CAPTURE_DIR=dir cargo test --release -p pecking-order capture_first_match_hud -- --ignored`
+#[test]
+#[ignore = "requires a GPU and PECK_CAPTURE_DIR"]
+fn capture_first_match_hud() -> Result<(), Box<dyn std::error::Error>> {
+    let dir = std::path::PathBuf::from(std::env::var("PECK_CAPTURE_DIR")?);
+    std::fs::create_dir_all(&dir)?;
+    let settings = Settings::default();
+    let mut frames = Vec::new();
+    first_match(60, 600, &settings, |tick, frame, drawn| {
+        frames.push((tick, frame.clone(), drawn.load));
+    });
+    for (tick, frame, load) in &frames {
+        let name = format!(
+            "first-match-hud-{:02}s-{}p-{}l.png",
+            tick / peck_session::HZ,
+            load.panels,
+            load.world_labels
+        );
+        TEST_CAMERA.with(|c| c.set(Some(camera(frame, 1280. / 720.))));
+        let result =
+            capture_menus(&mut [hud_shot(&dir, &name, Page::Play, Some(frame), &settings)]);
+        TEST_CAMERA.with(|c| c.set(None));
+        result?;
+    }
+    GUIDE_HUD_TAB.with(|t| t.set(true));
+    let result = capture_menus(&mut [hud_shot(
+        &dir,
+        "field-guide-hud.png",
+        Page::FieldGuide,
+        None,
+        &settings,
+    )]);
+    GUIDE_HUD_TAB.with(|t| t.set(false));
+    result
 }

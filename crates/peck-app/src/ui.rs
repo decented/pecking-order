@@ -3280,11 +3280,6 @@ fn controller_reference(
     }
 }
 
-/// The most panels a newcomer's riding HUD shows at once.
-pub const FIRST_MATCH_PANELS: u32 = 7;
-/// The most world labels (crates, pads, guide markers) a newcomer sees at once.
-pub const FIRST_MATCH_LABELS: u32 = 2;
-
 /// Every word the riding HUD uses, as the Field guide's "Reading the HUD"
 /// tab explains it. A test holds the HUD to this list.
 pub const HUD_GLOSSARY: &[(&str, &str)] = &[
@@ -3361,9 +3356,10 @@ fn field_guide(p: &mut Panel<'_>, screen: Rect, base: f32, settings: &Settings) 
     line(x + 39., base + 154., width - 78.);
     // Two tabs: how to ride, and what every word on the HUD means.
     let tab_id = egui::Id::new("field guide tab");
-    let mut hud_tab =
-        p.ui.ctx()
-            .data(|d| d.get_temp::<bool>(tab_id).unwrap_or(false));
+    let mut hud_tab = p.ui.ctx().data(|d| {
+        d.get_temp::<bool>(tab_id)
+            .unwrap_or(guide_hud_tab_default())
+    });
     let tabs_x = x + width - 39. - 340.;
     if chip(p, [tabs_x, base + 112., 160., 32.], "How to ride", !hud_tab) {
         hud_tab = false;
@@ -7606,6 +7602,21 @@ struct MenuCapture<'a> {
     relays: RelaysView,
     /// A hosted internet room's lobby, for the Waiting page.
     lobby: Option<(&'a peck_session::LobbyStatus, &'a str)>,
+}
+
+/// The Field guide's tab before any press: How to ride, or in a capture
+/// test, Reading the HUD.
+#[cfg(not(test))]
+fn guide_hud_tab_default() -> bool {
+    false
+}
+#[cfg(test)]
+fn guide_hud_tab_default() -> bool {
+    GUIDE_HUD_TAB.with(std::cell::Cell::get)
+}
+#[cfg(test)]
+thread_local! {
+    static GUIDE_HUD_TAB: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 /// The camera a test draws the riding HUD through, in place of the
