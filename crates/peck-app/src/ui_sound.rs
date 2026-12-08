@@ -88,6 +88,7 @@ pub fn choice_cue(choice: Choice) -> Option<UiCue> {
         | AddPlayed(_)
         | ForgetPlayed(_)
         | ClearPlayed
+        | SeenAddedYou
         | Keeps
         | JoinKeep(_)
         | ForgetKeep(_)
@@ -306,6 +307,7 @@ mod tests {
             AddPlayed(0),
             ForgetPlayed(0),
             ClearPlayed,
+            SeenAddedYou,
             Keeps,
             JoinKeep(0),
             ForgetKeep(0),
