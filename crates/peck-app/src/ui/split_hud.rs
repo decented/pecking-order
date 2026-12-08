@@ -168,7 +168,17 @@ fn guest_hud(p: &egui::Painter, rect: Rect, hud: &GuestHud, scale: f32) {
             ..Default::default()
         }
         .direction();
-        super::breakaway_hud::overlay(p, rect, scale / 1.4, centre, None, s, aim, hud.use_key);
+        super::breakaway_hud::overlay(
+            p,
+            rect,
+            scale / 1.4,
+            centre,
+            None,
+            s,
+            aim,
+            hud.use_key,
+            super::breakaway_hud::crate_labels(s, false),
+        );
     }
     // Bottom left: grip or health, and speed.
     let bottom = rect.bottom() - pad;

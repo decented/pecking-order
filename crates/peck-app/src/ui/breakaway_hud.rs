@@ -44,7 +44,18 @@ pub(super) fn breakaway_hud(
         s,
         m.aim,
         m.settings.key(6),
+        crate_labels(s, m.settings.newcomer()),
     );
+}
+
+/// How many crates get a label: the nearest two, or for a newcomer the
+/// nearest one while riding and none on foot.
+pub(super) fn crate_labels(s: &peck_session::Snapshot, newcomer: bool) -> usize {
+    match (newcomer, s.own.kit.foot_ticks > 0) {
+        (false, _) => 2,
+        (true, false) => 1,
+        (true, true) => 0,
+    }
 }
 
 /// The Breakaway HUD inside `screen`, for the main player or a split-screen
@@ -59,6 +70,7 @@ pub(super) fn overlay(
     s: &peck_session::Snapshot,
     aim: glam::Vec3,
     use_key: &str,
+    crate_labels: usize,
 ) {
     let Some(b) = s.breakaway else {
         return;
@@ -73,12 +85,18 @@ pub(super) fn overlay(
             }
             tier => tier,
         };
+        // One speed vocabulary: the ring names the speed band the gauge
+        // shows (trot, gallop, redline), never a second set of laser words.
+        let band = peck_session::SpeedBand::of(s.own.speed());
         let (colour, word) = match tier {
-            peck_session::LaserTier::Beam => (Color32::from_rgb(255, 236, 170), "BEAM"),
-            peck_session::LaserTier::Pulse => (Color32::from_rgb(255, 170, 60), "PULSE"),
+            peck_session::LaserTier::Beam => (
+                Color32::from_rgb(255, 236, 170),
+                band.max(peck_session::SpeedBand::Gallop).name(),
+            ),
+            peck_session::LaserTier::Pulse => (Color32::from_rgb(255, 170, 60), band.name()),
             // Below a trot nothing fires: the ring goes grey and says why.
             peck_session::LaserTier::Cold => (Color32::from_gray(205), "RUN TO FIRE"),
-            _ => (Color32::from_rgb(230, 80, 50), "BLINK"),
+            _ => (Color32::from_rgb(230, 80, 50), band.name()),
         };
         let left = if s.own.overheat > 0 {
             0.
@@ -177,6 +195,7 @@ pub(super) fn overlay(
         let half = 150. * scale;
         let y = screen.bottom() - 128. * scale;
         let mid = pos2(screen.center().x, y);
+        HudLoad::panel(painter.ctx());
         painter.rect_filled(
             Rect::from_center_size(mid, vec2(half * 2. + 12. * scale, 14. * scale)),
             3.,
@@ -282,13 +301,24 @@ pub(super) fn overlay(
             INK,
         );
     }
-    // Crates, wherever they are: an arrow on the edge for those behind.
-    for o in s
+    // The nearest crates, wherever they are: an arrow on the edge for those
+    // behind.
+    let mut crates: Vec<_> = s
         .arena
         .objects
         .iter()
         .filter(|o| o.kind == peck_session::ObjectKind::Crate)
-    {
+        .collect();
+    crates.sort_by(|a, b| {
+        let da = (peck_session::unpack(a.xyz) - s.own.pos)
+            .with_y(0.)
+            .length_squared();
+        let db = (peck_session::unpack(b.xyz) - s.own.pos)
+            .with_y(0.)
+            .length_squared();
+        da.total_cmp(&db)
+    });
+    for o in crates.into_iter().take(crate_labels) {
         let gadget = peck_session::Gadget::from_code(o.yaw.clamp(0, 8) as u8);
         let at = peck_session::unpack(o.xyz) + glam::Vec3::Y * 3.;
         let distance = (at - s.own.pos).with_y(0.).length();
@@ -302,6 +332,7 @@ pub(super) fn overlay(
             .and_then(|project| project(at))
             .filter(|pt| edge.contains(*pt));
         let text = format!("{}  {distance:.0} m", gadget.name().to_uppercase());
+        HudLoad::world_label(painter.ctx());
         match point {
             Some(point) => {
                 plate(painter, point, text, 13. * scale, colour, INK);

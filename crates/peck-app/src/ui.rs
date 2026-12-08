@@ -14,6 +14,8 @@ const LOW_HEALTH: i16 = 30;
 mod breakaway_hud;
 mod cake_hud;
 mod gallery_hud;
+#[cfg(test)]
+mod hud_audit;
 mod hurt;
 mod options;
 mod play_hud;
@@ -381,6 +383,11 @@ fn camera_notice(
     (selection_left > 0.).then(|| (selected.label(), (selection_left / 0.25).min(1.)))
 }
 
+/// A newcomer's Ride field: three Rookie bots.
+pub const NEWCOMER_FIELD: (u8, u8) = (3, 0);
+/// Matches after which a rider who skipped training meets their own field.
+pub const NEWCOMER_MATCHES: u32 = 3;
+
 #[derive(Clone, serde::Serialize, serde::Deserialize)]
 #[serde(default)]
 pub struct Settings {
@@ -646,6 +653,25 @@ impl Settings {
         Some((before, self.progress.xp))
     }
 
+    /// The field a Ride from Home meets: a newcomer who has neither finished
+    /// Basic training nor played three matches, and has not changed the field
+    /// from the default, rides against a few Rookies; everyone else gets the
+    /// field they picked.
+    pub fn ride_field(&self) -> (u8, u8) {
+        let default = Settings::default();
+        let untouched = self.bots == default.bots && self.difficulty == default.difficulty;
+        if untouched && self.newcomer() {
+            NEWCOMER_FIELD
+        } else {
+            (self.bots, self.difficulty)
+        }
+    }
+
+    /// Neither Basic training finished nor three matches played yet.
+    pub fn newcomer(&self) -> bool {
+        !self.training.completed && self.matches < NEWCOMER_MATCHES
+    }
+
     pub fn record_match(&mut self, won: bool, frags: u32) {
         self.matches = self.matches.saturating_add(1);
         self.wins = self.wins.saturating_add(u32::from(won));
@@ -674,6 +700,33 @@ impl Settings {
         }
     }
 }
+/// What the riding HUD drew this frame: its panels (screen-fixed boxes) and
+/// its world labels (plates pinned to things in the arena). Counted so tests
+/// can hold the first-match HUD to a budget.
+#[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
+pub(crate) struct HudLoad {
+    pub panels: u32,
+    pub world_labels: u32,
+}
+impl HudLoad {
+    fn id() -> egui::Id {
+        egui::Id::new("hud load")
+    }
+    pub(crate) fn reset(ctx: &egui::Context) {
+        ctx.data_mut(|d| d.insert_temp(Self::id(), Self::default()));
+    }
+    pub(crate) fn panel(ctx: &egui::Context) {
+        ctx.data_mut(|d| d.get_temp_mut_or_default::<Self>(Self::id()).panels += 1);
+    }
+    pub(crate) fn world_label(ctx: &egui::Context) {
+        ctx.data_mut(|d| d.get_temp_mut_or_default::<Self>(Self::id()).world_labels += 1);
+    }
+    #[cfg(test)]
+    pub(crate) fn get(ctx: &egui::Context) -> Self {
+        ctx.data(|d| d.get_temp(Self::id()).unwrap_or_default())
+    }
+}
+
 pub struct Panel<'a> {
     ui: &'a mut Ui,
     origin: Pos2,
@@ -1510,7 +1563,7 @@ pub fn paint(ui: &mut Ui, m: Menu<'_>) -> Option<Choice> {
             return finale_beat(&mut p, screen, h, m.settings.controller_active);
         }
     }
-    if m.training.offer && matches!(m.page, Page::Cup | Page::SkirmishSelect) {
+    if m.training.offer && training::shows_offer(m.page) {
         return training::offer(&mut p, screen);
     }
     if m.page == Page::Cup {
@@ -3227,6 +3280,63 @@ fn controller_reference(
     }
 }
 
+/// Every word the riding HUD uses, as the Field guide's "Reading the HUD"
+/// tab explains it. A test holds the HUD to this list.
+pub const HUD_GLOSSARY: &[(&str, &str)] = &[
+    (
+        "WALK · TROT · GALLOP · REDLINE",
+        "Your speed band, on the SPEED gauge and in your bird's eyes. Below a trot nothing fires: RUN TO FIRE. The faster the band, the harder your hits: 0.8x at a walk to 1.4x flat out. SLIDING and CROUCHED show instead while you slide or crouch.",
+    ),
+    (
+        "LASER EYES",
+        "Always in slot 1. LASER shows the DMG one hit does now. HEAT fills as they fire; EMPTY means RUN TO REFILL. A GALLOP KILL or REDLINE KILL is a frag at speed.",
+    ),
+    (
+        "HP",
+        "Your health; LOW HEALTH warns you. At 0 you are knocked off. ON FOOT you fire the SLING (SLINGSHOT) until you remount. SHIELD: back in the saddle after a frag, shielded until you fire.",
+    ),
+    (
+        "EGG · SEED · ZAP",
+        "Weapons from a WEAPON PAD, in slots 2 and 3 with their rounds. The EGG LAUNCHER grows as you ride: a FULL EGG is a BIG BLAST. SHOT is how fast it leaves you; ZAP needs a CHARGE and says ZAP READY on its pad. A pad's timer shows when it refills.",
+    ),
+    (
+        "PECK",
+        "Your beak, for CLOSE RANGE: ride into a rival and peck. BEAK DOWN means you are lowering it for a joust; no shooting until it is up.",
+    ),
+    (
+        "CRATES",
+        "Gadget crates drop far from the fight, named with their distance: LASSO WORM (LASSO), LIGHTNING ROD, GRAPPLING HOOK (HOOK) and HOT POTATO EGG. Ride over one, then press Use.",
+    ),
+    (
+        "EMP",
+        "A LIGHTNING ROD calls it. EMP! RIDE OUT OF THE RING before the count ends.",
+    ),
+    (
+        "HOT EGG",
+        "Planted on your saddle: ride past a rival to pass it on before it goes off.",
+    ),
+    (
+        "YOUR OSTRICH",
+        "Knocked off, find your bird: the marker and the strip under the sight point to YOUR OSTRICH (BIRD). UNARMED, RUN BACK under house rules.",
+    ),
+    (
+        "TURN IN",
+        "On The Coop's banked edge: turn in before the lip. Over it, follow AROUND THE BANK, AROUND THE SPRING, EASE OFF & TURN and SPRING TO ARENA back.",
+    ),
+    (
+        "SEED POUCH",
+        "Dropped when you are knocked off: pick it up to get your seeds back. BUNTING lines across the track unseat a rider who hits them.",
+    ),
+    (
+        "FRAGS",
+        "Your score against the target, and the clock. FINAL SECONDS at the end; KOs under house rules. The feed names each frag.",
+    ),
+    (
+        "MEDALS",
+        "Called in the feed, each paying XP: FIRST BLOOD, DOUBLE FRAG, TRIPLE FRAG, FRAG CHAIN, REVENGE, SPEED DEMON, LONG SHOT, AIRBORNE, PECK FINISH, COMEBACK and CAKE THIEF. UNSEATED marks a rider knocked off their bird.",
+    ),
+];
+
 fn field_guide(p: &mut Panel<'_>, screen: Rect, base: f32, settings: &Settings) -> Option<Choice> {
     let stock = Color32::from_rgb(239, 223, 184);
     let carbon = Color32::from_rgb(35, 44, 40);
@@ -3244,6 +3354,32 @@ fn field_guide(p: &mut Panel<'_>, screen: Rect, base: f32, settings: &Settings) 
     p.text(x + 38., base + 41., 19., "PECKING ORDER", green, true);
     p.text(x + 35., base + 62., 71., "FIELD GUIDE", carbon, true);
     line(x + 39., base + 154., width - 78.);
+    // Two tabs: how to ride, and what every word on the HUD means.
+    let tab_id = egui::Id::new("field guide tab");
+    let mut hud_tab = p.ui.ctx().data(|d| {
+        d.get_temp::<bool>(tab_id)
+            .unwrap_or(guide_hud_tab_default())
+    });
+    let tabs_x = x + width - 39. - 340.;
+    if chip(p, [tabs_x, base + 112., 160., 32.], "How to ride", !hud_tab) {
+        hud_tab = false;
+    }
+    if chip(
+        p,
+        [tabs_x + 170., base + 112., 170., 32.],
+        "Reading the HUD",
+        hud_tab,
+    ) {
+        hud_tab = true;
+    }
+    p.ui.ctx().data_mut(|d| d.insert_temp(tab_id, hud_tab));
+    if hud_tab {
+        return hud_glossary(p, x, base, width, carbon, red);
+    }
+    let painter = p.ui.painter();
+    let line = |x: f32, y: f32, w: f32| {
+        painter.line_segment([p.xy(x, y), p.xy(x + w, y)], Stroke::new(p.scale, rule));
+    };
 
     let keys = |actions: &[usize]| {
         actions
@@ -3359,6 +3495,54 @@ fn field_guide(p: &mut Panel<'_>, screen: Rect, base: f32, settings: &Settings) 
         return Some(Choice::Courses);
     }
     p.button(inset + 712., base + 531., 121., "Back", false)
+        .then_some(Choice::LeaveFieldGuide)
+}
+
+/// The Field guide's second tab: every HUD word, two columns of terms.
+fn hud_glossary(
+    p: &mut Panel<'_>,
+    x: f32,
+    base: f32,
+    width: f32,
+    carbon: Color32,
+    red: Color32,
+) -> Option<Choice> {
+    let inset = x + 39.;
+    let column = (width - 78. - 24.) / 2.;
+    let mut y = [base + 172.; 2];
+    for (i, (term, detail)) in HUD_GLOSSARY.iter().enumerate() {
+        let col = i % 2;
+        let left = inset + col as f32 * (column + 24.);
+        let painter = p.ui.painter();
+        let label = painter.layout(
+            (*term).to_owned(),
+            FontId::new(14. * p.scale, FontFamily::Name("Display".into())),
+            red,
+            column * p.scale,
+        );
+        let body = painter.layout(
+            (*detail).to_owned(),
+            FontId::proportional(12.5 * p.scale),
+            carbon,
+            column * p.scale,
+        );
+        let tall = (label.size().y + body.size().y) / p.scale + 10.;
+        p.accessible_label(
+            p.rect(left, y[col], column, tall),
+            egui::Id::new(("hud glossary", i)),
+            &format!("{term}. {detail}"),
+        );
+        let painter = p.ui.painter();
+        let label_height = label.size().y;
+        painter.galley(p.xy(left, y[col]), label, red);
+        painter.galley(
+            p.xy(left, y[col] + 2.) + vec2(0., label_height),
+            body,
+            carbon,
+        );
+        y[col] += tall;
+    }
+    p.button(inset, base + 591., 121., "Back", false)
         .then_some(Choice::LeaveFieldGuide)
 }
 
@@ -7420,6 +7604,35 @@ struct MenuCapture<'a> {
     lobby: Option<(&'a peck_session::LobbyStatus, &'a str)>,
 }
 
+/// The Field guide's tab before any press: How to ride, or in a capture
+/// test, Reading the HUD.
+#[cfg(not(test))]
+fn guide_hud_tab_default() -> bool {
+    false
+}
+#[cfg(test)]
+fn guide_hud_tab_default() -> bool {
+    GUIDE_HUD_TAB.with(std::cell::Cell::get)
+}
+#[cfg(test)]
+thread_local! {
+    static GUIDE_HUD_TAB: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// The camera a test draws the riding HUD through, in place of the
+/// identity a menu page needs.
+#[cfg(test)]
+#[derive(Clone, Copy)]
+struct TestCamera {
+    matrix: glam::Mat4,
+    viewpoint: crate::scene::Viewpoint,
+    aim: glam::Vec3,
+}
+#[cfg(test)]
+thread_local! {
+    static TEST_CAMERA: std::cell::Cell<Option<TestCamera>> = const { std::cell::Cell::new(None) };
+}
+
 /// Render pages offscreen at each size and save them as PNG files.
 #[cfg(test)]
 fn capture_menus(
@@ -7575,6 +7788,7 @@ fn paint_page_with(
 ) -> egui::FullOutput {
     let (mut replay_path, mut address, mut relay_input) =
         (String::new(), String::new(), String::new());
+    let camera = TEST_CAMERA.with(std::cell::Cell::get);
     ctx.run_ui(
         egui::RawInput {
             screen_rect: Some(screen),
@@ -7600,13 +7814,13 @@ fn paint_page_with(
                     textures_loading: false,
                     grid_ticks: 0,
                     connection_stalled: false,
-                    matrix: glam::Mat4::IDENTITY,
+                    matrix: camera.map_or(glam::Mat4::IDENTITY, |c| c.matrix),
                     target_markers: &[],
-                    viewpoint: Default::default(),
+                    viewpoint: camera.map_or_else(Default::default, |c| c.viewpoint),
                     captions: &[],
-                    first_person: false,
+                    first_person: camera.is_some(),
                     camera_notice_left: 0.,
-                    aim: glam::Vec3::Z,
+                    aim: camera.map_or(glam::Vec3::Z, |c| c.aim),
                     frame: shot.frame,
                     companion: None,
                     circuit_crop: FULL_COURSE_MAP,

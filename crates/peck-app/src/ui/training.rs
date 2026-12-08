@@ -266,7 +266,13 @@ pub(super) fn cleared(p: &Panel<'_>, w: f32, step: Step, age: u32, reduce_motion
     );
 }
 
-/// The offer before a first heat or skirmish, over a dimmed page.
+/// The pages a Basic training offer can be raised from, and so where its
+/// card is drawn: the Cup, Arena skirmish and Home (Ride).
+pub fn shows_offer(page: Page) -> bool {
+    matches!(page, Page::Cup | Page::SkirmishSelect | Page::Home)
+}
+
+/// The offer before a first heat, skirmish or Ride, over a dimmed page.
 pub(super) fn offer(p: &mut Panel<'_>, screen: Rect) -> Option<Choice> {
     p.ui.painter()
         .rect_filled(screen, 0., Color32::from_rgba_unmultiplied(8, 14, 16, 205));
@@ -376,6 +382,33 @@ mod tests {
             marker: None,
             equip: None,
         }
+    }
+
+    /// The card is drawn on every page an offer can be raised from, and
+    /// while it is up only its own answers can be pressed.
+    #[test]
+    fn the_offer_card_is_drawn_over_home_cup_and_skirmish() {
+        use crate::ui::account::tests::{buttons, shot};
+        for page in [Page::Home, Page::Cup, Page::SkirmishSelect] {
+            assert!(shows_offer(page));
+            let mut s = shot(page, AccountView::default());
+            s.training.offer = true;
+            let b = buttons(&mut s);
+            assert!(
+                b.iter()
+                    .any(|l| l == "Basic training (recommended, ~4 min)"),
+                "{}: {b:?}",
+                page as u8
+            );
+            assert!(b.iter().any(|l| l == "Skip"), "{}: {b:?}", page as u8);
+            assert!(
+                !b.iter().any(|l| l.starts_with("Ride")),
+                "{}: the page behind the card is not pressable: {b:?}",
+                page as u8
+            );
+        }
+        let b = buttons(&mut shot(Page::Home, AccountView::default()));
+        assert!(b.iter().any(|l| l.starts_with("Ride")), "{b:?}");
     }
 
     #[test]
@@ -544,6 +577,15 @@ mod tests {
             shot(
                 "training-offer.png",
                 Page::Cup,
+                Settings::default(),
+                View {
+                    offer: true,
+                    ..Default::default()
+                },
+            ),
+            shot(
+                "training-offer-home.png",
+                Page::Home,
                 Settings::default(),
                 View {
                     offer: true,

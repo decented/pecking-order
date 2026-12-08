@@ -1,0 +1,307 @@
+//! Audits of the riding HUD as drawn, frame by frame, through a real
+//! standard-rules match: one speed vocabulary, a first-match budget of
+//! panels and world labels, and a Field guide that names every HUD noun.
+use super::*;
+use peck_session::{ArenaId, Game, Rules, Twists, authority::*};
+
+/// The words for how fast you ride: the gauge's speed bands.
+pub(super) const SPEED_WORDS: [&str; 4] = ["WALK", "TROT", "GALLOP", "REDLINE"];
+/// The laser's own tier words, which once sat beside the bands.
+const TIER_WORDS: [&str; 3] = ["PULSE", "BEAM", "BLINK"];
+
+/// The most panels a newcomer's riding HUD shows at once.
+const FIRST_MATCH_PANELS: u32 = 7;
+/// The most world labels (crates, pads, guide markers) a newcomer sees at once.
+const FIRST_MATCH_LABELS: u32 = 2;
+
+/// What one HUD frame put on screen.
+pub(super) struct Drawn {
+    pub texts: Vec<String>,
+    pub load: HudLoad,
+}
+
+fn collect(shape: &egui::Shape, out: &mut Vec<String>) {
+    match shape {
+        egui::Shape::Text(t) => out.push(t.galley.text().to_owned()),
+        egui::Shape::Vec(v) => v.iter().for_each(|s| collect(s, out)),
+        _ => {}
+    }
+}
+
+/// The camera the desktop would use: the rider's eyes, looking where they aim.
+fn camera(s: &Snapshot, aspect: f32) -> TestCamera {
+    let aim = peck_session::Input {
+        yaw: s.own.yaw,
+        pitch: s.own.pitch,
+        ..Default::default()
+    }
+    .direction();
+    let eye = s.own.eye();
+    let (eye_g, focus_g) = (
+        crate::scene::graphics(eye),
+        crate::scene::graphics(eye + aim),
+    );
+    TestCamera {
+        matrix: crate::scene::projection(80., aspect)
+            * glam::Mat4::look_at_rh(eye_g, focus_g, glam::Vec3::Y),
+        viewpoint: crate::scene::Viewpoint::from_camera(eye_g, focus_g),
+        aim,
+    }
+}
+
+/// Draw the riding HUD for `frame` as the desktop would at 1280×720.
+pub(super) fn draw(
+    frame: &Snapshot,
+    scores: &[ScoreEntry],
+    kills: &[KillRecord],
+    settings: &Settings,
+) -> Drawn {
+    let ctx = egui::Context::default();
+    let mut fonts = egui::FontDefinitions::default();
+    let proportional = fonts.families[&FontFamily::Proportional].clone();
+    fonts
+        .families
+        .insert(FontFamily::Name("Display".into()), proportional);
+    ctx.set_fonts(fonts);
+    let blank = ctx.load_texture(
+        "blank",
+        egui::ColorImage::new([1, 1], vec![INK]),
+        Default::default(),
+    );
+    let screen = Rect::from_min_size(Pos2::ZERO, vec2(1280., 720.));
+    let mut shot = MenuCapture {
+        account: AccountView::default(),
+        relays: RelaysView::default(),
+        lobby: None,
+        page: Page::Play,
+        frame: Some(frame),
+        scores,
+        kills,
+        settings: settings.clone(),
+        heat: false,
+        award: None,
+        xp_seconds: 0.,
+        now: 0,
+        training: Default::default(),
+    };
+    TEST_CAMERA.with(|c| c.set(Some(camera(frame, 1280. / 720.))));
+    paint_page(&ctx, screen, &mut shot, &blank);
+    let out = paint_page(&ctx, screen, &mut shot, &blank);
+    TEST_CAMERA.with(|c| c.set(None));
+    let mut texts = Vec::new();
+    for clipped in &out.shapes {
+        collect(&clipped.shape, &mut texts);
+    }
+    Drawn {
+        texts,
+        load: HudLoad::get(&ctx),
+    }
+}
+
+/// A newcomer's first Ride: the standard rules on The Coop against the
+/// newcomer's field, seen from the first seat, sampled every `every` ticks
+/// for `seconds`.
+pub(super) fn first_match(
+    seconds: u32,
+    every: u32,
+    settings: &Settings,
+    mut check: impl FnMut(u32, &Snapshot, &Drawn),
+) {
+    let (bots, difficulty) = settings.ride_field();
+    let mut game = Game::new(
+        Rules {
+            map: ArenaId::Coop,
+            bots: bots + 1,
+            difficulty,
+            seats: 16,
+            twists: Twists::STANDARD,
+            ..Rules::default()
+        },
+        11,
+    );
+    let mut log = peck_session::KillLog::default();
+    for tick in 1..=seconds * peck_session::HZ {
+        game.tick(Time::at_tick(u64::from(tick), peck_session::HZ).unwrap())
+            .unwrap();
+        log.merge(game.kill_records().copied());
+        if tick % every == 0 {
+            let Some(frame) = game.snapshot(1001) else {
+                continue;
+            };
+            let mut scores: Vec<_> = game.scores().collect();
+            scores.sort_by_key(|row| (std::cmp::Reverse(row.frags), row.id));
+            let drawn = draw(&frame, &scores, log.records(), settings);
+            check(tick, &frame, &drawn);
+        }
+    }
+}
+
+fn words(text: &str) -> impl Iterator<Item = &str> {
+    text.split(|c: char| !c.is_ascii_alphabetic())
+        .filter(|w| !w.is_empty())
+}
+
+#[test]
+fn the_hud_never_speaks_two_speed_vocabularies_in_one_frame() {
+    let settings = Settings::default();
+    let mut speeds = 0;
+    first_match(90, 20, &settings, |tick, _, drawn| {
+        let all: Vec<&str> = drawn.texts.iter().flat_map(|t| words(t)).collect();
+        let bands = SPEED_WORDS.iter().any(|w| all.contains(w));
+        let tiers: Vec<_> = TIER_WORDS.iter().filter(|w| all.contains(*w)).collect();
+        speeds += usize::from(bands);
+        assert!(
+            tiers.is_empty() || !bands,
+            "tick {tick}: speed bands and laser tiers {tiers:?} together: {:?}",
+            drawn.texts
+        );
+    });
+    assert!(speeds > 0, "the audit saw the gauge name a band");
+}
+
+#[test]
+fn a_newcomers_first_match_stays_inside_the_hud_budget() {
+    let settings = Settings::default();
+    assert!(settings.newcomer());
+    let mut worst = HudLoad::default();
+    first_match(90, 20, &settings, |tick, frame, drawn| {
+        if frame.own.dead > 0 {
+            return;
+        }
+        worst.panels = worst.panels.max(drawn.load.panels);
+        worst.world_labels = worst.world_labels.max(drawn.load.world_labels);
+        assert!(
+            drawn.load.panels <= FIRST_MATCH_PANELS
+                && drawn.load.world_labels <= FIRST_MATCH_LABELS,
+            "tick {tick}: {:?}: {:?}",
+            drawn.load,
+            drawn.texts
+        );
+    });
+    assert!(worst.panels >= 4, "the audit counted the HUD: {worst:?}");
+}
+
+/// Every word the HUD prints in capitals across a match is a noun the Field
+/// guide explains (names of places and riders aside).
+#[test]
+fn the_field_guide_names_every_hud_noun() {
+    let glossary: String = HUD_GLOSSARY
+        .iter()
+        .map(|(term, detail)| format!("{term} {detail} "))
+        .collect::<String>()
+        .to_uppercase();
+    let known: Vec<&str> = words(&glossary).collect();
+    let mut seen = std::collections::BTreeSet::new();
+    for settings in [Settings::default(), {
+        let mut veteran = Settings::default();
+        veteran.complete_training();
+        veteran.matches = 10;
+        veteran
+    }] {
+        first_match(120, 30, &settings, |_, frame, drawn| {
+            let names: Vec<String> = std::iter::once(frame.arena.map.title().to_uppercase())
+                .chain(crate::garage::COUNCIL.iter().map(|c| c.name.to_uppercase()))
+                .collect();
+            for text in &drawn.texts {
+                if names
+                    .iter()
+                    .any(|n| text.to_uppercase().contains(n.as_str()))
+                {
+                    continue;
+                }
+                for word in words(text) {
+                    if word.len() >= 3 && word.chars().all(|c| c.is_ascii_uppercase()) {
+                        seen.insert(word.to_owned());
+                    }
+                }
+            }
+        });
+    }
+    let missing: Vec<_> = seen
+        .iter()
+        .filter(|w| !known.contains(&w.as_str()))
+        .collect();
+    assert!(
+        missing.is_empty(),
+        "HUD words the Field guide never explains: {missing:?}"
+    );
+    for noun in SPEED_WORDS {
+        assert!(known.contains(&noun), "{noun}");
+    }
+    for medal in peck_session::Medal::ALL {
+        let name = medal.name().to_uppercase();
+        assert!(glossary.contains(&name), "{name}");
+    }
+    for gadget in peck_session::Gadget::ALL {
+        let name = gadget.name().to_uppercase();
+        assert!(glossary.contains(&name), "{name}");
+    }
+}
+
+/// A capture with no page behind it but the HUD.
+fn hud_shot<'a>(
+    dir: &std::path::Path,
+    name: &str,
+    page: Page,
+    frame: Option<&'a Snapshot>,
+    settings: &Settings,
+) -> (std::path::PathBuf, u32, u32, MenuCapture<'a>) {
+    (
+        dir.join(name),
+        1280,
+        720,
+        MenuCapture {
+            account: AccountView::default(),
+            relays: RelaysView::default(),
+            lobby: None,
+            page,
+            frame,
+            scores: &[],
+            kills: &[],
+            settings: settings.clone(),
+            heat: false,
+            award: None,
+            xp_seconds: 0.,
+            now: 0,
+            training: Default::default(),
+        },
+    )
+}
+
+/// A newcomer's first-match HUD at a few moments (the file names carry the
+/// panel and world-label counts) and the Field guide's HUD tab.
+/// `PECK_CAPTURE_DIR=dir cargo test --release -p pecking-order capture_first_match_hud -- --ignored`
+#[test]
+#[ignore = "requires a GPU and PECK_CAPTURE_DIR"]
+fn capture_first_match_hud() -> Result<(), Box<dyn std::error::Error>> {
+    let dir = std::path::PathBuf::from(std::env::var("PECK_CAPTURE_DIR")?);
+    std::fs::create_dir_all(&dir)?;
+    let settings = Settings::default();
+    let mut frames = Vec::new();
+    first_match(60, 600, &settings, |tick, frame, drawn| {
+        frames.push((tick, frame.clone(), drawn.load));
+    });
+    for (tick, frame, load) in &frames {
+        let name = format!(
+            "first-match-hud-{:02}s-{}p-{}l.png",
+            tick / peck_session::HZ,
+            load.panels,
+            load.world_labels
+        );
+        TEST_CAMERA.with(|c| c.set(Some(camera(frame, 1280. / 720.))));
+        let result =
+            capture_menus(&mut [hud_shot(&dir, &name, Page::Play, Some(frame), &settings)]);
+        TEST_CAMERA.with(|c| c.set(None));
+        result?;
+    }
+    GUIDE_HUD_TAB.with(|t| t.set(true));
+    let result = capture_menus(&mut [hud_shot(
+        &dir,
+        "field-guide-hud.png",
+        Page::FieldGuide,
+        None,
+        &settings,
+    )]);
+    GUIDE_HUD_TAB.with(|t| t.set(false));
+    result
+}
