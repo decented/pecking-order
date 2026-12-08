@@ -743,7 +743,11 @@ fn riding_hud(p: Panel<'_>, screen: Rect, scale: f32, m: Menu<'_>) -> Option<Cho
         let painter = p.ui.painter();
         let label = painter.layout_no_wrap(text.to_owned(), font, tint);
         let bounds = Rect::from_center_size(p.xy(w * 0.5, 34.), label.size());
-        painter.rect_filled(bounds.expand2(vec2(10., 5.) * scale), 3., INK);
+        let plate = bounds.expand2(vec2(10., 5.) * scale);
+        // A card the notice chip steps below.
+        HudLoad::card(p.ui.ctx(), plate);
+        let painter = p.ui.painter();
+        painter.rect_filled(plate, 3., INK);
         painter.galley(bounds.min, label, tint);
     }
     let outside = (s.arena.map == peck_session::ArenaId::Coop && s.own.hp > 0 && !crossing)

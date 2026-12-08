@@ -17,6 +17,7 @@ mod gallery_hud;
 #[cfg(test)]
 pub(crate) mod hud_audit;
 mod hurt;
+mod notify;
 mod options;
 pub(crate) mod play_hud;
 mod progress;
@@ -208,6 +209,8 @@ pub enum Choice {
     InviteContact(usize),
     /// Join the room of the invite at this place in the list.
     JoinInvite(usize),
+    /// The "added you" news has been read.
+    SeenAddedYou,
     /// The Relays page.
     Relays,
     /// Show the game or the sign-in list there.
@@ -521,6 +524,9 @@ pub struct Settings {
     /// Last places in a row on the current rung; two step the ramp down.
     #[serde(default)]
     pub ride_lasts: u8,
+    /// While riding, a room invite or friend request shows a chip at the
+    /// top of the screen and chimes. Off: they wait for Pause and the menus.
+    pub alerts_in_play: bool,
 }
 impl Default for Settings {
     fn default() -> Self {
@@ -594,6 +600,7 @@ impl Default for Settings {
             course_pick: 0,
             ride_step: None,
             ride_lasts: 0,
+            alerts_in_play: true,
         }
     }
 }
@@ -1588,6 +1595,26 @@ mod wording {
 }
 
 pub fn paint(ui: &mut Ui, m: Menu<'_>) -> Option<Choice> {
+    // A shutter frame is the photo: nothing over it.
+    let photo = m.page == Page::Replay && m.replay.as_ref().is_some_and(|r| r.photo && r.shutter);
+    let frame = notify::Frame {
+        page: m.page,
+        account: m.account,
+        in_play: m.settings.alerts_in_play,
+        large_hud: m.settings.accessibility.large_hud,
+    };
+    // The riding HUD reports its panels afresh each frame it draws.
+    HudLoad::reset(ui.ctx());
+    let choice = paint_page_body(ui, m);
+    let notice = if photo {
+        None
+    } else {
+        notify::layer(ui, frame)
+    };
+    choice.or(notice)
+}
+
+fn paint_page_body(ui: &mut Ui, m: Menu<'_>) -> Option<Choice> {
     wording::set(match (m.page, m.frame) {
         (Page::SkirmishSelect | Page::HostSelect, _) | (_, None) => {
             let ffa = m.settings.skirmish_mode == peck_session::Mode::FreeForAll;

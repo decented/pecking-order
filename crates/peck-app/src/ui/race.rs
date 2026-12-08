@@ -112,11 +112,11 @@ pub(super) fn race_program(
     let row_step = if m.status.is_empty() { 48. } else { 42. };
     for (i, (label, choice)) in entries.into_iter().enumerate() {
         let y = base + 305. + i as f32 * row_step;
-        let row = |x: f32, w: f32, title: &str, primary: bool| {
+        let row = |x: f32, w: f32, title: &str, said: &str, primary: bool| {
             let rect = p.rect(x, y, w, 40.);
             let action =
                 p.ui.interact(rect, egui::Id::new(title), egui::Sense::click());
-            accessible_button(&action, title);
+            accessible_button(&action, said);
             let active = primary || action.hovered() || action.has_focus();
             if active {
                 p.ui.painter()
@@ -151,7 +151,7 @@ pub(super) fn race_program(
                         .line_segment([right + a * p.scale, right + b * p.scale], pen);
                 }
             }
-            action.clicked()
+            (action.clicked(), rect)
         };
         // Make the left item first so Tab and the D-pad read each row left to right.
         let (width, beside) = match choice {
@@ -168,17 +168,39 @@ pub(super) fn race_program(
             Choice::SelectHost => (171., Some((220., 129., "Join a match", Choice::Browse))),
             _ => (309., None),
         };
-        if row(40., width, label, false) {
+        if row(40., width, label, label, false).0 {
             selected = Some(choice);
         }
-        if let Some((x, w, title, action)) = beside
-            && row(x, w, title, false)
-        {
-            selected = Some(action);
+        if let Some((x, w, title, action)) = beside {
+            // The account button carries what waits: invites, friend
+            // requests and "added you".
+            let count = (action == Choice::Account)
+                .then(|| notify::waiting(m.account))
+                .filter(|&n| n > 0);
+            let said = match count {
+                Some(n) => format!("{title} · {n} waiting"),
+                None => title.to_owned(),
+            };
+            let (clicked, rect) = row(x, w, title, &said, false);
+            if clicked {
+                selected = Some(action);
+            }
+            if let Some(n) = count {
+                let centre = rect.right_top() + vec2(-14., 2.) * p.scale;
+                p.ui.painter().circle_filled(centre, 12. * p.scale, red);
+                p.ui.painter().text(
+                    centre,
+                    Align2::CENTER_CENTER,
+                    if n > 9 {
+                        "9+".to_owned()
+                    } else {
+                        n.to_string()
+                    },
+                    FontId::new(15. * p.scale, FontFamily::Name("Display".into())),
+                    stock,
+                );
+            }
         }
-    }
-    if let Some(choice) = account::invite_cards(p, screen, &m.account.invites) {
-        selected = Some(choice);
     }
     progress::challenges_panel(p, screen, m.settings, m.now);
     if p.fullscreen_button(screen, m.settings) {

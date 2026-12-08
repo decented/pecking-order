@@ -320,6 +320,10 @@ struct GameApp {
     address: String,
     host_invite: Option<(String, String)>,
     animation_clock: f32,
+    /// Invites, friend requests and "added you" already chimed for, and
+    /// when the newest came (seconds since `notice_clock`).
+    notice_chimes: sound::NoticeChimes,
+    notice_clock: Instant,
     camera_notice_until: f32,
     lan_shot: Option<(Weapon, f32)>,
     last: Instant,
@@ -505,6 +509,8 @@ impl GameApp {
             address,
             host_invite: None,
             animation_clock: 0.,
+            notice_chimes: Default::default(),
+            notice_clock: Instant::now(),
             camera_notice_until: 0.,
             lan_shot: None,
             last: Instant::now(),
@@ -702,6 +708,41 @@ impl GameApp {
             }
         }
     }
+    /// Chime once for each new invite, friend request or "added you", and
+    /// say how long ago the newest came, for the in-play chip. While riding with
+    /// Settings › Gameplay's pop-ups off, nothing chimes.
+    fn notify(&mut self) -> f32 {
+        let now = self.notice_clock.elapsed().as_secs_f32();
+        let keys: Vec<String> = self
+            .account
+            .invites
+            .iter()
+            .map(|i| format!("invite:{}", i.id))
+            .chain(
+                self.account
+                    .friend_hellos()
+                    .into_iter()
+                    .map(|h| format!("hello:{}", h.id)),
+            )
+            .chain(
+                self.account
+                    .added_you
+                    .iter()
+                    .map(|(persona, _)| format!("added:{persona}")),
+            )
+            .collect();
+        let riding = matches!(self.page, Page::Play | Page::Intro | Page::Replay);
+        let chime = !riding || self.settings.alerts_in_play;
+        self.notice_chimes
+            .note(keys.iter().map(String::as_str), now, chime);
+        if self.notice_chimes.due(now)
+            && let Some(sound) = &self.sound
+        {
+            sound.notice_chime(self.settings.effects_volume());
+        }
+        self.notice_chimes.age(now)
+    }
+
     fn pause_after_focus_loss(&mut self, now: Instant) {
         if self.page == Page::Play
             && self
@@ -1571,7 +1612,12 @@ impl GameApp {
                 }
             }
             Choice::DismissInvite(index) => self.account.dismiss_invite(index),
+            Choice::SeenAddedYou => self.account.added_you.clear(),
             Choice::Friends | Choice::Keeps => {
+                if opt == Choice::Friends {
+                    // The page itself shows who added you.
+                    self.account.added_you.clear();
+                }
                 if !Self::social_page(self.page) {
                     self.social.before = self.page;
                 }
@@ -3346,6 +3392,7 @@ impl GameApp {
         {
             self.status = e.to_string();
         }
+        let notice_age = self.notify();
         let living = self.living_backdrop();
         if living {
             self.backdrop_clock += dt;
@@ -3928,6 +3975,7 @@ impl GameApp {
             hosted_online.and_then(|o| o.code.as_deref()),
             self.settings.give_return_passes,
         );
+        account_view.notice_age = notice_age;
         let relays_view = ui::RelaysView::of(&self.relays);
         let mut choice = None;
         let output = d.ctx.run_ui(raw, |u| {
@@ -4788,6 +4836,8 @@ fn account_view(
         roster_names: roster_names.clone(),
         picker,
         social: Default::default(),
+        added_you: a.added_you.iter().map(|(_, name)| name.clone()).collect(),
+        notice_age: f32::INFINITY,
     }
 }
 
