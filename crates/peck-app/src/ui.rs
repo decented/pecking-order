@@ -251,6 +251,8 @@ pub enum Choice {
     NewGuestPass,
     RevokePass(usize),
     ClearPasses,
+    /// Passes page: hand riders a pass back after a match, or not.
+    GiveReturnPasses(bool),
     /// In the lobby: make a guest pass and copy its link.
     LobbyGuestPass,
     Home,
@@ -486,6 +488,9 @@ pub struct Settings {
     pub lan_mode: peck_session::Mode,
     /// A hosted room is also an internet room, joined by its code.
     pub lan_online: bool,
+    /// After a match in a hosted room, each rider with no way back gets a
+    /// pass to this Keep (a return pass).
+    pub give_return_passes: bool,
     /// Whether Basic training has been offered and finished.
     pub training: crate::basic_training::Record,
     /// The rules for skirmishes and hosted rooms: the standard "speed kills"
@@ -576,6 +581,7 @@ impl Default for Settings {
             aim_assist: true,
             lan_mode: peck_session::Mode::FreeForAll,
             lan_online: false,
+            give_return_passes: true,
             training: Default::default(),
             twists: peck_session::Twists::STANDARD,
             rules_version: peck_session::ROUND_11_VERSION,
@@ -2548,9 +2554,11 @@ pub fn paint(ui: &mut Ui, m: Menu<'_>) -> Option<Choice> {
                     if let Some((address, invite)) = m.invite {
                         room_invite(&mut p, base + 376., bw, address, invite);
                     }
-                    if hosting && m.room_code.is_some() {
+                    if hosting {
                         let half = (bw - 8.) / 2.;
-                        if m.account.name.is_some() {
+                        // Friends are invited to an internet room's code.
+                        let invite = m.account.name.is_some() && m.room_code.is_some();
+                        if invite {
                             let label = if m.account.picker { "Roster" } else { "Invite" };
                             if p.button(40., base + 446., half, label, false) {
                                 return Some(Choice::InvitePicker);
@@ -2562,7 +2570,7 @@ pub fn paint(ui: &mut Ui, m: Menu<'_>) -> Option<Choice> {
                         let copied = ctx
                             .data(|d| d.get_temp::<f64>(id))
                             .is_some_and(|at| now - at < 2.);
-                        let (x, w, label) = match (m.account.name.is_some(), copied) {
+                        let (x, w, label) = match (invite, copied) {
                             (true, false) => (48. + half, half, "Guest pass"),
                             (true, true) => (48. + half, half, "Copied"),
                             (false, false) => (40., bw, "Copy a guest pass"),
@@ -2580,6 +2588,13 @@ pub fn paint(ui: &mut Ui, m: Menu<'_>) -> Option<Choice> {
                         .filter(|_| hosting && m.account.picker)
                     {
                         p.text(40., base + 545., 14., notice, ORANGE, false);
+                    } else if hosting {
+                        let line = if m.settings.lan_online {
+                            "Passes work in this room from anywhere."
+                        } else {
+                            "Passes work in this LAN room for riders on this network."
+                        };
+                        p.text(40., base + 545., 14., line, MINT, false);
                     }
                     let back = if hosting {
                         "Close room"
@@ -2588,8 +2603,8 @@ pub fn paint(ui: &mut Ui, m: Menu<'_>) -> Option<Choice> {
                     } else {
                         "Cancel"
                     };
-                    // An internet room's host can see and cancel its passes.
-                    let passes = hosting && m.room_code.is_some();
+                    // The host can see and cancel its passes.
+                    let passes = hosting;
                     let back_w = if passes { (bw - 8.) / 2. } else { bw };
                     if passes && p.button(48. + back_w, base + 497., back_w, "Passes", false) {
                         return Some(Choice::Passes);
@@ -3040,10 +3055,12 @@ pub fn paint(ui: &mut Ui, m: Menu<'_>) -> Option<Choice> {
                         None => ("Rematch", Choice::Rematch),
                     };
                     if m.lan_role == Some(LanRole::Guest) {
-                        let note = if m.status.is_empty() {
-                            "Stay here: the host can bring everyone back to the room."
-                        } else {
+                        let note = if !m.status.is_empty() {
                             m.status
+                        } else if let Some(saved) = &m.account.social.keep_saved {
+                            saved
+                        } else {
+                            "Stay here: the host can bring everyone back to the room."
                         };
                         p.text(40., base + 312. + shift, 15., note, MINT, false);
                     } else if let Some(line) = m.next_ride {
@@ -8190,7 +8207,8 @@ fn paint_page_with(
                     pad_connected: false,
                     pickup_label: None,
                     invite: None,
-                    room_code: shot.lobby.map(|(_, code)| code),
+                    // An empty code: a LAN room.
+                    room_code: shot.lobby.map(|(_, code)| code).filter(|c| !c.is_empty()),
                     relays: None,
                     lan_role: shot.lobby.map(|_| LanRole::Host),
                     lobby: shot.lobby.map(|(lobby, _)| lobby),

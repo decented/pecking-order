@@ -957,6 +957,62 @@ pub(in crate::ui) mod tests {
         assert!(b.iter().any(|l| l == "Passes to my Keep"), "{b:?}");
     }
 
+    /// Every labelled control a page offers (buttons, check boxes).
+    fn controls(shot: &mut MenuCapture<'_>) -> Vec<String> {
+        let ctx = egui::Context::default();
+        let mut fonts = egui::FontDefinitions::default();
+        let proportional = fonts.families[&FontFamily::Proportional].clone();
+        fonts
+            .families
+            .insert(FontFamily::Name("Display".into()), proportional);
+        ctx.set_fonts(fonts);
+        ctx.enable_accesskit();
+        let blank = ctx.load_texture(
+            "blank",
+            egui::ColorImage::new([1, 1], vec![INK]),
+            Default::default(),
+        );
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(1280., 720.));
+        paint_page(&ctx, screen, shot, &blank);
+        let out = paint_page(&ctx, screen, shot, &blank);
+        out.platform_output
+            .accesskit_update
+            .unwrap()
+            .nodes
+            .iter()
+            .filter(|(_, n)| matches!(n.role(), Role::Button | Role::CheckBox))
+            .filter_map(|(_, n)| n.label().map(str::to_owned))
+            .collect()
+    }
+
+    #[test]
+    fn passes_work_in_a_lan_room_and_riders_can_get_one_back() {
+        // The passes page: the return-pass switch, on by default.
+        let mut on = social();
+        on.give_back = true;
+        let a = AccountView {
+            social: on,
+            ..view()
+        };
+        let c = controls(&mut shot(Page::Passes, a));
+        assert!(c.iter().any(|l| l == "Give riders a pass back"), "{c:?}");
+        // A LAN room's host can copy a guest pass and see the passes too;
+        // friends are invited to internet rooms only.
+        let lobby = lobby();
+        let mut s = shot(
+            Page::Waiting,
+            AccountView {
+                social: social(),
+                ..view()
+            },
+        );
+        s.lobby = Some((&lobby, ""));
+        let b = buttons(&mut s);
+        assert!(b.iter().any(|l| l == "Copy a guest pass"), "{b:?}");
+        assert!(b.iter().any(|l| l == "Passes"), "{b:?}");
+        assert!(!b.iter().any(|l| l == "Invite"), "{b:?}");
+    }
+
     #[test]
     fn an_invite_on_home_can_be_joined_or_dismissed() {
         let a = AccountView {

@@ -1788,6 +1788,15 @@ impl GameApp {
                     });
                 }
             }
+            Choice::GiveReturnPasses(on) => {
+                self.settings.give_return_passes = on;
+                self.save();
+                self.social.keep_notice = Some(if on {
+                    "After each match, riders with no way back get a pass to your Keep.".into()
+                } else {
+                    "Riders no longer get a pass back after a match.".into()
+                });
+            }
             Choice::ClearPasses => {
                 if let Err(e) = self.social.passes.clear_dead(account::unix_now()) {
                     self.social.keep_notice = Some(e);
@@ -2415,30 +2424,140 @@ impl GameApp {
         )
     }
     /// Join a Keep with a pass, as this install's own key (signed in or not):
-    /// a pass belongs to the first player who uses it.
+    /// a pass belongs to the first player who uses it. The Keep's room is
+    /// looked for on this network first, then (when this player may go
+    /// online) on the relays: see [`keeps::Search`].
     fn join_keep(&mut self, host_key: [u8; 32], secret: [u8; 32]) -> Result<()> {
-        if !self.account.online_allowed() {
-            self.status = "Sign in with My Signet to join an internet room.".into();
-            return self.choose(Choice::Account);
-        }
         eprintln!("keeps: joining {}", keeps::describe(&host_key));
         // Split-screen players can't follow: a pass is for one player.
         self.lan_door = None;
         self.played_recorded = false;
         self.social.new_room();
         self.social.joining = Some((host_key, secret));
-        let me = self.account.identity_for_keep();
+        self.social.keep_search = Some(keeps::Search::new(
+            &data_dir(),
+            host_key,
+            secret,
+            self.account.online_allowed(),
+        ));
         self.link = Some(Link::Lan {
             host: None,
-            client: Some(
-                Client::invite_as(&data_dir(), host_key, &secret, &me)
-                    .with_character(self.character()),
-            ),
+            client: None,
         });
         self.mode = Choice::Address;
         self.reset();
         self.set_page(Page::Waiting);
+        self.status = "Looking for the Keep on this network…".into();
         Ok(())
+    }
+    /// A pass join under way: once the LAN has been listened to, start its
+    /// next attempt whenever the last one failed before a seat; stop once
+    /// seated or gone.
+    fn drive_keep_search(&mut self) -> Result<()> {
+        let character = self.character();
+        let Some(search) = &mut self.social.keep_search else {
+            return Ok(());
+        };
+        let Some(Link::Lan { host: None, client }) = &mut self.link else {
+            self.social.keep_search = None;
+            return Ok(());
+        };
+        if let Some(c) = client {
+            if c.id.is_some() {
+                self.social.keep_search = None;
+            }
+            return Ok(());
+        }
+        if !search.ready() {
+            self.status = "Looking for the Keep on this network…".into();
+            return Ok(());
+        }
+        match search.next(account::unix_now()) {
+            Some(attempt) => {
+                let me = self.account.identity_for_keep();
+                *client = Some(search.client(attempt, &data_dir(), &me).with_character(character));
+                Ok(())
+            }
+            None => {
+                let why = search.failure(self.social.keep_failed.take().as_deref());
+                self.social.keep_search = None;
+                self.social.joining = None;
+                Err(why.into())
+            }
+        }
+    }
+    /// A Keep sent this rider a pass back: save it to My Keeps, once.
+    fn save_keep_passes(&mut self) {
+        let (passes, host) = match &mut self.link {
+            Some(Link::Lan {
+                client: Some(c), ..
+            }) if !c.keep_passes.is_empty() => (std::mem::take(&mut c.keep_passes), c.host.clone()),
+            _ => return,
+        };
+        let keep = host
+            .as_ref()
+            .and_then(|h| self.account.check(h))
+            .map(|c| format!("{}'s Keep", account::clean(&c.name)));
+        for (host_key, secret) in passes {
+            let known = keeps::load(&data_dir())
+                .iter()
+                .any(|k| k.keys() == Some((host_key, secret)));
+            match keeps::record_join(&data_dir(), &host_key, &secret, keep.as_deref(), account::unix_now()) {
+                Ok(_) => {
+                    eprintln!("keeps: saved {} from its pass back", keeps::describe(&host_key));
+                    self.social.keeps = keeps::load(&data_dir());
+                    if !known {
+                        let name = self
+                            .social
+                            .keeps
+                            .iter()
+                            .find(|k| k.keys().is_some_and(|(h, _)| h == host_key))
+                            .map_or_else(|| "The host's Keep".to_owned(), |k| k.name.clone());
+                        self.social.keep_saved = Some(format!("{name} is in My Keeps"));
+                    }
+                }
+                Err(e) => eprintln!("keeps: couldn't save {}: {e}", keeps::describe(&host_key)),
+            }
+        }
+    }
+    /// The match in this hosted room ended: hand each rider who has no way
+    /// back a pass to this Keep (Passes → Give riders a pass back).
+    fn give_return_passes(&mut self) {
+        if !self.settings.give_return_passes {
+            return;
+        }
+        let Some(Link::Lan {
+            host: Some(h),
+            client,
+        }) = &self.link
+        else {
+            return;
+        };
+        // This window's own riders are the host, not guests.
+        let own: Vec<u64> = client
+            .iter()
+            .filter_map(|c| c.id)
+            .chain(self.guests.iter().filter_map(|g| g.client().and_then(|c| c.id)))
+            .collect();
+        let now = account::unix_now();
+        for (&id, persona) in &h.personas {
+            if own.contains(&id) || h.admitted.contains_key(&id) {
+                continue;
+            }
+            let (who, name) = match self.account.check(persona) {
+                Some(c) => (Some(c.info.persona.to_hex()), account::clean(&c.name)),
+                None => (None, String::new()),
+            };
+            match self
+                .social
+                .passes
+                .give_back(who.as_deref(), &keeps::hex(&persona.pubkey), &name, now)
+            {
+                Ok(Some(secret)) => h.send_keep_pass(id, secret),
+                Ok(None) => {}
+                Err(e) => eprintln!("passes: no pass back for rider {id}: {e}"),
+            }
+        }
     }
     /// Seated in a Keep joined with a pass: save it to My Keeps.
     fn save_keep(&mut self) {
@@ -2659,6 +2778,7 @@ impl GameApp {
         }
         let character = self.character();
         let mut back_to_lobby = false;
+        let mut match_ended = false;
         if let Some(Link::Lan { host, client }) = &mut self.link {
             if let Some(h) = host {
                 h.poll()?;
@@ -2697,6 +2817,7 @@ impl GameApp {
                 }
                 self.status = format!("A split-screen player lost the room: {error}");
             }
+            let mut pass_try_failed = false;
             if let Some(c) = client {
                 let old_countdown = c.lobby.as_ref().and_then(|lobby| lobby.countdown);
                 let was_finished = c.view.finished.is_some();
@@ -2704,16 +2825,23 @@ impl GameApp {
                     && let Err(error) = c.poll()
                 {
                     if c.id.is_none() && self.social.joining.is_some() {
-                        self.social.joining = None;
-                        return Err(keeps::failure_text(&error.to_string()).into());
-                    }
-                    if c.view.finished.is_none() {
+                        if self.social.keep_search.is_some() {
+                            // On to the next room, or the relays.
+                            self.social.keep_failed = Some(error.to_string());
+                            pass_try_failed = true;
+                        } else {
+                            self.social.joining = None;
+                            return Err(keeps::failure_text(&error.to_string()).into());
+                        }
+                    } else if c.view.finished.is_none() {
                         return Err(error);
+                    } else {
+                        // The results stay up; the room is gone.
+                        c.status = error.to_string();
+                        c.closed = Some(error.to_string());
                     }
-                    // The results stay up; the room is gone.
-                    c.status = error.to_string();
-                    c.closed = Some(error.to_string());
                 }
+                match_ended = host.is_some() && !was_finished && c.view.finished.is_some();
                 back_to_lobby = was_finished && c.view.finished.is_none() && c.lobby.is_some();
                 let countdown = c.lobby.as_ref().and_then(|lobby| lobby.countdown);
                 if countdown != old_countdown
@@ -2731,16 +2859,25 @@ impl GameApp {
                     .recorder
                     .observe(c.view.latest.as_ref(), c.view.kills.records());
             }
+            if pass_try_failed {
+                *client = None;
+            }
         }
         if back_to_lobby {
             self.reset();
             self.played_recorded = false;
+            self.social.keep_saved = None;
             self.set_page(Page::Waiting);
         }
         self.account.poll();
         self.check_roster();
         self.exchange_added_you();
         self.save_keep();
+        self.save_keep_passes();
+        if match_ended {
+            self.give_return_passes();
+        }
+        self.drive_keep_search()?;
         self.open_forwarded_link();
         if self.page == Page::Waiting && self.view().is_some_and(|v| v.latest.is_some()) {
             self.set_page(Page::Play);
@@ -3777,6 +3914,7 @@ impl GameApp {
             &mut self.account,
             &self.social,
             hosted_online.and_then(|o| o.code.as_deref()),
+            self.settings.give_return_passes,
         );
         let relays_view = ui::RelaysView::of(&self.relays);
         let mut choice = None;

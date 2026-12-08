@@ -3376,6 +3376,7 @@ dependencies = [
  "fray-net",
  "fray-netlab",
  "lz4_flex",
+ "nostr",
  "peck-core",
  "same-file",
  "serde",

@@ -1,5 +1,7 @@
 //! The passes this player's Keep has given out: who may come back into its
-//! internet rooms, kept in `invites.json` in the data folder.
+//! rooms, kept in `invites.json` in the data folder. A pass works in an
+//! internet room from anywhere, and in a LAN room for someone on the same
+//! network (their game finds the room by its beacon and proves the pass).
 //!
 //! The rules and the file are Stampede's Keep invites (`docs/api/race-session.md`,
 //! "Invites", and `stampede-headless/invites.rs`), with the same JSON, so a
@@ -23,6 +25,15 @@
 //!
 //! Signed out, a joiner's "persona" is its runtime key, the install's own key
 //! (kept in its data folder), so passes work without sign-in too.
+//!
+//! **Return passes** (Pecking Order's own; see [`Passes::give_back`]): at the
+//! end of a match the Keep can hand each rider who has no way back a pass of
+//! their own, over the room link. Such a pass carries `returned_to`, the
+//! rider's runtime key then, so the same rider is never given a second one;
+//! Stampede ignores the field. A signed-in rider gets a personal pass for
+//! their verified persona (30 days), anyone else a guest pass (a day) that
+//! becomes theirs when they use it. Each match they play here again moves
+//! its end out; a pass the host cancelled is never replaced.
 
 use fray_keep::{hex_encode, parse_hex32};
 use peck_session::InviteId;
@@ -84,6 +95,9 @@ pub struct Invite {
     pub last_used_at: Option<u64>,
     pub used_by: Vec<UsedBy>,
     pub revoked: bool,
+    /// A return pass: the runtime key (hex) of the rider it was sent to.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub returned_to: Option<String>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -201,6 +215,60 @@ impl Table {
         Ok(invite.kind)
     }
 
+    /// A return pass for a rider who just played here, made with `secret`:
+    /// `Some(secret)` when one was added (send it), `None` when they need
+    /// none. `persona` is their verified persona (hex) when signed in,
+    /// `rider` their runtime key (hex). A rider who already holds a live
+    /// pass of theirs (made here, a friend's personal pass, a guest pass they
+    /// used) needs none; a return pass they hold lasts longer instead. A rider
+    /// whose pass the host cancelled is given nothing.
+    pub fn give_back(
+        &mut self,
+        persona: Option<&str>,
+        rider: &str,
+        name: &str,
+        now: u64,
+        secret: [u8; 32],
+    ) -> Result<Option<[u8; 32]>, String> {
+        let who = persona.unwrap_or(rider);
+        let theirs = |i: &Invite| {
+            i.holder.as_deref() == Some(who) || i.returned_to.as_deref() == Some(rider)
+        };
+        if self.invites.iter().any(|i| i.revoked && theirs(i)) {
+            return Ok(None);
+        }
+        if let Some(i) = self
+            .invites
+            .iter_mut()
+            .find(|i| i.status(now) == Status::Live && theirs(i))
+        {
+            if i.returned_to.is_some() {
+                i.expires_at = i.expires_at.max(now + return_ttl(i.kind));
+            }
+            return Ok(None);
+        }
+        let kind = if persona.is_some() { Kind::Personal } else { Kind::Guest };
+        self.add(
+            Invite {
+                id: id_hex(InviteId::of(&secret)),
+                kind,
+                secret: hex_encode(&secret),
+                holder: persona.map(str::to_owned),
+                label: clean_label(name),
+                created_at: now,
+                expires_at: now + return_ttl(kind),
+                max_uses: None,
+                uses: 0,
+                last_used_at: None,
+                used_by: Vec::new(),
+                revoked: false,
+                returned_to: Some(rider.to_owned()),
+            },
+            now,
+        )?;
+        Ok(Some(secret))
+    }
+
     /// The passes Fray should hold: not revoked, not expired, uses left.
     pub fn live(&self, now: u64) -> Vec<(InviteId, [u8; 32])> {
         self.invites
@@ -294,6 +362,15 @@ impl Table {
             invites: self.invites.clone(),
         };
         serde_json::to_string_pretty(&file).unwrap_or_default() + "\n"
+    }
+}
+
+/// How long a return pass lasts: a personal one as a friend's pass, a guest
+/// one a day.
+fn return_ttl(kind: Kind) -> u64 {
+    match kind {
+        Kind::Personal => u64::from(PERSONAL_DEFAULT_DAYS) * 86_400,
+        Kind::Guest => GUEST_TTL_SECS,
     }
 }
 
@@ -461,6 +538,7 @@ impl Passes {
             last_used_at: None,
             used_by: Vec::new(),
             revoked: false,
+            returned_to: None,
         };
         self.change(|t| t.add(invite, now))?;
         Ok(Created {
@@ -479,6 +557,19 @@ impl Passes {
         let key = parse_hex32(persona).ok_or("That isn't a persona key.")?;
         let days = days.clamp(1, MAX_DAYS);
         self.create(Kind::Personal, Some(hex_encode(&key)), clean_label(label), u64::from(days) * 86_400, now, host_key)
+    }
+
+    /// At the end of a match: a pass back to this Keep for a rider who has
+    /// none (see [`Table::give_back`]). `Ok(Some(secret))` to send them;
+    /// `Ok(None)` when they need none. `persona` and `rider` are hex keys.
+    pub fn give_back(&self, persona: Option<&str>, rider: &str, name: &str, now: u64) -> Result<Option<[u8; 32]>, String> {
+        let persona = match persona {
+            Some(p) => Some(hex_encode(&parse_hex32(p).ok_or("That isn't a persona key.")?)),
+            None => None,
+        };
+        let rider = hex_encode(&parse_hex32(rider).ok_or("That isn't a rider key.")?);
+        let secret = peck_session::generate_invite_secret();
+        self.change(|t| t.give_back(persona.as_deref(), &rider, name, now, secret))
     }
 
     /// Cancel a pass (by id, hex). The riders it let in are dropped by the room.
@@ -526,6 +617,13 @@ impl Passes {
             .map(|i| {
                 let status = i.status(now);
                 let who = match (i.kind, &i.holder) {
+                    _ if i.returned_to.is_some() => format!(
+                        "Return pass · {}",
+                        i.label.clone().unwrap_or_else(|| match &i.holder {
+                            Some(h) => used_name(i, h, name),
+                            None => "a guest".into(),
+                        })
+                    ),
                     (Kind::Guest, None) => "Unused guest pass".to_string(),
                     (Kind::Guest, Some(h)) => format!("Guest pass · used by {}", used_name(i, h, name)),
                     (Kind::Personal, Some(h)) => format!("For {}", used_name(i, h, name)),
@@ -545,7 +643,8 @@ impl Passes {
                     PassRow {
                         id: i.id.clone(),
                         kind: i.kind,
-                        label: i.label.clone(),
+                        // A return pass's label is its rider's name, in `who`.
+                        label: i.label.clone().filter(|_| i.returned_to.is_none()),
                         who,
                         state,
                         live: status == Status::Live,
@@ -698,6 +797,87 @@ mod tests {
         let (add, remove) = plan(&held, &[a, b]);
         assert_eq!(add, vec![b]);
         assert_eq!(remove, vec![InviteId([3; 16])]);
+    }
+
+    #[test]
+    fn a_return_pass_is_given_once_and_then_reused() {
+        let d = dir("return");
+        let p = Passes::open(&d);
+        let (sam, sam_key, guest_key) = ("aa".repeat(32), "a1".repeat(32), "b1".repeat(32));
+        // A signed-in rider: a personal pass for their persona, 30 days.
+        let secret = p.give_back(Some(&sam), &sam_key, "Sam", NOW).unwrap().expect("a new pass");
+        let id = InviteId::of(&secret);
+        assert_eq!(p.wanted(NOW).0, vec![(id, secret)]);
+        assert_eq!(p.admit(id, &"bb".repeat(32), "", NOW), Err(Refusal::SomeoneElse), "only Sam's");
+        assert_eq!(p.admit(id, &sam, "Sam", NOW), Ok(Kind::Personal));
+        // The next match: nothing new, the same pass lasts longer.
+        let later = NOW + 10 * 86_400;
+        assert_eq!(p.give_back(Some(&sam), &sam_key, "Sam", later), Ok(None));
+        assert_eq!(p.wanted(later).0.len(), 1, "no pile of passes");
+        assert_eq!(p.admit(id, &sam, "", later + 29 * 86_400), Ok(Kind::Personal), "moved out");
+        let rows = p.rows(NOW, &HOST, &|h| h.into());
+        assert_eq!(rows[0].who, "Return pass · Sam");
+        assert_eq!(rows[0].label, None);
+
+        // A signed-out rider: a guest pass, theirs once they use it.
+        let guest = p.give_back(None, &guest_key, "", NOW).unwrap().expect("a guest pass");
+        assert_eq!(p.give_back(None, &guest_key, "", NOW + 60), Ok(None), "the same rider again");
+        let gid = InviteId::of(&guest);
+        assert!(p.rows(NOW + 60, &HOST, &|h| h.into()).iter().any(|r| r.who == "Return pass · a guest"));
+        assert_eq!(p.admit(gid, &"cc".repeat(32), "", NOW + 61), Ok(Kind::Guest));
+        assert_eq!(p.admit(gid, &"dd".repeat(32), "", NOW + 62), Err(Refusal::SomeoneElse));
+
+        // Survives a restart.
+        let reopened = Passes::open(&d);
+        assert_eq!(reopened.problem(), None);
+        assert_eq!(reopened.give_back(Some(&sam), &sam_key, "Sam", later), Ok(None));
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn a_rider_who_can_come_back_or_was_cancelled_gets_no_return_pass() {
+        let d = dir("return-no");
+        let p = Passes::open(&d);
+        let (dee, lee, key) = ("cd".repeat(32), "ce".repeat(32), "c1".repeat(32));
+        // A friend with a personal pass already: nothing more.
+        p.new_personal(&dee, "Dee", 30, NOW, &HOST).unwrap();
+        assert_eq!(p.give_back(Some(&dee), &key, "Dee", NOW), Ok(None));
+        assert_eq!(p.wanted(NOW).0.len(), 1);
+        // A pass the host cancelled is never handed back.
+        let secret = p.give_back(Some(&lee), &"c2".repeat(32), "Lee", NOW).unwrap().unwrap();
+        p.revoke(&id_hex(InviteId::of(&secret))).unwrap();
+        assert_eq!(p.give_back(Some(&lee), &"c3".repeat(32), "Lee", NOW + 5), Ok(None));
+        // Bad keys are refused.
+        assert!(p.give_back(Some("nope"), &key, "", NOW).is_err());
+        assert!(p.give_back(None, "nope", "", NOW).is_err());
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn return_passes_respect_the_live_limit() {
+        let mut t = Table::default();
+        for n in 0..MAX_LIVE {
+            let rider = format!("{:064x}", n + 1);
+            let mut secret = [0u8; 32];
+            secret[..8].copy_from_slice(&(n as u64).to_le_bytes());
+            assert!(t.give_back(None, &rider, "", NOW, secret).unwrap().is_some());
+        }
+        let refused = t.give_back(None, &"ff".repeat(32), "", NOW, [0xfe; 32]);
+        assert!(refused.is_err(), "no more than {MAX_LIVE} live passes");
+        assert_eq!(t.live(NOW).len(), MAX_LIVE);
+    }
+
+    #[test]
+    fn a_table_from_before_return_passes_still_reads() {
+        let secret = [3u8; 32];
+        let text = format!(
+            r#"{{"version":1,"invites":[{{"id":"{}","kind":"guest","secret":"{}","holder":null,"label":null,"created_at":1,"expires_at":2,"max_uses":null,"uses":0,"last_used_at":null,"used_by":[],"revoked":false,"source":"owner"}}]}}"#,
+            id_hex(InviteId::of(&secret)),
+            hex_encode(&secret)
+        );
+        let t = Table::parse(&text).unwrap();
+        assert_eq!(t.invites[0].returned_to, None);
+        assert!(!t.render().contains("returned_to"), "Stampede's format unless it is one");
     }
 
     #[test]

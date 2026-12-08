@@ -1,4 +1,4 @@
-use peck_session::{HZ, Host, PeerPersona, Result, Rules};
+use peck_session::{HZ, Host, InviteId, PeerPersona, Result, Rules};
 use std::collections::BTreeMap;
 use std::{
     net::{Ipv4Addr, SocketAddr},
@@ -33,6 +33,8 @@ enum Update {
     Personas(BTreeMap<u64, PeerPersona>),
     /// A guest's "I have added you" for this room's own player (unchecked).
     AddedYou(String),
+    /// The pass that let each seated rider in, by rider id.
+    Admitted(BTreeMap<u64, InviteId>),
 }
 
 /// What the window asks of the authority thread.
@@ -42,6 +44,8 @@ enum Command {
     Rematch(u64),
     /// Pass this player's "I have added you" to the seated rider with this key.
     AddedYou([u8; 32], String),
+    /// Send rider `.0` a pass back to this Keep (its secret).
+    KeepPass(u64, [u8; 32]),
 }
 
 pub struct DesktopHost {
@@ -61,6 +65,8 @@ pub struct DesktopHost {
     /// Guests' "I have added you" statements for this player, unchecked:
     /// the account checks them.
     pub added_you: Vec<String>,
+    /// The pass that let each seated rider in, by rider id.
+    pub admitted: BTreeMap<u64, InviteId>,
 }
 
 impl DesktopHost {
@@ -78,10 +84,10 @@ impl DesktopHost {
         identity: Option<fray_net::Identity>,
         passes: Option<crate::passes::Passes>,
     ) -> Result<Self> {
-        let mut host = Host::open_desktop_as(directory, rules, seed, online, identity)?;
-        // An internet room holds this Keep's live passes; a LAN room has no
-        // relays to be found on, so it holds none.
-        let passes = passes.filter(|_| online);
+        // Every room holds this Keep's live passes: an internet room for
+        // joiners anywhere, a LAN room for joiners on this network.
+        let mut host =
+            Host::open_desktop_keep(directory, rules, seed, online, identity, passes.is_some())?;
         if let Some(passes) = &passes {
             let table = passes.clone();
             host.set_invite_gate(Box::new(move |id, persona| {
@@ -111,7 +117,7 @@ impl DesktopHost {
         let recording_path = host.runner.path.clone();
         let recording_error = host.runner.recording_error().map(str::to_owned);
         let host_key = host.host_key();
-        let (start, commands) = mpsc::sync_channel(16);
+        let (start, commands) = mpsc::sync_channel(64);
         let (send, updates) = mpsc::channel();
         let worker = thread::Builder::new()
             .name("lan-authority".into())
@@ -131,6 +137,7 @@ impl DesktopHost {
             personas: BTreeMap::new(),
             host_key,
             added_you: Vec::new(),
+            admitted: BTreeMap::new(),
         })
     }
 
@@ -153,6 +160,12 @@ impl DesktopHost {
     pub fn start_grid(&self) {
         if let Some(start) = &self.start {
             let _ = start.try_send(Command::StartGrid);
+        }
+    }
+    /// Hand rider `id` a pass back to this Keep, over the room link.
+    pub fn send_keep_pass(&self, id: u64, secret: [u8; 32]) {
+        if let Some(start) = &self.start {
+            let _ = start.try_send(Command::KeepPass(id, secret));
         }
     }
     /// Return every rider to this room's lobby once the match has finished.
@@ -187,6 +200,7 @@ impl DesktopHost {
                         self.added_you.push(statement);
                     }
                 }
+                Ok(Update::Admitted(admitted)) => self.admitted = admitted,
                 Err(mpsc::TryRecvError::Empty) => return Ok(()),
                 Err(mpsc::TryRecvError::Disconnected) => return Err("The LAN host stopped.".into()),
             }
@@ -226,6 +240,11 @@ fn drive(
             Ok(Command::AddedYou(to, statement)) => {
                 host.send_added_you(to, &statement);
             }
+            Ok(Command::KeepPass(id, secret)) => {
+                if host.send_keep_pass(id, &secret) {
+                    eprintln!("passes: sent rider {id} a pass back");
+                }
+            }
             Ok(Command::Rematch(seed)) => {
                 if host.rematch(directory, seed)? {
                     let error = host.runner.recording_error().map(str::to_owned);
@@ -264,6 +283,11 @@ fn drive(
                 if host.personas() != &personas {
                     personas = host.personas().clone();
                     let _ = updates.send(Update::Personas(personas.clone()));
+                    let admitted: BTreeMap<u64, InviteId> = personas
+                        .keys()
+                        .filter_map(|&id| Some((id, host.admitted_by(id)?)))
+                        .collect();
+                    let _ = updates.send(Update::Admitted(admitted));
                 }
                 if let Some(passes) = &passes {
                     let generation = passes.generation();
@@ -335,6 +359,82 @@ mod tests {
             }
             thread::sleep(Duration::from_millis(15));
         }
+    }
+
+    /// A Keep's LAN room: a guest pass gets someone on this network in, the
+    /// use is written down before the seat, and the room can hand a rider a
+    /// pass back.
+    #[test]
+    fn a_lan_keep_takes_passes_and_hands_one_back() -> Result<()> {
+        let directory = std::env::temp_dir().join(format!("peck-host-keep-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&directory);
+        std::fs::create_dir_all(&directory)?;
+        let passes = crate::passes::Passes::open(&directory);
+        let host_key = fray_net::Identity::load_or_create(&directory)?.pubkey().to_bytes();
+        let now = crate::account::unix_now();
+        let made = passes.new_guest("Cousin", now, &host_key)?;
+        let Some(crate::keeps::Pass::Join { secret, .. }) = crate::keeps::pass_in_text(&made.link) else {
+            panic!("a pass link");
+        };
+        let mut host =
+            DesktopHost::open_as(&directory, Rules::default(), 42, false, None, Some(passes.clone()))?;
+        until(|| {
+            host.poll()?;
+            Ok(host.address.is_some())
+        })?;
+        // The room takes a moment to hold the pass.
+        thread::sleep(Duration::from_millis(300));
+        let address = host.address.as_ref().unwrap().socket;
+        let cousin = fray_net::Identity::ephemeral();
+        let mut rider = Client::invite_lan_as(
+            &directory,
+            address,
+            host_key,
+            &secret,
+            peck_session::utc_day(),
+            &cousin,
+        );
+        until(|| {
+            rider.poll()?;
+            host.poll()?;
+            Ok(rider.id.is_some() && !host.admitted.is_empty())
+        })?;
+        let id = rider.id.unwrap();
+        assert_eq!(host.admitted.get(&id).copied(), Some(made_id(&made.id)));
+        let rows = passes.rows(now, &host_key, &|h| h.into());
+        assert_eq!(rows[0].who, format!("Guest pass · used by {}", crate::keeps::hex(&cousin.pubkey().to_bytes())));
+
+        // A plain LAN join still works beside it.
+        let token = host.address.as_ref().unwrap().token.clone();
+        let mut walk_in = Client::dial(&directory, address, &token);
+        until(|| {
+            walk_in.poll()?;
+            host.poll()?;
+            Ok(walk_in.id.is_some())
+        })?;
+        let walk_in_id = walk_in.id.unwrap();
+        assert!(!host.admitted.contains_key(&walk_in_id));
+
+        // A pass back, over the room link.
+        let back = passes
+            .give_back(None, &crate::keeps::hex(&host.personas[&walk_in_id].pubkey), "", now)?
+            .expect("a new pass");
+        host.send_keep_pass(walk_in_id, back);
+        until(|| {
+            walk_in.poll()?;
+            rider.poll()?;
+            Ok(!walk_in.keep_passes.is_empty())
+        })?;
+        assert_eq!(walk_in.keep_passes, vec![(host_key, back)]);
+        assert!(rider.keep_passes.is_empty(), "only to its rider");
+        drop((rider, walk_in));
+        drop(host);
+        let _ = std::fs::remove_dir_all(&directory);
+        Ok(())
+    }
+
+    fn made_id(hex: &str) -> peck_session::InviteId {
+        crate::passes::parse_id(hex).unwrap()
     }
 
     #[test]

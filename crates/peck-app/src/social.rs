@@ -21,6 +21,12 @@ pub struct Social {
     pub keeps: Vec<keeps::Keep>,
     /// The Keep being joined with a pass: saved to My Keeps once seated.
     pub joining: Option<([u8; 32], [u8; 32])>,
+    /// That pass join's search: the rooms on this network, then the relays.
+    pub keep_search: Option<keeps::Search>,
+    /// Why its last attempt failed.
+    pub keep_failed: Option<String>,
+    /// "Sam's Keep is in My Keeps": a Keep sent this rider a pass back.
+    pub keep_saved: Option<String>,
     /// Signed-in riders met in this room (their attestations verified), for
     /// Add friend. Kept after they leave, until the next room.
     pub met: Vec<PeerPersona>,
@@ -53,6 +59,9 @@ impl Social {
             passes: passes::Passes::open(dir),
             keeps: Vec::new(),
             joining: None,
+            keep_search: None,
+            keep_failed: None,
+            keep_saved: None,
             met: Vec::new(),
             pass_made: None,
             keep_notice: None,
@@ -72,6 +81,9 @@ impl Social {
     pub fn new_room(&mut self) {
         self.met.clear();
         self.joining = None;
+        self.keep_search = None;
+        self.keep_failed = None;
+        self.keep_saved = None;
     }
 
     /// Note the signed-in riders seen in this room (attestation verified).
@@ -112,7 +124,12 @@ pub fn take_forwarded(dir: &Path) -> Option<String> {
 }
 
 /// What the Friends and Keeps pages show this frame.
-pub fn view(a: &mut account::Account, s: &Social, room_code: Option<&str>) -> ui::SocialView {
+pub fn view(
+    a: &mut account::Account,
+    s: &Social,
+    room_code: Option<&str>,
+    a_give_back: bool,
+) -> ui::SocialView {
     let now = account::unix_now();
     let book = friends(a);
     let friends = book
@@ -211,5 +228,7 @@ pub fn view(a: &mut account::Account, s: &Social, room_code: Option<&str>) -> ui
         passes_problem: s.passes.problem(),
         pass_made: s.pass_made.clone(),
         keep_notice: s.keep_notice.clone(),
+        keep_saved: s.keep_saved.clone(),
+        give_back: a_give_back,
     }
 }
