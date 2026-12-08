@@ -1013,8 +1013,12 @@ impl State {
         let mut nodes = Vec::new();
         asset.model_space(&pose, &mut nodes);
         // Legs stay in the stirrups and the free hand keeps the reins.
-        let pin = |limb: &Limb, pose: &mut Pose, nodes: &[Mat4], base: &[Mat4]| {
-            let tip = base[limb.lower].transform_point3(limb.lower_dir * limb.l2);
+        let wide_seat = asset.node_index("spine").is_some();
+        let pin = |limb: &Limb, pose: &mut Pose, nodes: &[Mat4], base: &[Mat4], leg: bool| {
+            let mut tip = base[limb.lower].transform_point3(limb.lower_dir * limb.l2);
+            if leg && wide_seat {
+                tip = stirrup(tip);
+            }
             let knee = base[limb.lower].w_axis.truncate();
             limb.solve(
                 nodes,
@@ -1027,7 +1031,7 @@ impl State {
         };
         if let Some(legs) = &rig.legs {
             for leg in legs {
-                pin(leg, &mut pose, &nodes, &base);
+                pin(leg, &mut pose, &nodes, &base, true);
             }
         }
         if let Some(arms) = &rig.arms {
@@ -1046,7 +1050,7 @@ impl State {
                     let pole = torso.transform_vector3(Vec3::new(-0.55, -0.7, -0.45));
                     arm.solve(&nodes, &mut pose, target, pole, None, Some(aim_dir));
                 } else {
-                    pin(arm, &mut pose, &nodes, &base);
+                    pin(arm, &mut pose, &nodes, &base, false);
                 }
             }
         }
@@ -1132,10 +1136,93 @@ pub fn hand_off(live: &[Mat4], ragdoll: &[Mat4], weight: f32) -> Vec<Mat4> {
         .collect()
 }
 
+/// Where a full-avatar rider's boots go in the saddle (the council riders,
+/// whose rigs have a spine), in their model units: at most this far out from
+/// the middle, and no lower than this. Their shared seat was authored on a
+/// broader mount, so the boots hung a hand's width clear of the ostrich's
+/// flank. Drawn in and up a little, like a jockey's short stirrups, each boot
+/// rests in the flank's boot channel (bird_plumage.py `RIDER_*`), the same
+/// one the club rider's boots fit; the knee keeps its outward bend.
+pub(crate) const STIRRUP: Vec2 = Vec2::new(0.257, -0.513);
+
+fn stirrup(ankle: Vec3) -> Vec3 {
+    Vec3::new(
+        ankle.x.clamp(-STIRRUP.x, STIRRUP.x),
+        ankle.y.max(STIRRUP.y),
+        ankle.z,
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::equipment::{JOCKEY_HEIGHT, palm_socket};
+
+    /// Where each rider's knee and ankle sit in the saddle, in the bird
+    /// author's design space (Blender, forward -Y, before the body's lift):
+    /// the numbers bird_plumage.py fits the flank's boot channel to
+    /// (`RIDER_KNEE`, `RIDER_FOOT`, `RIDER_SHIN_X`). Every boot must end up in
+    /// that channel, against the feathers: not out in the air beside the bird.
+    #[test]
+    fn seated_boots_rest_in_the_flank_channel() {
+        let club: (&str, &[u8]) = (
+            "club",
+            include_bytes!("../../../assets/club-rider/club.glb"),
+        );
+        let riders = crate::equipment::MODELS[7..]
+            .iter()
+            .copied()
+            .chain(crate::equipment::COUNCIL_MODELS.iter().copied())
+            .chain([club]);
+        for (name, bytes) in riders {
+            let (asset, _) = CharacterAsset::load_bytes(bytes, 64).unwrap();
+            let Ok(palm) = palm_socket(&asset, name) else {
+                continue;
+            };
+            let crown = CrownMesh::new(&asset, u64::MAX).unwrap();
+            let Some(rig) = Rig::new(&asset, palm, JOCKEY_HEIGHT * asset.fit.x_axis.x, crown)
+            else {
+                continue;
+            };
+            let Some(legs) = &rig.legs else { continue };
+            let (offset, height) = if asset.node_index("spine").is_some() {
+                (0.12, 1.13)
+            } else {
+                (0.10, 1.10)
+            };
+            let design = |p: Vec3| {
+                Vec3::new(
+                    p.x * height,
+                    0.08 - p.z * height,
+                    1.86 + offset + p.y * height,
+                )
+            };
+            let mut pose = Pose::default();
+            asset.sample(rig.ride, 0., &mut pose);
+            let mut base = Vec::new();
+            asset.model_space(&pose, &mut base);
+            for leg in legs.iter() {
+                let ankle = base[leg.lower].transform_point3(leg.lower_dir * leg.l2);
+                let knee = base[leg.lower].w_axis.truncate();
+                let held = if asset.node_index("spine").is_some() {
+                    stirrup(ankle)
+                } else {
+                    ankle
+                };
+                println!(
+                    "{name}: knee {:.3?} ankle {:.3?} held {:.3?}",
+                    design(knee).to_array(),
+                    design(ankle).to_array(),
+                    design(held).to_array()
+                );
+                let boot = design(held);
+                assert!(
+                    (0.22..=0.31).contains(&boot.x.abs()) && (1.38..=1.48).contains(&boot.z),
+                    "{name}: the boot at {boot:?} is not in the flank's boot channel"
+                );
+            }
+        }
+    }
 
     pub(super) fn club() -> (CharacterAsset, Rig) {
         let bytes: &[u8] = include_bytes!("../../../assets/club-rider/club.glb");
