@@ -649,6 +649,8 @@ mod tests {
                 720u32,
                 MenuCapture {
                     next_ride: None,
+                    replay_available: true,
+                    lan_role: None,
                     account: AccountView::default(),
                     relays: RelaysView::default(),
                     lobby: None,

@@ -1095,7 +1095,34 @@ impl Panel<'_> {
         label: &str,
         hot: bool,
     ) -> egui::Response {
-        let r = self.rect(x, y, w, 41.);
+        self.sized_button(id, x, y, w, 41., label, hot)
+    }
+    /// A 26-high button for the rows of a card, such as Add friend.
+    fn small_button(
+        &mut self,
+        id: egui::Id,
+        x: f32,
+        y: f32,
+        w: f32,
+        label: &str,
+        hot: bool,
+    ) -> egui::Response {
+        self.sized_button(id, x, y, w, 26., label, hot)
+    }
+    #[allow(clippy::too_many_arguments)]
+    fn sized_button(
+        &mut self,
+        id: egui::Id,
+        x: f32,
+        y: f32,
+        w: f32,
+        h: f32,
+        label: &str,
+        hot: bool,
+    ) -> egui::Response {
+        // A smaller button scales its label and arrow with its height.
+        let k = h / 41.;
+        let r = self.rect(x, y, w, h);
         let resp = self.ui.interact(r, id, egui::Sense::click());
         accessible_button(&resp, label);
         note_hover(&resp);
@@ -1109,8 +1136,8 @@ impl Panel<'_> {
         self.ui.painter().rect_filled(r, 2., color);
         self.text(
             x + 13.,
-            y + 4.,
-            24.,
+            y + 4. * k,
+            24. * k,
             label,
             if hot || resp.hovered() || resp.has_focus() {
                 INK
@@ -1121,8 +1148,8 @@ impl Panel<'_> {
         );
         self.text(
             x + w - 26.,
-            y + 9.,
-            16.,
+            y + 9. * k,
+            16. * k,
             ">",
             if hot || resp.hovered() { INK } else { PAPER },
             false,
@@ -1305,7 +1332,7 @@ fn finish_during_knockout(s: &Snapshot, started: Option<u32>, heat: Option<u32>)
     // A respawn on the closing tick goes straight to results.
     (left <= u32::from(s.own.dead)).then_some(left as u8)
 }
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum LanRole {
     Host,
     Guest,
@@ -2573,8 +2600,9 @@ fn paint_page_body(ui: &mut Ui, m: Menu<'_>) -> Option<Choice> {
                                 &m.account.roster_names,
                             );
                             let left = screen.width() / p.scale - 304.;
+                            let room = h - 14. - (bottom + 10.);
                             if let (_, Some(c)) =
-                                friends::met_card(&mut p, left, bottom + 10., 280., m.account)
+                                friends::met_card(&mut p, left, bottom + 10., 280., room, m.account)
                             {
                                 return Some(c);
                             }
@@ -3043,6 +3071,10 @@ fn paint_page_body(ui: &mut Ui, m: Menu<'_>) -> Option<Choice> {
                         .map_or_else(Vec::new, |s| medal_items(m.kills, s.id));
                     // The medal list takes room above the buttons when there is one.
                     let shift = if medals.is_empty() { 0. } else { 44. };
+                    // The right column: standings, then the XP card, then
+                    // free room the met card can take.
+                    let right_x = screen.width() / scale - 339. + board_off;
+                    let mut right_top = base + 128.;
                     if let Some(s) = m.frame
                         && let Some(result) = cake_hud::result(m.scores, s)
                     {
@@ -3132,8 +3164,9 @@ fn paint_page_body(ui: &mut Ui, m: Menu<'_>) -> Option<Choice> {
                             false,
                         );
                         let bottom = match_line(&p, left, bottom + 6., m.scores, m.kills, s.id);
+                        right_top = bottom + 10.;
                         if let Some(report) = m.award {
-                            progress::xp_card(
+                            right_top = progress::xp_card(
                                 &p,
                                 left,
                                 bottom + 10.,
@@ -3142,7 +3175,7 @@ fn paint_page_body(ui: &mut Ui, m: Menu<'_>) -> Option<Choice> {
                                 &m.settings.progress,
                                 m.xp_seconds,
                                 m.settings.accessibility.reduce_motion,
-                            );
+                            ) + 10.;
                         }
                     }
                     let (again, action) = match m.lan_role {
@@ -3178,8 +3211,25 @@ fn paint_page_body(ui: &mut Ui, m: Menu<'_>) -> Option<Choice> {
                     if p.button(40., base + 397. + shift, bw, "Main menu", false) {
                         return Some(Choice::Home);
                     }
-                    let met_y = base + if m.replay_available { 510. } else { 454. } + shift;
-                    if let (_, Some(c)) = friends::met_card(&mut p, 40., met_y, bw, m.account) {
+                    // Riders you met: under the XP card when it fits there
+                    // in full, else under the buttons, where it collapses to
+                    // one button if it must.
+                    let need = friends::met_card_height(m.account);
+                    let right_room = h - 14. - right_top;
+                    let left_top = base + if m.replay_available { 511. } else { 454. } + shift;
+                    // The status line takes the foot of the left column.
+                    let left_floor = if m.status.is_empty() {
+                        h - 10.
+                    } else {
+                        h - 67.
+                    };
+                    let left_room = left_floor - left_top;
+                    let (x, y, w, room) = if need <= right_room || left_room < 41. {
+                        (right_x, right_top, progress::CARD_WIDTH, right_room)
+                    } else {
+                        (40., left_top, bw, left_room)
+                    };
+                    if let (_, Some(c)) = friends::met_card(&mut p, x, y, w, room, m.account) {
                         return Some(c);
                     }
                 }
@@ -8122,6 +8172,10 @@ struct MenuCapture<'a> {
     lobby: Option<(&'a peck_session::LobbyStatus, &'a str)>,
     /// After a Ride: the results card's "Next Ride" line.
     next_ride: Option<String>,
+    /// Whether Results offers "Watch match replay".
+    replay_available: bool,
+    /// The room role, when there is no lobby to imply it.
+    lan_role: Option<LanRole>,
 }
 
 /// The Field guide's tab before any press: How to ride, or in a capture
@@ -8365,7 +8419,7 @@ fn paint_page_with(
                     // An empty code: a LAN room.
                     room_code: shot.lobby.map(|(_, code)| code).filter(|c| !c.is_empty()),
                     relays: None,
-                    lan_role: shot.lobby.map(|_| LanRole::Host),
+                    lan_role: shot.lan_role.or(shot.lobby.map(|_| LanRole::Host)),
                     lobby: shot.lobby.map(|(lobby, _)| lobby),
                     lobby_rider: None,
                     searching: false,
@@ -8385,7 +8439,7 @@ fn paint_page_with(
                     replay_from_library: false,
                     saved_replays: &[],
                     replay_scan: false,
-                    replay_available: true,
+                    replay_available: shot.replay_available,
                     replay: None,
                     scoreboard: TEST_SCOREBOARD.with(std::cell::Cell::get),
                     scores: shot.scores,
@@ -8461,6 +8515,8 @@ fn capture_results_medal_list() -> Result<(), Box<dyn std::error::Error>> {
             height,
             MenuCapture {
                 next_ride: None,
+                replay_available: true,
+                lan_role: None,
                 account: AccountView::default(),
                 relays: RelaysView::default(),
                 lobby: None,
@@ -8518,6 +8574,8 @@ fn capture_team_frag_pages() -> Result<(), Box<dyn std::error::Error>> {
             720,
             MenuCapture {
                 next_ride: None,
+                replay_available: true,
+                lan_role: None,
                 account: AccountView::default(),
                 relays: RelaysView::default(),
                 lobby: None,
@@ -8539,6 +8597,8 @@ fn capture_team_frag_pages() -> Result<(), Box<dyn std::error::Error>> {
             720,
             MenuCapture {
                 next_ride: None,
+                replay_available: true,
+                lan_role: None,
                 account: AccountView::default(),
                 relays: RelaysView::default(),
                 lobby: None,
@@ -8560,6 +8620,8 @@ fn capture_team_frag_pages() -> Result<(), Box<dyn std::error::Error>> {
             440,
             MenuCapture {
                 next_ride: None,
+                replay_available: true,
+                lan_role: None,
                 account: AccountView::default(),
                 relays: RelaysView::default(),
                 lobby: None,
@@ -8723,6 +8785,8 @@ fn capture_progression_pages() -> Result<(), Box<dyn std::error::Error>> {
             height,
             MenuCapture {
                 next_ride: None,
+                replay_available: true,
+                lan_role: None,
                 account: AccountView::default(),
                 relays: RelaysView::default(),
                 lobby: None,
@@ -8766,6 +8830,8 @@ fn the_mode_selector_is_a_keyboard_radio_set_in_the_skirmish_house_rules_only() 
     let screen = Rect::from_min_size(Pos2::ZERO, vec2(1280., 720.));
     let mut shot = MenuCapture {
         next_ride: None,
+        replay_available: true,
+        lan_role: None,
         account: AccountView::default(),
         relays: RelaysView::default(),
         lobby: None,
@@ -8888,6 +8954,8 @@ fn capture_front_door() -> Result<(), Box<dyn std::error::Error>> {
             720,
             MenuCapture {
                 next_ride: None,
+                replay_available: true,
+                lan_role: None,
                 account: AccountView::default(),
                 relays: RelaysView::default(),
                 lobby: None,
@@ -8917,6 +8985,8 @@ fn capture_front_door() -> Result<(), Box<dyn std::error::Error>> {
         720,
         MenuCapture {
             next_ride: None,
+            replay_available: true,
+            lan_role: None,
             account: AccountView::default(),
             relays: RelaysView::default(),
             lobby: None,

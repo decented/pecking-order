@@ -624,6 +624,8 @@ pub(in crate::ui) mod tests {
     pub(in crate::ui) fn shot(page: Page, account: AccountView) -> MenuCapture<'static> {
         MenuCapture {
             next_ride: None,
+            replay_available: true,
+            lan_role: None,
             account,
             relays: super::RelaysView::default(),
             lobby: None,
@@ -1042,6 +1044,150 @@ pub(in crate::ui) mod tests {
         assert!(!b.iter().any(|l| l == "Add friend"), "{b:?}");
     }
 
+    /// The accessible nodes a page draws at a screen size, with their bounds.
+    fn nodes(shot: &mut MenuCapture<'_>, w: f32, h: f32) -> Vec<(Role, String, Rect)> {
+        let ctx = egui::Context::default();
+        let mut fonts = egui::FontDefinitions::default();
+        let proportional = fonts.families[&FontFamily::Proportional].clone();
+        fonts
+            .families
+            .insert(FontFamily::Name("Display".into()), proportional);
+        ctx.set_fonts(fonts);
+        ctx.enable_accesskit();
+        let blank = ctx.load_texture(
+            "blank",
+            egui::ColorImage::new([1, 1], vec![INK]),
+            Default::default(),
+        );
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(w, h));
+        paint_page(&ctx, screen, shot, &blank);
+        let out = paint_page(&ctx, screen, shot, &blank);
+        out.platform_output
+            .accesskit_update
+            .unwrap()
+            .nodes
+            .iter()
+            .filter(|(_, n)| !matches!(n.role(), Role::Window | Role::GenericContainer))
+            .filter_map(|(_, n)| {
+                let b = n.bounds()?;
+                let label = n.label().unwrap_or_default().to_owned();
+                Some((
+                    n.role(),
+                    label,
+                    Rect::from_min_max(
+                        Pos2::new(b.x0 as f32, b.y0 as f32),
+                        Pos2::new(b.x1 as f32, b.y1 as f32),
+                    ),
+                ))
+            })
+            .collect()
+    }
+
+    /// Results after a four-rider room with one, two or three signed-in
+    /// riders met, with and without a replay, as host and as guest: at every
+    /// supported size each button and accessible node is on screen, none
+    /// overlaps another, and every rider met can be added (on the card, or
+    /// through the collapsed card's button).
+    #[test]
+    fn the_results_met_card_fits_every_screen() -> Result<(), Box<dyn std::error::Error>> {
+        let rules = peck_session::Rules {
+            bots: 3,
+            seats: 4,
+            ..Default::default()
+        };
+        let (game, scores, log) = crate::ui::finished_match(rules, 7)?;
+        let frame = game.snapshot(1001).ok_or("rider")?;
+        let met = [
+            MetRow {
+                name: "Sam Jones".into(),
+                friend: true,
+                added_you: true,
+            },
+            MetRow {
+                name: "Lee".into(),
+                friend: false,
+                added_you: false,
+            },
+            MetRow {
+                name: "Rae".into(),
+                friend: false,
+                added_you: true,
+            },
+        ];
+        for (w, h) in [(1280., 720.), (1080., 648.), (660., 440.)] {
+            for count in 1..=3 {
+                for replay in [true, false] {
+                    for role in [LanRole::Host, LanRole::Guest] {
+                        let mut settings = Settings::default();
+                        let (report, now) =
+                            crate::ui::capture_award(&mut settings, &frame, &scores, &log, false);
+                        let mut s = shot(
+                            Page::Results,
+                            AccountView {
+                                social: crate::ui::SocialView {
+                                    met: met[..count].to_vec(),
+                                    ..social()
+                                },
+                                ..view()
+                            },
+                        );
+                        s.frame = Some(&frame);
+                        s.scores = &scores;
+                        s.kills = log.records();
+                        s.settings = settings;
+                        s.award = Some(report);
+                        s.now = now;
+                        s.xp_seconds = 6.;
+                        s.replay_available = replay;
+                        s.lan_role = Some(role);
+                        let case = format!("{w}x{h}, {count} met, replay {replay}, {role:?}");
+                        let all = nodes(&mut s, w, h);
+                        let screen = Rect::from_min_size(Pos2::ZERO, vec2(w, h)).expand(0.5);
+                        for (role, label, r) in &all {
+                            assert!(
+                                screen.contains_rect(*r),
+                                "{case}: {role:?} {label:?} {r:?} off screen"
+                            );
+                        }
+                        for (i, (ra, la, a)) in all.iter().enumerate() {
+                            for (rb, lb, b) in &all[i + 1..] {
+                                // A blank frame around its own controls (a
+                                // notice row) holds them; it doesn't collide.
+                                let holds = |l: &str, o: &Rect, i: &Rect| {
+                                    l.is_empty() && o.expand(0.5).contains_rect(*i)
+                                };
+                                if holds(la, a, b) || holds(lb, b, a) {
+                                    continue;
+                                }
+                                assert!(
+                                    !a.shrink(0.5).intersects(b.shrink(0.5)),
+                                    "{case}: {ra:?} {la:?} {a:?} overlaps {rb:?} {lb:?} {b:?}"
+                                );
+                            }
+                        }
+                        let labels: Vec<&str> = all.iter().map(|(_, l, _)| l.as_str()).collect();
+                        let collapsed = labels.iter().any(|l| l.ends_with("you met"));
+                        // Without the replay button there is room for all three rows,
+                        // frag medals and all.
+                        assert!(replay || !collapsed, "{case}: collapsed");
+                        if !collapsed {
+                            let adds = labels
+                                .iter()
+                                .filter(|l| **l == "Add friend" || **l == "Add back")
+                                .count();
+                            assert_eq!(adds, count - 1, "{case}: {labels:?}");
+                            assert!(labels.contains(&"Played with"), "{case}: {labels:?}");
+                        }
+                        let replay_shown = labels.contains(&"Watch match replay");
+                        assert_eq!(replay_shown, replay, "{case}");
+                        println!("{case}: {}", if collapsed { "collapsed" } else { "full" });
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
     #[test]
     fn the_friends_page_invites_passes_and_links() {
         let a = AccountView {
@@ -1393,6 +1539,47 @@ pub(in crate::ui) mod tests {
                 (dir.join(format!("{name}.png")), 1280u32, 720u32, s)
             })
             .collect();
+        // Results after a four-rider room with three riders met, standings,
+        // XP card and all: in full without a replay, collapsed with one.
+        let rules = peck_session::Rules {
+            bots: 3,
+            seats: 4,
+            ..Default::default()
+        };
+        let (game, scores, log) = crate::ui::finished_match(rules, 7)?;
+        let frame = game.snapshot(1001).ok_or("rider")?;
+        for (name, w, h, replay, role) in [
+            ("results-met-4p", 1280, 720, false, LanRole::Host),
+            ("results-met-4p-replay", 1280, 720, true, LanRole::Host),
+            (
+                "results-met-4p-guest-660x440",
+                660,
+                440,
+                false,
+                LanRole::Guest,
+            ),
+        ] {
+            let mut settings = Settings::default();
+            let (report, now) =
+                crate::ui::capture_award(&mut settings, &frame, &scores, &log, false);
+            let mut s = shot(
+                Page::Results,
+                AccountView {
+                    social: social(),
+                    ..view()
+                },
+            );
+            s.frame = Some(&frame);
+            s.scores = &scores;
+            s.kills = log.records();
+            s.settings = settings;
+            s.award = Some(report);
+            s.now = now;
+            s.xp_seconds = 6.;
+            s.replay_available = replay;
+            s.lan_role = Some(role);
+            shots.push((dir.join(format!("{name}.png")), w, h, s));
+        }
         capture_menus(&mut shots)
     }
 }

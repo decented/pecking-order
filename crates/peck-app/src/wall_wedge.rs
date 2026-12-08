@@ -94,12 +94,34 @@ const SADDLE_CLEAR: f32 = 2.4;
 /// The most the saddle eye leans back (m), and how far up it rises per metre back.
 const SADDLE_BACK: f32 = 1.5;
 const SADDLE_RISE: f32 = 0.3;
+/// On foot: the view kept clear before a wall (m), and the most the eye
+/// steps back from it (m).
+const FOOT_CLEAR: f32 = 1.;
+const FOOT_BACK: f32 = 0.5;
 
 /// How far the saddle eye at `eye` (game coordinates), looking along `yaw`,
 /// should lean back and rise to keep [`SADDLE_CLEAR`] of view before a wall:
 /// (back, up), both zero in the open. It grows smoothly as the wall comes
 /// closer, and never backs into anything behind or above.
 pub fn clearance(map: peck_session::ArenaId, eye: Vec3, yaw: i16) -> (f32, f32) {
+    lean(map, eye, yaw, SADDLE_CLEAR, SADDLE_BACK, SADDLE_RISE)
+}
+
+/// How far the eye of a rider on foot should step back from a wall it walks
+/// into (m): a smaller lean than the saddle's, with no rise, so the view
+/// shows the wall rather than the inside of it.
+pub fn foot_clearance(map: peck_session::ArenaId, eye: Vec3, yaw: i16) -> f32 {
+    lean(map, eye, yaw, FOOT_CLEAR, FOOT_BACK, 0.).0
+}
+
+fn lean(
+    map: peck_session::ArenaId,
+    eye: Vec3,
+    yaw: i16,
+    clear: f32,
+    most_back: f32,
+    rise: f32,
+) -> (f32, f32) {
     #[cfg(test)]
     if NO_CLEARANCE.load(std::sync::atomic::Ordering::Relaxed) {
         return (0., 0.);
@@ -123,17 +145,17 @@ pub fn clearance(map: peck_session::ArenaId, eye: Vec3, yaw: i16) -> (f32, f32) 
                 .direction()
             })
         })
-        .filter_map(|way| map.trace(eye, way * SADDLE_CLEAR, 0., 0.))
+        .filter_map(|way| map.trace(eye, way * clear, 0., 0.))
         .map(|(t, _)| t)
         .reduce(f32::min);
     let Some(t) = nearest else {
         return (0., 0.);
     };
-    let mut back = (SADDLE_CLEAR * (1. - t)).min(SADDLE_BACK);
+    let mut back = (clear * (1. - t)).min(most_back);
     if let Some((t, _)) = map.trace(eye, -ahead * (back + 0.3), 0., 0.) {
         back = ((back + 0.3) * t - 0.3).max(0.);
     }
-    let mut up = back * SADDLE_RISE;
+    let mut up = back * rise;
     let from = eye - ahead * back;
     if let Some((t, _)) = map.trace(from, Vec3::Y * (up + 0.2), 0., 0.) {
         up = ((up + 0.2) * t - 0.2).max(0.);
@@ -270,6 +292,30 @@ mod tests {
             last = back;
         }
         assert!(grew, "never met a wall");
+    }
+
+    /// A rider on foot 0.3 m from The Coop's outer wall: the eye steps back,
+    /// no more than half a metre and into nothing; in the open it stays put.
+    #[test]
+    fn the_eye_on_foot_steps_back_off_a_wall() {
+        let mut r = Rider::spawn_for(ArenaId::Coop, 1, 0);
+        r.kit.foot_ticks = 60;
+        let yaw = r.yaw;
+        let ahead = Input {
+            yaw,
+            ..Default::default()
+        }
+        .direction();
+        let eye = r.eye();
+        assert_eq!(foot_clearance(ArenaId::Coop, eye, yaw), 0.);
+        let reach = 200.;
+        let (t, _) = ArenaId::Coop
+            .trace(eye, ahead * reach, 0., 0.)
+            .expect("a wall ahead of the spawn");
+        let near = eye + ahead * (reach * t - 0.3);
+        let back = foot_clearance(ArenaId::Coop, near, yaw);
+        assert!(back > 0.1 && back <= FOOT_BACK, "{back}");
+        assert!(ArenaId::Coop.trace(near, -ahead * back, 0., 0.).is_none());
     }
 
     #[test]

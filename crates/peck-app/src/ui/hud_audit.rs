@@ -130,6 +130,8 @@ fn draw_page_ctx(
     let screen = Rect::from_min_size(Pos2::ZERO, vec2(1280., 720.));
     let mut shot = MenuCapture {
         next_ride: None,
+        replay_available: true,
+        lan_role: None,
         account,
         relays: RelaysView::default(),
         lobby: None,
@@ -530,6 +532,8 @@ fn hud_shot<'a>(
         720,
         MenuCapture {
             next_ride: None,
+            replay_available: true,
+            lan_role: None,
             account: AccountView::default(),
             relays: RelaysView::default(),
             lobby: None,
