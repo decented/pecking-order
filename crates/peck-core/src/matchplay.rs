@@ -397,17 +397,23 @@ pub fn team_totals(scores: impl IntoIterator<Item = ScoreEntry>) -> (i32, i32) {
 /// sent one, so no recording changes.
 pub const MIXED_FIELD: u8 = 3;
 /// The Ride ramp, bottom to top, as (bots, [`Rules::difficulty`]): three
-/// Rookies, then four, five and six bots of a [`MIXED_FIELD`], then seven
-/// Club bots. Each rung adds one bot and, from the second, one Club bot in
-/// two. `PROBE=ramp` checks that a newcomer who never fires dies at most
-/// half a time a minute more on each rung (v59: 0.77, 1.14, 1.53, 1.85 and
-/// 2.21 a minute), and that every rung's matches end on target in four to
-/// eight minutes.
-pub const RIDE_RAMP: [(u8, u8); 5] = [
+/// Rookies, then fields with more Club bots a rung at a time, then seven
+/// Club bots. `PROBE=ramp` checks that a newcomer who never fires dies at
+/// most half a time a minute more on each rung, and that every rung's
+/// matches end on target in four to eight minutes.
+///
+/// Re-tuned for v60, which made Club bots deadlier: the stand-in's deaths
+/// a minute measured 1.02, 1.31, 1.48, 1.80, 2.05, 2.23 and 2.52, so every
+/// step is at most about a third of a death a minute. Fewer rungs left a
+/// gap of 0.43 or more somewhere (a half-and-half field stays near 1.5-1.7
+/// whatever its size), so the climb takes six good Rides.
+pub const RIDE_RAMP: [(u8, u8); 7] = [
     (3, 0),
+    (3, MIXED_HEAVY),
     (4, MIXED_FIELD),
-    (5, MIXED_FIELD),
-    (6, MIXED_FIELD),
+    (4, MIXED_HEAVY),
+    (5, MIXED_HEAVY),
+    (6, MIXED_HEAVY),
     (7, 1),
 ];
 /// [`Rules::difficulty`] on an arena: Basic training's cooperative Rookie.
@@ -415,6 +421,12 @@ pub const RIDE_RAMP: [(u8, u8); 5] = [
 /// never pecks, jousts or grabs a gadget, so a newcomer can try each move
 /// on it.
 pub const TRAINER: u8 = 4;
+/// [`Rules::difficulty`] on an arena: a Club-heavy mixed field, two Club
+/// bots to every Rookie (Club, Club, Rookie in turn). It plays to the Club
+/// target. The ramp's upper rungs use it: under v60 Club bots are deadlier
+/// and a half-and-half field stayed flat (1.48-1.66 deaths a minute for
+/// four to six bots) below seven Club bots' 2.52.
+pub const MIXED_HEAVY: u8 = 5;
 /// The level a field's target is sized for (see [`score_target_at`]):
 /// 0 Rookie, 1 Club, 2 Pro, or [`MIXED_LEVEL`]. The trainer plays to the
 /// Rookie target.
@@ -422,6 +434,7 @@ pub fn field_level(map: ArenaId, difficulty: u8) -> u8 {
     match difficulty {
         TRAINER if !gallery::is_course(map) => 0,
         MIXED_FIELD if !gallery::is_course(map) => MIXED_LEVEL,
+        MIXED_HEAVY if !gallery::is_course(map) => 1,
         d => d.min(2),
     }
 }
@@ -1452,6 +1465,7 @@ impl Game {
         }
         match d {
             MIXED_FIELD => u32::from(id.saturating_sub(1001) % 2 == 1),
+            MIXED_HEAVY => u32::from(id.saturating_sub(1001) % 3 != 2),
             TRAINER => 0,
             _ => u32::from(d.min(2)),
         }

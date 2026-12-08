@@ -4834,10 +4834,10 @@ mod training_flow_tests {
         // Second: up, and the results card says so.
         assert_eq!(s.record_ride(2, 4), ui::RampMove::Up);
         assert_eq!(s.ride_rung(), 1);
-        assert_eq!(s.ride_field_label(), "4 MIXED BOTS");
+        assert_eq!(s.ride_field_label(), "3 MIXED BOTS");
         assert_eq!(
             s.next_ride_line(ui::RampMove::Up),
-            "Next Ride: 4 MIXED BOTS · up a step"
+            "Next Ride: 3 MIXED BOTS · up a step"
         );
         // One last place: stays; a middling finish resets the count.
         s.record_ride(6, 6);
@@ -4846,16 +4846,16 @@ mod training_flow_tests {
         assert_eq!(s.ride_rung(), 1);
         assert_eq!(
             s.next_ride_line(ui::RampMove::Stay),
-            "Next Ride: 4 MIXED BOTS · last again steps down"
+            "Next Ride: 3 MIXED BOTS · last again steps down"
         );
         // Two last places in a row: down.
         assert_eq!(s.record_ride(6, 6), ui::RampMove::Down);
         assert_eq!(s.ride_rung(), 0);
         // Wins climb to the top and stay there.
-        for _ in 0..6 {
+        for _ in 0..8 {
             s.record_ride(1, 8);
         }
-        assert_eq!(s.ride_rung(), 4);
+        assert_eq!(s.ride_rung(), 6);
         assert_eq!(s.ride_field(), (7, 1));
         assert_eq!(s.ride_field_label(), "7 CLUB BOTS");
         assert_eq!(s.record_ride(1, 8), ui::RampMove::Stay);
@@ -4865,7 +4865,7 @@ mod training_flow_tests {
         );
         // A ramp step survives a save.
         let saved: Settings = serde_json::from_str(&serde_json::to_string(&s).unwrap()).unwrap();
-        assert_eq!(saved.ride_rung(), 4);
+        assert_eq!(saved.ride_rung(), 6);
     }
 
     #[test]

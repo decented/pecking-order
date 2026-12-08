@@ -70,3 +70,22 @@ fn the_trainer_trots_never_pecks_jousts_or_grabs_and_spares_a_rider_on_foot() {
     assert!(top < SpeedBand::GALLOP, "top {top}");
     assert!(fired > 0 && fired < mounted / 2, "{fired} of {mounted}");
 }
+
+#[test]
+fn a_club_heavy_field_runs_club_club_rookie_and_plays_to_the_club_target() {
+    let rules = Rules {
+        bots: 6,
+        difficulty: MIXED_HEAVY,
+        twists: Twists::STANDARD,
+        ..Rules::default()
+    };
+    let game = Game::new(rules, 3);
+    let skills: Vec<u32> = (1001..1007).map(|id| game.bot_skill(id)).collect();
+    assert_eq!(skills, [1, 1, 0, 1, 1, 0]);
+    assert_eq!(game.bot_level(), Some(1));
+    assert_eq!(field_level(ArenaId::GorgeRun, MIXED_HEAVY), 2);
+    // The ramp never drops a bot on the way up.
+    for pair in RIDE_RAMP.windows(2) {
+        assert!(pair[1].0 >= pair[0].0, "{pair:?}");
+    }
+}
