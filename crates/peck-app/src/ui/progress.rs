@@ -103,7 +103,7 @@ pub(super) fn xp_card(
     progress: &Progress,
     seconds: f32,
     reduce_motion: bool,
-) {
+) -> f32 {
     let a = filled(seconds, reduce_motion);
     let gain = report.gain();
     let shown = report.xp_before + (gain as f32 * a).round() as u32;
@@ -327,6 +327,7 @@ pub(super) fn xp_card(
         }
     }
     p.announce(card, egui::Id::new("rider xp card"), &spoken);
+    top + height
 }
 
 /// Level, title and this week's challenges, on the main menu.

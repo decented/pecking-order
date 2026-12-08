@@ -429,53 +429,113 @@ pub(super) fn friend_link_menu(p: &mut Panel<'_>, base: f32, a: &AccountView) ->
     None
 }
 
-/// The signed-in riders of this room or match, each with Add friend.
-/// Returns the height used.
+/// The met card's title strip, one rider row, and the "Played with" strip
+/// under the rows.
+const MET_HEAD: f32 = 26.;
+const MET_ROW: f32 = 30.;
+const MET_FOOT: f32 = 34.;
+/// A collapsed met card, or the lone "Played with" button.
+const MET_BUTTON: f32 = 41.;
+
+/// The height the met card takes in full; 0 when it has nothing to show.
+pub(super) fn met_card_height(a: &AccountView) -> f32 {
+    if a.name.is_none() {
+        0.
+    } else if a.social.met.is_empty() {
+        if a.social.played.is_empty() {
+            0.
+        } else {
+            MET_BUTTON
+        }
+    } else {
+        MET_HEAD + a.social.met.len().min(3) as f32 * MET_ROW + MET_FOOT
+    }
+}
+
+/// The signed-in riders of this room or match, each with Add friend, and
+/// "Played with" under them. When the card doesn't fit in `room` it
+/// collapses to one "N riders you met" button that opens Played with; when
+/// not even that fits it draws nothing. Returns the height used.
 pub(super) fn met_card(
     p: &mut Panel<'_>,
     x: f32,
     y: f32,
     w: f32,
+    room: f32,
     a: &AccountView,
 ) -> (f32, Option<Choice>) {
     let rows = &a.social.met;
-    if a.name.is_none() {
+    let full = met_card_height(a);
+    if full == 0. || room < MET_BUTTON {
         return (0., None);
     }
     if rows.is_empty() {
         // Nobody signed in here: the list of everyone else played with.
-        if a.social.played.is_empty() {
-            return (0., None);
-        }
         let open = p.button(x, y, w, "Played with", false);
-        return (46., open.then_some(Choice::PlayedWith));
+        return (MET_BUTTON, open.then_some(Choice::PlayedWith));
+    }
+    if full > room {
+        let label = match rows.len() {
+            1 => "1 rider you met".to_owned(),
+            n => format!("{n} riders you met"),
+        };
+        let open = p
+            .button_with_id(egui::Id::new("met collapsed"), x, y, w, &label, false)
+            .clicked();
+        return (MET_BUTTON, open.then_some(Choice::PlayedWith));
     }
     let shown = rows.len().min(3);
-    let h = 40. + shown as f32 * 46.;
-    p.ui.painter().rect_filled(p.rect(x, y, w, h), 3., INK);
-    p.text(x + 12., y + 10., 14., "RIDERS YOU MET", MINT, true);
+    p.ui.painter().rect_filled(p.rect(x, y, w, full), 3., INK);
+    p.text(x + 12., y + 7., 14., "RIDERS YOU MET", MINT, true);
     let mut chosen = None;
-    if p
-        .button_with_id(egui::Id::new("met played with"), x + w - 130., y + 4., 118., "Played with", false)
-        .clicked()
-    {
-        chosen = Some(Choice::PlayedWith);
-    }
+    let button_w = 118.;
+    let button_x = x + w - 12. - button_w;
     for (i, r) in rows.iter().enumerate().take(shown) {
-        let ry = y + 38. + i as f32 * 46.;
+        let ry = y + MET_HEAD + i as f32 * MET_ROW;
         let name = crate::account::clean(&r.name);
-        p.text(x + 12., ry + 10., 16., &name, PAPER, false);
-        let label = if r.added_you { "Add back" } else { "Add friend" };
+        // The name and "Friend" share a line, level with the row's button
+        // (the display face sits lower, so it starts higher).
+        p.text(x + 12., ry + 4., 16., &name, PAPER, false);
+        let label = if r.added_you {
+            "Add back"
+        } else {
+            "Add friend"
+        };
         if r.friend {
-            p.text(x + w - 110., ry + 10., 15., "Friend", MINT, true);
+            p.text(button_x + 13., ry + 2., 16., "Friend", MINT, true);
+            p.accessible_label(
+                p.rect(x + 12., ry, w - 24., 26.),
+                egui::Id::new(("met friend", i)),
+                &format!("{name}, friend"),
+            );
         } else if p
-            .button_with_id(egui::Id::new(("add friend", i)), x + w - 130., ry, 118., label, r.added_you)
+            .small_button(
+                egui::Id::new(("add friend", i)),
+                button_x,
+                ry,
+                button_w,
+                label,
+                r.added_you,
+            )
             .clicked()
         {
             chosen = Some(Choice::AddFriend(i));
         }
     }
-    (h, chosen)
+    let foot = y + MET_HEAD + shown as f32 * MET_ROW + 2.;
+    if p.small_button(
+        egui::Id::new("met played with"),
+        x + 12.,
+        foot,
+        w - 24.,
+        "Played with",
+        false,
+    )
+    .clicked()
+    {
+        chosen = Some(Choice::PlayedWith);
+    }
+    (full, chosen)
 }
 
 /// My Keeps: the Keeps this player can go back to.
