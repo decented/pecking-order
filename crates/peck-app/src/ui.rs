@@ -44,7 +44,7 @@ use garage::garage_menu;
 pub mod account;
 pub use account::{AccountView, ContactRow, InviteRow};
 pub mod friends;
-pub use friends::{FriendRow, KeepRow, MetRow, SocialView};
+pub use friends::{FriendRow, KeepRow, MetRow, PlayedRow, PlayedStatus, SocialView};
 pub mod relays;
 pub use relays::RelaysView;
 const PICKUP_MARKER_HEIGHT: f32 = 1.65;
@@ -84,6 +84,8 @@ pub enum Page {
     Friends,
     /// A friend link opened here: send your details?
     FriendLink,
+    /// Played with: riders shared a match with, each with Add friend.
+    PlayedWith,
     /// My Keeps: Keeps this player can rejoin.
     Keeps,
     /// The passes this player's own Keep gives out.
@@ -233,6 +235,13 @@ pub enum Choice {
     /// Give the friend at this place a personal pass, and copy it.
     PassForFriend(usize),
     RemoveFriend(usize),
+    /// The Played with page.
+    PlayedWith,
+    /// Add the rider at this place on Played with as a friend.
+    AddPlayed(usize),
+    /// Take the rider at this place off Played with.
+    ForgetPlayed(usize),
+    ClearPlayed,
     /// My Keeps.
     Keeps,
     JoinKeep(usize),
@@ -1844,6 +1853,7 @@ pub fn paint(ui: &mut Ui, m: Menu<'_>) -> Option<Choice> {
                 Page::Relays => "RELAYS",
                 Page::Friends => "FRIENDS",
                 Page::FriendLink => "FRIEND LINK",
+                Page::PlayedWith => "PLAYED WITH",
                 Page::Keeps => "MY KEEPS",
                 Page::Passes => "KEEP PASSES",
                 Page::Waiting => "ROOM LOBBY",
@@ -2352,6 +2362,7 @@ pub fn paint(ui: &mut Ui, m: Menu<'_>) -> Option<Choice> {
                     return friends::friends_menu(&mut p, screen, base, m.account, m.address);
                 }
                 Page::FriendLink => return friends::friend_link_menu(&mut p, base, m.account),
+                Page::PlayedWith => return friends::played_menu(&mut p, screen, base, m.account),
                 Page::Keeps => {
                     return friends::keeps_menu(&mut p, screen, base, m.account, m.address);
                 }

@@ -22,6 +22,25 @@ pub struct MetRow {
     pub friend: bool,
 }
 
+/// Someone on Played with: shared a match, friend or not.
+#[derive(Clone, Debug, PartialEq)]
+pub struct PlayedRow {
+    pub name: String,
+    /// "3 matches · 2 days ago".
+    pub detail: String,
+    pub status: PlayedStatus,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum PlayedStatus {
+    /// Not a friend: Add friend.
+    Add,
+    /// Already a friend here.
+    Friend,
+    /// They used your friend link and wait for you (the hello at this place).
+    AskedYou(usize),
+}
+
 /// A saved Keep, as My Keeps lists it.
 #[derive(Clone, Debug, PartialEq)]
 pub struct KeepRow {
@@ -35,6 +54,8 @@ pub struct KeepRow {
 pub struct SocialView {
     pub friends: Vec<FriendRow>,
     pub met: Vec<MetRow>,
+    /// Played with, newest first.
+    pub played: Vec<PlayedRow>,
     /// Names of people who used one of your friend links, waiting for Add.
     pub hellos: Vec<String>,
     /// The friend link you just made, as the line to copy.
@@ -215,7 +236,7 @@ pub(super) fn friends_menu(
         screen,
         base,
         "FRIENDS",
-        "No friends yet. After a match, Add friend puts a signed-in rider here.",
+        "No friends yet. Add riders from Played with after a match, or send a friend link.",
         s.friends.len(),
         |u, i, scale| {
             let f = &s.friends[i];
@@ -244,8 +265,99 @@ pub(super) fn friends_menu(
     if chosen.is_some() {
         return chosen;
     }
-    if p.button(40., base + 570., bw, "Back", false) {
+    if p.button(40., base + 570., 145., "Back", false) {
         return Some(Choice::Back);
+    }
+    if p.button(192., base + 570., 145., "Played with", false) {
+        return Some(Choice::PlayedWith);
+    }
+    None
+}
+
+/// Played with: everyone you've shared a match with, newest first, each with
+/// Add friend. On this computer only; it grants nothing.
+pub(super) fn played_menu(p: &mut Panel<'_>, screen: Rect, base: f32, a: &AccountView) -> Option<Choice> {
+    let s = &a.social;
+    let bw = 297.;
+    let mut y = base + 150.;
+    if let Some(notice) = &a.notice {
+        y += para(p, 40., y, 400., 15., notice, ORANGE) + 10.;
+    }
+    if a.name.is_none() {
+        para(p, 40., y, 400., 16., "Sign in with My Signet to keep a list of the riders you've played with.", PAPER);
+        if p.primary_button(40., y + 70., bw, "Sign in") {
+            return Some(Choice::Account);
+        }
+        if p.button(40., base + 570., bw, "Back", false) {
+            return Some(Choice::Back);
+        }
+        return None;
+    }
+    y += para(
+        p,
+        40.,
+        y,
+        400.,
+        15.,
+        "The signed-in riders you've shared a match with, newest first. Nobody becomes a friend by playing: tap Add friend for the ones you liked.",
+        PAPER,
+    ) + 10.;
+    y += para(
+        p,
+        40.,
+        y,
+        400.,
+        13.,
+        "This list stays on this computer. It shares nothing and lets nobody invite you.",
+        MINT,
+    ) + 16.;
+    if !s.played.is_empty() && p.confirm_button(40., y, bw, "Clear the list", "Again: clear it") {
+        return Some(Choice::ClearPlayed);
+    }
+    let chosen = list_card(
+        p,
+        screen,
+        base,
+        "PLAYED WITH",
+        "Nobody yet. Signed-in riders you share a match with appear here.",
+        s.played.len(),
+        |u, i, scale| {
+            let r = &s.played[i];
+            let name = crate::account::clean(&r.name);
+            u.set_min_height(42. * scale);
+            u.vertical(|u| {
+                u.set_width(150. * scale);
+                u.add(egui::Label::new(egui::RichText::new(&name).size(15. * scale).color(PAPER)).truncate());
+                u.label(egui::RichText::new(&r.detail).size(12. * scale).color(MINT));
+            });
+            let picked = match r.status {
+                PlayedStatus::Friend => {
+                    u.allocate_ui_with_layout(vec2(110., 26.) * scale, egui::Layout::left_to_right(egui::Align::Center), |u| {
+                        u.set_width(110. * scale);
+                        u.label(egui::RichText::new("Friend").size(14. * scale).color(MINT).strong());
+                    });
+                    None
+                }
+                PlayedStatus::AskedYou(h) => {
+                    row_button(u, scale, 110., "Add back", &name).then_some(Choice::AcceptHello(h))
+                }
+                PlayedStatus::Add => row_button(u, scale, 110., "Add friend", &name).then_some(Choice::AddPlayed(i)),
+            };
+            if picked.is_some() {
+                return picked;
+            }
+            row_confirm(u, scale, 64., egui::Id::new(("forget played", i)), "Remove", &name)
+                .then_some(Choice::ForgetPlayed(i))
+        },
+    );
+    if chosen.is_some() {
+        return chosen;
+    }
+    if p.button(40., base + 570., 145., "Back", false) {
+        return Some(Choice::Back);
+    }
+    if p.button(192., base + 570., 145., "Friends", false) {
+        return Some(Choice::Friends);
     }
     None
 }
@@ -298,16 +410,30 @@ pub(super) fn met_card(
     a: &AccountView,
 ) -> (f32, Option<Choice>) {
     let rows = &a.social.met;
-    if rows.is_empty() || a.name.is_none() {
+    if a.name.is_none() {
         return (0., None);
     }
+    if rows.is_empty() {
+        // Nobody signed in here: the list of everyone else played with.
+        if a.social.played.is_empty() {
+            return (0., None);
+        }
+        let open = p.button(x, y, w, "Played with", false);
+        return (46., open.then_some(Choice::PlayedWith));
+    }
     let shown = rows.len().min(3);
-    let h = 30. + shown as f32 * 46.;
+    let h = 40. + shown as f32 * 46.;
     p.ui.painter().rect_filled(p.rect(x, y, w, h), 3., INK);
-    p.text(x + 12., y + 6., 14., "RIDERS YOU MET", MINT, true);
+    p.text(x + 12., y + 10., 14., "RIDERS YOU MET", MINT, true);
     let mut chosen = None;
+    if p
+        .button_with_id(egui::Id::new("met played with"), x + w - 130., y + 4., 118., "Played with", false)
+        .clicked()
+    {
+        chosen = Some(Choice::PlayedWith);
+    }
     for (i, r) in rows.iter().enumerate().take(shown) {
-        let ry = y + 28. + i as f32 * 46.;
+        let ry = y + 38. + i as f32 * 46.;
         let name = crate::account::clean(&r.name);
         p.text(x + 12., ry + 10., 16., &name, PAPER, false);
         if r.friend {
