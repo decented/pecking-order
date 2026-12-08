@@ -591,6 +591,10 @@ pub(crate) fn move_drafting(
         10.
     };
     let taper = |speed: f32| ((limit_speed - speed) / taper_range).clamp(0., 1.);
+    let start = r.pos;
+    // Rules v60: a glance from a trot keeps a trot, and on The Coop the
+    // outer lip turns a mounted bird back along the bank.
+    let arena = glance && schema >= crate::ARENA_VERSION;
     let a = i.yaw_rad();
     let (s, c) = (libm::sinf(a), libm::cosf(a));
     let forward = Vec3::new(s, 0., c);
@@ -763,7 +767,7 @@ pub(crate) fn move_drafting(
             let before = r.vel;
             r.vel -= n * r.vel.dot(n).min(0.);
             if glance && r.kit.foot_ticks == 0 && n.y < 0.68 && n.y > -0.5 {
-                glance_off(r, before, n, wish, i.forward > 0, struck);
+                glance_off(r, before, n, wish, i.forward > 0, struck, arena.then_some(speed_before_contact));
                 struck = Some(n);
             }
             if n.y > 0.68 {
@@ -783,8 +787,11 @@ pub(crate) fn move_drafting(
         let lost = (unseparated - r.vel).with_y(0.);
         if lost.length_squared() > 0.25 {
             let n = -lost.normalize();
-            glance_off(r, unseparated, n, wish, i.forward > 0, struck);
+            glance_off(r, unseparated, n, wish, i.forward > 0, struck, arena.then_some(speed_before_contact));
         }
+    }
+    if arena && map == ArenaId::Coop && r.kit.foot_ticks == 0 {
+        hold_to_oval(r, start, wish, i.forward > 0, height, speed_before_contact);
     }
     let horizontal = r.speed();
     let limit = if horizontal > speed_before_contact {
@@ -798,7 +805,8 @@ pub(crate) fn move_drafting(
         r.vel.z *= limit / horizontal;
     }
     if schema >= 17 && map == ArenaId::Coop {
-        crate::coop_return::move_rider(r, spring_takeoff, schema);
+        let along_oval = arena && r.kit.foot_ticks == 0;
+        crate::coop_return::move_rider(r, spring_takeoff, schema, along_oval);
     }
     hold(r);
     r.prev = i.buttons;
@@ -822,6 +830,10 @@ pub const GLANCE_FLOOR: f32 = 4.;
 /// wall, towards the side it was already sliding, else where it was driven.
 /// In a corner, where `struck` is the wall met earlier this tick, it runs
 /// out away from that wall rather than back into it.
+/// From v60 (`trot`, the speed the bird had this tick before any contact)
+/// the glance keeps up to a trot ([`SpeedBand::TROT`]) of the speed it met
+/// the wall with, so a rider who was firing still can, but never more than
+/// it had: sliding down a steep face must not turn the fall into speed.
 fn glance_off(
     r: &mut Rider,
     before: Vec3,
@@ -829,13 +841,24 @@ fn glance_off(
     wish: Vec3,
     driving: bool,
     struck: Option<Vec3>,
+    trot: Option<f32>,
 ) {
     let Some(wall) = Vec3::new(n.x, 0., n.z).try_normalize() else {
         return;
     };
     let incoming = Vec3::new(before.x, 0., before.z).length();
     let pushing = driving && wish.dot(wall) < -0.5;
-    let mut keep = (incoming * GLANCE_KEEP).max(incoming.min(GLANCE_FLOOR));
+    // A sloping face (the infield mound) keeps the v59 floor: a bird on it is
+    // pulled along by its fall, not stopped.
+    let floor = if trot.is_some() && n.y.abs() < 0.3 {
+        SpeedBand::TROT
+    } else {
+        GLANCE_FLOOR
+    };
+    let mut keep = (incoming * GLANCE_KEEP).max(incoming.min(floor));
+    if let Some(was) = trot {
+        keep = keep.min(was);
+    }
     if pushing {
         keep = keep.max(GLANCE_FLOOR);
     }
@@ -857,6 +880,36 @@ fn glance_off(
     }
     r.vel.x = tangent.x * keep;
     r.vel.z = tangent.z * keep;
+}
+
+/// Rules v60: a mounted bird that would cross The Coop's outer lip this tick,
+/// from `start` inside it, is put back on the lip and glances along it like
+/// any wall. The service lane stays for riders on foot and for the springs
+/// that throw a mounted bird back in.
+fn hold_to_oval(r: &mut Rider, start: Vec3, wish: Vec3, driving: bool, height: f32, speed: f32) {
+    use crate::coop_return::{LIP, radial};
+    let was = radial(start);
+    let now = radial(r.pos);
+    if r.pos.y > 12. || was.length_squared() > LIP * LIP || now.length_squared() <= LIP * LIP {
+        return;
+    }
+    let out = now.normalize();
+    r.pos -= out * (now.length() - (LIP - 0.01));
+    let n = -out;
+    let before = r.vel;
+    r.vel -= n * r.vel.dot(n).min(0.);
+    glance_off(r, before, n, wish, driving, None, Some(speed));
+    // Back on the bank, which falls away inward: keep a bird that was
+    // running on it on the ground, so it can still drive along the lip.
+    let lift = Vec3::Y * 0.6;
+    if r.vel.y <= 0.5
+        && let Some((t, ground)) = ArenaId::Coop.trace(r.pos + lift, -lift * 2., RADIUS, height)
+        && ground.y > 0.68
+    {
+        r.pos.y += 0.6 - 1.2 * t + 0.001;
+        r.vel.y = r.vel.y.min(0.);
+        r.grounded = true;
+    }
 }
 
 fn step_up(map: ArenaId, origin: Vec3, delta: Vec3, height: f32) -> Option<Vec3> {

@@ -62,7 +62,7 @@ pub use cake::{
     CAKE_TARGET_TICKS, CAKE_TOUCH, CAKE_VERSION, CakeEvent, CakeEventKind, CakeView,
     cake_reset_ticks, cake_spawns, cake_target_points, cake_target_ticks,
 };
-pub const VERSION: u8 = 59;
+pub const VERSION: u8 = 60;
 /// Rules v58: the joust as a house rule under kills ([`Twists::JOUST`]), a
 /// slipstream that reaches the redline under Breakaway
 /// ([`crate::SLIPSTREAM_TOP`]), and a speed-kills target sized by the bots'
@@ -71,6 +71,11 @@ pub const ROUND_11_VERSION: u8 = 58;
 /// Rules v59 (round 12): under Breakaway a wall is a glance, not a dead
 /// stop, and a rider starts and comes back down the longest straight.
 pub const GLANCE_VERSION: u8 = 59;
+/// Rules v60 (round 13): on The Coop a mounted Breakaway bird glances off
+/// the oval's outer lip instead of riding over it into the service lane, a
+/// glance from a trot or faster keeps a trot, and a spring throws a mounted
+/// bird onto the racing line, running along the oval.
+pub const ARENA_VERSION: u8 = 60;
 /// Whether the standard rules include the joust ([`Twists::JOUST`]). On,
 /// because with it eight Club bots lower the beak about 14 times a minute,
 /// jousts make about 15% of kills and Laser Eyes under 60% of scoring hits,
@@ -1797,6 +1802,9 @@ impl Game {
             })
             .collect();
         let breakaway = self.breakaway_on();
+        // From v60 Basic training's Rookie keeps its own easing off: the
+        // Breakaway bot steering below otherwise holds every bot at a run.
+        let trainer_eases = self.trainer() && self.schema >= ARENA_VERSION;
         for (id, (mut input, mind)) in brains {
             let map = self.rules.map;
             let s = self.seats.get_mut(&id).unwrap();
@@ -1804,7 +1812,11 @@ impl Game {
                 input.buttons &= !(FIRE | crate::MELEE);
             }
             if breakaway {
+                let easing = trainer_eases && input.forward <= 0;
                 input = bot_breakaway_input(&s.r, input);
+                if easing {
+                    input.forward = 0;
+                }
                 // A gallop builds on the ground: hop only over what's ahead.
                 let r = s.r;
                 if r.kit.foot_ticks == 0 && input.buttons & JUMP != 0 {
@@ -2463,6 +2475,9 @@ mod joust_tests;
 #[cfg(test)]
 #[path = "round_12_tests.rs"]
 mod round_12_tests;
+#[cfg(test)]
+#[path = "round_13_tests.rs"]
+mod round_13_tests;
 #[cfg(test)]
 #[path = "gauge_tests.rs"]
 mod gauge_tests;
