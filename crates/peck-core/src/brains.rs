@@ -1220,10 +1220,7 @@ impl Game {
         }
         if jousting && mind.vitality != SHIELDED {
             buttons = (buttons & !FIRE) | MELEE;
-        } else if early
-            && s.joust
-                .is_some_and(|j| j.held + 2 >= crate::COUCH_TICKS)
-        {
+        } else if early && s.joust.is_some_and(|j| j.held + 2 >= crate::COUCH_TICKS) {
             // From v60 a peck is a tap: held on, it would lower the beak
             // close in, a joust nobody could see coming.
             buttons &= !MELEE;

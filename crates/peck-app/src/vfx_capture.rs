@@ -924,9 +924,7 @@ fn capture_slipstream_scene() -> Result<()> {
         ("off-axis-12m", Vec3::new(10.4, 0., 6.)),
     ] {
         let mut snap = base.clone();
-        snap.others[0].xyz = (snap.own.pos + ahead)
-            .to_array()
-            .map(|c| (c * 128.) as i16);
+        snap.others[0].xyz = (snap.own.pos + ahead).to_array().map(|c| (c * 128.) as i16);
         snap.drafting = in_slipstream(&snap.own, snap.others.iter().filter_map(Wake::of));
         let shown = crate::rider_cues::drafting(&snap);
         let with = render(&snap)?;

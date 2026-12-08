@@ -127,13 +127,7 @@ impl RiderPredictor {
         if self.breakaway {
             if self.hidden_draft {
                 crate::movement::move_breakaway_drafting(
-                    world.map,
-                    r,
-                    i,
-                    practice,
-                    VERSION,
-                    None,
-                    !practice,
+                    world.map, r, i, practice, VERSION, None, !practice,
                 );
             } else {
                 crate::movement::move_breakaway_among(world.map, r, i, practice, others);

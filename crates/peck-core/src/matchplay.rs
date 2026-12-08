@@ -400,6 +400,21 @@ pub const MIXED_FIELD: u8 = 3;
 /// never pecks, jousts or grabs a gadget, so a newcomer can try each move
 /// on it.
 pub const TRAINER: u8 = 4;
+/// A bot's intent as Breakaway riding: steering by the bird, and a hop only
+/// over what's ahead, since a gallop builds on the ground.
+fn bot_ride(map: ArenaId, r: &Rider, input: Input) -> Input {
+    let mut input = bot_breakaway_input(r, input);
+    if r.kit.foot_ticks == 0 && input.buttons & JUMP != 0 {
+        let ahead = r.vel.with_y(0.).normalize_or_zero() * (2. + r.speed() * 0.25);
+        let blocked = map
+            .trace(r.pos + Vec3::Y * 0.3, ahead, RADIUS, 1.)
+            .is_some();
+        if !blocked {
+            input.buttons &= !JUMP;
+        }
+    }
+    input
+}
 /// The level a field's target is sized for (see [`score_target_at`]):
 /// 0 Rookie, 1 Club, 2 Pro, or [`MIXED_LEVEL`]. The trainer plays to the
 /// Rookie target.
@@ -1423,17 +1438,25 @@ impl Game {
             self.bot_level(),
         )
     }
-    /// QA only (`PECK_INPUT_SCRIPT` in the app): what a bot would press in
-    /// rider `id`'s saddle this tick. The seat keeps the bot's plan between
-    /// ticks; the rules read a plan only for bots, so a recording of the
-    /// inputs replays the same.
-    pub fn autopilot_input(&mut self, id: u64) -> Option<Input> {
-        let s = self.seats.get(&id)?;
+    /// QA only (`PECK_INPUT_SCRIPT` in the app): what a bot of `skill` (0
+    /// Rookie, 1 Club, 2 Pro) would press in rider `id`'s saddle this tick.
+    /// The seat keeps the bot's plan between ticks; the rules read a plan
+    /// and a skill only for bots, so a recording of the inputs replays the
+    /// same.
+    pub fn autopilot_input(&mut self, id: u64, skill: u8) -> Option<Input> {
+        let s = self.seats.get_mut(&id)?;
         if s.r.dead > 0 {
             return None;
         }
-        let (input, mind) = self.think(id, s);
-        self.seats.get_mut(&id)?.mind = mind;
+        let own = s.skill.replace(skill);
+        let s = self.seats.get(&id)?;
+        let (mut input, mind) = self.think(id, s);
+        if self.breakaway_on() {
+            input = bot_ride(self.rules.map, &s.r, input);
+        }
+        let s = self.seats.get_mut(&id)?;
+        s.mind = mind;
+        s.skill = own;
         Some(input)
     }
     /// The bots' level (0 Rookie, 1 Club, 2 Pro), if the match has bots:
@@ -1843,18 +1866,7 @@ impl Game {
                 input.buttons &= !(FIRE | crate::MELEE);
             }
             if breakaway {
-                input = bot_breakaway_input(&s.r, input);
-                // A gallop builds on the ground: hop only over what's ahead.
-                let r = s.r;
-                if r.kit.foot_ticks == 0 && input.buttons & JUMP != 0 {
-                    let ahead = r.vel.with_y(0.).normalize_or_zero() * (2. + r.speed() * 0.25);
-                    let blocked = map
-                        .trace(r.pos + Vec3::Y * 0.3, ahead, RADIUS, 1.)
-                        .is_some();
-                    if !blocked {
-                        input.buttons &= !JUMP;
-                    }
-                }
+                input = bot_ride(map, &s.r, input);
             }
             s.last = input;
             s.mind = mind;
