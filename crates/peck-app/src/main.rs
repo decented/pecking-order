@@ -31,6 +31,7 @@ mod passes;
 mod played;
 mod pickups;
 mod practice_pace;
+mod presence;
 mod profile;
 mod progression;
 mod relays;
@@ -222,6 +223,12 @@ pub(crate) fn respawn_yaw(frame: &Snapshot) -> f32 {
         return fallback;
     }
     direction.x.atan2(direction.z)
+}
+
+/// The pages that say whose Keep is open now: presence is looked for only
+/// while one of them is open.
+fn presence_page(page: Page) -> bool {
+    matches!(page, Page::Join | Page::Keeps | Page::Friends)
 }
 
 fn mouse_binding(button: MouseButton) -> Option<&'static str> {
@@ -614,6 +621,10 @@ impl GameApp {
         };
         self.binding = None;
         self.binding_note = None;
+        if changed && presence_page(page) && !presence_page(self.page) {
+            // Their rows say whose Keep is open: the list as saved now.
+            self.social.keeps = keeps::load(&data_dir());
+        }
         self.page = page;
         if page != Page::Results {
             self.finale.clear();
@@ -1201,13 +1212,34 @@ impl GameApp {
                 self.reset();
             }
             Choice::Room(addr) => {
-                let Some(Link::Search(search)) = &self.link else {
-                    return Ok(());
-                };
-                let client = search
-                    .join(addr)
-                    .ok_or("That room is full or has left the network")?
-                    .with_character(self.character());
+                let client = match &self.link {
+                    Some(Link::Search(search)) => search.join(addr),
+                    // A friend's room on this network, from the Friends page:
+                    // as heard by the presence look.
+                    _ => self
+                        .social
+                        .presence
+                        .lan_rooms()
+                        .into_iter()
+                        .find(|(_, r)| r.addr == addr && r.player_count < r.max_players)
+                        .map(|(_, r)| {
+                            let me = self.account.identity_for_play();
+                            peck_session::Client::dial_as(
+                                &data_dir(),
+                                r.addr,
+                                &r.token,
+                                me.as_ref(),
+                            )
+                        }),
+                }
+                .ok_or("That room is full or has left the network")?
+                .with_character(self.character());
+                if !matches!(self.link, Some(Link::Search(_))) {
+                    self.played_recorded = false;
+                    self.social.new_room();
+                    self.mode = Choice::Browse;
+                    self.reset();
+                }
                 self.lan_door = Some(guest::Door::Room(addr));
                 self.link = Some(Link::Lan {
                     host: None,
@@ -2577,6 +2609,27 @@ impl GameApp {
             }
         }
     }
+    /// Whose Keep is open now: looked for while Join a match, My Keeps or
+    /// Friends is open, and stopped as soon as none is.
+    fn drive_presence(&mut self) {
+        if !presence_page(self.page) {
+            if self.social.presence.active() {
+                self.social.presence.stop();
+            }
+            return;
+        }
+        let keeps: Vec<([u8; 32], [u8; 32])> =
+            self.social.keeps.iter().filter_map(|k| k.keys()).collect();
+        // The Join page hears the LAN already: share it.
+        let lan = match &self.link {
+            Some(Link::Search(b)) => Some(b.rooms.as_slice()),
+            _ => None,
+        };
+        let online = self.account.online_allowed();
+        self.social
+            .presence
+            .tick(Instant::now(), &keeps, online, lan);
+    }
     /// A Keep sent this rider a pass back: save it to My Keeps, once.
     fn save_keep_passes(&mut self) {
         let (passes, host) = match &mut self.link {
@@ -3025,6 +3078,7 @@ impl GameApp {
             self.give_return_passes();
         }
         self.drive_keep_search()?;
+        self.drive_presence();
         self.open_forwarded_link();
         if self.page == Page::Waiting && self.view().is_some_and(|v| v.latest.is_some()) {
             self.set_page(Page::Play);

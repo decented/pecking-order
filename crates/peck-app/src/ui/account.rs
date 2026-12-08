@@ -668,6 +668,34 @@ pub(in crate::ui) mod tests {
             .collect()
     }
 
+    /// The buttons a page offers that can be pressed now.
+    fn enabled_buttons(shot: &mut MenuCapture<'_>) -> Vec<String> {
+        let ctx = egui::Context::default();
+        ctx.enable_accesskit();
+        let blank = ctx.load_texture(
+            "blank",
+            egui::ColorImage::new([1, 1], vec![INK]),
+            Default::default(),
+        );
+        let mut fonts = egui::FontDefinitions::default();
+        let proportional = fonts.families[&FontFamily::Proportional].clone();
+        fonts
+            .families
+            .insert(FontFamily::Name("Display".into()), proportional);
+        ctx.set_fonts(fonts);
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(1280., 720.));
+        paint_page(&ctx, screen, shot, &blank);
+        let out = paint_page(&ctx, screen, shot, &blank);
+        out.platform_output
+            .accesskit_update
+            .unwrap()
+            .nodes
+            .iter()
+            .filter(|(_, n)| n.role() == Role::Button && !n.is_disabled())
+            .filter_map(|(_, n)| n.label().map(str::to_owned))
+            .collect()
+    }
+
     /// Every piece of text a page shows that assistive tech can read.
     pub(in crate::ui) fn texts(shot: &mut MenuCapture<'_>) -> Vec<String> {
         let ctx = egui::Context::default();
@@ -788,11 +816,13 @@ pub(in crate::ui) mod tests {
                     name: "Sam Jones".into(),
                     games: 3,
                     both_ways: true,
+                    hosting: None,
                 },
                 FriendRow {
                     name: "Dee".into(),
                     games: 0,
                     both_ways: false,
+                    hosting: None,
                 },
             ],
             met: vec![
@@ -815,9 +845,15 @@ pub(in crate::ui) mod tests {
             hellos: vec!["Kit".into()],
             room_code: Some("KMTRWX".into()),
             keeps: vec![KeepRow {
+                index: 0,
                 name: "Sam Jones's Keep".into(),
-                when: "Last in yesterday".into(),
+                when: "last in yesterday".into(),
+                status: "Checking…".into(),
+                open: false,
+                joinable: true,
             }],
+            rooms: vec![],
+            rooms_checking: false,
             passes: vec![
                 crate::passes::PassRow {
                     id: "00".repeat(16),
@@ -840,6 +876,111 @@ pub(in crate::ui) mod tests {
             ],
             ..Default::default()
         }
+    }
+
+    /// [`social`] once the presence looks have answered: Sam's Keep open,
+    /// Lee's not hosting, Kit's answer old, and Dee's room on this network.
+    fn social_open() -> crate::ui::SocialView {
+        let keep = |index: usize, name: &str, status: &str, open: bool, joinable: bool| KeepRow {
+            index,
+            name: name.into(),
+            when: "last in 3 days ago".into(),
+            status: status.into(),
+            open,
+            joinable,
+        };
+        let mut s = social();
+        s.keeps = vec![
+            KeepRow {
+                when: "last in yesterday".into(),
+                ..keep(2, "Sam Jones's Keep", "Open now · 2/4 riders", true, true)
+            },
+            keep(0, "Lee's Keep", "Not hosting", false, false),
+            keep(1, "Kit's Keep", "Not hosting (a while ago)", false, true),
+        ];
+        s.friends[0].hosting = Some(crate::ui::RoomJoin::Keep(2));
+        s.rooms = vec![
+            crate::ui::RoomRow {
+                name: "Sam Jones's Keep".into(),
+                detail: "Open now · 2/4 riders".into(),
+                join: crate::ui::RoomJoin::Keep(2),
+            },
+            crate::ui::RoomRow {
+                name: "Dee's room".into(),
+                detail: "Open on this network · 1/4 riders".into(),
+                join: crate::ui::RoomJoin::Lan("192.168.1.20:4000".parse().unwrap()),
+            },
+        ];
+        s
+    }
+
+    /// My Keeps says which Keeps are open, offers Join only for those (Try
+    /// for an old answer), and its rows act on the Keep as saved.
+    #[test]
+    fn my_keeps_marks_open_keeps_and_joins_only_those() {
+        let a = AccountView {
+            social: social_open(),
+            ..view()
+        };
+        let t = texts(&mut shot(Page::Keeps, a.clone()));
+        for want in ["Open now · 2/4 riders", "Not hosting · last in 3 days ago"] {
+            assert!(t.iter().any(|l| l == want), "{want} missing from {t:?}");
+        }
+        let b = controls(&mut shot(Page::Keeps, a.clone()));
+        for want in ["Join Sam Jones's Keep", "Join Lee's Keep", "Try Kit's Keep"] {
+            assert!(b.iter().any(|l| l == want), "{want} missing from {b:?}");
+        }
+        let on = enabled_buttons(&mut shot(Page::Keeps, a.clone()));
+        assert!(
+            !on.iter().any(|l| l == "Join Lee's Keep"),
+            "a Keep not hosting can't be joined: {on:?}"
+        );
+        assert!(on.iter().any(|l| l == "Join Sam Jones's Keep"));
+        // Not looked for yet: Try.
+        let t = buttons(&mut shot(
+            Page::Keeps,
+            AccountView {
+                social: social(),
+                ..view()
+            },
+        ));
+        assert!(t.iter().any(|l| l == "Try Sam Jones's Keep"), "{t:?}");
+    }
+
+    /// Friends says who is hosting now, with a Join; Join a match lists
+    /// friends' open rooms.
+    #[test]
+    fn friends_hosting_now_and_friends_rooms_on_join() {
+        let a = AccountView {
+            social: social_open(),
+            ..view()
+        };
+        let t = texts(&mut shot(Page::Friends, a.clone()));
+        assert!(t.iter().any(|l| l == "Hosting now"), "{t:?}");
+        let b = buttons(&mut shot(Page::Friends, a.clone()));
+        assert!(b.iter().any(|l| l == "Join Sam Jones"), "{b:?}");
+        assert!(!b.iter().any(|l| l == "Join Dee"), "{b:?}");
+        let t = texts(&mut shot(Page::Join, a.clone()));
+        for want in [
+            "Sam Jones's Keep",
+            "Dee's room",
+            "Open on this network · 1/4 riders",
+        ] {
+            assert!(t.iter().any(|l| l == want), "{want} missing from {t:?}");
+        }
+        let b = buttons(&mut shot(Page::Join, a));
+        for want in ["Join Sam Jones's Keep", "Join Dee's room", "My Keeps"] {
+            assert!(b.iter().any(|l| l == want), "{want} missing from {b:?}");
+        }
+        // Nothing open: nothing to join there.
+        let b = buttons(&mut shot(
+            Page::Join,
+            AccountView {
+                social: social(),
+                ..view()
+            },
+        ));
+        assert!(!b.iter().any(|l| l.starts_with("Join Sam")), "{b:?}");
     }
 
     #[test]
@@ -976,7 +1117,12 @@ pub(in crate::ui) mod tests {
             ..view()
         };
         let b = buttons(&mut shot(Page::Keeps, a.clone()));
-        for want in ["Join Sam Jones's Keep", "Forget Sam Jones's Keep", "Passes to my Keep", "Back"] {
+        for want in [
+            "Try Sam Jones's Keep",
+            "Forget Sam Jones's Keep",
+            "Passes to my Keep",
+            "Back",
+        ] {
             assert!(b.iter().any(|l| l == want), "{want} missing from {b:?}");
         }
         let b = buttons(&mut shot(Page::Passes, a));
@@ -1184,6 +1330,30 @@ pub(in crate::ui) mod tests {
                 Page::Keeps,
                 AccountView {
                     social: social(),
+                    ..view()
+                },
+            ),
+            (
+                "my-keeps-open",
+                Page::Keeps,
+                AccountView {
+                    social: social_open(),
+                    ..view()
+                },
+            ),
+            (
+                "join-friends-rooms",
+                Page::Join,
+                AccountView {
+                    social: social_open(),
+                    ..view()
+                },
+            ),
+            (
+                "friends-hosting",
+                Page::Friends,
+                AccountView {
+                    social: social_open(),
                     ..view()
                 },
             ),

@@ -45,7 +45,9 @@ use garage::garage_menu;
 pub mod account;
 pub use account::{AccountView, ContactRow, InviteRow};
 pub mod friends;
-pub use friends::{FriendRow, KeepRow, MetRow, PlayedRow, PlayedStatus, SocialView};
+pub use friends::{
+    FriendRow, KeepRow, MetRow, PlayedRow, PlayedStatus, RoomJoin, RoomRow, SocialView,
+};
 pub mod relays;
 pub use relays::RelaysView;
 mod roster;
@@ -2463,6 +2465,9 @@ fn paint_page_body(ui: &mut Ui, m: Menu<'_>) -> Option<Choice> {
                 }
                 Page::Passes => return friends::passes_menu(&mut p, screen, base, m.account),
                 Page::Join => {
+                    if let Some(c) = friends::friends_rooms(&mut p, screen, base, m.account) {
+                        return Some(c);
+                    }
                     if m.rooms.is_empty() {
                         p.text(
                             40.,

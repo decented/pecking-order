@@ -141,6 +141,7 @@ pub(super) fn layer(ui: &mut Ui, f: Frame<'_>) -> Option<Choice> {
         | Page::PlayedWith
         | Page::Keeps
         | Page::Passes
+        | Page::Join
         | Page::Waiting => rows(&mut p, screen, f.page, &all, Some(10.)),
         // The Friends page lists requests and news itself.
         Page::Friends => {
