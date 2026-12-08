@@ -84,7 +84,14 @@ pub struct Steering {
     /// Easing the view back to this offset and pitch.
     snap: Option<(f32, f32, u8)>,
     recentre_down: bool,
+    /// The bird's line last tick, to follow a sudden turn the rider did not
+    /// steer (a glance off a wall, from rules v59).
+    last_line: Option<f32>,
 }
+
+/// A change of line bigger than this in one tick was not steered: the view
+/// turns with it.
+const GLANCE_TURN: f32 = 0.08;
 
 pub fn wrap(a: f32) -> f32 {
     (a + PI).rem_euclid(TAU) - PI
@@ -122,8 +129,18 @@ impl Steering {
         let Some((own, line)) = own.and_then(|r| Some((r, heading(r)?))) else {
             self.held = None;
             self.snap = None;
+            self.last_line = None;
             return i;
         };
+        // A glance swings the bird along the wall: keep the view where it
+        // was relative to the bird, so it doesn't stare at the wall (and
+        // look to steer doesn't turn straight back into it).
+        if let Some(last) = self.last_line.replace(line) {
+            let turned = wrap(line - last);
+            if turned.abs() > GLANCE_TURN && self.held.is_none() {
+                *yaw += turned;
+            }
+        }
         let offset = wrap(*yaw - line);
         // Look around: remember the view, free it, and snap it back after.
         match (look, self.held) {
@@ -216,6 +233,26 @@ mod tests {
             &mut pitch,
             i,
         )
+    }
+
+    #[test]
+    fn the_view_turns_with_a_glance_off_a_wall() {
+        let mut steering = Steering::default();
+        let (mut yaw, mut pitch) = (0., 0.);
+        let mut bird = frame(14.);
+        for _ in 0..3 {
+            steering.tick(Scheme::LookToSteer, Drift::Gentle, Some(&bird), false, false, &mut yaw, &mut pitch, Input::default());
+        }
+        let before = wrap(yaw - heading(&bird).unwrap());
+        // The wall turns the bird's line by 0.6 rad in one tick.
+        let (x, z) = (bird.vel.x, bird.vel.z);
+        let (s, c) = 0.6f32.sin_cos();
+        bird.vel.x = x * c + z * s;
+        bird.vel.z = z * c - x * s;
+        let input = steering.tick(Scheme::LookToSteer, Drift::Gentle, Some(&bird), false, false, &mut yaw, &mut pitch, Input::default());
+        let after = wrap(yaw - heading(&bird).unwrap());
+        assert!((after - before).abs() < 0.05, "view kept its place on the bird: {before} -> {after}");
+        assert_eq!(input.side, 0, "look to steer does not turn back into the wall");
     }
 
     #[test]
