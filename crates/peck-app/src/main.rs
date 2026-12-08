@@ -40,9 +40,11 @@ mod rumble;
 mod scene;
 mod social;
 mod sound;
+mod sound_cues;
 mod spring_return;
 mod steering;
 mod ui;
+mod ui_sound;
 mod viewer;
 mod wall_wedge;
 use controls::BindingEdit;
@@ -280,6 +282,9 @@ struct GameApp {
     display: Option<gpu::Display>,
     accessibility_events: Option<EventLoopProxy<AccessibilityEvent>>,
     sound: Option<sound::Sound>,
+    /// Inside a `choose`: nested and automatic choices make no menu sound.
+    choosing: bool,
+    ui_sounds: ui_sound::UiSounds,
     captions: sound::Captions,
     link: Option<Link>,
     page: Page,
@@ -469,6 +474,8 @@ impl GameApp {
             display: None,
             accessibility_events: None,
             sound: None,
+            choosing: false,
+            ui_sounds: Default::default(),
             captions: Default::default(),
             link: None,
             page: Page::Home,
@@ -741,7 +748,35 @@ impl GameApp {
             Err(error) => format!("Couldn’t save your profile. {error}"),
         };
     }
+    /// Act on a menu choice, with its cue: the start bell only for starting
+    /// a match, an error cue if it can't be done. Choices made from inside
+    /// another make no sound of their own.
     fn choose(&mut self, opt: Choice) -> Result<()> {
+        if self.choosing {
+            return self.choose_now(opt);
+        }
+        if let (Some(sound), Some(cue)) = (&self.sound, ui_sound::choice_cue(opt)) {
+            sound.ui(cue, self.settings.effects_volume());
+        }
+        self.choosing = true;
+        let result = self.choose_now(opt);
+        self.choosing = false;
+        if result.is_err()
+            && let Some(sound) = &self.sound
+        {
+            sound.ui(sound_cues::UiCue::Error, self.settings.effects_volume());
+        }
+        result
+    }
+    /// A choice the game makes itself (a deferred start, the end of a
+    /// match): no menu sound.
+    fn choose_quietly(&mut self, opt: Choice) -> Result<()> {
+        let was = std::mem::replace(&mut self.choosing, true);
+        let result = self.choose_now(opt);
+        self.choosing = was;
+        result
+    }
+    fn choose_now(&mut self, opt: Choice) -> Result<()> {
         if opt == Choice::RetryHeat {
             // Ride the latest heat again from the total that preceded it.
             let id = self.settings.pick();
@@ -751,13 +786,6 @@ impl GameApp {
             return self.choose(Choice::Heat);
         }
         self.status.clear();
-        if !matches!(
-            opt,
-            Choice::ReplayScrub { .. } | Choice::ReplayFrame(_) | Choice::ReconnectAudio
-        ) && let Some(sound) = &self.sound
-        {
-            sound.click(self.settings.effects_volume());
-        }
         // A first heat or skirmish is met with the Basic training offer, once.
         if self.training_offer_due(opt) {
             self.training_offer = Some(opt);
@@ -1331,7 +1359,7 @@ impl GameApp {
                 drop(self.sound.take());
                 self.sound = sound::Sound::open();
                 self.status = if let Some(sound) = &self.sound {
-                    sound.click(self.settings.effects_volume());
+                    sound.ui(sound_cues::UiCue::Confirm, self.settings.effects_volume());
                     "Audio output reconnected.".into()
                 } else {
                     "Couldn’t open the default audio output.".into()
@@ -2095,7 +2123,7 @@ impl GameApp {
                 self.settings.livery,
                 2,
             )?);
-            self.choose(Choice::RetryCourse)?;
+            self.choose_quietly(Choice::RetryCourse)?;
         }
         Ok(())
     }
@@ -2326,7 +2354,7 @@ impl GameApp {
         }
         if seated {
             // Everyone sets off together.
-            self.choose(Choice::RetryCourse)?;
+            self.choose_quietly(Choice::RetryCourse)?;
         }
         Ok(())
     }
@@ -2617,6 +2645,7 @@ impl GameApp {
             return;
         };
         self.address = link;
+        self.choosing = true;
         let result = if keeps::is_pass_link(&self.address) {
             self.choose(Choice::Keeps)
                 .and_then(|()| self.choose(Choice::Address))
@@ -2624,6 +2653,7 @@ impl GameApp {
             self.choose(Choice::Friends)
                 .and_then(|()| self.choose(Choice::OpenFriendLink))
         };
+        self.choosing = false;
         if let Err(e) = result {
             self.status = e.to_string();
         }
@@ -3168,7 +3198,7 @@ impl GameApp {
             self.reset();
         }
         if ended {
-            self.choose(Choice::Home)?;
+            self.choose_quietly(Choice::Home)?;
         }
         if finish_heat {
             self.begin_finale();
@@ -3212,7 +3242,7 @@ impl GameApp {
                 && gate != self.last_gate
                 && (gate > 0 || lap > 0)
             {
-                sound.click(self.settings.effects_volume());
+                sound.gate(self.settings.effects_volume());
             }
             self.last_gate = gate;
             if self.page == Page::Play {
@@ -3307,6 +3337,9 @@ impl GameApp {
                 }
                 if let Some(sound) = &self.sound {
                     sound.call(2, self.settings.race_calls_volume());
+                    if self.mode != Choice::TargetPractice {
+                        sound.result_sting(win, self.settings.effects_volume());
+                    }
                 }
                 if self.mode == Choice::TargetPractice {
                     self.set_page(Page::TargetResults);
@@ -3330,7 +3363,7 @@ impl GameApp {
                 self.status = format!("Couldn’t prepare the arena. {e}");
             } else if display.scene.is_some()
                 && let Some(choice) = self.pending_scene.take()
-                && let Err(e) = self.choose(choice)
+                && let Err(e) = self.choose_quietly(choice)
             {
                 self.status = e.to_string();
             }
@@ -3827,6 +3860,10 @@ impl GameApp {
                 pad.rumble_on(id, pulse, self.settings.controller_sticks.rumble);
             }
         }
+        if let (Some(sound), None) = (&mut self.sound, &d.scene) {
+            // Home before any arena has loaded: the menu bed alone.
+            sound.idle(&self.settings);
+        }
         if let (Some(sound), Some(scene)) = (&mut self.sound, &d.scene) {
             sound.update(
                 frame.as_ref(),
@@ -4040,6 +4077,22 @@ impl GameApp {
                 ui::paint_split_hint(u, players);
             }
         });
+        // Hover, focus, toggles and slider detents: one throttled cue a frame.
+        let hovered = d.ctx.data_mut(|data| {
+            let id = egui::Id::new(ui::HOVERED);
+            let hovered = data.get_temp::<egui::Id>(id);
+            data.remove::<egui::Id>(id);
+            hovered
+        });
+        if let Some(cue) = self.ui_sounds.frame(
+            &output.platform_output.events,
+            hovered,
+            choice.is_some(),
+            d.ctx.input(|input| input.time),
+        ) && let Some(sound) = &self.sound
+        {
+            sound.ui(cue, self.settings.effects_volume());
+        }
         self.ui_repaint_at = output
             .viewport_output
             .get(&egui::ViewportId::ROOT)
@@ -4172,6 +4225,8 @@ impl ApplicationHandler<AccessibilityEvent> for GameApp {
                     } else {
                         Choice::Opening
                     });
+                // Opening the game makes no menu sound.
+                self.choosing = true;
                 let result = if start == Choice::OpenRecording {
                     self.choose(Choice::ReplayLibrary)
                         .and_then(|()| self.choose(start))
@@ -4185,6 +4240,7 @@ impl ApplicationHandler<AccessibilityEvent> for GameApp {
                 } else {
                     self.choose(start)
                 };
+                self.choosing = false;
                 if let Err(e) = result {
                     self.status = e.to_string();
                 }
