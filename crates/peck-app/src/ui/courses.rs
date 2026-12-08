@@ -152,7 +152,7 @@ pub(super) fn courses_menu(p: &mut Panel<'_>, screen: Rect, base: f32, m: &Menu)
         x + 330.,
         base + 104.,
         18.,
-        "Solo or couch runs. Press Y on a second pad to ride along.",
+        "Practice and side games, solo or couch. Press Y on a second pad to ride along.",
         green,
         false,
     );

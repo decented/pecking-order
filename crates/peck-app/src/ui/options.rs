@@ -14,6 +14,7 @@ pub(super) fn advanced_options(
         Graphics,
         Audio,
         Gameplay,
+        HouseRules,
     }
     let id = egui::Id::new("game options tab");
     let mut tab =
@@ -29,6 +30,7 @@ pub(super) fn advanced_options(
             (Tab::Graphics, "Graphics"),
             (Tab::Audio, "Audio"),
             (Tab::Gameplay, "Gameplay"),
+            (Tab::HouseRules, "House rules"),
         ] {
             u.selectable_value(&mut tab, value, title);
         }
@@ -150,6 +152,7 @@ pub(super) fn advanced_options(
                     settings.voice = defaults.voice;
                 }
             }
+            Tab::HouseRules => house_rules(u, settings),
             Tab::Gameplay => {
                 u.add(egui::Slider::new(&mut settings.shake, 0.0..=1.).text("Camera shake"));
                 u.checkbox(&mut settings.invert_y, "Invert vertical aim");
@@ -231,4 +234,125 @@ pub(super) fn advanced_options(
         .on_hover_text("Loading arena textures");
     }
     reconnect
+}
+
+/// The house rules tab: the experiments for skirmishes and hosted rooms,
+/// off by default. Ride on Home always plays the standard rules.
+fn house_rules(u: &mut egui::Ui, settings: &mut Settings) {
+    use peck_session::{Mode, Twists};
+    let (title, line) = super::arena::rules_summary(settings, false);
+    u.label(egui::RichText::new(title).strong());
+    u.label(line);
+    u.label(
+        "Speed kills is the standard: Breakaway with kills. These experiments \
+         change Arena skirmish and the rooms you host; Ride on Home always plays \
+         the standard.",
+    );
+    u.separator();
+    u.label("Arena skirmish");
+    u.horizontal(|u| {
+        for (mode, label) in [
+            (Mode::FreeForAll, "Free-for-all"),
+            (Mode::Teams, "Team Frag"),
+            (Mode::Cake, "King of the Cake"),
+        ] {
+            let control = u.selectable_value(&mut settings.skirmish_mode, mode, label);
+            accessible_radio(
+                control,
+                &format!("Skirmish mode, {label}"),
+                settings.skirmish_mode == mode,
+            );
+        }
+    });
+    u.label("Hosted rooms");
+    u.horizontal(|u| {
+        for (mode, label) in [
+            (Mode::FreeForAll, "Free-for-all"),
+            (Mode::Teams, "Team Frag"),
+        ] {
+            let control = u.selectable_value(&mut settings.lan_mode, mode, label);
+            accessible_radio(
+                control,
+                &format!("Hosted room mode, {label}"),
+                settings.lan_mode == mode,
+            );
+        }
+    });
+    u.separator();
+    let mut twists = settings.twists;
+    let mut breakaway = twists.breakaway();
+    if u.checkbox(
+        &mut breakaway,
+        "Breakaway: run to fire, gadgets and the EMP",
+    )
+    .changed()
+    {
+        twists = twists.with(Twists::BREAKAWAY, breakaway);
+        if breakaway {
+            twists = twists.with(Twists::BUNTING, false);
+        }
+    }
+    let mut nobody_dies = twists.nobody_dies();
+    if u.checkbox(
+        &mut nobody_dies,
+        "Nobody dies: knock-offs score, nobody is killed",
+    )
+    .changed()
+    {
+        twists = if nobody_dies {
+            twists.with(Twists::NOBODY_DIES, true)
+        } else {
+            twists.with(
+                Twists::NOBODY_DIES | Twists::ANY_SADDLE | Twists::FURTHEST_RUN | Twists::BUNTING,
+                false,
+            )
+        };
+    }
+    let mut furthest = twists.furthest_run();
+    if u.checkbox(
+        &mut furthest,
+        "Furthest run: score metres (needs Nobody dies)",
+    )
+    .changed()
+    {
+        twists = twists
+            .with(Twists::FURTHEST_RUN, furthest)
+            .with(Twists::NOBODY_DIES, furthest || twists.nobody_dies());
+    }
+    let mut saddle = twists.any_saddle();
+    if u.checkbox(
+        &mut saddle,
+        "Any saddle: take any loose bird (needs Nobody dies)",
+    )
+    .changed()
+    {
+        twists = twists
+            .with(Twists::ANY_SADDLE, saddle)
+            .with(Twists::NOBODY_DIES, saddle || twists.nobody_dies());
+    }
+    let mut bunting = twists.bunting();
+    if u.checkbox(
+        &mut bunting,
+        "Bunting: string lines across the lane (needs Nobody dies, no Breakaway)",
+    )
+    .changed()
+    {
+        twists = if bunting {
+            twists
+                .with(Twists::NOBODY_DIES | Twists::BUNTING, true)
+                .with(Twists::BREAKAWAY, false)
+        } else {
+            twists.with(Twists::BUNTING, false)
+        };
+    }
+    settings.twists = twists;
+    u.separator();
+    if u.add_enabled(
+        settings.house_rules(false) || settings.house_rules(true),
+        egui::Button::new("Back to standard  ·  Speed kills"),
+    )
+    .clicked()
+    {
+        settings.standard_rules();
+    }
 }

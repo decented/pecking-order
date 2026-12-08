@@ -157,6 +157,9 @@ pub enum Choice {
     /// The Gorge Run.
     GorgeRun,
     Narrows,
+    /// The standard match from Home: speed kills against bots, whatever
+    /// the house rules say.
+    Ride,
     Bots,
     Host,
     StartGrid,
@@ -418,8 +421,14 @@ pub struct Settings {
     pub lan_online: bool,
     /// Whether Basic training has been offered and finished.
     pub training: crate::basic_training::Record,
-    /// Experimental rules for skirmishes and hosted LAN rooms (v44).
+    /// The rules for skirmishes and hosted rooms: the standard "speed kills"
+    /// ([`peck_session::Twists::STANDARD`]) unless house rules are on.
     pub twists: peck_session::Twists,
+    /// The rules version this profile's match setup was last brought up to.
+    /// Profiles from before the standard mode (v57) read 0 and are moved
+    /// onto it once; see [`Settings::migrate`].
+    #[serde(default)]
+    pub rules_version: u8,
     /// Breakaway steering, on this machine only.
     pub steering: crate::steering::Scheme,
     /// How firmly an idle Breakaway view drifts back to the bird's line.
@@ -493,7 +502,8 @@ impl Default for Settings {
             lan_mode: peck_session::Mode::FreeForAll,
             lan_online: false,
             training: Default::default(),
-            twists: Default::default(),
+            twists: peck_session::Twists::STANDARD,
+            rules_version: peck_session::SPEED_KILLS_VERSION,
             steering: Default::default(),
             drift: Default::default(),
             course_setup: Default::default(),
@@ -559,6 +569,31 @@ impl Settings {
         if self.matches > 0 {
             self.training.offered = true;
         }
+        // From v57 every match starts on the standard rules, speed kills.
+        // Older profiles kept whatever experiment was last picked, so they
+        // are moved onto the standard once; the house rules stay reachable.
+        if self.rules_version < peck_session::SPEED_KILLS_VERSION {
+            self.standard_rules();
+            self.rules_version = peck_session::SPEED_KILLS_VERSION;
+        }
+    }
+
+    /// Put skirmishes and hosted rooms back on the standard rules: speed
+    /// kills, every rider for themselves.
+    pub fn standard_rules(&mut self) {
+        self.twists = peck_session::Twists::STANDARD;
+        self.skirmish_mode = peck_session::Mode::FreeForAll;
+        self.lan_mode = peck_session::Mode::FreeForAll;
+    }
+
+    /// Whether house rules are on for a skirmish (`false`) or a hosted room.
+    pub fn house_rules(&self, hosting: bool) -> bool {
+        let mode = if hosting {
+            self.lan_mode
+        } else {
+            self.skirmish_mode
+        };
+        !self.twists.standard() || mode != peck_session::Mode::FreeForAll
     }
 
     /// Record that Basic training was finished. The first time pays its XP and
@@ -4024,9 +4059,14 @@ struct CombatTip {
 }
 
 fn combat_tips(settings: &Settings) -> [CombatTip; 3] {
+    combat_tips_for(settings, settings.twists)
+}
+
+/// [`combat_tips`] for a match on `twists`, such as Basic training's.
+fn combat_tips_for(settings: &Settings, twists: peck_session::Twists) -> [CombatTip; 3] {
     let fire = settings.bound_key(crate::controls::PRIMARY_FIRE);
     let use_key = settings.bound_key(6);
-    let joust = settings.twists.nobody_dies();
+    let joust = twists.nobody_dies();
     let (peck_control, peck_detail) = if let Some(peck) = settings.bound_key(7)
         && joust
     {
@@ -4051,7 +4091,7 @@ fn combat_tips(settings: &Settings) -> [CombatTip; 3] {
             "From the saddle, face a close rival to peck.".into(),
         )
     };
-    if settings.twists.breakaway() {
+    if twists.breakaway() {
         let keys = |i: usize| settings.bound_key(i).unwrap_or("?").to_owned();
         return [
             CombatTip {
@@ -4075,9 +4115,14 @@ fn combat_tips(settings: &Settings) -> [CombatTip; 3] {
                 },
             },
             CombatTip {
-                title: "Laser Eyes run on speed",
+                title: "Speed kills",
                 control: fire.map_or_else(|| "Bind Fire in Controls".into(), str::to_owned),
-                detail: "Below a trot nothing fires. A trot pulses, a gallop holds a beam, and running grows an egg until it glows.".into(),
+                detail: if twists.nobody_dies() {
+                    "Below a trot nothing fires. A trot pulses, a gallop holds a beam, and running grows an egg until it glows."
+                } else {
+                    "Below a trot nothing fires; a gallop holds a beam. The faster you ride, the harder every hit lands."
+                }
+                .into(),
             },
             CombatTip {
                 title: "Crates and the EMP",
@@ -4086,7 +4131,7 @@ fn combat_tips(settings: &Settings) -> [CombatTip; 3] {
             },
         ];
     }
-    let third = if settings.twists.bunting() {
+    let third = if twists.bunting() {
         CombatTip {
             title: "Bunting",
             control: use_key.map_or_else(|| "Bind Use in Controls".into(), str::to_owned),
@@ -5341,6 +5386,13 @@ fn kill_feed(
             Some(("JOUST".to_owned(), run_hud::CROWN_GOLD, INK))
         } else if r.has(peck_session::kill_flags::TRAP) {
             Some(("BUNTING".to_owned(), run_hud::CROWN_GOLD, INK))
+        } else if let Some(word) = speed_word(r.killer_speed()) {
+            let band = if word == "REDLINE" {
+                peck_session::SpeedBand::Redline
+            } else {
+                peck_session::SpeedBand::Gallop
+            };
+            Some((word.to_owned(), band_shade(band), INK))
         } else {
             None
         };
@@ -5422,6 +5474,26 @@ fn kill_feed(
     bounds
 }
 
+/// Whether this match's hits grow with the rider's speed: speed kills
+/// (v57) and Nobody dies (v47).
+fn speed_hits(s: &Snapshot) -> bool {
+    !s.practice
+        && ((s.version >= peck_session::SPEED_KILLS_VERSION && s.twists.speed_kills())
+            || (s.version >= peck_session::SPEED_HITS_VERSION && s.twists.nobody_dies()))
+}
+
+/// The word for a scoring hit by a rider at `speed` m/s, when the speed
+/// earns one: a gallop or the redline.
+fn speed_word(speed: f32) -> Option<&'static str> {
+    if speed >= peck_session::SpeedBand::REDLINE {
+        Some("REDLINE")
+    } else if speed >= peck_session::SpeedBand::GALLOP {
+        Some("GALLOP")
+    } else {
+        None
+    }
+}
+
 /// Banner text for a frag scored on `tick`, and the medals it earned.
 /// The banner's word for a scoring hit.
 fn banner_word() -> &'static str {
@@ -5460,12 +5532,30 @@ fn frag_banner_text(
             last.weapon.name()
         ),
     };
-    let medals = awards
-        .iter()
-        .filter(|a| frags.iter().any(|r| r.seq == a.seq))
-        .map(|a| a.label().to_uppercase())
+    // Speed kills: a kill at a gallop or faster says so first.
+    let fastest = frags.iter().map(|r| r.killer_speed()).fold(0., f32::max);
+    let medals = speed_word(fastest)
+        .map(|word| format!("{word}  ·  {fastest:.0} M/S"))
+        .into_iter()
+        .chain(
+            awards
+                .iter()
+                .filter(|a| frags.iter().any(|r| r.seq == a.seq))
+                .map(|a| a.label().to_uppercase()),
+        )
         .collect();
     (label, medals)
+}
+
+/// The speed of `me`'s fastest scoring hit on `tick`, if any.
+fn frag_speed(records: &[KillRecord], me: u64, tick: u32) -> Option<f32> {
+    records
+        .iter()
+        .rev()
+        .take_while(|r| r.tick >= tick)
+        .filter(|r| r.tick == tick && r.killer == me && r.is_frag())
+        .map(|r| r.killer_speed())
+        .reduce(f32::max)
 }
 
 /// A dark label centred on `center`, with an optional medal strip below it.
@@ -5512,15 +5602,28 @@ fn banner_box(
 
 /// "First Blood", "Double Frag ×2" … for the results card, in display order.
 fn medal_items(records: &[KillRecord], me: u64) -> Vec<String> {
-    peck_session::medal_tally(&peck_session::medals(records, me))
-        .into_iter()
-        .map(|(medal, count)| {
-            if count > 1 {
-                format!("{} ×{count}", medal.name())
-            } else {
-                medal.name().to_owned()
-            }
-        })
+    // Speed kills: scoring hits at a gallop or faster lead the list.
+    let fast = records
+        .iter()
+        .filter(|r| r.killer == me && r.is_frag() && speed_word(r.killer_speed()).is_some())
+        .count();
+    let fast = match fast {
+        0 => None,
+        1 => Some("Gallop Kill".to_owned()),
+        n => Some(format!("Gallop Kill ×{n}")),
+    };
+    fast.into_iter()
+        .chain(
+            peck_session::medal_tally(&peck_session::medals(records, me))
+                .into_iter()
+                .map(|(medal, count)| {
+                    if count > 1 {
+                        format!("{} ×{count}", medal.name())
+                    } else {
+                        medal.name().to_owned()
+                    }
+                }),
+        )
         .collect()
 }
 
@@ -5737,6 +5840,31 @@ mod race_hud_tests {
         assert!(medals.is_empty());
         assert_eq!(medal_items(&records, 1), ["First Blood", "Double Frag"]);
         assert!(medal_items(&records, 1002).is_empty());
+    }
+
+    #[test]
+    fn a_kill_at_a_gallop_says_so_on_the_banner_and_the_results() {
+        let mut gallop = kill(0, 50, 1, 1003);
+        gallop.speed = 246;
+        let mut redline = kill(1, 90, 1, 1002);
+        redline.speed = 315;
+        let slow = kill(2, 130, 1, 1003);
+        let records = [gallop, redline, slow];
+        let roster: Vec<_> = [1, 1002, 1003]
+            .map(|id| ScoreEntry {
+                team: 0,
+                id,
+                frags: 0,
+                rider: (id % 8) as u8,
+            })
+            .to_vec();
+        let awards = peck_session::medals(&records, 1);
+        let medals = |tick| frag_banner_text(&records, &awards, 1, tick, 1, &roster).1;
+        assert_eq!(medals(50)[0], "GALLOP  ·  25 M/S");
+        assert_eq!(medals(90)[0], "REDLINE  ·  32 M/S");
+        assert!(!medals(130).iter().any(|m| m.contains("M/S")));
+        assert_eq!(frag_speed(&records, 1, 90), Some(31.5));
+        assert_eq!(medal_items(&records, 1)[0], "Gallop Kill ×2");
     }
 
     #[test]
@@ -6517,7 +6645,7 @@ mod race_hud_tests {
     fn combat_reference_tracks_bindings_and_fallback_actions() {
         use crate::controls::{KEYS, PRIMARY_FIRE};
         let mut settings = Settings::default();
-        let [peck, mount, swap] = combat_tips(&settings);
+        let [peck, mount, swap] = combat_tips_for(&settings, Default::default());
         assert_eq!(peck.control, "Q");
         assert!(
             peck.detail
@@ -6532,7 +6660,7 @@ mod race_hud_tests {
         keys[7] = "";
         keys[PRIMARY_FIRE] = "MouseRight";
         settings.bindings = serde_json::from_value(serde_json::json!(keys)).unwrap();
-        let [peck, mount, swap] = combat_tips(&settings);
+        let [peck, mount, swap] = combat_tips_for(&settings, Default::default());
         assert_eq!(peck.control, "Right click");
         assert!(peck.detail.contains("Laser Eyes selected"));
         assert_eq!(mount.control, "G");
@@ -6542,13 +6670,13 @@ mod race_hud_tests {
         keys[6] = "";
         keys[PRIMARY_FIRE] = "";
         settings.bindings = serde_json::from_value(serde_json::json!(keys)).unwrap();
-        let [peck, mount, swap] = combat_tips(&settings);
+        let [peck, mount, swap] = combat_tips_for(&settings, Default::default());
         assert_eq!(peck.control, "Bind Peck in Controls");
         assert_eq!(mount.control, "Bind Jump or Use in Controls");
         assert_eq!(swap.control, "Bind Use in Controls");
 
         settings.controller_active = true;
-        let [peck, mount, swap] = combat_tips(&settings);
+        let [peck, mount, swap] = combat_tips_for(&settings, Default::default());
         assert_eq!(peck.control, "RB");
         assert!(peck.detail.contains("RT also pecks"));
         assert_eq!(mount.control, "A or X");
@@ -7046,6 +7174,37 @@ mod race_hud_tests {
     }
 
     #[test]
+    fn a_profile_from_before_speed_kills_moves_onto_it_once_and_house_rules_stay() {
+        use peck_session::{Mode, Twists};
+        let fresh = Settings::default();
+        assert!(fresh.twists.standard() && !fresh.house_rules(false) && !fresh.house_rules(true));
+        // A 0.9.54 profile: Nobody dies with Breakaway, Team Frag rooms.
+        let old = format!(
+            "{{\"bots\": 5, \"twists\": {}, \"skirmish_mode\": \"Cake\", \"lan_mode\": \"Teams\"}}",
+            Twists::NOBODY_DIES | Twists::BREAKAWAY
+        );
+        let mut settings: Settings = serde_json::from_str(&old).unwrap();
+        assert_eq!(settings.rules_version, 0);
+        settings.migrate();
+        assert_eq!(settings.twists, Twists::STANDARD);
+        assert_eq!(
+            (settings.skirmish_mode, settings.lan_mode),
+            (Mode::FreeForAll, Mode::FreeForAll)
+        );
+        assert_eq!(settings.bots, 5, "nothing else changes");
+        // House rules picked on this build are kept.
+        settings.twists = Twists(Twists::NOBODY_DIES);
+        settings.skirmish_mode = Mode::Teams;
+        let mut loaded: Settings =
+            serde_json::from_slice(&serde_json::to_vec(&settings).unwrap()).unwrap();
+        loaded.migrate();
+        assert_eq!(loaded.twists, Twists(Twists::NOBODY_DIES));
+        assert!(loaded.house_rules(false) && loaded.house_rules(true));
+        loaded.standard_rules();
+        assert!(!loaded.house_rules(false));
+    }
+
+    #[test]
     fn match_result_identifies_a_frag_limit_and_a_timed_draw_from_final_scores() {
         let mut scores = [
             ScoreEntry {
@@ -7200,6 +7359,10 @@ fn capture_menus(
     for (path, width, height, shot) in shots.iter_mut() {
         let (width, height) = (*width, *height);
         let screen = Rect::from_min_size(Pos2::ZERO, vec2(width as f32, height as f32));
+        if path.to_string_lossy().contains("house-rules") {
+            // Captured with the house rules panel open.
+            ctx.data_mut(|data| data.insert_temp(egui::Id::new(("house rules open", false)), true));
+        }
         if shot.page == Page::Garage {
             // The garage opens on its Progress tab.
             ctx.data_mut(|data| {
@@ -7742,7 +7905,7 @@ fn capture_progression_pages() -> Result<(), Box<dyn std::error::Error>> {
 /// which shares the arena menu, shows no selector.
 #[cfg(test)]
 #[test]
-fn the_mode_selector_is_a_keyboard_radio_pair_on_the_skirmish_page_only() {
+fn the_mode_selector_is_a_keyboard_radio_set_in_the_skirmish_house_rules_only() {
     use egui::accesskit::Role;
     use peck_session::Mode;
     let ctx = egui::Context::default();
@@ -7794,6 +7957,10 @@ fn the_mode_selector_is_a_keyboard_radio_pair_on_the_skirmish_page_only() {
         repeat: false,
         modifiers: egui::Modifiers::NONE,
     };
+    // The modes are house rules: hidden until the panel opens.
+    let out = paint_page(&ctx, screen, &mut shot, &blank);
+    assert_eq!(radios(&out), 0);
+    ctx.data_mut(|data| data.insert_temp(egui::Id::new(("house rules open", false)), true));
     let out = paint_page(&ctx, screen, &mut shot, &blank);
     assert_eq!(radios(&out), 3);
     ctx.memory_mut(|memory| memory.request_focus(egui::Id::new(("skirmish mode", "Team Frag"))));
@@ -7853,4 +8020,72 @@ mod target_text_tests {
             "Mint against Copper. First team to 24 frags."
         );
     }
+}
+
+/// The front door: Home, the skirmish and host setup pages and Game options,
+/// with default settings, so the standard mode's layout can be checked.
+/// `PECK_CAPTURE_DIR=/some/dir cargo test --release -p pecking-order capture_front_door -- --ignored`
+#[cfg(test)]
+#[test]
+#[ignore = "requires a GPU and PECK_CAPTURE_DIR"]
+fn capture_front_door() -> Result<(), Box<dyn std::error::Error>> {
+    let dir = std::path::PathBuf::from(std::env::var("PECK_CAPTURE_DIR")?);
+    std::fs::create_dir_all(&dir)?;
+    let mut shots: Vec<_> = [
+        ("home", Page::Home),
+        ("skirmish", Page::SkirmishSelect),
+        ("host", Page::HostSelect),
+        ("game-options", Page::Advanced),
+    ]
+    .into_iter()
+    .map(|(name, page)| {
+        (
+            dir.join(format!("{name}.png")),
+            1280,
+            720,
+            MenuCapture {
+                account: AccountView::default(),
+                relays: RelaysView::default(),
+                lobby: None,
+                page,
+                frame: None,
+                scores: &[],
+                kills: &[],
+                settings: Settings::default(),
+                heat: false,
+                award: None,
+                xp_seconds: 0.,
+                now: 0,
+                training: Default::default(),
+            },
+        )
+    })
+    .collect();
+    capture_menus(&mut shots)?;
+    // The house rules panel, open on the skirmish page with experiments on.
+    let mut house = Settings::default();
+    house.skirmish_mode = peck_session::Mode::Teams;
+    house.twists =
+        peck_session::Twists(peck_session::Twists::NOBODY_DIES | peck_session::Twists::BREAKAWAY);
+    let mut shots = vec![(
+        dir.join("skirmish-house-rules.png"),
+        1280,
+        720,
+        MenuCapture {
+            account: AccountView::default(),
+            relays: RelaysView::default(),
+            lobby: None,
+            page: Page::SkirmishSelect,
+            frame: None,
+            scores: &[],
+            kills: &[],
+            settings: house,
+            heat: false,
+            award: None,
+            xp_seconds: 0.,
+            now: 0,
+            training: Default::default(),
+        },
+    )];
+    capture_menus(&mut shots)
 }

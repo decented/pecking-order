@@ -62,32 +62,26 @@ pub(super) fn race_program(
     let cup_def = crate::cup::def(cup_id);
     let cup = m.settings.cup_at(cup_id);
     let stage = cup.stage();
-    let label = match stage {
-        0 => format!("Enter the {}", cup_def.name),
+    // The Cup is the single-player road; the standard match leads.
+    let cup_label = match stage {
+        0 => cup_def.name.to_owned(),
         3 => "Your Cup results".to_owned(),
         _ => format!("Continue the {}", cup_def.name),
     };
     let new_rewards = m.settings.rewards_unseen() != 0;
     let mut selected = p
-        .primary_button(40., base + 230., 309., &label)
-        .then_some(Choice::CupCard);
+        .primary_button(40., base + 230., 309., "Ride  ·  Speed kills")
+        .then_some(Choice::Ride);
     p.text(
         41.,
         base + 278.,
         14.,
-        &match stage {
-            0 => format!("SOLO  /  THREE {}-SECOND HEATS", cup_def.heat_secs),
-            3 => format!(
-                "{}  /  {} CUP FRAGS",
-                cup.medal(cup_def).to_uppercase(),
-                cup.total()
-            ),
-            _ => format!(
-                "NEXT  /  HEAT {}  /  {}",
-                stage + 1,
-                cup.next_map(cup_def).title()
-            ),
-        },
+        &format!(
+            "{} {} BOTS  /  {}",
+            m.settings.bots,
+            ["ROOKIE", "CLUB", "PRO"][usize::from(m.settings.difficulty.min(2))],
+            m.settings.map.title().to_uppercase()
+        ),
         green,
         true,
     );
@@ -95,11 +89,11 @@ pub(super) fn race_program(
         p.text(262., base + 278., 14., "NEW REWARD", red, true);
     }
     let entries = [
+        (cup_label.as_str(), Choice::CupCard),
         ("Arena skirmish", Choice::SelectSkirmish),
         ("Courses", Choice::Courses),
         ("Rider garage", Choice::Garage),
         ("Host a match", Choice::SelectHost),
-        ("Join a match", Choice::Browse),
         ("Settings", Choice::Settings),
         ("Quit", Choice::Quit),
     ];
@@ -172,6 +166,7 @@ pub(super) fn race_program(
                 171.,
                 Some((220., 129., account_label.as_str(), Choice::Account)),
             ),
+            Choice::SelectHost => (171., Some((220., 129., "Join a match", Choice::Browse))),
             _ => (309., None),
         };
         if row(40., width, label, false) {

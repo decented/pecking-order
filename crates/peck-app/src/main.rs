@@ -365,6 +365,9 @@ struct GameApp {
     training: Option<basic_training::Training>,
     /// A heat or skirmish waiting on the training offer.
     training_offer: Option<Choice>,
+    /// The skirmish under way came from Home's Ride: the standard rules,
+    /// speed kills, whatever the house rules say. A rematch keeps it.
+    standard_ride: bool,
     /// Where training leads when it ends: the heat or skirmish it was offered before.
     training_after: Option<Choice>,
     /// The XP a first finish paid, for the completion card.
@@ -401,6 +404,7 @@ impl GameApp {
             Some("--narrows") => Some(Choice::Narrows),
             Some("--daily") => Some(Choice::DailyGorge),
             Some("--skirmish") => Some(Choice::Bots),
+            Some("--ride") => Some(Choice::Ride),
             Some("--host") => Some(Choice::Host),
             Some("--replay") => Some(Choice::OpenRecording),
             // My Signet's sign-in callback: open on the Account page.
@@ -510,6 +514,7 @@ impl GameApp {
             backdrop_clock: 0.,
             training: None,
             training_offer: None,
+            standard_ride: false,
             training_after: None,
             training_award: None,
             account: open_account(&relay_lists),
@@ -731,6 +736,7 @@ impl GameApp {
                 | Choice::Gallery
                 | Choice::GorgeRun
                 | Choice::Narrows
+                | Choice::Ride
                 | Choice::Bots
                 | Choice::Host
                 | Choice::Room(_)
@@ -844,7 +850,14 @@ impl GameApp {
                 self.grid_ticks = GRID_TICKS;
                 self.set_page(Page::Play);
             }
-            Choice::SelectSkirmish => self.set_page(Page::SkirmishSelect),
+            Choice::SelectSkirmish => {
+                self.standard_ride = false;
+                self.set_page(Page::SkirmishSelect)
+            }
+            Choice::Ride => {
+                self.standard_ride = true;
+                self.choose(Choice::Bots)?;
+            }
             Choice::SelectHost => self.set_page(Page::HostSelect),
             Choice::Practice | Choice::Bots => {
                 self.from_cup = self.page == Page::Cup
@@ -864,12 +877,15 @@ impl GameApp {
                     },
                     seats: 16,
                     // Team Frag is an Arena skirmish mode; practice stays solo.
-                    mode: if opt == Choice::Bots {
+                    // Ride from Home is always the standard: speed kills.
+                    mode: if opt == Choice::Bots && !self.standard_ride {
                         self.settings.skirmish_mode
                     } else {
                         peck_session::Mode::FreeForAll
                     },
-                    twists: if opt == Choice::Bots {
+                    twists: if opt == Choice::Bots && self.standard_ride {
+                        peck_session::Twists::STANDARD
+                    } else if opt == Choice::Bots {
                         self.settings.twists
                     } else {
                         Default::default()
@@ -940,6 +956,7 @@ impl GameApp {
                 self.training = None;
                 self.choose(match after {
                     Some(Choice::Heat) => Choice::CupCard,
+                    Some(Choice::Bots) if self.standard_ride => Choice::Home,
                     Some(Choice::Bots) => Choice::SelectSkirmish,
                     _ => Choice::Home,
                 })?;
@@ -1525,7 +1542,8 @@ impl GameApp {
     }
     fn training_offer_due(&self, opt: Choice) -> bool {
         matches!(opt, Choice::Heat | Choice::Bots)
-            && matches!(self.page, Page::Cup | Page::SkirmishSelect)
+            && (matches!(self.page, Page::Cup | Page::SkirmishSelect)
+                || (self.page == Page::Home && self.standard_ride))
             && self.settings.training.should_offer()
             && self.training_offer.is_none()
     }
@@ -4249,6 +4267,37 @@ mod training_flow_tests {
         assert!(app.page == Page::Cup);
         assert!(app.settings.training.should_offer());
         Ok(())
+    }
+
+    #[test]
+    fn ride_plays_speed_kills_whatever_the_house_rules_and_a_rematch_keeps_it() -> Result<()> {
+        use peck_session::{Mode, Twists};
+        let local = |app: &GameApp| match &app.link {
+            Some(Link::Local(o)) => (o.runner.game.mode(), o.runner.game.twists()),
+            _ => panic!("no local match"),
+        };
+        let mut app = app();
+        app.settings.training.offered = true;
+        app.settings.skirmish_mode = Mode::Teams;
+        app.settings.twists = Twists(Twists::NOBODY_DIES | Twists::ANY_SADDLE);
+        app.set_page(Page::Home);
+        app.choose(Choice::Ride)?;
+        assert_eq!(local(&app), (Mode::FreeForAll, Twists::STANDARD));
+        app.choose(Choice::Rematch)?;
+        assert_eq!(local(&app), (Mode::FreeForAll, Twists::STANDARD));
+        // Arena skirmish plays the house rules.
+        app.choose(Choice::SelectSkirmish)?;
+        app.choose(Choice::Bots)?;
+        assert_eq!(local(&app), (Mode::Teams, app.settings.twists));
+        Ok(())
+    }
+
+    #[test]
+    fn a_first_ride_from_home_is_offered_training_too() {
+        let mut app = app();
+        app.set_page(Page::Home);
+        app.standard_ride = true;
+        assert!(app.training_offer_due(Choice::Bots));
     }
 
     #[test]
