@@ -219,8 +219,13 @@ pub(super) fn play_hud(p: Panel<'_>, screen: Rect, scale: f32, m: Menu<'_>) -> O
     // The joust (v48): riding at a rival ahead, a reminder of the beak.
     let (x, z) = (f32::from(s.own.yaw) / 10430.378).sin_cos();
     let nose = glam::Vec3::new(x, 0., z);
-    let joust_rules =
-        s.twists.nobody_dies() && s.version >= peck_session::JOUST_VERSION && !s.practice;
+    // From v58 the joust is on under kills too, where it kills at a gallop.
+    let joust_rules = s.twists.joust_at(s.version) && !s.practice;
+    let joust_from = if s.twists.joust_kills(s.version) {
+        peck_session::JOUST_KILL_SPEED
+    } else {
+        peck_session::SpeedBand::TROT + 2.
+    };
     let rival_ahead = s.others.iter().any(|o| {
         let gap = (o.position() - s.own.pos).with_y(0.);
         o.mounted && gap.length() < 25. && nose.dot(gap.normalize_or_zero()) > 0.85
@@ -228,7 +233,7 @@ pub(super) fn play_hud(p: Panel<'_>, screen: Rect, scale: f32, m: Menu<'_>) -> O
     if joust_rules
         && !s.couched
         && s.own.kit.foot_ticks == 0
-        && s.own.speed() >= peck_session::SpeedBand::TROT + 2.
+        && s.own.speed() >= joust_from
         && rival_ahead
     {
         let hint = format!("Hold {}  ·  Lower the beak", m.settings.key(7));

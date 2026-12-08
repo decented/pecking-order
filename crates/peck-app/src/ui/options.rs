@@ -292,6 +292,20 @@ fn house_rules(u: &mut egui::Ui, settings: &mut Settings) {
             twists = twists.with(Twists::BUNTING, false);
         }
     }
+    // The joust under kills (v58): in the standard, a house rule off.
+    // Nobody dies always has it.
+    let mut joust = twists.joust() || twists.nobody_dies();
+    if u.add_enabled(
+        !twists.nobody_dies(),
+        egui::Checkbox::new(
+            &mut joust,
+            "The joust: hold Peck to lower the beak; at a gallop it kills",
+        ),
+    )
+    .changed()
+    {
+        twists = twists.with(Twists::JOUST, joust);
+    }
     let mut nobody_dies = twists.nobody_dies();
     if u.checkbox(
         &mut nobody_dies,

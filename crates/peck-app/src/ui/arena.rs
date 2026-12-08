@@ -374,6 +374,10 @@ pub(super) fn rules_summary(settings: &Settings, hosting: bool) -> (&'static str
     } else if !twists.breakaway() {
         parts.push("classic, no Breakaway");
     }
+    // Under kills the joust is its own switch (v58); Nobody dies always has it.
+    if !twists.nobody_dies() && twists.joust() != peck_session::Twists::STANDARD.joust() {
+        parts.push(if twists.joust() { "the joust" } else { "no joust" });
+    }
     ("HOUSE RULES", parts.join("  ·  "))
 }
 
@@ -456,6 +460,16 @@ fn house_rules_panel(p: &mut Panel<'_>, base: f32, hosting: bool, settings: &mut
         mode_selector(p, base + 212., settings);
     }
     p.text(41., base + 282., 15., "Twists", INK, true);
+    // The joust under kills (v58): on in the standard, a house rule off.
+    // Nobody dies always has it, so the chip shows on and stands still.
+    let jousting = settings.twists.joust() || settings.twists.nobody_dies();
+    if chip(p, [262., base + 277., 90., 22.], "Joust", jousting)
+        && !settings.twists.nobody_dies()
+    {
+        settings.twists = settings
+            .twists
+            .with(peck_session::Twists::JOUST, !settings.twists.joust());
+    }
     twist_switch(p, [40., base + 302., 312., 34.], settings);
     let twists = settings.twists;
     let note = if twists.bunting() {
@@ -464,6 +478,8 @@ fn house_rules_panel(p: &mut Panel<'_>, base: f32, hosting: bool, settings: &mut
         "Breakaway off: the classic rules, no run-to-fire."
     } else if twists.nobody_dies() {
         "Nobody dies: knock-offs score and riders run back."
+    } else if !twists.joust() {
+        "Joust off: the beak only pecks."
     } else {
         "Each chip steps through its choices."
     };

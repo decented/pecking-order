@@ -541,7 +541,7 @@ impl Default for Settings {
             lan_online: false,
             training: Default::default(),
             twists: peck_session::Twists::STANDARD,
-            rules_version: peck_session::SPEED_KILLS_VERSION,
+            rules_version: peck_session::ROUND_11_VERSION,
             steering: Default::default(),
             drift: Default::default(),
             course_setup: Default::default(),
@@ -613,6 +613,14 @@ impl Settings {
         if self.rules_version < peck_session::SPEED_KILLS_VERSION {
             self.standard_rules();
             self.rules_version = peck_session::SPEED_KILLS_VERSION;
+        }
+        // From v58 the standard has the joust: a profile on v57's standard
+        // stays on the standard. A house rule picked since stays as it is.
+        if self.rules_version < peck_session::ROUND_11_VERSION {
+            if self.twists == peck_session::Twists::STANDARD_57 {
+                self.twists = peck_session::Twists::STANDARD;
+            }
+            self.rules_version = peck_session::ROUND_11_VERSION;
         }
     }
 
@@ -1274,9 +1282,15 @@ mod wording {
     use std::cell::Cell;
     thread_local! {
         static TWISTS: Cell<Twists> = const { Cell::new(Twists(0)) };
+        static LEVEL: Cell<Option<u8>> = const { Cell::new(None) };
     }
     pub fn set(twists: Twists) {
         TWISTS.with(|t| t.set(twists));
+    }
+    /// The bots' level, if the match has bots: it sizes the speed-kills
+    /// target from v58.
+    pub fn set_level(level: Option<u8>) {
+        LEVEL.with(|l| l.set(level));
     }
     pub fn twists() -> Twists {
         TWISTS.with(Cell::get)
@@ -1302,7 +1316,7 @@ mod wording {
     }
     /// Free-for-all target for `riders` under rules `version`.
     pub fn target(version: u8, riders: usize) -> i16 {
-        peck_session::score_target(version, twists(), riders)
+        peck_session::score_target_at(version, twists(), riders, LEVEL.with(Cell::get))
     }
     pub fn team_target(riders: usize) -> i16 {
         peck_session::team_score_target(twists(), riders)
@@ -1319,6 +1333,13 @@ pub fn paint(ui: &mut Ui, m: Menu<'_>) -> Option<Choice> {
             )
         }
         (_, Some(frame)) => frame.twists,
+    });
+    wording::set_level(match (m.page, m.frame) {
+        (Page::HostSelect, _) => (m.settings.lan_bots > 0).then_some(m.settings.difficulty),
+        (Page::SkirmishSelect, _) | (_, None) => {
+            (m.settings.bots > 0).then_some(m.settings.difficulty)
+        }
+        (_, Some(frame)) => frame.bot_level,
     });
     let screen = ui.max_rect();
     let scale = interface_scale(
@@ -4157,13 +4178,18 @@ fn combat_tips(settings: &Settings) -> [CombatTip; 3] {
 fn combat_tips_for(settings: &Settings, twists: peck_session::Twists) -> [CombatTip; 3] {
     let fire = settings.bound_key(crate::controls::PRIMARY_FIRE);
     let use_key = settings.bound_key(6);
-    let joust = twists.nobody_dies();
+    let joust = twists.joust_at(peck_session::VERSION);
     let (peck_control, peck_detail) = if let Some(peck) = settings.bound_key(7)
         && joust
     {
         (
             format!("Tap or hold {peck}"),
-            "Tap to peck a close rival. Hold to lower the beak, then ride through a rival at a trot or faster to joust them off.".to_owned(),
+            if twists.nobody_dies() {
+                "Tap to peck a close rival. Hold to lower the beak, then ride through a rival at a trot or faster to joust them off."
+            } else {
+                "Tap to peck a close rival. Hold to lower the beak, then ride through a rival at a gallop to joust them: one blow, no shooting with the beak down."
+            }
+            .to_owned(),
         )
     } else if let Some(peck) = settings.bound_key(7) {
         let mut detail = "From the saddle, face a close rival with any weapon.".to_owned();
@@ -7293,6 +7319,33 @@ mod race_hud_tests {
         assert!(loaded.house_rules(false) && loaded.house_rules(true));
         loaded.standard_rules();
         assert!(!loaded.house_rules(false));
+    }
+
+    #[test]
+    fn a_v57_standard_profile_gains_the_joust_and_a_joust_off_pick_stays() {
+        use peck_session::{ROUND_11_VERSION, SPEED_KILLS_VERSION, Twists};
+        let profile = |twists: Twists| {
+            format!(
+                "{{\"twists\": {}, \"rules_version\": {SPEED_KILLS_VERSION}}}",
+                twists.0
+            )
+        };
+        let mut settings: Settings =
+            serde_json::from_str(&profile(Twists::STANDARD_57)).unwrap();
+        settings.migrate();
+        assert_eq!(settings.twists, Twists::STANDARD);
+        assert!(settings.twists.joust() && !settings.house_rules(false));
+        assert_eq!(settings.rules_version, ROUND_11_VERSION);
+        // Turned off on this build, the joust stays off: a house rule.
+        settings.twists = settings.twists.with(Twists::JOUST, false);
+        let mut loaded: Settings =
+            serde_json::from_slice(&serde_json::to_vec(&settings).unwrap()).unwrap();
+        loaded.migrate();
+        assert!(!loaded.twists.joust() && loaded.house_rules(false));
+        // A v57 house rule (classic, no Breakaway) is left alone.
+        let mut classic: Settings = serde_json::from_str(&profile(Twists(0))).unwrap();
+        classic.migrate();
+        assert_eq!(classic.twists, Twists(0));
     }
 
     #[test]
