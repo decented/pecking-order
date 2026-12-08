@@ -66,6 +66,15 @@ fn horizontal(v: Vec3) -> Vec3 {
 /// Under kills with the joust (v58): a Rookie, Club or Pro bot thinks of
 /// the joust in one four-second spell of this many.
 const KILLS_JOUST_SPELLS: [u32; 3] = [4, 3, 5];
+/// From v60 a bot lowers the beak this long before contact, by its own
+/// read of the closing speed, and no further out than [`EARLY_JOUST_RANGE`].
+const EARLY_JOUST_SECONDS: f32 = 2.4;
+/// ... and no later than this: a beak lowered later would land unannounced.
+const EARLY_JOUST_LATEST: f32 = 1.25;
+const EARLY_JOUST_RANGE: f32 = 55.;
+/// From v60, how many spells in how many a bot thinks of the joust, by
+/// skill (Rookie, Club, Pro): it passes up a joust too late to announce.
+const EARLY_JOUST_SPELLS: [(u32, u32); 3] = [(1, 2), (1, 1), (2, 3)];
 const RECOVERING: u8 = u8::MAX;
 /// `Mind::vitality` for a rider last seen with spawn protection (v39).
 const SHIELDED: u8 = u8::MAX - 1;
@@ -599,14 +608,38 @@ impl Game {
         // the everyday weapon: a bot lowers the beak only at a gallop, and
         // only in one spell of [`KILLS_JOUST_SPELLS`].
         let joust_kills = !self.twists.is_some_and(Twists::nobody_dies);
+        // From v60 a bot passes up a joust it is too late to announce, so it
+        // thinks of the joust in more spells to keep its share of kills.
+        let spell = t / 240 + phase;
+        let skill_at = skill.min(2) as usize;
         let (least, keen) = if joust_kills {
             (
                 12.,
-                (t / 240 + phase).is_multiple_of(KILLS_JOUST_SPELLS[skill.min(2) as usize]),
+                if self.schema >= crate::ROUND_13_VERSION {
+                    let (thinks, of) = EARLY_JOUST_SPELLS[skill_at];
+                    spell % of < thinks
+                } else {
+                    spell.is_multiple_of(KILLS_JOUST_SPELLS[skill_at])
+                },
             )
         } else {
             (12., skill > 0 || (t / 240 + phase).is_multiple_of(2))
         };
+        let closing = (r.vel - mind.velocity).dot(bearing);
+        // From v60 (round 13) a bot lowers the beak by the time to contact,
+        // not a fixed range: at a head-on gallop a fixed range left the beak
+        // going down a quarter second before the pass, too late for the
+        // rival to read it. Now it drops about a second out and stays down.
+        let early = self.schema >= crate::ROUND_13_VERSION;
+        let in_range = if early {
+            let contact = (range - JOUST_REACH).max(0.) / closing.max(1.);
+            // Too late to lower it in time for the rival to see: no joust.
+            range < EARLY_JOUST_RANGE
+                && (EARLY_JOUST_LATEST..EARLY_JOUST_SECONDS).contains(&contact)
+        } else {
+            range < 22. + 6. * skill as f32
+        };
+        let hold = if early { EARLY_JOUST_RANGE + 6. } else { 30. };
         let jousting = self.joust_on()
             && knows
             && r.kit.foot_ticks == 0
@@ -614,13 +647,13 @@ impl Game {
             && mind.vitality != RECOVERING
             && mind.vitality != SHIELDED
             && if committed {
-                r.speed() >= JOUST_SPEED && range < 30. && heading > 0.3
+                r.speed() >= JOUST_SPEED && range < hold && heading > 0.3
             } else {
                 r.speed() >= least
-                    && range < 22. + 6. * skill as f32
-                    && heading > 0.75
+                    && in_range
+                    && heading > if early { 0.5 } else { 0.75 }
                     // Closing on them, not chasing a rival who is as quick.
-                    && (r.vel - mind.velocity).dot(bearing) > 3.
+                    && closing > 3.
                     // A rookie only sometimes thinks of it.
                     && keen
             };
@@ -1213,6 +1246,10 @@ impl Game {
         }
         if jousting && mind.vitality != SHIELDED {
             buttons = (buttons & !FIRE) | MELEE;
+        } else if early && s.joust.is_some_and(|j| j.held + 2 >= crate::COUCH_TICKS) {
+            // From v60 a peck is a tap: held on, it would lower the beak
+            // close in, a joust nobody could see coming.
+            buttons &= !MELEE;
         }
         // Bunting (v49): set a line for a chaser, slide under one ahead.
         let pad = self.rules.map.pads()[mind.pad as usize].1;

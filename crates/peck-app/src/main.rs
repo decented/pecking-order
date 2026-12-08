@@ -1,6 +1,7 @@
 #![cfg_attr(target_os = "windows", windows_subsystem = "windows")]
 mod account;
 mod aim_assist;
+mod autopilot;
 mod assets;
 mod basic_training;
 mod benchmark;
@@ -402,10 +403,17 @@ struct GameApp {
     played_recorded: bool,
     /// Friends, My Keeps and this player's own Keep passes.
     social: social::Social,
+    /// QA: `PECK_INPUT_SCRIPT` drives player 1 and takes pictures on events.
+    script: Option<autopilot::Script>,
 }
 impl GameApp {
     fn new() -> Self {
-        let (settings, profile_warning) = profile::load(&data_dir());
+        let (mut settings, profile_warning) = profile::load(&data_dir());
+        let script = autopilot::Script::from_env(&data_dir());
+        if script.is_some() {
+            // A scripted run is a test run: always muted.
+            settings.master_volume = 0.;
+        }
         let relay_lists = relays::Relays::load(&data_dir());
         let args: Vec<_> = std::env::args_os().collect();
         let initial = match args.get(1).and_then(|arg| arg.to_str()) {
@@ -553,6 +561,7 @@ impl GameApp {
             roster_at: None,
             played_recorded: false,
             social: social::Social::open(&data_dir()),
+            script,
         }
     }
     fn set_page(&mut self, page: Page) {
@@ -694,6 +703,11 @@ impl GameApp {
         }
     }
     fn change_focus(&mut self, focused: bool, now: Instant) {
+        // A script rides on whatever has the focus (a headless display
+        // has no window manager to give it).
+        if self.script.is_some() {
+            return;
+        }
         let was_focused = self.lost_focus.is_none();
         if focused {
             self.pause_after_focus_loss(now);
@@ -2716,6 +2730,25 @@ impl GameApp {
                         } else {
                             i
                         };
+                    // QA: a script drives player 1, and the camera follows.
+                    let i = match &mut self.script {
+                        Some(script) => {
+                            let bot = script.autopilot.and_then(|skill| {
+                                let id = o.view.latest.as_ref()?.id;
+                                o.runner.game.autopilot_input(id, skill)
+                            });
+                            let (mut i, turn) = script.drive(i, bot);
+                            if bot.is_some() {
+                                self.yaw = f32::from(i.yaw) / 10430.378;
+                                self.pitch = f32::from(i.pitch) / 20860.75;
+                            } else if turn != 0. {
+                                self.yaw += turn;
+                                i.yaw = (self.yaw * 10430.378) as i32 as i16;
+                            }
+                            i
+                        }
+                        None => i,
+                    };
                     // Couch riders' inputs go into the same step.
                     let qa = std::env::var_os("PECK_QA_GALLERY").is_some();
                     for g in &mut self.guests {
@@ -2749,6 +2782,9 @@ impl GameApp {
                     }
                     o.step(i)?;
                     o.view.elapse(DT);
+                    if let (Some(script), Some(frame)) = (&mut self.script, &o.view.latest) {
+                        script.observe(frame);
+                    }
                     for (rider, reliable, bytes) in std::mem::take(&mut o.mail) {
                         if let Some(g) =
                             self.guests.iter_mut().find(|g| g.local_id() == Some(rider))
@@ -3752,6 +3788,12 @@ impl GameApp {
                 d.grab_world = Some(CLIP_WIDTH);
             }
         }
+        if d.photo_to.is_none()
+            && draw_world
+            && let Some(path) = self.script.as_mut().and_then(autopilot::Script::take_shot)
+        {
+            d.photo_to = Some(path);
+        }
         d.draw(output, draw_world);
         if let Some(grab) = d.grabbed.take()
             && let Some(Link::Playback(viewer)) = &mut self.link
@@ -3801,6 +3843,12 @@ impl GameApp {
                 Ok(path) => format!("Photo saved to {}", path.display()),
                 Err(error) => format!("Couldn’t save the photo. {error}"),
             };
+            if self.script.is_some() {
+                eprintln!("PECK_INPUT_SCRIPT: {}", self.status);
+            }
+        }
+        if self.script.as_ref().is_some_and(autopilot::Script::done) {
+            self.exit = true;
         }
         self.finale.apply_queued_skip();
         if let Some(opt) = choice

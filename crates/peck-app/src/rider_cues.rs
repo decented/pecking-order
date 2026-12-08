@@ -13,10 +13,25 @@ fn slipstream_rules(s: &Snapshot) -> bool {
         && !s.practice
 }
 
-/// The rival whose wake you ride now, by the rules' own test
-/// ([`in_slipstream`]) on the same rounded rider data the authority reads.
+/// Whether you ride a wake now. From v60 the authority says so
+/// ([`Snapshot::drafting`]), counting rivals the snapshot leaves out (behind
+/// a wall); before, the client's own test over the riders it carries.
+pub fn drafting(s: &Snapshot) -> bool {
+    if s.version >= peck_session::ROUND_13_VERSION {
+        slipstream_rules(s) && s.own.dead == 0 && s.drafting
+    } else {
+        slipstream(s).is_some()
+    }
+}
+
+/// The rival whose wake you ride now, when the snapshot carries them, by
+/// the rules' own test ([`in_slipstream`]) on the same rounded rider data
+/// the authority reads. Whether you draft at all is [`drafting`].
 pub fn slipstream(s: &Snapshot) -> Option<&Remote> {
-    if !slipstream_rules(s) || s.own.dead > 0 {
+    if !slipstream_rules(s)
+        || s.own.dead > 0
+        || (s.version >= peck_session::ROUND_13_VERSION && !s.drafting)
+    {
         return None;
     }
     s.others
@@ -36,10 +51,18 @@ pub const JOUST_WARN_RANGE: f32 = 45.;
 /// The beak's line must point at you within this cosine (about 50 degrees):
 /// wider than its reach, because the rider can still swing in.
 const JOUST_WARN_AIM: f32 = 0.65;
+/// The joust's front cone (`FRONT` in peck-core's joust): a lowered beak
+/// throws a rider anywhere inside it.
+const JOUST_FRONT: f32 = 0.5;
 /// A rival lined up on you with the beak still up is called inside this
 /// time to contact: the beak goes down in a quarter second
-/// ([`peck_session::COUCH_TICKS`]), so a joust can follow.
+/// ([`peck_session::COUCH_TICKS`]), so a joust can follow. From v60 bots
+/// lower the beak about a second out, so the lowered beak carries the
+/// warning and this thin arc is a last call for a rival at a gallop.
 const LINED_UP_SECONDS: f32 = 1.2;
+const LINED_UP_SECONDS_60: f32 = 0.5;
+/// From v60 a lowered beak is called this long before the pass is due.
+const DOWN_SECONDS_60: f32 = 1.6;
 /// Lined up: the rival's nose points at you within this cosine (about 45
 /// degrees): a bird swinging in to line you up.
 const LINED_UP_AIM: f32 = 0.7;
@@ -66,11 +89,7 @@ pub struct JoustThreat {
 /// up on you at jousting speed and under [`LINED_UP_SECONDS`] from reaching
 /// you, nearest first.
 pub fn joust_threats(s: &Snapshot) -> Vec<JoustThreat> {
-    if !s.twists.joust_at(s.version)
-        || s.practice
-        || s.own.dead > 0
-        || s.own.hp <= 0
-    {
+    if !s.twists.joust_at(s.version) || s.practice || s.own.dead > 0 || s.own.hp <= 0 {
         return Vec::new();
     }
     let kills = s.twists.joust_kills(s.version);
@@ -101,7 +120,26 @@ pub fn joust_threats(s: &Snapshot) -> Vec<JoustThreat> {
             let closing = (line - s.own.vel.with_y(0.)).dot(toward);
             let down = o.motion.couched();
             let coming = if down {
-                aim > JOUST_WARN_AIM && (closing > 0. || reach)
+                // Within reach, the joust's own front cone: a pass lands
+                // anywhere it does, so the warning holds to contact.
+                // From v60, at any range: a rival whose lowered beak points
+                // elsewhere still throws whoever crosses its front.
+                let cone = if reach || s.version >= peck_session::ROUND_13_VERSION {
+                    JOUST_FRONT
+                } else {
+                    JOUST_WARN_AIM
+                };
+                // From v60 a lowered beak is called once the pass is due
+                // within [`DOWN_SECONDS_60`]: bots lower it inside that.
+                let due = s.version < peck_session::ROUND_13_VERSION
+                    || (distance - peck_session::JOUST_REACH).max(0.) < closing * DOWN_SECONDS_60;
+                aim > cone && (reach || (closing > 0. && due))
+            } else if s.version >= peck_session::ROUND_13_VERSION {
+                let contact = (distance - peck_session::JOUST_REACH).max(0.);
+                speed >= peck_session::JOUST_KILL_SPEED
+                    && aim > LINED_UP_AIM
+                    && closing > 1.
+                    && contact < closing * LINED_UP_SECONDS_60
             } else {
                 let contact = (distance - peck_session::JOUST_REACH).max(0.);
                 aim > LINED_UP_AIM
@@ -120,7 +158,6 @@ pub fn joust_threats(s: &Snapshot) -> Vec<JoustThreat> {
     threats.sort_by(|a, b| b.down.cmp(&a.down).then(a.distance.total_cmp(&b.distance)));
     threats
 }
-
 
 #[cfg(test)]
 mod tests {
@@ -147,21 +184,25 @@ mod tests {
     }
 
     /// The SLIPSTREAM chip is on exactly when the rules draft the bird: the
-    /// snapshot's test agrees with [`in_slipstream`] over every rider's wake,
-    /// read as the authority reads them as the next tick begins. A snapshot
-    /// leaves out riders hidden behind walls, but the rules draft from them
-    /// too, so a wake from a rival it leaves out can't be shown (or
-    /// predicted); those ticks are counted and reported.
+    /// snapshot agrees with [`in_slipstream`] over every rider's wake, read
+    /// as the authority reads them as the next tick begins. From v60 that
+    /// includes wakes from riders the snapshot leaves out (behind walls):
+    /// the authority's `drafting` bit carries them, so none go unseen. The
+    /// rival shown in the scene ([`slipstream`]) is one the snapshot carries.
     #[test]
     fn the_slipstream_chip_matches_the_rules_tick_for_tick() {
         let mut game = standard(5, 8, 2);
         let ids: Vec<u64> = game.scores().map(|row| row.id).collect();
-        let (mut on, mut unseen) = (0, 0);
+        let (mut on, mut unseen, mut hidden) = (0, 0, 0);
         for tick in 1..=180 * peck_session::HZ {
             step(&mut game, tick);
             for &id in &ids {
-                let Some(frame) = game.snapshot(id) else { continue };
-                let Some(rider) = game.rider(id) else { continue };
+                let Some(frame) = game.snapshot(id) else {
+                    continue;
+                };
+                let Some(rider) = game.rider(id) else {
+                    continue;
+                };
                 let drafting: Vec<u64> = ids
                     .iter()
                     .filter(|&&o| o != id)
@@ -173,21 +214,81 @@ mod tests {
                     .copied()
                     .collect();
                 let truth = rider.dead == 0 && !drafting.is_empty();
-                let chip = slipstream(&frame).is_some();
+                let chip = super::drafting(&frame);
                 let carried = drafting
                     .iter()
                     .any(|o| frame.others.iter().any(|r| r.id == *o));
-                if truth && !carried {
+                if truth && !chip {
                     unseen += 1;
-                    assert!(!chip, "rider {id} at tick {tick}");
-                    continue;
+                }
+                if truth && !carried {
+                    hidden += 1;
                 }
                 assert_eq!(chip, truth, "rider {id} at tick {tick}");
+                // The scene's rival is always one the snapshot carries.
+                assert_eq!(slipstream(&frame).is_some(), truth && carried);
                 on += usize::from(chip);
             }
         }
-        println!("chip on {on} rider-ticks; {unseen} more in a wake the snapshot left out");
+        println!(
+            "chip on {on} rider-ticks, {hidden} of them in a wake the snapshot left out; \
+             {unseen} unseen"
+        );
         assert!(on > 300, "the bots rode some wakes: {on} ticks");
+        assert_eq!(unseen, 0);
+    }
+
+    /// The joust arc sits on the side of the screen the rider is on: for
+    /// warnings in a bot match, through the scene's own lens and the
+    /// rider's view, the arc and the projected rider agree left or right.
+    #[test]
+    fn the_joust_arc_is_on_the_riders_side_of_the_screen() {
+        let mut game = standard(7, 8, 1);
+        let ids: Vec<u64> = game.scores().map(|row| row.id).collect();
+        let lens = crate::scene::projection(90., 16. / 9.);
+        let mut sampled = 0;
+        'run: for tick in 1..=240 * peck_session::HZ {
+            step(&mut game, tick);
+            if tick % 7 != 0 {
+                continue;
+            }
+            for &id in &ids {
+                let Some(frame) = game.snapshot(id) else {
+                    continue;
+                };
+                let Some(threat) = joust_threats(&frame).into_iter().next() else {
+                    continue;
+                };
+                let view = peck_session::Input {
+                    yaw: frame.own.yaw,
+                    ..Default::default()
+                };
+                let eye = crate::scene::graphics(frame.own.eye());
+                let look = crate::scene::graphics(view.direction());
+                let clip = lens
+                    * glam::Mat4::look_to_rh(eye, look, Vec3::Y)
+                    * crate::scene::graphics(threat.at + Vec3::Y).extend(1.);
+                if clip.w < 0.5 {
+                    continue;
+                }
+                let x = clip.x / clip.w;
+                if !(0.05..1.).contains(&x.abs()) {
+                    continue;
+                }
+                let arc = crate::ui::play_hud::joust_arc_angle(&threat, frame.own.yaw).sin();
+                assert_eq!(
+                    arc > 0.,
+                    x > 0.,
+                    "rider {} seen at x {x:.2}, arc at {arc:.2}, tick {tick}",
+                    threat.id
+                );
+                sampled += 1;
+                if sampled == 20 {
+                    break 'run;
+                }
+            }
+        }
+        assert_eq!(sampled, 20, "sampled {sampled} on-screen warnings");
     }
 
     /// The joust warning names the rider who jousts you at least half a
@@ -196,7 +297,7 @@ mod tests {
     fn a_joust_is_called_half_a_second_before_it_lands() {
         let lead = peck_session::HZ / 2;
         let (mut jousts, mut warned, mut beak_down) = (0, 0, 0);
-        let (mut riding, mut warning) = (0, 0);
+        let (mut riding, mut warning, mut down_warning) = (0, 0, 0);
         for seed in [3, 7, 11, 19] {
             let mut game = standard(seed, 8, 1);
             let ids: Vec<u64> = game.scores().map(|row| row.id).collect();
@@ -212,6 +313,9 @@ mod tests {
                         let alive = frame.own.hp > 0 && frame.own.dead == 0;
                         riding += usize::from(alive);
                         warning += usize::from(alive && !joust_threats(&frame).is_empty());
+                        down_warning += usize::from(
+                            alive && joust_threats(&frame).first().is_some_and(|t| t.down),
+                        );
                         for threat in joust_threats(&frame) {
                             shown
                                 .entry(id)
@@ -244,14 +348,25 @@ mod tests {
         }
         println!(
             "{warned} of {jousts} jousts called half a second ahead, {beak_down} with the beak \
-             already down; a warning showed {:.1}% of the time alive",
-            100. * warning as f32 / riding as f32
+             already down; a warning showed {:.1}% of the time alive, {:.1}% with the beak down",
+            100. * warning as f32 / riding as f32,
+            100. * down_warning as f32 / riding as f32
         );
         assert!(jousts >= 10, "the bots jousted: {jousts}");
         assert!(
             warned * 10 >= jousts * 9,
             "warned {warned} of {jousts} joust kills half a second ahead"
         );
+        // From v60 the lowered beak itself leads, and the warning is rare
+        // enough to mean something.
+        assert!(
+            beak_down * 10 >= jousts * 8,
+            "beak down half a second ahead in {beak_down} of {jousts}"
+        );
+        assert!(
+            warning * 100 <= riding * 6,
+            "a warning showed {:.1}% of the time alive",
+            100. * warning as f32 / riding as f32
+        );
     }
 }
-

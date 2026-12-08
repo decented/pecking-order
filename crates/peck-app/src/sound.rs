@@ -1698,7 +1698,7 @@ impl Sound {
         // The slipstream: a higher rush of air swells while you ride a wake.
         let drafting = s
             .filter(|_| active)
-            .is_some_and(|s| crate::rider_cues::slipstream(s).is_some());
+            .is_some_and(crate::rider_cues::drafting);
         let dt = (now - self.draft_seen).clamp(0., 0.1);
         self.draft_seen = now;
         let goal = if drafting { 1. } else { 0. };

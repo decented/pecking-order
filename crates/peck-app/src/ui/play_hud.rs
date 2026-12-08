@@ -981,7 +981,7 @@ fn riding_hud(p: Panel<'_>, screen: Rect, scale: f32, m: Menu<'_>) -> Option<Cho
     );
     p.text(112., h - 52., 13., "m/s", PAPER, false);
     // The slipstream (v58): riding a rival's wake lifts your top speed.
-    if crate::rider_cues::slipstream(s).is_some() {
+    if crate::rider_cues::drafting(s) {
         let pulse = 0.8 + 0.2 * (s.tick as f32 * 0.3).sin();
         let chip = p.rect(20., h - 114., 120., 22.);
         p.ui.painter().rect_filled(chip, 3., MINT.gamma_multiply(pulse));
@@ -1621,6 +1621,14 @@ mod gauge_tests {
 /// when they are on screen. Steady under Reduce combat flashes, else it
 /// pulses.
 #[allow(clippy::too_many_arguments)]
+/// Where round the crosshair a joust warning's arc sits, radians clockwise
+/// from straight up, for a view looking along `camera_yaw`: on the side of
+/// the screen the rider is on.
+pub(crate) fn joust_arc_angle(threat: &crate::rider_cues::JoustThreat, camera_yaw: i16) -> f32 {
+    let bearing = (threat.from.x.atan2(threat.from.z) * 10430.378) as i32 as i16;
+    f32::from(bearing.wrapping_sub(camera_yaw)) * std::f32::consts::PI / 32768.
+}
+
 fn joust_warning(
     painter: &egui::Painter,
     screen: Rect,
@@ -1642,8 +1650,7 @@ fn joust_warning(
         0.75 + 0.25 * (tick as f32 * 0.5).sin()
     };
     let centre = screen.center();
-    let bearing = (threat.from.x.atan2(threat.from.z) * 10430.378) as i32 as i16;
-    let angle = f32::from(bearing.wrapping_sub(camera_yaw)) * std::f32::consts::PI / 32768.;
+    let angle = joust_arc_angle(threat, camera_yaw);
     let radius = 128. * scale;
     let half = 32_f32.to_radians();
     let points: Vec<Pos2> = (0..=12)
@@ -1668,18 +1675,23 @@ fn joust_warning(
         gold,
         Stroke::new(2. * scale, INK),
     ));
-    let text = painter.layout_no_wrap(
-        format!("JOUST  {:.0} m", threat.distance),
-        FontId::new(15. * scale, FontFamily::Name("Display".into())),
-        INK,
-    );
-    let plate = Rect::from_center_size(
-        centre + out * (radius + 34. * scale),
-        text.size() + vec2(14., 5.) * scale,
-    );
-    let plate = plate.translate(screen.shrink(8. * scale).clamp(plate.center()) - plate.center());
-    painter.rect_filled(plate, 3., gold.gamma_multiply(glow));
-    painter.galley(plate.center() - text.size() * 0.5, text, INK);
+    // The plate names the joust once the beak is down; a rival only lined
+    // up gets the quiet arc alone.
+    if threat.down {
+        let text = painter.layout_no_wrap(
+            format!("JOUST  {:.0} m", threat.distance),
+            FontId::new(15. * scale, FontFamily::Name("Display".into())),
+            INK,
+        );
+        let plate = Rect::from_center_size(
+            centre + out * (radius + 34. * scale),
+            text.size() + vec2(14., 5.) * scale,
+        );
+        let plate =
+            plate.translate(screen.shrink(8. * scale).clamp(plate.center()) - plate.center());
+        painter.rect_filled(plate, 3., gold.gamma_multiply(glow));
+        painter.galley(plate.center() - text.size() * 0.5, text, INK);
+    }
     // Gold brackets on a rider with the beak down, corner by corner.
     if threat.down
         && let (Some(foot), Some(head)) = (

@@ -74,8 +74,12 @@ pub const GLANCE_VERSION: u8 = 59;
 /// Rules v60 (round 13): on The Coop a mounted Breakaway bird glances off
 /// the oval's outer lip instead of riding over it into the service lane, a
 /// glance from a trot or faster keeps a trot, and a spring throws a mounted
-/// bird onto the racing line, running along the oval.
+/// bird onto the racing line, running along the oval. The snapshot also
+/// says whether the rider rides a wake ([`Snapshot::drafting`]), and bots
+/// lower the beak earlier, so a joust is called by the lowered beak itself.
 pub const ARENA_VERSION: u8 = 60;
+/// The same version, by the name the signal changes use.
+pub const ROUND_13_VERSION: u8 = ARENA_VERSION;
 /// Whether the standard rules include the joust ([`Twists::JOUST`]). On,
 /// because with it eight Club bots lower the beak about 14 times a minute,
 /// jousts make about 15% of kills and Laser Eyes under 60% of scoring hits,
@@ -427,6 +431,21 @@ pub const TRAINER: u8 = 4;
 /// and a half-and-half field stayed flat (1.48-1.66 deaths a minute for
 /// four to six bots) below seven Club bots' 2.52.
 pub const MIXED_HEAVY: u8 = 5;
+/// A bot's intent as Breakaway riding: steering by the bird, and a hop only
+/// over what's ahead, since a gallop builds on the ground.
+fn bot_ride(map: ArenaId, r: &Rider, input: Input) -> Input {
+    let mut input = bot_breakaway_input(r, input);
+    if r.kit.foot_ticks == 0 && input.buttons & JUMP != 0 {
+        let ahead = r.vel.with_y(0.).normalize_or_zero() * (2. + r.speed() * 0.25);
+        let blocked = map
+            .trace(r.pos + Vec3::Y * 0.3, ahead, RADIUS, 1.)
+            .is_some();
+        if !blocked {
+            input.buttons &= !JUMP;
+        }
+    }
+    input
+}
 /// The level a field's target is sized for (see [`score_target_at`]):
 /// 0 Rookie, 1 Club, 2 Pro, or [`MIXED_LEVEL`]. The trainer plays to the
 /// Rookie target.
@@ -778,6 +797,9 @@ pub struct Snapshot {
     /// The bots' level (0 Rookie, 1 Club, 2 Pro) if the match has bots:
     /// from v58 it sizes the speed-kills target ([`score_target_at`]).
     pub bot_level: Option<u8>,
+    /// From v60: the rider is in a rival's wake as the next tick begins, by
+    /// the rules' own test over every rider, carried or not.
+    pub drafting: bool,
     /// Teammates of this rider in Team Frag. Not sent: an in-process frame
     /// fills it from the game and a client fills it from the standings.
     #[serde(skip)]
@@ -1448,6 +1470,27 @@ impl Game {
             self.bot_level(),
         )
     }
+    /// QA only (`PECK_INPUT_SCRIPT` in the app): what a bot of `skill` (0
+    /// Rookie, 1 Club, 2 Pro) would press in rider `id`'s saddle this tick.
+    /// The seat keeps the bot's plan between ticks; the rules read a plan
+    /// and a skill only for bots, so a recording of the inputs replays the
+    /// same.
+    pub fn autopilot_input(&mut self, id: u64, skill: u8) -> Option<Input> {
+        let s = self.seats.get_mut(&id)?;
+        if s.r.dead > 0 {
+            return None;
+        }
+        let own = s.skill.replace(skill);
+        let s = self.seats.get(&id)?;
+        let (mut input, mind) = self.think(id, s);
+        if self.breakaway_on() {
+            input = bot_ride(self.rules.map, &s.r, input);
+        }
+        let s = self.seats.get_mut(&id)?;
+        s.mind = mind;
+        s.skill = own;
+        Some(input)
+    }
     /// The bots' level (0 Rookie, 1 Club, 2 Pro), if the match has bots:
     /// it sizes the speed-kills target from v58.
     pub fn bot_level(&self) -> Option<u8> {
@@ -1550,6 +1593,7 @@ impl Game {
             furthest: self.run_view(id),
             breakaway: self.breakaway_view(id),
             bot_level: self.bot_level(),
+            drafting: self.drafting(id, &s.r),
             allies: self
                 .seats
                 .keys()
@@ -1559,6 +1603,24 @@ impl Game {
             cake: self.cake_view(),
             gallery: self.gallery_view_for(id),
         }
+    }
+    /// Whether `rider` (seat `id`) rides a wake as the next tick begins:
+    /// the test the authority runs then, over every rider's wake (v60).
+    fn drafting(&self, id: u64, rider: &Rider) -> bool {
+        self.schema >= ROUND_13_VERSION
+            && self.breakaway_on()
+            && !self.gallery()
+            && !self.rules.practice
+            && rider.dead == 0
+            && in_slipstream(
+                rider,
+                self.seats
+                    .iter()
+                    .filter(|(other, _)| **other != id)
+                    .filter_map(|(&other, o)| {
+                        Wake::of(&Remote::from_rider(other, o.r, self.tick_no))
+                    }),
+            )
     }
     pub fn snapshot(&self, id: u64) -> Option<Snapshot> {
         const MAX_BYTES: u64 = 1023;
@@ -1841,20 +1903,9 @@ impl Game {
             }
             if breakaway {
                 let easing = trainer_eases && input.forward <= 0;
-                input = bot_breakaway_input(&s.r, input);
+                input = bot_ride(map, &s.r, input);
                 if easing {
                     input.forward = 0;
-                }
-                // A gallop builds on the ground: hop only over what's ahead.
-                let r = s.r;
-                if r.kit.foot_ticks == 0 && input.buttons & JUMP != 0 {
-                    let ahead = r.vel.with_y(0.).normalize_or_zero() * (2. + r.speed() * 0.25);
-                    let blocked = map
-                        .trace(r.pos + Vec3::Y * 0.3, ahead, RADIUS, 1.)
-                        .is_some();
-                    if !blocked {
-                        input.buttons &= !JUMP;
-                    }
                 }
             }
             s.last = input;

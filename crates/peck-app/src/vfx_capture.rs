@@ -855,6 +855,118 @@ fn capture_kill_punch() -> Result<()> {
     Ok(())
 }
 
+/// The slipstream in 3D, through the real scene and post chain: from the
+/// saddle at 24 m/s behind a rival running away 12 m ahead (in the wake), at
+/// 50 m (out of reach) and 12 m off to the side (off-axis). Whether each is
+/// drafting comes from the rules' own test, as the authority's `drafting`
+/// bit does. Each frame is set against the same frame with no wake, after
+/// a second for the air to swell, and prints the share of the frame that
+/// changed and the share that turned mint (the wake ribbons).
+#[test]
+#[ignore = "requires a GPU and PECK_CAPTURE_DIR"]
+fn capture_slipstream_scene() -> Result<()> {
+    let Ok(dir) = std::env::var("PECK_CAPTURE_DIR") else {
+        println!("Set PECK_CAPTURE_DIR to save the slipstream");
+        return Ok(());
+    };
+    let dir = std::path::PathBuf::from(dir);
+    std::fs::create_dir_all(&dir)?;
+    let base = {
+        let game = Game::new(
+            Rules {
+                bots: 3,
+                twists: Twists::STANDARD,
+                ..Default::default()
+            },
+            42,
+        );
+        let mut snap = game.snapshot(1001).ok_or("snapshot")?;
+        snap.others.truncate(1);
+        snap.arena.objects.clear();
+        snap.own.pos = Vec3::new(46., 0.16, -56.);
+        snap.own.vel = Vec3::new(0., 0., 24.);
+        snap.own.yaw = 0;
+        snap.own.shot = 0;
+        snap.own.kit.foot_ticks = 0;
+        snap.own.hp = 100;
+        snap.own.dead = 0;
+        let other = &mut snap.others[0];
+        other.speed = (24. * 7.) as u8;
+        other.heading = 0;
+        other.yaw = 0;
+        other.pitch = 0;
+        other.mounted = true;
+        other.hp = 100;
+        other.hurt_age = 255;
+        snap
+    };
+    if base.breakaway.is_none() || base.version < ROUND_13_VERSION {
+        return Err("the capture needs Breakaway riding at v60".into());
+    }
+    let render = |snap: &Snapshot| -> Result<Vec<u8>> {
+        let mut rig = Rig::new()?;
+        let mut settings = Settings {
+            output: 1,
+            ..Settings::default()
+        };
+        crate::ui::GraphicsPreset::High.apply(&mut settings);
+        let mut frame = Vec::new();
+        let mut snap = snap.clone();
+        for t in 0..=60 {
+            snap.tick = 600 + t;
+            frame = rig.after(&snap, &settings)?.0;
+        }
+        Ok(frame)
+    };
+    for (label, ahead) in [
+        ("wake-12m", Vec3::new(0., 0., 12.)),
+        ("wake-50m", Vec3::new(0., 0., 50.)),
+        ("off-axis-12m", Vec3::new(10.4, 0., 6.)),
+    ] {
+        let mut snap = base.clone();
+        snap.others[0].xyz = (snap.own.pos + ahead).to_array().map(|c| (c * 128.) as i16);
+        snap.drafting = in_slipstream(&snap.own, snap.others.iter().filter_map(Wake::of));
+        let shown = crate::rider_cues::drafting(&snap);
+        let with = render(&snap)?;
+        // The same frame without the authority's bit: same riders, same
+        // poses, no wake drawn.
+        let mut still = snap.clone();
+        still.drafting = false;
+        let without = render(&still)?;
+        let (mut changed, mut mint) = (0, 0);
+        for (p, q) in with.chunks(4).zip(without.chunks(4)) {
+            if p.iter().zip(q).take(3).any(|(a, b)| a.abs_diff(*b) > 20) {
+                changed += 1;
+                // Mint laid over the red track adds green and takes red away;
+                // the white air streaks add red as well.
+                let added = |c: usize| i32::from(p[c]) - i32::from(q[c]);
+                if added(1) > 30 && added(0) < 0 {
+                    mint += 1;
+                }
+            }
+        }
+        let share = |n: u32| 100. * f64::from(n) / f64::from(W * H);
+        println!(
+            "{label}: drafting {shown}; {:.2}% of the frame changed, {:.2}% mint",
+            share(changed),
+            share(mint)
+        );
+        for (name, pixels) in [("on", with), ("still", without)] {
+            image::RgbaImage::from_raw(W, H, pixels)
+                .ok_or("frame size")?
+                .save(dir.join(format!("slipstream-{label}-{name}.png")))?;
+        }
+        if label == "wake-12m" {
+            assert!(shown, "12 m behind a running rival is in the wake");
+            assert!(share(mint) >= 0.3, "wake ribbons: {:.2}% mint", share(mint));
+        } else {
+            assert!(!shown, "{label} is out of the wake");
+            assert!(share(mint) < 0.05, "{label}: {:.2}% mint", share(mint));
+        }
+    }
+    Ok(())
+}
+
 /// Rivals at 15, 30 and 50 m ahead in each match arena, to judge how well a
 /// rider stands out against the ground and the backdrop at range.
 #[test]

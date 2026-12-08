@@ -2202,7 +2202,11 @@ impl Scene {
             let drafted = crate::rider_cues::slipstream(s);
             let (air, last) = self.draft_air;
             let dt = (clock - last).clamp(0., 0.1);
-            let goal = if drafted.is_some() && !cinematic { 1. } else { 0. };
+            let goal = if crate::rider_cues::drafting(s) && !cinematic {
+                1.
+            } else {
+                0.
+            };
             let air = air + (goal - air) * (1. - (-dt * 6.).exp());
             self.draft_air = (air, clock);
             if settings.effects > 0 {
