@@ -780,9 +780,12 @@ fn capture_wall_wedge() -> Result<()> {
     Ok(())
 }
 
-/// A kill at a gallop from the saddle, frame by frame over its punch
-/// (`punch-shake-TT`), and the same frames with Reduce motion on
-/// (`punch-still-TT`), which must not move at all.
+/// A kill at a gallop from the saddle, the victim 8 m ahead, frame by frame
+/// over the punch at default settings (`punch-default-TT`) and with Reduce
+/// motion (`punch-still-TT`). The victim holds the hit and flashes in both;
+/// only the default set's camera moves. Prints, per frame, the share of
+/// pixels off the settled frame, and the share where the two sets differ:
+/// the punch alone.
 #[test]
 #[ignore = "requires a GPU and PECK_CAPTURE_DIR"]
 fn capture_kill_punch() -> Result<()> {
@@ -794,11 +797,24 @@ fn capture_kill_punch() -> Result<()> {
     std::fs::create_dir_all(&dir)?;
     let mut rig = Rig::new()?;
     let mut snap = arena();
-    snap.own.pos = Vec3::new(0., 0.01, -60.);
+    // The arena helper's open spot, looking down the field.
+    let own = snap.own.pos;
     snap.own.yaw = 0;
     snap.own.vel = Vec3::new(0., 0., 22.);
     snap.last_frag.tick = 400;
-    for (label, reduce) in [("shake", false), ("still", true)] {
+    {
+        let victim = &mut snap.others[0];
+        victim.xyz = (own + Vec3::new(0., 0., 8.))
+            .to_array()
+            .map(|c| (c * 128.) as i16);
+        victim.yaw = 32000;
+        victim.hp = 0;
+        victim.mounted = false;
+        victim.hurt_side = 1;
+    }
+    let ages = [0u32, 1, 2, 3, 4, 5, 6, 8, 14, 23, 30];
+    let mut sets = Vec::new();
+    for (label, reduce) in [("default", false), ("still", true)] {
         let mut settings = Settings {
             output: 1,
             ..Settings::default()
@@ -806,22 +822,36 @@ fn capture_kill_punch() -> Result<()> {
         crate::ui::GraphicsPreset::High.apply(&mut settings);
         settings.accessibility.reduce_motion = reduce;
         let mut frames = Vec::new();
-        for age in [0u32, 1, 3, 5, 8, 14, 23, 30] {
+        for age in ages {
             snap.tick = 400 + age;
+            snap.others[0].hurt_age = age as u8;
             let (frame, _, _) = rig.after(&snap, &settings)?;
             frames.push(frame.clone());
             image::RgbaImage::from_raw(W, H, frame)
                 .ok_or("frame size")?
                 .save(dir.join(format!("punch-{label}-{age:02}.png")))?;
         }
-        // Pixels that differ from the settled frame, per frame.
-        let settled = frames.last().unwrap();
-        let moved: Vec<usize> = frames
-            .iter()
-            .map(|f| f.chunks(4).zip(settled.chunks(4)).filter(|(a, b)| a != b).count())
-            .collect();
-        println!("{label}: pixels off the settled frame {moved:?}");
+        sets.push(frames);
     }
+    let share = |a: &[u8], b: &[u8]| {
+        let off = a
+            .chunks(4)
+            .zip(b.chunks(4))
+            .filter(|(p, q)| p.iter().zip(q.iter()).any(|(x, y)| x.abs_diff(*y) > 6))
+            .count();
+        100. * off as f64 / f64::from(W * H)
+    };
+    for (label, frames) in ["default", "still"].iter().zip(&sets) {
+        let settled = frames.last().unwrap();
+        let off: Vec<String> = frames.iter().map(|f| format!("{:.1}", share(f, settled))).collect();
+        println!("{label}: % of pixels off the settled frame by age {ages:?}: {off:?}");
+    }
+    let punch: Vec<String> = sets[0]
+        .iter()
+        .zip(&sets[1])
+        .map(|(a, b)| format!("{:.1}", share(a, b)))
+        .collect();
+    println!("the punch alone (default against still), %: {punch:?}");
     Ok(())
 }
 
