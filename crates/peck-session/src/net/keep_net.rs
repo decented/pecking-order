@@ -115,7 +115,173 @@ impl Client {
     }
 }
 
+/// What a presence look found: whether a Keep (or a LAN room) has a room
+/// open now.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Seen {
+    /// It answered and has a free seat.
+    Open,
+    /// It answered: no seat is free.
+    Full,
+    /// It answered: its match is under way.
+    InMatch,
+    /// Nobody answered.
+    NotHosting,
+    /// The look couldn't finish (no relay reached, the network failed).
+    Unknown,
+}
+
+/// What a [`Probe`] found, and the key the host proved (a LAN room's).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Probed {
+    pub seen: Seen,
+    pub host_key: Option<[u8; 32]>,
+}
+
+/// A presence look: is this Keep (or this LAN room) open, and whose is it?
+///
+/// **Nothing reaches a host's game.** A look goes exactly as far as a join's
+/// first steps and leaves before it is seated:
+/// - A Keep on the relays: the pass's offer (as [`Client::invite_as`] sends,
+///   on a throwaway relay key) and the Keep's encrypted answer. The look ends
+///   on the answer, before any QUIC dial, so the host never sees a peer and
+///   its pass gate never runs (no use is written down). Every host since
+///   0.9.55 answers offers this way.
+/// - A LAN room: a dial with its beacon token (as a LAN join does), as a
+///   throwaway key, ended on the host's signed welcome: the room's key is
+///   then known. The joiner never sends its hello, so it never gets a seat
+///   and never sends a reliable message; the host drops it as any join that
+///   leaves early.
+///
+/// `Debug` is not derived: a look on the relays holds the pass's secret in
+/// its task.
+pub struct Probe {
+    handle: Option<net::ClientHandle>,
+    /// A look on the relays: the Keep has answered once it starts connecting.
+    relays: bool,
+}
+
+impl Probe {
+    /// Look for a Keep on the relays, with its pass.
+    pub fn keep(path: &Path, host_key: [u8; 32], secret: &[u8; 32]) -> Probe {
+        Self::keep_on(&online_config(path, 16, false), host_key, secret, None)
+    }
+
+    /// [`Probe::keep`] over `relay` (an in-memory one in tests), or over the
+    /// configured relays with `None`.
+    pub fn keep_on(
+        cfg: &net::NetConfig,
+        host_key: [u8; 32],
+        secret: &[u8; 32],
+        relay: Option<Box<dyn RendezvousRelay>>,
+    ) -> Probe {
+        let me = net::Identity::ephemeral();
+        let handle = match relay {
+            Some(relay) => net::join_invite_with_relay(cfg, &me, secret, host_key, relay),
+            None => net::join_invite(cfg, &me, secret, host_key),
+        };
+        Probe {
+            handle: Some(handle),
+            relays: true,
+        }
+    }
+
+    /// Who hosts this room on the LAN: dial it, and stop at its welcome.
+    pub fn lan_room(path: &Path, room: &LanRoom) -> Probe {
+        let handle = net::join_lan(&config(path, 16, false), &net::Identity::ephemeral(), room);
+        Probe {
+            handle: Some(handle),
+            relays: false,
+        }
+    }
+
+    /// The answer, once there is one; the connection is then closed.
+    pub fn poll(&mut self) -> Option<Probed> {
+        let handle = self.handle.as_ref()?;
+        let mut found = None;
+        while let Some(event) = handle.poll() {
+            let seen = |seen| {
+                Some(Probed {
+                    seen,
+                    host_key: None,
+                })
+            };
+            found = match event {
+                // An accepted answer, and it names the pass's Keep.
+                ClientEvent::Progress {
+                    stage: net::JoinStage::Connecting,
+                } if self.relays => seen(Seen::Open),
+                ClientEvent::Connected { host_pubkey, .. } => Some(Probed {
+                    seen: Seen::Open,
+                    host_key: Some(host_pubkey.to_bytes()),
+                }),
+                ClientEvent::Failed { reason, .. } => seen(match reason {
+                    net::FailReason::NoAnswer => Seen::NotHosting,
+                    net::FailReason::RoomFull => Seen::Full,
+                    net::FailReason::RoomClosed => Seen::InMatch,
+                    _ => Seen::Unknown,
+                }),
+                ClientEvent::Disconnected { .. } => seen(Seen::Unknown),
+                _ => None,
+            };
+            if found.is_some() {
+                break;
+            }
+        }
+        if found.is_some() {
+            self.close();
+        }
+        found
+    }
+
+    /// Still looking.
+    pub fn busy(&self) -> bool {
+        self.handle.is_some()
+    }
+
+    /// Stop now. Closing waits a moment for the link, so off this thread.
+    fn close(&mut self) {
+        if let Some(handle) = self.handle.take() {
+            let _ = std::thread::Builder::new()
+                .name("peck-probe-close".into())
+                .spawn(move || handle.shutdown());
+        }
+    }
+}
+
+impl Drop for Probe {
+    fn drop(&mut self) {
+        self.close();
+    }
+}
+
 impl Host {
+    /// An internet Keep room on `relay` (an in-memory one), for tests of
+    /// what other installs see of it. It holds passes as any internet room.
+    #[doc(hidden)]
+    pub fn open_keep_on_relay(
+        path: &Path,
+        rules: Rules,
+        identity: &Identity,
+        relay: Box<dyn RendezvousRelay>,
+    ) -> Result<Self> {
+        let humans = rules.seats.saturating_sub(rules.bots).max(2);
+        let mut cfg = online_config(path, humans, false);
+        cfg.relays.clear();
+        cfg.stun.clear();
+        let info = net::RoomInfo {
+            name: rules.map.title().into(),
+            max_players: humans,
+        };
+        let handle = net::host_with_relay(&cfg, identity, info, Some(relay));
+        let runner = Runner::new_optional(path, rules, 7)?;
+        let mut host = Self::with_handle(rules, runner, handle, true)
+            .single_match()
+            .with_grid_lobby();
+        host.host_key = identity.pubkey().to_bytes();
+        Ok(host)
+    }
+
     /// Send rider `id` a pass back to this Keep (its secret). `false` if no
     /// such rider is seated. The secret goes only over the encrypted link.
     pub fn send_keep_pass(&self, id: u64, secret: &[u8; 32]) -> bool {
@@ -298,6 +464,116 @@ mod tests {
         assert_ne!(message[0], VERSION);
         assert_eq!(read_keep_pass(&message), Some(([0xab; 32], [0xcd; 32])));
         assert_eq!(read_keep_pass(&message[..message.len() - 1]), None);
+    }
+
+    fn probed(what: &str, host: &mut Host, probe: &mut Probe) -> Probed {
+        let mut found = None;
+        wait(what, || {
+            host.poll().unwrap();
+            found = probe.poll();
+            found.is_some()
+        });
+        found.unwrap()
+    }
+
+    /// A look on the relays ends at the Keep's answer: the host never sees a
+    /// peer, so its pass gate never runs and nothing is seated. Once the room
+    /// is gone, nobody answers.
+    #[test]
+    fn a_relay_probe_sees_an_open_keep_and_never_reaches_its_game() {
+        let d = dir("probe-relay");
+        let hub = fray_net::relay::FakeRelayHub::new();
+        let identity = net::Identity::ephemeral();
+        let mut host =
+            Host::open_keep_on_relay(&d, Rules::default(), &identity, Box::new(hub.client()))
+                .unwrap();
+        let asked = std::sync::Arc::new(std::sync::Mutex::new(0));
+        let seen = asked.clone();
+        host.set_invite_gate(Box::new(move |_, _| {
+            *seen.lock().unwrap() += 1;
+            true
+        }));
+        wait("the Keep's room opens", || {
+            host.poll().unwrap();
+            host.room_code().is_some()
+        });
+        let secret = generate_invite_secret();
+        host.hold_invite(secret).unwrap();
+        for _ in 0..50 {
+            host.poll().unwrap();
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        let mut cfg = online_config(&d, 16, false);
+        cfg.relays.clear();
+        cfg.stun.clear();
+        let key = host.host_key();
+        let mut probe = Probe::keep_on(&cfg, key, &secret, Some(Box::new(hub.client())));
+        let found = probed("the Keep answers", &mut host, &mut probe);
+        assert_eq!(found.seen, Seen::Open);
+        assert!(!probe.busy(), "the look closed itself");
+        for _ in 0..300 {
+            host.poll().unwrap();
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        assert_eq!(*asked.lock().unwrap(), 0, "the pass gate never ran");
+        assert_eq!(host.riders(), 0);
+        assert!(
+            host.notices.iter().all(|n| !n.contains("joined")),
+            "{:?}",
+            host.notices
+        );
+
+        // Another Keep's pass, or the room closed: nobody answers.
+        drop(host);
+        let mut probe = Probe::keep_on(&cfg, key, &secret, Some(Box::new(hub.client())));
+        let mut found = None;
+        wait("no answer", || {
+            found = probe.poll();
+            found.is_some()
+        });
+        assert_eq!(found.unwrap().seen, Seen::NotHosting);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// A look at a LAN room learns whose it is from the welcome and leaves
+    /// before its hello: no seat, no reliable message, the room stays as it
+    /// was.
+    #[test]
+    fn a_lan_probe_names_the_room_and_takes_no_seat() {
+        let d = dir("probe-lan");
+        let guest = net::Identity::ephemeral();
+        let (mut host, asked) = lan_keep(&d, guest.pubkey().to_bytes());
+        let room = LanRoom {
+            name: "Keep".into(),
+            code: host.handle.code().to_owned(),
+            player_count: 0,
+            max_players: 4,
+            addr: lan_addr(&host),
+            token: host.handle.lan_token(),
+        };
+        let mut probe = Probe::lan_room(&d, &room);
+        let found = probed("the room's welcome", &mut host, &mut probe);
+        assert_eq!(
+            found,
+            Probed {
+                seen: Seen::Open,
+                host_key: Some(host.host_key())
+            }
+        );
+        for _ in 0..300 {
+            host.poll().unwrap();
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        assert_eq!(host.riders(), 0, "never seated");
+        assert!(asked.lock().unwrap().is_empty(), "no pass was shown");
+        // The room still seats a real joiner.
+        let mut client = Client::dial(&d, lan_addr(&host), &host.handle.lan_token());
+        wait("a seat after the look", || {
+            host.poll().unwrap();
+            client.poll().unwrap();
+            client.id.is_some()
+        });
+        let _ = std::fs::remove_dir_all(&d);
     }
 
     #[test]

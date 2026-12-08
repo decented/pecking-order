@@ -4,7 +4,7 @@
 //! (this player's own Keep).
 
 use crate::ui::{self, Page};
-use crate::{account, keeps, passes};
+use crate::{account, keeps, passes, presence};
 use decented_signet::PlayedWithEntry;
 use peck_session::PeerPersona;
 use std::path::{Path, PathBuf};
@@ -23,6 +23,8 @@ pub struct Social {
     pub joining: Option<([u8; 32], [u8; 32])>,
     /// That pass join's search: the rooms on this network, then the relays.
     pub keep_search: Option<keeps::Search>,
+    /// Whose Keep is open now, while My Keeps, Friends or Join a match is open.
+    pub presence: presence::Presence,
     /// Why its last attempt failed.
     pub keep_failed: Option<String>,
     /// "Sam's Keep is in My Keeps": a Keep sent this rider a pass back.
@@ -60,6 +62,7 @@ impl Social {
             keeps: Vec::new(),
             joining: None,
             keep_search: None,
+            presence: presence::Presence::new(dir),
             keep_failed: None,
             keep_saved: None,
             met: Vec::new(),
@@ -107,6 +110,71 @@ pub fn friends(a: &account::Account) -> Vec<PlayedWithEntry> {
     list
 }
 
+/// The rooms open now that this player can go to: each Keep with a fresh
+/// "open" answer (Join with its pass), then each room on this network whose
+/// host is known and isn't one of those Keeps (Join it as a LAN room).
+/// (host key, what the row says, the Join).
+pub fn open_rooms(s: &Social, at: Instant) -> Vec<([u8; 32], String, ui::RoomJoin)> {
+    let mut out: Vec<([u8; 32], String, ui::RoomJoin)> = s
+        .keeps
+        .iter()
+        .enumerate()
+        .filter_map(|(i, k)| {
+            let (key, _) = k.keys()?;
+            let shown = s.presence.shown(&key, at);
+            (shown.status.open() && !shown.stale)
+                .then(|| (key, shown.text(), ui::RoomJoin::Keep(i)))
+        })
+        .collect();
+    for (key, room) in s.presence.lan_rooms() {
+        if room.player_count < room.max_players && !out.iter().any(|(k, ..)| *k == key) {
+            out.push((
+                key,
+                format!(
+                    "Open on this network · {}/{} riders",
+                    room.player_count, room.max_players
+                ),
+                ui::RoomJoin::Lan(room.addr),
+            ));
+        }
+    }
+    out
+}
+
+/// My Keeps as listed: open rooms first, then the rest as saved (newest
+/// play first).
+pub fn keep_rows(s: &Social, now: u64, at: Instant) -> Vec<ui::KeepRow> {
+    let mut rows: Vec<ui::KeepRow> = s
+        .keeps
+        .iter()
+        .enumerate()
+        .map(|(index, k)| {
+            let shown = k
+                .keys()
+                .map(|(key, _)| s.presence.shown(&key, at))
+                .unwrap_or(presence::Shown {
+                    status: presence::Status::Unknown,
+                    stale: true,
+                });
+            ui::KeepRow {
+                index,
+                name: k.name.clone(),
+                when: format!("last in {}", keeps::ago(k.last_joined, now)),
+                status: shown.text(),
+                open: shown.status.open() && !shown.stale,
+                joinable: shown.joinable(),
+            }
+        })
+        .collect();
+    open_first(&mut rows);
+    rows
+}
+
+/// Open Keeps first; otherwise as saved.
+fn open_first(rows: &mut [ui::KeepRow]) {
+    rows.sort_by_key(|r| (!r.open, r.index));
+}
+
 /// Hand a link to the window that is already open (`--join`-style launch
 /// while a game runs). The file is private: a pass link holds its secret.
 pub fn forward(dir: &Path, link: &str) -> std::io::Result<()> {
@@ -132,14 +200,49 @@ pub fn view(
 ) -> ui::SocialView {
     let now = account::unix_now();
     let book = friends(a);
+    let open = open_rooms(s, Instant::now());
     let friends = book
         .iter()
         .map(|e| ui::FriendRow {
             name: account::friend_label(e),
             games: e.games,
             both_ways: e.persona_key().is_some_and(|k| a.has_added_me(&k)),
+            // Their Keep is their install's key, the one they played on.
+            hosting: e
+                .runtime_key()
+                .and_then(|k| open.iter().find(|(key, ..)| *key == k.to_bytes()))
+                .map(|(_, _, join)| *join),
         })
         .collect();
+    let keep_rows = keep_rows(s, now, Instant::now());
+    let rooms: Vec<ui::RoomRow> = open
+        .iter()
+        .filter_map(|(key, detail, join)| {
+            let keep = s
+                .keeps
+                .iter()
+                .find(|k| k.keys().is_some_and(|(h, _)| h == *key));
+            let name = match keep {
+                Some(k) => k.name.clone(),
+                None => {
+                    let e = book
+                        .iter()
+                        .find(|e| e.runtime_key().is_some_and(|r| r.to_bytes() == *key))?;
+                    format!("{}'s room", account::clean(&account::friend_label(e)))
+                }
+            };
+            Some(ui::RoomRow {
+                name,
+                detail: detail.clone(),
+                join: *join,
+            })
+        })
+        .collect();
+    let rooms_checking = rooms.is_empty()
+        && s.presence.active()
+        && s.keeps.iter().filter_map(|k| k.keys()).any(|(key, _)| {
+            s.presence.shown(&key, Instant::now()).status == presence::Status::Checking
+        });
     let mut met = Vec::new();
     for p in &s.met {
         if let Some(c) = a.check(p) {
@@ -216,19 +319,35 @@ pub fn view(
         friend_link: s.friend_link.clone(),
         link_opened: s.link_opened.as_ref().map(|_| a.friend_name().unwrap_or_else(|| "Someone".into())),
         room_code: room_code.map(str::to_owned),
-        keeps: s
-            .keeps
-            .iter()
-            .map(|k| ui::KeepRow {
-                name: k.name.clone(),
-                when: format!("Last in {}", keeps::ago(k.last_joined, now)),
-            })
-            .collect(),
+        keeps: keep_rows,
+        rooms,
+        rooms_checking,
         passes: s.passes.rows(now, &a.runtime_key(), &name),
         passes_problem: s.passes.problem(),
         pass_made: s.pass_made.clone(),
         keep_notice: s.keep_notice.clone(),
         keep_saved: s.keep_saved.clone(),
         give_back: a_give_back,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn my_keeps_lists_open_keeps_first_and_keeps_each_rows_place() {
+        let row = |index: usize, open: bool| ui::KeepRow {
+            index,
+            name: format!("Keep {index}"),
+            when: String::new(),
+            status: String::new(),
+            open,
+            joinable: open,
+        };
+        let mut rows = vec![row(0, false), row(1, true), row(2, false), row(3, true)];
+        open_first(&mut rows);
+        let order: Vec<usize> = rows.iter().map(|r| r.index).collect();
+        assert_eq!(order, [1, 3, 0, 2]);
     }
 }

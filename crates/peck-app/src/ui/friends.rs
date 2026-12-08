@@ -15,6 +15,8 @@ pub struct FriendRow {
     /// They have added you too (said so in a room, invited you, or added you
     /// from your friend link): invites go both ways.
     pub both_ways: bool,
+    /// Their room is open now: Join goes there.
+    pub hosting: Option<RoomJoin>,
 }
 
 /// How a friend row says whether they have added you too.
@@ -60,9 +62,44 @@ pub enum PlayedStatus {
 /// A saved Keep, as My Keeps lists it.
 #[derive(Clone, Debug, PartialEq)]
 pub struct KeepRow {
+    /// Its place in My Keeps as saved (rows are sorted open first).
+    pub index: usize,
     pub name: String,
-    /// "joined 2 days ago".
+    /// "Last in 2 days ago".
     pub when: String,
+    /// "Open now · 2/4 riders", "Not hosting".
+    pub status: String,
+    /// A room is open now.
+    pub open: bool,
+    /// Join is offered: open, or not known well enough to rule it out.
+    pub joinable: bool,
+}
+
+/// An open room of someone this player knows, on Join a match.
+#[derive(Clone, Debug, PartialEq)]
+pub struct RoomRow {
+    pub name: String,
+    /// "Open now · 2/4 riders".
+    pub detail: String,
+    pub join: RoomJoin,
+}
+
+/// How to go to an open room.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum RoomJoin {
+    /// A Keep in My Keeps (its place as saved), with its pass.
+    Keep(usize),
+    /// A room on this network.
+    Lan(std::net::SocketAddr),
+}
+
+impl RoomJoin {
+    pub fn choice(self) -> Choice {
+        match self {
+            RoomJoin::Keep(i) => Choice::JoinKeep(i),
+            RoomJoin::Lan(addr) => Choice::Room(addr),
+        }
+    }
 }
 
 /// What the Friends and Keeps pages show this frame.
@@ -80,7 +117,13 @@ pub struct SocialView {
     pub link_opened: Option<String>,
     /// The hosted internet room's code: friends can be invited to it.
     pub room_code: Option<String>,
+    /// My Keeps, open ones first.
     pub keeps: Vec<KeepRow>,
+    /// Friends' rooms open now: open Keeps, and friends' rooms on this
+    /// network.
+    pub rooms: Vec<RoomRow>,
+    /// The first look for open rooms is still under way.
+    pub rooms_checking: bool,
     pub passes: Vec<crate::passes::PassRow>,
     /// Passes are off (invites.json can't be read): why.
     pub passes_problem: Option<String>,
@@ -101,6 +144,22 @@ fn row_button(u: &mut egui::Ui, scale: f32, w: f32, label: &str, name: &str) -> 
         egui::Button::new(egui::RichText::new(label).size(14. * scale)),
     );
     accessible_name(b.clone(), &format!("{label} {name}"));
+    b.clicked()
+}
+
+/// The grey of a row that has nothing open.
+const DIM: Color32 = Color32::from_rgb(150, 160, 160);
+
+/// A Keep row's Join: "Join" for an open room, "Try" when nobody knows yet
+/// (or the answer is old), off for a Keep known not to be hosting.
+fn keep_join(u: &mut egui::Ui, scale: f32, k: &KeepRow) -> bool {
+    let label = if k.open || !k.joinable { "Join" } else { "Try" };
+    let b = u.add_enabled(
+        k.joinable,
+        egui::Button::new(egui::RichText::new(label).size(14. * scale))
+            .min_size(vec2(70., 26.) * scale),
+    );
+    accessible_name(b.clone(), &format!("{label} {}", k.name));
     b.clicked()
 }
 
@@ -266,16 +325,41 @@ pub(super) fn friends_menu(
                 n => format!("{n} matches"),
             };
             u.set_min_height(42. * scale);
+            // A friend hosting now gets a Join, and their name less room.
+            let hosting = f.hosting.is_some();
             u.vertical(|u| {
-                u.set_width(174. * scale);
+                u.set_width(if hosting { 126. } else { 174. } * scale);
                 u.horizontal(|u| {
-                    name_cell(u, scale, 106., &crate::account::clean(&f.name), PAPER);
-                    u.label(egui::RichText::new(games).size(12. * scale).color(MINT));
+                    if hosting {
+                        // Room for the Join: the name alone.
+                        name_cell(u, scale, 122., &crate::account::clean(&f.name), PAPER);
+                    } else {
+                        name_cell(u, scale, 106., &crate::account::clean(&f.name), PAPER);
+                        u.label(egui::RichText::new(games).size(12. * scale).color(MINT));
+                    }
                 });
-                let status = both_ways_text(f.both_ways);
-                let color = if f.both_ways { MINT } else { ORANGE };
-                u.add(egui::Label::new(egui::RichText::new(status).size(12. * scale).color(color)).truncate());
+                if hosting {
+                    let text = egui::RichText::new("Hosting now")
+                        .size(12. * scale)
+                        .color(MINT)
+                        .strong();
+                    u.add(egui::Label::new(text).truncate());
+                } else {
+                    let status = both_ways_text(f.both_ways);
+                    let color = if f.both_ways { MINT } else { ORANGE };
+                    u.add(
+                        egui::Label::new(
+                            egui::RichText::new(status).size(12. * scale).color(color),
+                        )
+                        .truncate(),
+                    );
+                }
             });
+            if let Some(join) = f.hosting
+                && row_button(u, scale, 44., "Join", &f.name)
+            {
+                return Some(join.choice());
+            }
             if invite && row_button(u, scale, 54., "Invite", &f.name) {
                 return Some(Choice::InviteFriend(i));
             }
@@ -523,16 +607,26 @@ pub(super) fn keeps_menu(
         s.keeps.len(),
         |u, i, scale| {
             let k = &s.keeps[i];
+            u.set_min_height(42. * scale);
             u.vertical(|u| {
                 u.set_width(200. * scale);
                 u.add(egui::Label::new(egui::RichText::new(&k.name).size(16. * scale).color(PAPER)).truncate());
-                u.label(egui::RichText::new(&k.when).size(12. * scale).color(MINT));
+                let (status, color) = if k.open { (k.status.clone(), MINT) } else { (format!("{} · {}", k.status, k.when), DIM) };
+                let line = egui::RichText::new(status).size(12. * scale).color(color);
+                u.add(egui::Label::new(if k.open { line.strong() } else { line }).truncate());
             });
-            if row_button(u, scale, 70., "Join", &k.name) {
-                return Some(Choice::JoinKeep(i));
+            if keep_join(u, scale, k) {
+                return Some(Choice::JoinKeep(k.index));
             }
-            if row_confirm(u, scale, 70., egui::Id::new(("forget keep", i)), "Forget", &k.name) {
-                return Some(Choice::ForgetKeep(i));
+            if row_confirm(
+                u,
+                scale,
+                70.,
+                egui::Id::new(("forget keep", k.index)),
+                "Forget",
+                &k.name,
+            ) {
+                return Some(Choice::ForgetKeep(k.index));
             }
             None
         },
@@ -657,6 +751,53 @@ pub(super) fn passes_menu(p: &mut Panel<'_>, screen: Rect, base: f32, a: &Accoun
         return Some(Choice::Back);
     }
     None
+}
+
+/// Join a match's right-hand list: the rooms of people this player knows
+/// that are open now (Keeps in My Keeps, friends on this network).
+pub(super) fn friends_rooms(
+    p: &mut Panel<'_>,
+    screen: Rect,
+    base: f32,
+    a: &AccountView,
+) -> Option<Choice> {
+    let s = &a.social;
+    let empty = if s.rooms_checking {
+        "Looking for your friends' rooms…"
+    } else if s.keeps.is_empty() {
+        "None open. A friend's Keep shows here while its host has a room open: join it once with their pass link, and it's in My Keeps."
+    } else {
+        "None of your Keeps has a room open right now. Looked again every 20 seconds while this page is open."
+    };
+    list_card(
+        p,
+        screen,
+        base,
+        "FRIENDS' ROOMS",
+        empty,
+        s.rooms.len(),
+        |u, i, scale| {
+            let r = &s.rooms[i];
+            u.set_min_height(42. * scale);
+            u.vertical(|u| {
+                u.set_width(260. * scale);
+                u.add(
+                    egui::Label::new(egui::RichText::new(&r.name).size(16. * scale).color(PAPER))
+                        .truncate(),
+                );
+                u.add(
+                    egui::Label::new(
+                        egui::RichText::new(&r.detail)
+                            .size(12. * scale)
+                            .color(MINT)
+                            .strong(),
+                    )
+                    .truncate(),
+                );
+            });
+            row_button(u, scale, 90., "Join", &r.name).then_some(r.join.choice())
+        },
+    )
 }
 
 /// The lobby's invite list: each friend with Invite, into this internet room.

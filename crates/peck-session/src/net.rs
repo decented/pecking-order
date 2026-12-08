@@ -12,7 +12,7 @@ use std::{
 };
 mod keep_net;
 mod seats;
-pub use keep_net::{NoRelay, pass_days, utc_day};
+pub use keep_net::{NoRelay, Probe, Probed, Seen, pass_days, utc_day};
 pub use seats::{MAX_SEATS_SHARED, SeatLink};
 const HELLO: &[u8] = &[b'P', b'E', b'C', b'K', VERSION, b'J', b'O', b'I', b'N'];
 const FINAL_FRAME: &[u8] = b"PECKFIN";
