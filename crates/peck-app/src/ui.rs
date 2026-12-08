@@ -3324,7 +3324,7 @@ pub const HUD_GLOSSARY: &[(&str, &str)] = &[
     ),
     (
         "PECK",
-        "Your beak, for CLOSE RANGE: ride into a rival and peck. BEAK DOWN means you are lowering it for a joust; no shooting until it is up. A gold JOUST arc and its distance mean a rival's beak is down and coming at you: turn off their line.",
+        "Your beak, for CLOSE RANGE: ride into a rival and peck. BEAK DOWN means you are lowering it for a joust; no shooting until it is up. A gold JOUST arc and its distance mean a rival is lined up on you; thick, with gold brackets, their beak is down: turn off their line.",
     ),
     (
         "SLIPSTREAM",
@@ -3538,7 +3538,9 @@ fn hud_glossary(
     let column = (width - 78. - 24.) / 2.;
     let mut y = [base + 172.; 2];
     for (i, (term, detail)) in HUD_GLOSSARY.iter().enumerate() {
-        let col = i % 2;
+        // Each entry goes under the shorter column, so both end level above
+        // the Back button.
+        let col = usize::from(y[1] < y[0]);
         let left = inset + col as f32 * (column + 24.);
         let painter = p.ui.painter();
         let label = painter.layout(
@@ -3553,7 +3555,7 @@ fn hud_glossary(
             carbon,
             column * p.scale,
         );
-        let tall = (label.size().y + body.size().y) / p.scale + 10.;
+        let tall = (label.size().y + body.size().y) / p.scale + 7.;
         p.accessible_label(
             p.rect(left, y[col], column, tall),
             egui::Id::new(("hud glossary", i)),

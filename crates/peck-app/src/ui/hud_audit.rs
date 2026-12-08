@@ -334,3 +334,51 @@ fn capture_first_match_hud() -> Result<(), Box<dyn std::error::Error>> {
     GUIDE_HUD_TAB.with(|t| t.set(false));
     result
 }
+
+/// The round 12 cues in a first match: the first moment in a wake
+/// (`cue-slipstream.png`), the first rival lined up with the beak still up
+/// (`cue-joust-lined-up.png`) and the first with it down
+/// (`cue-joust-down.png`).
+/// `PECK_CAPTURE_DIR=dir cargo test --release -p pecking-order capture_rider_cues -- --ignored`
+#[test]
+#[ignore = "requires a GPU and PECK_CAPTURE_DIR"]
+fn capture_rider_cues() -> Result<(), Box<dyn std::error::Error>> {
+    let dir = std::path::PathBuf::from(std::env::var("PECK_CAPTURE_DIR")?);
+    std::fs::create_dir_all(&dir)?;
+    let settings = Settings::default();
+    let mut found: [Option<Snapshot>; 3] = Default::default();
+    first_match(300, 1, &settings, |_, frame, _| {
+        let threats = crate::rider_cues::joust_threats(frame);
+        let picks = [
+            crate::rider_cues::slipstream(frame).is_some(),
+            threats.first().is_some_and(|t| !t.down && t.distance > 9.),
+            threats.first().is_some_and(|t| t.down && t.distance > 9.),
+        ];
+        for (slot, hit) in found.iter_mut().zip(picks) {
+            if hit && slot.is_none() {
+                *slot = Some(frame.clone());
+            }
+        }
+    });
+    for (name, frame) in ["cue-slipstream", "cue-joust-lined-up", "cue-joust-down"]
+        .iter()
+        .zip(&found)
+    {
+        let Some(frame) = frame else {
+            println!("{name}: not seen");
+            continue;
+        };
+        println!("{name}: tick {}", frame.tick);
+        TEST_CAMERA.with(|c| c.set(Some(camera(frame, 1280. / 720.))));
+        let result = capture_menus(&mut [hud_shot(
+            &dir,
+            &format!("{name}.png"),
+            Page::Play,
+            Some(frame),
+            &settings,
+        )]);
+        TEST_CAMERA.with(|c| c.set(None));
+        result?;
+    }
+    Ok(())
+}
