@@ -39,6 +39,9 @@ fn horizontal(v: Vec3) -> Vec3 {
     Vec3::new(v.x, 0., v.z)
 }
 /// `Mind::vitality` for a jockey last seen still recovering on foot (v36).
+/// Under kills with the joust (v58): a Rookie, Club or Pro bot thinks of
+/// the joust in one four-second spell of this many.
+const KILLS_JOUST_SPELLS: [u32; 3] = [4, 3, 5];
 const RECOVERING: u8 = u8::MAX;
 /// `Mind::vitality` for a rider last seen with spawn protection (v39).
 const SHIELDED: u8 = u8::MAX - 1;
@@ -567,6 +570,18 @@ impl Game {
         let bearing = horizontal(direction_to_enemy).normalize_or_zero();
         let heading = flat_dir(r.vel).dot(bearing);
         let committed = self.couched(id);
+        // Under kills (v58) a joust kills only at a gallop, and the laser is
+        // the everyday weapon: a bot lowers the beak only at a gallop, and
+        // only in one spell of [`KILLS_JOUST_SPELLS`].
+        let joust_kills = !self.twists.is_some_and(Twists::nobody_dies);
+        let (least, keen) = if joust_kills {
+            (
+                12.,
+                (t / 240 + phase).is_multiple_of(KILLS_JOUST_SPELLS[skill.min(2) as usize]),
+            )
+        } else {
+            (12., skill > 0 || (t / 240 + phase).is_multiple_of(2))
+        };
         let jousting = self.joust_on()
             && knows
             && r.kit.foot_ticks == 0
@@ -576,13 +591,13 @@ impl Game {
             && if committed {
                 r.speed() >= JOUST_SPEED && range < 30. && heading > 0.3
             } else {
-                r.speed() >= 12.
+                r.speed() >= least
                     && range < 22. + 6. * skill as f32
                     && heading > 0.75
                     // Closing on them, not chasing a rival who is as quick.
                     && (r.vel - mind.velocity).dot(bearing) > 3.
                     // A rookie only sometimes thinks of it.
-                    && (skill > 0 || (t / 240 + phase).is_multiple_of(2))
+                    && keen
             };
         if jousting {
             // Ride for where the rival will be, not where they are.

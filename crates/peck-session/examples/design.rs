@@ -87,6 +87,14 @@ impl Tally {
             })
             .collect()
     }
+    /// The redline's share of mounted time over every arena, in percent.
+    fn redline_share(&self) -> f32 {
+        let (mounted, redline) = self
+            .bands
+            .values()
+            .fold((0, 0), |(m, r), [mounted, _, redline]| (m + mounted, r + redline));
+        100. * redline as f32 / mounted.max(1) as f32
+    }
 
     /// Add a finished match's jousts.
     fn joust_count(&mut self, g: &Game) {
@@ -647,12 +655,24 @@ fn main() -> Result<()> {
         for (difficulty, name) in [(1, "Club"), (0, "Rookie"), (2, "Pro")] {
             let label = format!("Speed kills, 8 {name} bots");
             let (tally, _) = bots_run(Twists::STANDARD, difficulty, &label)?;
-            // Eight Rookies alone are slow to finish one another; a person
-            // among them does the scoring. Their figures are reported only.
-            if difficulty > 0 {
-                check_speed_kills(&label, &tally, &mut failures);
+            check_speed_kills(&label, difficulty, &tally, &mut failures);
+            check_speed_redline(&label, difficulty, &tally, &mut failures);
+            if Twists::STANDARD.joust() && difficulty > 0 {
+                check_kills_jousts(&label, &tally, &mut failures);
             }
         }
+        // The other side of the owner's call on the joust, reported only.
+        let other = Twists::STANDARD.with(Twists::JOUST, !Twists::STANDARD.joust());
+        let label = if other.joust() {
+            "Speed kills with the joust (house rule), 8 Club bots"
+        } else {
+            "Speed kills without the joust (house rule), 8 Club bots"
+        };
+        let (tally, _) = bots_run(other, 1, label)?;
+        println!(
+            "  Laser Eyes {:.0}% of scoring hits",
+            laser_share(&tally)
+        );
         if only_speed || !failures.is_empty() {
             return if failures.is_empty() {
                 Ok(())
@@ -706,22 +726,27 @@ fn main() -> Result<()> {
     }
 }
 
-/// The standard rules: every match ends on its frag target in four to nine
-/// minutes, riders die, and riding at a gallop or faster wins a larger share
-/// of kills than it takes of riding time.
-fn check_speed_kills(label: &str, tally: &Tally, failures: &mut Vec<String>) {
+/// The standard rules: Club and Pro matches all end on their frag target,
+/// with a median of five to eight minutes; Rookie matches, on the smaller
+/// v58 target, end on it in at least 8 of 9 with a median of four to eight.
+/// Riders die, and riding at a gallop or faster wins a larger share of
+/// kills than it takes of riding time.
+fn check_speed_kills(label: &str, difficulty: u8, tally: &Tally, failures: &mut Vec<String>) {
     let mut minutes = tally.minutes.clone();
     minutes.sort_by(f32::total_cmp);
     let median = minutes.get(minutes.len() / 2).copied().unwrap_or(0.);
-    if tally.on_target < tally.matches {
+    let (short, lo) = if difficulty == 0 { (1, 4.) } else { (0, 5.) };
+    if tally.on_target + short < tally.matches {
         failures.push(format!(
             "{label}: {} of {} matches ran out of time",
             tally.matches - tally.on_target,
             tally.matches
         ));
     }
-    if !(4. ..=9.).contains(&median) {
-        failures.push(format!("{label}: median match {median:.1} min, wanted 4–9"));
+    if !(lo..=8.).contains(&median) {
+        failures.push(format!(
+            "{label}: median match {median:.1} min, wanted {lo:.0}–8"
+        ));
     }
     let deaths: u32 = tally.riders.values().map(|r| r.deaths).sum();
     if deaths == 0 {
@@ -734,6 +759,62 @@ fn check_speed_kills(label: &str, tally: &Tally, failures: &mut Vec<String>) {
         failures.push(format!(
             "{label}: {:.0}% of kills at a gallop or faster, against {fast_time:.1}% of riding time",
             gallop + redline
+        ));
+    }
+}
+
+/// The redline under speed kills (v58, the slipstream): Club bots spend
+/// 2–6% of mounted time there and Pros 4–10%, Pros score at least 5% of
+/// their hits there, and no arena more than doubles another's redline time.
+/// Rookies are reported only.
+fn check_speed_redline(label: &str, difficulty: u8, tally: &Tally, failures: &mut Vec<String>) {
+    let redline = tally.redline_share();
+    let [.., hits] = tally.kill_shares();
+    println!("  redline {redline:.2}% of mounted time, {hits:.0}% of scoring hits");
+    let wanted = match difficulty {
+        1 => (2., 6.),
+        2 => (4., 10.),
+        _ => return,
+    };
+    if !(wanted.0..=wanted.1).contains(&redline) {
+        failures.push(format!(
+            "{label}: redline {redline:.2}% of mounted time, wanted {:.0}–{:.0}%",
+            wanted.0, wanted.1
+        ));
+    }
+    if difficulty == 2 && hits < 5. {
+        failures.push(format!(
+            "{label}: {hits:.1}% of scoring hits at the redline, wanted 5%+"
+        ));
+    }
+    check_redline(label, tally, failures);
+}
+
+/// Laser Eyes' share of scoring hits, in percent.
+fn laser_share(tally: &Tally) -> f32 {
+    100. * tally.kills[0] as f32 / tally.kills.iter().sum::<u32>().max(1) as f32
+}
+
+/// The joust under speed kills (v58): at least one beak lowered per bot a
+/// minute, jousts 8–20% of kills, and Laser Eyes under 60% of scoring hits.
+fn check_kills_jousts(label: &str, tally: &Tally, failures: &mut Vec<String>) {
+    let (rate, share) = tally.joust_rates();
+    let per_bot = rate / 8.;
+    let laser = laser_share(tally);
+    println!("  {per_bot:.2} beaks lowered per bot a minute; Laser Eyes {laser:.0}% of scoring hits");
+    if per_bot < 1. {
+        failures.push(format!(
+            "{label}: {per_bot:.2} beaks lowered per bot a minute, wanted 1+"
+        ));
+    }
+    if !(8. ..=20.).contains(&share) {
+        failures.push(format!(
+            "{label}: jousts made {share:.0}% of kills, wanted 8–20%"
+        ));
+    }
+    if laser >= 60. {
+        failures.push(format!(
+            "{label}: Laser Eyes made {laser:.0}% of scoring hits, wanted under 60%"
         ));
     }
 }

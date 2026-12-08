@@ -1133,7 +1133,37 @@ impl Game {
                         .total_cmp(&b.distance_squared(r.pos))
                 });
         }
-        None
+        self.bot_wake_goal(id, r, skill)
+    }
+
+    /// The slipstream (v58): a Club or Pro bot with a rival running away
+    /// ahead of it rides straight at them, into their wake and towards the
+    /// redline, shooting them on the way.
+    fn bot_wake_goal(&self, id: u64, r: &Rider, skill: u32) -> Option<Vec3> {
+        if self.schema < ROUND_11_VERSION || skill == 0 || r.speed() < SLIPSTREAM_FROM {
+            return None;
+        }
+        let line = r.vel.with_y(0.).normalize_or_zero();
+        let reach = 30. + 15. * skill as f32;
+        self.live_rivals(id)
+            .filter_map(|(_, o)| {
+                let speed = o.speed();
+                if speed < SLIPSTREAM_FROM || (o.pos.y - r.pos.y).abs() > 3. {
+                    return None;
+                }
+                let dir = o.vel.with_y(0.) / speed;
+                let off = (o.pos - r.pos).with_y(0.);
+                let distance = off.length();
+                if !(2. ..reach).contains(&distance) {
+                    return None;
+                }
+                let toward = off / distance;
+                // Ahead of us, not so far off our line that turning in
+                // throws the speed away, and running away from us.
+                (toward.dot(line) > if skill > 1 { 0.2 } else { 0.5 } && dir.dot(toward) > 0.3).then_some((distance, o.pos))
+            })
+            .min_by(|a, b| a.0.total_cmp(&b.0))
+            .map(|(_, at)| at)
     }
 
     /// Whether a Breakaway bot presses Use this tick.

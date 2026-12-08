@@ -444,9 +444,10 @@ fn the_client_predicts_steering_lasers_and_the_hook_exactly() {
     assert!(hooked > 10, "the hook never caught ({hooked})");
     assert!(beamed > 10, "never galloped into the beam ({beamed})");
     // The hook's length is read from snapshots, so a swing can drift by
-    // millimetres between acknowledgements: nobody sees that.
+    // a centimetre or two between acknowledgements (from v58 a swing past
+    // the gallop carries its speed a moment longer): nobody sees that.
     assert!(
-        worst.0 < 0.02,
+        worst.0 < 0.03,
         "worst disagreement {} m at tick {}",
         worst.0,
         worst.1

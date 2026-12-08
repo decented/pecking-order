@@ -571,6 +571,7 @@ mod tests {
             bunting: 0,
             furthest: None,
             breakaway: None,
+            bot_level: None,
         };
         view.receive(&encode(&snapshot));
 

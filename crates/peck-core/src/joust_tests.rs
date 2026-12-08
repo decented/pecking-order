@@ -200,3 +200,47 @@ fn with_the_beak_down_the_line_of_travel_swings_slowly() {
     couched_carve(&mut r, Vec3::Z);
     assert_eq!(r.vel, Vec3::X);
 }
+
+/// Under kills the joust is a house rule from v58, on in the standard.
+#[test]
+fn under_kills_the_joust_is_on_with_its_bit_from_v58() {
+    let mut game = game(Twists::STANDARD.0);
+    assert_eq!(game.joust_on(), Twists::STANDARD.joust());
+    game.twists = Some(Twists::STANDARD.with(Twists::JOUST, true));
+    assert!(game.joust_on());
+    game.schema = ROUND_11_VERSION - 1;
+    assert!(!game.joust_on(), "a v57 recording replays without the joust");
+    game.schema = VERSION;
+    game.twists = Some(Twists::STANDARD.with(Twists::JOUST, false));
+    assert!(!game.joust_on(), "the house rule switches it off");
+    assert!(Twists(ND).joust_at(VERSION), "Nobody dies always has it");
+    assert_eq!(Twists::known_at(ROUND_11_VERSION - 1) & Twists::JOUST, 0);
+}
+
+/// Under kills a pass at a gallop kills, marked as a joust; a slower pass
+/// only throws, and scores nothing.
+#[test]
+fn under_kills_a_galloping_pass_kills_and_a_trot_only_throws() {
+    let kills = Twists::STANDARD.with(Twists::JOUST, true).0;
+    let mut g = game(kills);
+    ride(&mut g, 1, FIELD, NORTH, JOUST_KILL_SPEED + 1.);
+    ride(&mut g, 2, FIELD + Vec3::Z * 2., EAST, 12.);
+    hold(&mut g, 1, COUCH_TICKS);
+    g.joust();
+    let victim = g.rider(2).unwrap();
+    assert!(victim.hp <= 0 && victim.dead > 0, "killed outright");
+    assert_eq!(g.rider(1).unwrap().score, 1, "a frag");
+    let record = g.kill_records().last().unwrap();
+    assert!(record.is_frag());
+    assert_ne!(record.flags & kill_flags::JOUST, 0);
+    assert_eq!(g.joust_record(1), (1, 1));
+
+    let mut g = game(kills);
+    ride(&mut g, 1, FIELD, NORTH, JOUST_KILL_SPEED - 2.);
+    ride(&mut g, 2, FIELD + Vec3::Z * 2., EAST, 12.);
+    hold(&mut g, 1, COUCH_TICKS);
+    g.joust();
+    let victim = g.rider(2).unwrap();
+    assert!(thrown(&g, 2) && victim.dead == 0, "thrown, not killed");
+    assert_eq!(g.rider(1).unwrap().score, 0);
+}
