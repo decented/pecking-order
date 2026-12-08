@@ -4,8 +4,8 @@ use serde::{Deserialize, Deserializer};
 pub const KEYS: [(&str, &str); 19] = [
     ("Run forward", "KeyW"),
     ("Run backward", "KeyS"),
-    ("Strafe left", "KeyA"),
-    ("Strafe right", "KeyD"),
+    ("Steer left", "KeyA"),
+    ("Steer right", "KeyD"),
     ("Jump / flap / mount", "Space"),
     ("Belly slide", "ControlLeft"),
     ("Use / mount", "KeyF"),

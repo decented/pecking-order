@@ -3494,7 +3494,7 @@ fn field_guide(p: &mut Panel<'_>, screen: Rect, base: f32, settings: &Settings) 
     let aim = if settings.controller_active {
         format!("{steer} steers. {camera} aims.")
     } else {
-        "Run and strafe. Move the mouse to aim.".into()
+        "Run and steer. Move the mouse to look and aim.".into()
     };
     let jump = settings.key(4);
     let fire = settings.key(crate::controls::PRIMARY_FIRE);
@@ -6395,7 +6395,7 @@ mod race_hud_tests {
             node.role() == Role::Label
                 && node
                     .value()
-                    .is_some_and(|value| value.contains("Move the mouse to aim."))
+                    .is_some_and(|value| value.contains("Move the mouse to look and aim."))
         }));
         assert!(
             nodes.iter().any(|(_, node)| {
