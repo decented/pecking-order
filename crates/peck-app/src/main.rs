@@ -882,15 +882,17 @@ impl GameApp {
                 if opt == Choice::Bots {
                     self.save();
                 }
+                // Ride from Home: a newcomer meets a few Rookies first.
+                let (field_bots, difficulty) = if self.standard_ride {
+                    self.settings.ride_field()
+                } else {
+                    (self.settings.bots, self.settings.difficulty)
+                };
                 let rules = Rules {
                     map: self.settings.map,
-                    difficulty: self.settings.difficulty,
+                    difficulty,
                     practice: opt == Choice::Practice,
-                    bots: if opt == Choice::Bots {
-                        self.settings.bots
-                    } else {
-                        0
-                    },
+                    bots: if opt == Choice::Bots { field_bots } else { 0 },
                     seats: 16,
                     // Team Frag is an Arena skirmish mode; practice stays solo.
                     // Ride from Home is always the standard: speed kills.
@@ -1782,6 +1784,12 @@ impl GameApp {
     /// The garage character this player rides, for the LAN room roster.
     fn character(&self) -> u8 {
         peck_session::Appearance::unpack(self.settings.livery).rider as u8
+    }
+    /// The Basic training card is drawn: an offer is pending on a page that
+    /// shows it. Every page an offer can start from must show it, or the
+    /// press that raised it looks swallowed.
+    fn offer_on_screen(&self) -> bool {
+        self.training_offer.is_some() && ui::training::shows_offer(self.page)
     }
     fn training_offer_due(&self, opt: Choice) -> bool {
         matches!(opt, Choice::Heat | Choice::Bots)
@@ -3232,8 +3240,7 @@ impl GameApp {
             && self.training.is_some()
             && matches!(self.link, Some(Link::Local(_)));
         let training_view = ui::training::View {
-            offer: self.training_offer.is_some()
-                && matches!(self.page, Page::Cup | Page::SkirmishSelect),
+            offer: self.offer_on_screen(),
             active: training_active,
             objective: frame
                 .as_ref()
@@ -4694,6 +4701,79 @@ mod training_flow_tests {
         app.set_page(Page::Home);
         app.standard_ride = true;
         assert!(app.training_offer_due(Choice::Bots));
+    }
+
+    fn field(app: &GameApp) -> (u8, u8) {
+        match &app.link {
+            Some(Link::Local(o)) => (o.runner.game.rules().bots, o.runner.game.rules().difficulty),
+            _ => panic!("no local match"),
+        }
+    }
+
+    /// One press of Ride on a fresh profile puts the card on screen; each
+    /// answer then takes exactly one more press.
+    #[test]
+    fn one_press_of_ride_shows_the_offer_and_each_answer_takes_one_more() -> Result<()> {
+        // Skip: straight into the Ride, on a newcomer's field.
+        let mut app = app();
+        app.set_page(Page::Home);
+        app.choose(Choice::Ride)?;
+        assert!(app.offer_on_screen(), "the first press shows the card");
+        assert!(app.link.is_none());
+        app.choose(Choice::TrainingSkip)?;
+        assert!(app.page == Page::Play && app.mode == Choice::Bots);
+        assert_eq!(field(&app), ui::NEWCOMER_FIELD);
+        assert!(!app.offer_on_screen());
+
+        // Begin: straight into Basic training, with the Ride to follow.
+        let mut app = self::app();
+        app.set_page(Page::Home);
+        app.choose(Choice::Ride)?;
+        app.choose(Choice::TrainingBegin)?;
+        assert!(app.page == Page::Play && app.mode == Choice::BasicTraining);
+        assert!(app.training_after == Some(Choice::Bots));
+
+        // Escape: closes the card, unanswered; the next Ride shows it again.
+        let mut app = self::app();
+        app.set_page(Page::Home);
+        app.choose(Choice::Ride)?;
+        app.go_back()?;
+        assert!(!app.offer_on_screen() && app.page == Page::Home);
+        assert!(app.link.is_none());
+        app.choose(Choice::Ride)?;
+        assert!(app.offer_on_screen(), "one press again");
+        Ok(())
+    }
+
+    #[test]
+    fn a_newcomer_rides_against_a_few_rookies_until_trained_or_three_matches() -> Result<()> {
+        let ride = |settings: Settings| -> Result<(u8, u8)> {
+            let mut app = app();
+            app.settings = settings;
+            app.settings.training.offered = true;
+            app.set_page(Page::Home);
+            app.choose(Choice::Ride)?;
+            Ok(field(&app))
+        };
+        let fresh = Settings::default();
+        assert_eq!(ride(fresh.clone())?, ui::NEWCOMER_FIELD);
+        let mut trained = fresh.clone();
+        trained.complete_training();
+        assert_eq!(ride(trained)?, (fresh.bots, fresh.difficulty));
+        let mut played = fresh.clone();
+        played.matches = ui::NEWCOMER_MATCHES;
+        assert_eq!(ride(played)?, (fresh.bots, fresh.difficulty));
+        // A field the player picked is theirs, newcomer or not.
+        let mut picked = fresh.clone();
+        picked.bots = 11;
+        assert_eq!(ride(picked)?, (11, fresh.difficulty));
+        // Arena skirmish always plays the field on its page.
+        let mut app = app();
+        app.settings.training.offered = true;
+        app.choose(Choice::SelectSkirmish)?;
+        app.choose(Choice::Bots)?;
+        assert_eq!(field(&app), (fresh.bots, fresh.difficulty));
+        Ok(())
     }
 
     #[test]

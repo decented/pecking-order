@@ -3,7 +3,9 @@ use super::*;
 /// The riding HUD: speed and score, weapons, health, compass and course
 /// cues, feed, banners, scoreboard and the camera notice.
 pub(super) fn play_hud(p: Panel<'_>, screen: Rect, scale: f32, m: Menu<'_>) -> Option<Choice> {
+    HudLoad::reset(p.ui.ctx());
     let panel = |p: &Panel, x, y, w, h| {
+        HudLoad::panel(p.ui.ctx());
         let rect = p.rect(x, y, w, h);
         p.ui.painter()
             .rect_filled(rect, 2., Color32::from_rgba_unmultiplied(20, 30, 35, 224));
@@ -151,7 +153,10 @@ pub(super) fn play_hud(p: Panel<'_>, screen: Rect, scale: f32, m: Menu<'_>) -> O
             let timer = s.arena.timers[i];
             let marker = *point + glam::Vec3::Y * PICKUP_MARKER_HEIGHT;
             let power_weapon = item.weapon() == Some(peck_session::Weapon::Zap);
+            // A newcomer is shown only pads they can use now, not timers.
+            let waiting = timer > 0 && recovery != Some(i);
             if (timer == 0 && !power_weapon && recovery != Some(i))
+                || (waiting && m.settings.newcomer())
                 || s.own.pos.distance_squared(marker)
                     > if power_weapon { 52. * 52. } else { 36. * 36. }
                 || s.arena.map.occluded(s.own.eye(), marker)
@@ -190,6 +195,7 @@ pub(super) fn play_hud(p: Panel<'_>, screen: Rect, scale: f32, m: Menu<'_>) -> O
                 continue;
             }
             painter.multiply_opacity(opacity);
+            HudLoad::world_label(p.ui.ctx());
             painter.rect_filled(plate, 2., INK);
             painter.galley(plate.center() - text.size() * 0.5, text, PAPER);
         }
@@ -548,27 +554,31 @@ pub(super) fn play_hud(p: Panel<'_>, screen: Rect, scale: f32, m: Menu<'_>) -> O
                 );
             }
         }
-        let portrait_y = 20. + status_height;
-        let own = peck_session::Appearance::unpack(s.own.livery);
-        let u = (own.rider % 8) as f32 / 8.;
-        let v = (own.rider / 8) as f32 / 4.;
-        panel(&p, 20., portrait_y, 163., 32.);
-        p.ui.painter().image(
-            m.portraits,
-            p.rect(22., portrait_y + 2., 28., 28.),
-            Rect::from_min_max(pos2(u, v), pos2(u + 0.125, v + 0.25)),
-            Color32::WHITE,
-        );
-        p.text(
-            58.,
-            portrait_y + 3.,
-            19.,
-            &race_name(m.scores, s.id, own.rider),
-            PAPER,
-            true,
-        );
+        // Your own name tag: a newcomer's first matches leave it off.
+        if !m.settings.newcomer() {
+            let portrait_y = 20. + status_height;
+            let own = peck_session::Appearance::unpack(s.own.livery);
+            let u = (own.rider % 8) as f32 / 8.;
+            let v = (own.rider / 8) as f32 / 4.;
+            panel(&p, 20., portrait_y, 163., 32.);
+            p.ui.painter().image(
+                m.portraits,
+                p.rect(22., portrait_y + 2., 28., 28.),
+                Rect::from_min_max(pos2(u, v), pos2(u + 0.125, v + 0.25)),
+                Color32::WHITE,
+            );
+            p.text(
+                58.,
+                portrait_y + 3.,
+                19.,
+                &race_name(m.scores, s.id, own.rider),
+                PAPER,
+                true,
+            );
+        }
         if m.debug.is_none() && !peck_session::gallery::is_course(s.arena.map) {
             upper_panel = circuit_map(&p, w, s, &m, recovery_guide, companion);
+            HudLoad::panel(p.ui.ctx());
         }
         let top = if upper_panel.is_finite() {
             (upper_panel.bottom() - screen.top()) / scale + 8.
@@ -576,6 +586,9 @@ pub(super) fn play_hud(p: Panel<'_>, screen: Rect, scale: f32, m: Menu<'_>) -> O
             53.
         };
         let feed = kill_feed(&p, w - 20., top, s.tick, s.id, m.kills, m.roster, &awards);
+        if feed.is_positive() {
+            HudLoad::panel(p.ui.ctx());
+        }
         upper_panel = upper_panel.union(feed);
         if let Some(cake) = cake {
             let below = if upper_panel.is_finite() {
@@ -1007,6 +1020,7 @@ pub(super) fn play_hud(p: Panel<'_>, screen: Rect, scale: f32, m: Menu<'_>) -> O
     let mut remount = Rect::NOTHING;
     if !s.practice && s.own.hp > 0 {
         slots = loadout_strip(&p, w - 20., h - 144., kit, primary, m.settings);
+        HudLoad::panel(p.ui.ctx());
         if kit.foot_ticks > 0 && s.version >= 19 {
             let close = companion.is_some_and(|bird| bird.in_reach);
             let recovering = kit.recovering_on_foot();
@@ -1265,6 +1279,7 @@ pub(super) fn play_hud(p: Panel<'_>, screen: Rect, scale: f32, m: Menu<'_>) -> O
         meter(w - 145., h - 40., 110., 3., shield, MINT);
     }
     for marker in markers.into_iter().flatten() {
+        HudLoad::world_label(p.ui.ctx());
         world_marker(
             &p,
             screen,

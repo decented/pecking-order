@@ -78,8 +78,8 @@ pub(super) fn race_program(
         14.,
         &format!(
             "{} {} BOTS  /  {}",
-            m.settings.bots,
-            ["ROOKIE", "CLUB", "PRO"][usize::from(m.settings.difficulty.min(2))],
+            m.settings.ride_field().0,
+            ["ROOKIE", "CLUB", "PRO"][usize::from(m.settings.ride_field().1.min(2))],
             m.settings.map.title().to_uppercase()
         ),
         green,
