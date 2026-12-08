@@ -21,6 +21,9 @@ pub const COUCHED_TURN_VERSION: u8 = 50;
 pub const COUCH_TICKS: u16 = HZ as u16 / 4;
 /// The least speed for a lowered beak to throw anyone: a trot.
 pub const JOUST_SPEED: f32 = SpeedBand::TROT;
+/// Under kills (v58): the least speed for a joust to kill, a gallop. Below
+/// it a pass only throws the rival.
+pub const JOUST_KILL_SPEED: f32 = SpeedBand::GALLOP;
 /// How far ahead the beak reaches, from the rider's centre: the bird's
 /// neck and beak, and the rival bird's breast.
 pub const JOUST_REACH: f32 = 4.;
@@ -47,10 +50,10 @@ pub(crate) struct Joust {
 }
 
 impl Game {
-    pub(crate) fn joust_on(&self) -> bool {
-        self.schema >= JOUST_VERSION
-            && !self.rules.practice
-            && self.twists.is_some_and(Twists::nobody_dies)
+    /// Whether the joust is on: always under Nobody dies (v48), and from
+    /// v58 under kills with [`Twists::JOUST`], where a joust kills.
+    pub fn joust_on(&self) -> bool {
+        !self.rules.practice && self.twists.is_some_and(|t| t.joust_at(self.schema))
     }
 
     /// Whether `id` has the beak down.
@@ -180,6 +183,29 @@ impl Game {
                 from,
                 false,
             );
+            // Under kills (v58, Twists::JOUST) a pass at a gallop kills: the
+            // rider is thrown, then finished where they land, as one blow.
+            // Slower, it only throws them.
+            let kills = !self.twists.is_some_and(Twists::nobody_dies)
+                && self
+                    .rider(winner)
+                    .is_some_and(|w| w.speed() >= JOUST_KILL_SPEED);
+            if kills
+                && let Some(seat) = self.seats.get_mut(&loser)
+                && seat.r.kit.foot_ticks > 0
+                && seat.r.hp > 0
+            {
+                seat.r.kit.foot_ticks = seat.r.kit.foot_ticks.max(19);
+                self.damage(
+                    winner,
+                    loser,
+                    i16::MAX / 2,
+                    false,
+                    Weapon::Peck,
+                    from,
+                    false,
+                );
+            }
             self.jousting = false;
             if let Some(j) = self.seats.get_mut(&winner).and_then(|s| s.joust.as_mut()) {
                 j.wins = j.wins.saturating_add(1);

@@ -112,7 +112,7 @@ impl RiderPredictor {
         let edge = i.buttons & !r.prev;
         let before = r.vel;
         if self.breakaway {
-            crate::movement::move_breakaway_on(world.map, r, i, practice);
+            crate::movement::move_breakaway_among(world.map, r, i, practice, others);
         } else {
             move_on(world.map, r, i, practice);
         }

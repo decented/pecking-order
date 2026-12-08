@@ -455,6 +455,93 @@ pub(crate) fn move_capped(
     schema: u8,
     cap: Option<f32>,
 ) -> bool {
+    move_drafting(map, r, i, practice, schema, cap, false, false)
+}
+
+/// Rules v58 under Breakaway, holding forward: speed above the drive fades
+/// at this rate a second (about half of it in a second), not at the ground
+/// drag's 6.8, so a bird that reached the redline in a wake holds it for a
+/// moment after leaving it.
+pub const CARRY_FADE: f32 = 0.8;
+
+/// The slipstream (rules v58, under Breakaway): running straight at a
+/// rival who is running away, close behind them, lifts the bird's top speed
+/// from a gallop to [`SLIPSTREAM_TOP`], past the redline, and pulls it there
+/// harder. Out of the wake the bird drops back to a gallop within a second.
+pub const SLIPSTREAM_TOP: f32 = 34.;
+/// How far behind a rival their wake reaches.
+pub const SLIPSTREAM_BEHIND: f32 = 45.;
+/// The rider's line must point at the rival within this cosine (about 30
+/// degrees), and the rival must be running away within [`WAKE_AWAY`]
+/// (about 60 degrees): a chase, curving or straight.
+pub const WAKE_AT: f32 = 0.7;
+pub const WAKE_AWAY: f32 = 0.3;
+/// Extra forward pull in the wake, m/s².
+pub const SLIPSTREAM_PULL: f32 = 28.;
+/// The least speed, for the rider and for the rival ahead, that makes or
+/// rides a wake: a trot.
+pub const SLIPSTREAM_FROM: f32 = SpeedBand::TROT;
+
+/// A rival's wake: where they are, their line of travel and their speed.
+#[derive(Debug, Clone, Copy)]
+pub struct Wake {
+    pub pos: Vec3,
+    pub dir: Vec3,
+    pub speed: f32,
+}
+impl Wake {
+    /// A rival's wake as a snapshot carries it, so the authority and a
+    /// client predicting its own bird see the same wake.
+    pub fn of(remote: &crate::Remote) -> Option<Self> {
+        let speed = f32::from(remote.speed) / 7.;
+        if !remote.mounted || remote.hp == 0 || speed < SLIPSTREAM_FROM {
+            return None;
+        }
+        let a = f32::from(remote.heading) / 10430.378;
+        Some(Self {
+            pos: remote.position(),
+            dir: Vec3::new(libm::sinf(a), 0., libm::cosf(a)),
+            speed,
+        })
+    }
+}
+
+/// Whether `r` rides in one of `wakes`: mounted, running at a trot or
+/// faster straight at a rival within [`SLIPSTREAM_BEHIND`] who is running
+/// away from them.
+pub fn in_slipstream(r: &Rider, wakes: impl IntoIterator<Item = Wake>) -> bool {
+    if r.kit.foot_ticks > 0 || r.hp <= 0 || r.dead > 0 {
+        return false;
+    }
+    let speed = r.speed();
+    if speed < SLIPSTREAM_FROM {
+        return false;
+    }
+    let line = r.vel.with_y(0.) / speed;
+    wakes.into_iter().any(|w| {
+        let off = (w.pos - r.pos).with_y(0.);
+        let distance = off.length();
+        if !(1.5..SLIPSTREAM_BEHIND).contains(&distance) || (w.pos.y - r.pos.y).abs() > 3. {
+            return false;
+        }
+        let toward = off / distance;
+        line.dot(toward) > WAKE_AT && w.dir.dot(toward) > WAKE_AWAY
+    })
+}
+
+/// [`move_capped`], with the bird in a slipstream when `drafting`, and
+/// carrying speed above the drive when `carry`.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn move_drafting(
+    map: ArenaId,
+    r: &mut Rider,
+    i: Input,
+    practice: bool,
+    schema: u8,
+    cap: Option<f32>,
+    drafting: bool,
+    carry: bool,
+) -> bool {
     let hold = |r: &mut Rider| {
         if let Some(cap) = cap {
             let speed = r.speed();
@@ -559,20 +646,37 @@ pub(crate) fn move_capped(
         } else {
             // Keep braking and sideways grip strong. Forward thrust builds over several footfalls.
             // Side steps and reversing stay controlled. A forward run has room to open up.
-            let drive = (if modern && i.forward > 0 {
+            let drafting = drafting && modern && i.forward > 0;
+            let drive = (if drafting {
+                SLIPSTREAM_TOP
+            } else if modern && i.forward > 0 {
                 GALLOP_SPEED
             } else {
                 8.
             }) * throttle;
-            let along = r.vel.dot(wish).clamp(0., drive);
             let drag = if r.slide > 0 { 0.26 } else { 6.8 };
+            let current = r.vel.dot(wish);
+            let along = if carry && current > drive && r.slide == 0 {
+                // The excess over the drive fades at CARRY_FADE, not at the
+                // drag: solve for the share the drag step gives back.
+                let excess = (current - drive) * (1. - CARRY_FADE * DT);
+                (drive + excess - current * (1. - drag * DT)) / (drag * DT)
+            } else {
+                current.clamp(0., drive)
+            };
             r.vel.x *= 1. - drag * DT;
             r.vel.z *= 1. - drag * DT;
             if r.slide == 0 && wish != Vec3::ZERO {
                 r.vel += wish * along * drag * DT;
                 // Drive into a walkable incline against the projected gravity.
                 let grade = support.map_or(0., |n| (-wish.dot(n) / n.y.max(0.68)).clamp(0., 1.));
-                let thrust = if modern && i.forward > 0 { 4.5 } else { 10. };
+                let thrust = if drafting {
+                    4.5 + SLIPSTREAM_PULL
+                } else if modern && i.forward > 0 {
+                    4.5
+                } else {
+                    10.
+                };
                 accelerate(&mut r.vel, wish, drive, thrust + 35. * grade, 1.);
             }
             r.vel.y = r.vel.y.min(0.);
@@ -784,8 +888,26 @@ pub(crate) fn move_breakaway(
     schema: u8,
     cap: Option<f32>,
 ) -> bool {
+    move_breakaway_drafting(map, r, i, practice, schema, cap, false)
+}
+
+/// [`move_breakaway`] in a slipstream when `drafting` (v58): only while
+/// the rider holds forward, not while coasting.
+pub(crate) fn move_breakaway_drafting(
+    map: ArenaId,
+    r: &mut Rider,
+    i: Input,
+    practice: bool,
+    schema: u8,
+    cap: Option<f32>,
+    drafting: bool,
+) -> bool {
+    // From v58 a match bird held to the gallop carries speed it gained
+    // above it ([`CARRY_FADE`]); the courses keep the old feel.
+    let carry = schema >= crate::ROUND_11_VERSION && !practice && i.forward > 0;
+    let drafting = drafting && carry;
     let steered = breakaway_input(r, i, schema);
-    let jumped = move_capped(map, r, steered, practice, schema, cap);
+    let jumped = move_drafting(map, r, steered, practice, schema, cap, drafting, carry);
     r.yaw = i.yaw;
     r.pitch = i.pitch;
     jumped
@@ -794,6 +916,19 @@ pub(crate) fn move_breakaway(
 /// The client's [`move_breakaway`] for prediction.
 pub fn move_breakaway_on(map: ArenaId, r: &mut Rider, i: Input, practice: bool) -> bool {
     move_breakaway(map, r, i, practice, crate::VERSION, None)
+}
+
+/// The client's [`move_breakaway`] for prediction, with the rivals' wakes
+/// from its latest snapshot (the slipstream, v58).
+pub fn move_breakaway_among(
+    map: ArenaId,
+    r: &mut Rider,
+    i: Input,
+    practice: bool,
+    others: &[crate::Remote],
+) -> bool {
+    let drafting = !practice && in_slipstream(r, others.iter().filter_map(Wake::of));
+    move_breakaway_drafting(map, r, i, practice, crate::VERSION, None, drafting)
 }
 
 /// A bot rides as if the bird went where it pointed. Under Breakaway turn

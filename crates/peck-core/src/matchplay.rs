@@ -41,7 +41,7 @@ pub use furthest::{
     FURLONG_CLOCK_TICKS, FURLONG_SHARE, FURTHEST_VERSION, RunView, TROT_SPEED, distance_target,
 };
 pub use joust::{
-    COUCH_TICKS, COUCHED_TURN_VERSION, JOUST_MARGIN, JOUST_REACH, JOUST_SPEED, JOUST_VERSION,
+    COUCH_TICKS, COUCHED_TURN_VERSION, JOUST_KILL_SPEED, JOUST_MARGIN, JOUST_REACH, JOUST_SPEED, JOUST_VERSION,
 };
 use mischief::beside;
 pub use mischief::{
@@ -60,7 +60,19 @@ pub use cake::{
     CAKE_TARGET_TICKS, CAKE_TOUCH, CAKE_VERSION, CakeEvent, CakeEventKind, CakeView,
     cake_reset_ticks, cake_spawns, cake_target_points, cake_target_ticks,
 };
-pub const VERSION: u8 = 57;
+pub const VERSION: u8 = 58;
+/// Rules v58: the joust as a house rule under kills ([`Twists::JOUST`]), a
+/// slipstream that reaches the redline under Breakaway
+/// ([`crate::SLIPSTREAM_TOP`]), and a speed-kills target sized by the bots'
+/// level as well as the field ([`score_target_at`]).
+pub const ROUND_11_VERSION: u8 = 58;
+/// Whether the standard rules include the joust ([`Twists::JOUST`]). On,
+/// because with it eight Club bots lower the beak about 14 times a minute,
+/// jousts make about 15% of kills and Laser Eyes under 60% of scoring hits,
+/// with matches still five to eight minutes long (the design probe checks
+/// all of it). Whether it belongs in the standard is the owner's call: this
+/// one switch takes it out, and the probe then checks the standard without.
+pub const STANDARD_JOUST: bool = true;
 /// From rules v57 Breakaway stands without Nobody dies: the standard mode,
 /// "speed kills". Riders are killed, not only thrown, and under Breakaway a
 /// faster rider hits harder with every weapon, as under Nobody dies.
@@ -93,16 +105,33 @@ impl Twists {
     /// steering, Laser Eyes that run on speed, the EMP on crowds and
     /// airdropped gadgets.
     pub const BREAKAWAY: u16 = 16;
-    /// The standard rules from v57, "speed kills": Breakaway with kills.
-    /// Every other bit is an experiment.
-    pub const STANDARD: Self = Self(Self::BREAKAWAY);
+    /// The joust without Nobody dies (from v58): a lowered beak kills
+    /// whoever it reaches. Under Nobody dies the joust is always on.
+    pub const JOUST: u16 = 32;
+    /// The standard rules, "speed kills": Breakaway with kills (v57), and
+    /// from v58 the joust ([`STANDARD_JOUST`]). Every other bit is an
+    /// experiment, and switching the joust off is a house rule.
+    pub const STANDARD: Self = Self(if STANDARD_JOUST {
+        Self::BREAKAWAY | Self::JOUST
+    } else {
+        Self::BREAKAWAY
+    });
+    /// The standard rules of v57, before the joust: an older profile on
+    /// these is on the standard.
+    pub const STANDARD_57: Self = Self(Self::BREAKAWAY);
     /// Every bit this build understands.
-    pub const KNOWN: u16 =
-        Self::NOBODY_DIES | Self::ANY_SADDLE | Self::FURTHEST_RUN | Self::BUNTING | Self::BREAKAWAY;
+    pub const KNOWN: u16 = Self::NOBODY_DIES
+        | Self::ANY_SADDLE
+        | Self::FURTHEST_RUN
+        | Self::BUNTING
+        | Self::BREAKAWAY
+        | Self::JOUST;
     /// The bits a recording of rules version `schema` may carry.
     pub fn known_at(schema: u8) -> u16 {
-        if schema >= BREAKAWAY_VERSION {
+        if schema >= ROUND_11_VERSION {
             Self::KNOWN
+        } else if schema >= BREAKAWAY_VERSION {
+            Self::KNOWN & !Self::JOUST
         } else if schema >= BUNTING_VERSION {
             Self::KNOWN & !Self::BREAKAWAY
         } else if schema >= FURTHEST_VERSION {
@@ -133,6 +162,23 @@ impl Twists {
     /// version too.
     pub fn breakaway(self) -> bool {
         self.0 & Self::BREAKAWAY != 0
+    }
+    /// The joust bit, [`Twists::JOUST`]. Whether the joust is on also
+    /// depends on the rules version: see `Game::joust_on`.
+    pub fn joust(self) -> bool {
+        self.0 & Self::JOUST != 0
+    }
+    /// Whether the joust is on under these rules at rules `version`: always
+    /// under Nobody dies (v48), and from v58 with [`Twists::JOUST`]. Not in
+    /// practice; the game checks that too.
+    pub fn joust_at(self, version: u8) -> bool {
+        version >= JOUST_VERSION
+            && (self.nobody_dies() || (version >= ROUND_11_VERSION && self.joust()))
+    }
+    /// Under kills, a joust at a gallop kills (v58); under Nobody dies it
+    /// throws.
+    pub fn joust_kills(self, version: u8) -> bool {
+        self.joust_at(version) && !self.nobody_dies()
     }
     /// The standard mode: Breakaway with kills.
     pub fn speed_kills(self) -> bool {
@@ -196,7 +242,22 @@ pub const KNOCK_OFF_SCALE: (i16, i16) = (11, 4);
 /// Points that win a free-for-all: frags, or knock-offs under Nobody dies.
 /// Under Furthest run (from v46), metres: [`distance_target`].
 pub fn score_target(version: u8, twists: Twists, riders: usize) -> i16 {
+    score_target_at(version, twists, riders, None)
+}
+/// Speed kills (from v58): a match whose bots are Rookies plays to this
+/// share of the frag target. Eight Rookies score about two thirds as often
+/// as eight Club bots, and at the full target most of their matches ran the
+/// ten-minute clock.
+pub const ROOKIE_TARGET_SCALE: (i16, i16) = (5, 8);
+/// [`score_target`] for a match with bots of level `bots` (0 Rookie, 1 Club,
+/// 2 Pro), or `None` without bots. From v58 under speed kills, Rookie bots
+/// play to a smaller target: [`ROOKIE_TARGET_SCALE`].
+pub fn score_target_at(version: u8, twists: Twists, riders: usize, bots: Option<u8>) -> i16 {
     let frags = frag_target(version, riders);
+    if version >= ROUND_11_VERSION && twists.speed_kills() && bots == Some(0) {
+        let scaled = frags * ROOKIE_TARGET_SCALE.0 / ROOKIE_TARGET_SCALE.1;
+        return scaled.max(frags.min(5));
+    }
     if version >= FURTHEST_VERSION && twists.furthest_run() {
         distance_target(riders)
     } else if twists.nobody_dies() {
@@ -645,6 +706,9 @@ pub struct Snapshot {
     pub furthest: Option<RunView>,
     /// Breakaway (v52): this rider's gadget, laser and hook.
     pub breakaway: Option<BreakawayView>,
+    /// The bots' level (0 Rookie, 1 Club, 2 Pro) if the match has bots:
+    /// from v58 it sizes the speed-kills target ([`score_target_at`]).
+    pub bot_level: Option<u8>,
     /// Teammates of this rider in Team Frag. Not sent: an in-process frame
     /// fills it from the game and a client fills it from the standings.
     #[serde(skip)]
@@ -1292,7 +1356,17 @@ impl Game {
     }
     /// Frags that win this free-for-all, for the riders seated now.
     pub fn frag_target(&self) -> i16 {
-        score_target(self.schema, self.twists(), self.seats.len())
+        score_target_at(
+            self.schema,
+            self.twists(),
+            self.seats.len(),
+            self.bot_level(),
+        )
+    }
+    /// The bots' level (0 Rookie, 1 Club, 2 Pro), if the match has bots:
+    /// it sizes the speed-kills target from v58.
+    pub fn bot_level(&self) -> Option<u8> {
+        (self.rules.bots > 0).then_some(self.rules.difficulty.min(2))
     }
     /// Diagnostics: bot `id` never fires or pecks from now on. For design
     /// probes; it isn't recorded.
@@ -1361,6 +1435,7 @@ impl Game {
             bunting: u8::from(self.has_bunting(id)),
             furthest: self.run_view(id),
             breakaway: self.breakaway_view(id),
+            bot_level: self.bot_level(),
             allies: self
                 .seats
                 .keys()
@@ -1668,6 +1743,19 @@ impl Game {
         let mut arrivals = self.respawn_sites();
         let mut triggers = Vec::new();
         let carrier = self.cake_carrier();
+        // The slipstream (v58): every rider's wake as this tick begins, read
+        // as a snapshot carries it so a client predicts the same wake.
+        let wakes: Vec<(u64, Wake)> =
+            if breakaway && !gallery && self.schema >= ROUND_11_VERSION {
+                self.seats
+                    .iter()
+                    .filter_map(|(&id, s)| {
+                        Wake::of(&Remote::from_rider(id, s.r, tick)).map(|w| (id, w))
+                    })
+                    .collect()
+            } else {
+                Vec::new()
+            };
         for (&id, s) in &mut self.seats {
             s.trim_input_burst(self.schema);
             if !s.bot
@@ -1759,13 +1847,18 @@ impl Game {
             let previous = s.r;
             let cap = (carrier == Some(id)).then_some(CAKE_SPEED_CAP);
             let jumped = if breakaway {
-                move_breakaway(
+                let drafting = in_slipstream(
+                    &s.r,
+                    wakes.iter().filter(|(o, _)| *o != id).map(|(_, w)| *w),
+                );
+                move_breakaway_drafting(
                     self.rules.map,
                     &mut s.r,
                     i,
                     self.rules.practice,
                     self.schema,
                     cap,
+                    drafting,
                 )
             } else {
                 move_capped(
@@ -2284,6 +2377,9 @@ mod furthest_tests;
 #[cfg(test)]
 #[path = "joust_tests.rs"]
 mod joust_tests;
+#[cfg(test)]
+#[path = "round_11_tests.rs"]
+mod round_11_tests;
 #[cfg(test)]
 #[path = "mischief_tests.rs"]
 mod mischief_tests;
