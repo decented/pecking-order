@@ -42,7 +42,11 @@ fn the_trainer_trots_never_pecks_jousts_or_grabs_and_spares_a_rider_on_foot() {
         twists: Twists(Twists::STANDARD.0 | Twists::JOUST),
         ..Rules::default()
     };
-    let mut game = Game::new(rules, 9);
+    // Seed 9 started the player behind the infield wall from the trainer
+    // once v59 turned starts down the straights: a player who never moves
+    // stays out of its sight (seeds 3 and 9 of 1–12). The flow test covers a
+    // newcomer who rides.
+    let mut game = Game::new(rules, 7);
     let seat = game.start_seat(1, false);
     game.seats.insert(1, seat);
     let (mut top, mut fired, mut mounted) = (0f32, 0, 0);

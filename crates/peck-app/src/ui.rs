@@ -384,6 +384,7 @@ fn camera_notice(
 }
 
 /// A newcomer's Ride field: three Rookie bots.
+#[cfg(test)]
 pub const NEWCOMER_FIELD: (u8, u8) = RIDE_FIELDS[0];
 /// The Ride ramp, bottom to top, as (bots, difficulty): three Rookies,
 /// five then seven of Club and Rookie bots in turn, then seven Club. A win
