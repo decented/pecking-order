@@ -3357,7 +3357,7 @@ dependencies = [
 
 [[package]]
 name = "peck-core"
-version = "0.9.54"
+version = "0.9.55"
 dependencies = [
  "bincode",
  "fray-session",
@@ -3369,7 +3369,7 @@ dependencies = [
 
 [[package]]
 name = "peck-session"
-version = "0.9.54"
+version = "0.9.55"
 dependencies = [
  "bincode",
  "ctrlc",
@@ -3383,7 +3383,7 @@ dependencies = [
 
 [[package]]
 name = "pecking-order"
-version = "0.9.54"
+version = "0.9.55"
 dependencies = [
  "bytemuck",
  "character-render",
