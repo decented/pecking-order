@@ -2998,7 +2998,12 @@ pub fn paint(ui: &mut Ui, m: Menu<'_>) -> Option<Choice> {
                             &p,
                             left,
                             base + 128.,
-                            (((h - base - 269. - award_room) / 22.) as usize).max(2),
+                            (((h - base
+                                - 269.
+                                - award_room
+                                - if finishes_line(m.kills).is_some() { 22. } else { 0. })
+                                / 22.) as usize)
+                                .max(2),
                             m.scores,
                             m.kills,
                             s,
@@ -3508,8 +3513,8 @@ pub const HUD_GLOSSARY: &[(&str, &str)] = &[
         "Your health; LOW HEALTH warns you. At 0 you are knocked off. ON FOOT you fire the SLING (SLINGSHOT) until you remount. SHIELD: back in the saddle after a frag, shielded until you fire.",
     ),
     (
-        "EGG · SEED · ZAP",
-        "Weapons from a WEAPON PAD, in slots 2 and 3 with their rounds. The EGG LAUNCHER grows as you ride: a FULL EGG is a BIG BLAST. SHOT is how fast it leaves you; ZAP needs a CHARGE and says ZAP READY on its pad. A pad's timer shows when it refills.",
+        "EGG PADS",
+        "In the standard rules the only weapon pads are the two EGG pads: ride over one for the EGG LAUNCHER, in slot 2 or 3 with its rounds. The egg grows as you ride: a FULL EGG is a BIG BLAST. SHOT is how fast it leaves you. Gadgets come in CRATES. With Breakaway off (house rules), every WEAPON PAD is live and hands out the SEED and ZAP too; ZAP needs a CHARGE and says ZAP READY on its pad. A pad's timer shows when it refills.",
     ),
     (
         "PECK",
@@ -3865,7 +3870,7 @@ fn race_position(scores: &[ScoreEntry], id: u64, own: i16, target: i16) -> (Stri
         std::cmp::Ordering::Greater if point => "Match point · you".into(),
         std::cmp::Ordering::Greater => format!("You lead by {}", own - rival.frags),
         std::cmp::Ordering::Equal if point => "Joint match point".into(),
-        std::cmp::Ordering::Equal if own == 0 => format!("Level on 0 · {} riders", scores.len()),
+        std::cmp::Ordering::Equal if own == 0 => format!("Tied at 0 · {} riders", scores.len()),
         std::cmp::Ordering::Equal => {
             format!("Joint lead · {own} {}", wording::point(i32::from(own)))
         }
@@ -4117,15 +4122,38 @@ fn match_line(
         parts.push(format!("Nemesis {name} ×{count}"));
     }
     let text = parts.join("   ·   ");
+    let finishes = finishes_line(kills);
+    let height = if finishes.is_some() { 52. } else { 30. };
     p.ui.painter()
-        .rect_filled(p.rect(left, top, 314., 30.), 2., INK);
+        .rect_filled(p.rect(left, top, 314., height), 2., INK);
     p.text(left + 16., top + 6., 14., &text, MINT, false);
     p.accessible_label(
         p.rect(left + 16., top + 4., 282., 22.),
         egui::Id::new("your match line"),
         &format!("Your match: {text}"),
     );
-    top + 30.
+    if let Some(finishes) = finishes {
+        p.text(left + 16., top + 28., 13., &finishes, PAPER, false);
+        p.accessible_label(
+            p.rect(left + 16., top + 26., 282., 22.),
+            egui::Id::new("thrown to killed"),
+            &finishes,
+        );
+    }
+    top + height
+}
+
+/// The match's throws and how quickly they were finished off, for the
+/// results card; None when nobody was thrown.
+fn finishes_line(kills: &[KillRecord]) -> Option<String> {
+    let f = stats::thrown_to_killed(kills);
+    (f.thrown > 0).then(|| {
+        let median = f.median_ticks.map_or_else(
+            || "none killed".to_owned(),
+            |ticks| format!("median {:.1} s", ticks as f32 / peck_session::HZ as f32),
+        );
+        format!("Thrown → killed: {} of {} · {median}", f.killed, f.thrown)
+    })
 }
 /// Team Frag standings: the team totals on top, then each side's riders under
 /// its own heading, leading side first. `scores` is sorted by frags.

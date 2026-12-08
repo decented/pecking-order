@@ -158,6 +158,16 @@ impl Gadget {
             Self::HotEgg => "plant it on a rider beside you",
         }
     }
+    /// How near a rival must be for this gadget to be worth using, metres,
+    /// for the HUD's prompt; the hook works off walls, not riders.
+    pub fn reach(self) -> Option<f32> {
+        match self {
+            Self::None | Self::Hook => None,
+            Self::Lasso => Some(LASSO_RANGE),
+            Self::Rod => Some(EMP_BLAST_RADIUS),
+            Self::HotEgg => Some(EGG_THROW),
+        }
+    }
     pub fn code(self) -> u8 {
         self as u8
     }
