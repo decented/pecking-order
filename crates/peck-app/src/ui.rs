@@ -384,7 +384,19 @@ fn camera_notice(
 }
 
 /// A newcomer's Ride field: three Rookie bots.
-pub const NEWCOMER_FIELD: (u8, u8) = (3, 0);
+pub const NEWCOMER_FIELD: (u8, u8) = RIDE_FIELDS[0];
+/// The Ride ramp, bottom to top, as (bots, difficulty): three Rookies,
+/// five then seven of Club and Rookie bots in turn, then seven Club. A win
+/// or a top-two finish steps up a rung; two last places in a row step
+/// down. `PROBE=ramp` checks that a newcomer who never fires dies at most
+/// half a time a minute more on each rung, and that every rung's matches
+/// end on target in four to eight minutes.
+pub const RIDE_FIELDS: [(u8, u8); 4] = [
+    (3, 0),
+    (5, peck_session::MIXED_FIELD),
+    (7, peck_session::MIXED_FIELD),
+    (7, 1),
+];
 /// Matches after which a rider who skipped training meets their own field.
 pub const NEWCOMER_MATCHES: u32 = 3;
 
@@ -484,6 +496,14 @@ pub struct Settings {
     pub course_medals: std::collections::BTreeMap<String, peck_session::gallery::Medal>,
     /// The course last chosen on the Courses page.
     pub course_pick: u8,
+    /// Where this rider is on the Ride ramp ([`RIDE_FIELDS`]). `None` until
+    /// the first Ride ends: then a newcomer starts at the bottom and anyone
+    /// with matches behind them at the top.
+    #[serde(default)]
+    pub ride_step: Option<u8>,
+    /// Last places in a row on the current rung; two step the ramp down.
+    #[serde(default)]
+    pub ride_lasts: u8,
 }
 impl Default for Settings {
     fn default() -> Self {
@@ -554,6 +574,8 @@ impl Default for Settings {
             course_setup: Default::default(),
             course_medals: Default::default(),
             course_pick: 0,
+            ride_step: None,
+            ride_lasts: 0,
         }
     }
 }
@@ -661,17 +683,72 @@ impl Settings {
         Some((before, self.progress.xp))
     }
 
-    /// The field a Ride from Home meets: a newcomer who has neither finished
-    /// Basic training nor played three matches, and has not changed the field
-    /// from the default, rides against a few Rookies; everyone else gets the
-    /// field they picked.
+    /// The field a Ride from Home meets: the rung of the Ride ramp this
+    /// rider has reached ([`RIDE_FIELDS`]), unless they picked a field of
+    /// their own.
     pub fn ride_field(&self) -> (u8, u8) {
-        let default = Settings::default();
-        let untouched = self.bots == default.bots && self.difficulty == default.difficulty;
-        if untouched && self.newcomer() {
-            NEWCOMER_FIELD
+        if self.on_ramp() {
+            RIDE_FIELDS[usize::from(self.ride_rung())]
         } else {
             (self.bots, self.difficulty)
+        }
+    }
+
+    /// Ride meets the ramp's field: the player hasn't picked a field of
+    /// their own (the skirmish page's opponents and level are untouched).
+    pub fn on_ramp(&self) -> bool {
+        let default = Settings::default();
+        self.bots == default.bots && self.difficulty == default.difficulty
+    }
+
+    /// This rider's rung on the Ride ramp ([`RIDE_FIELDS`]). Before a first
+    /// Ride has ended: the bottom for a newcomer with fewer than
+    /// [`NEWCOMER_MATCHES`] matches, else the top, the default field.
+    /// Finishing Basic training doesn't move it: the ramp does.
+    pub fn ride_rung(&self) -> u8 {
+        let top = (RIDE_FIELDS.len() - 1) as u8;
+        self.ride_step
+            .unwrap_or(if self.matches < NEWCOMER_MATCHES {
+                0
+            } else {
+                top
+            })
+            .min(top)
+    }
+
+    /// A Ride ended at `place` of `field` (1 is first): a win or a top-two
+    /// finish steps the ramp up a rung, a second last place in a row steps
+    /// it down. A tie counts as the place above it.
+    pub fn record_ride(&mut self, place: u8, field: u8) {
+        let top = (RIDE_FIELDS.len() - 1) as u8;
+        let rung = self.ride_rung();
+        let next = if place <= 2 {
+            self.ride_lasts = 0;
+            rung.saturating_add(1).min(top)
+        } else if field > 2 && place >= field {
+            self.ride_lasts += 1;
+            if self.ride_lasts >= 2 {
+                self.ride_lasts = 0;
+                rung.saturating_sub(1)
+            } else {
+                rung
+            }
+        } else {
+            self.ride_lasts = 0;
+            rung
+        };
+        self.ride_step = Some(next);
+    }
+
+    /// The Ride field in words, for Home: "3 ROOKIE BOTS", "5 MIXED BOTS"
+    /// (Club and Rookie in turn).
+    pub fn ride_field_label(&self) -> String {
+        let (bots, difficulty) = self.ride_field();
+        if difficulty == peck_session::MIXED_FIELD {
+            format!("{bots} MIXED BOTS")
+        } else {
+            let level = ["ROOKIE", "CLUB", "PRO"][usize::from(difficulty.min(2))];
+            format!("{bots} {level} BOT{}", if bots == 1 { "" } else { "S" })
         }
     }
 
@@ -1866,11 +1943,7 @@ pub fn paint(ui: &mut Ui, m: Menu<'_>) -> Option<Choice> {
                                 m.settings.key(2),
                                 m.settings.key(1),
                                 m.settings.key(3),
-                                if m.frame.is_some_and(|s| s.twists.breakaway()) {
-                                    "Run and steer"
-                                } else {
-                                    "Move and strafe"
-                                }
+                                movement_label(m.frame.map_or(m.settings.twists, |s| s.twists))
                             ),
                             format!(
                                 "Mouse  •  Aim       {}  •  Fire / charge",
@@ -1914,7 +1987,7 @@ pub fn paint(ui: &mut Ui, m: Menu<'_>) -> Option<Choice> {
                         );
                     }
                     if !practice && !m.target_practice {
-                        combat_basics(&p, screen, m.settings);
+                        combat_basics(&p, screen, m.settings, m.frame.map(|s| s.twists));
                     }
                     if let Some((address, invite)) = m.invite {
                         room_invite(&mut p, base + 551., bw, address, invite);
@@ -2354,11 +2427,7 @@ pub fn paint(ui: &mut Ui, m: Menu<'_>) -> Option<Choice> {
                     if hosting && m.room_code.is_some() {
                         let half = (bw - 8.) / 2.;
                         if m.account.name.is_some() {
-                            let label = if m.account.picker {
-                                "Roster"
-                            } else {
-                                "Invite"
-                            };
+                            let label = if m.account.picker { "Roster" } else { "Invite" };
                             if p.button(40., base + 446., half, label, false) {
                                 return Some(Choice::InvitePicker);
                             }
@@ -4366,6 +4435,23 @@ fn combat_tips(settings: &Settings) -> [CombatTip; 3] {
     combat_tips_for(settings, settings.twists)
 }
 
+/// The pause page's tips: for the match on screen (`playing`, its rules),
+/// else the house rules. Basic training's pause then teaches the training
+/// rules, not whatever the skirmish page was last set to.
+fn pause_tips(settings: &Settings, playing: Option<peck_session::Twists>) -> [CombatTip; 3] {
+    combat_tips_for(settings, playing.unwrap_or(settings.twists))
+}
+
+/// How the movement keys move the bird under `twists`: the pause page's
+/// controls list, which must agree with [`pause_tips`].
+fn movement_label(twists: peck_session::Twists) -> &'static str {
+    if twists.breakaway() {
+        "Run and steer"
+    } else {
+        "Move and strafe"
+    }
+}
+
 /// [`combat_tips`] for a match on `twists`, such as Basic training's.
 fn combat_tips_for(settings: &Settings, twists: peck_session::Twists) -> [CombatTip; 3] {
     let fire = settings.bound_key(crate::controls::PRIMARY_FIRE);
@@ -4483,7 +4569,12 @@ fn combat_tips_for(settings: &Settings, twists: peck_session::Twists) -> [Combat
     ]
 }
 
-fn combat_basics(p: &Panel<'_>, screen: Rect, settings: &Settings) {
+fn combat_basics(
+    p: &Panel<'_>,
+    screen: Rect,
+    settings: &Settings,
+    playing: Option<peck_session::Twists>,
+) {
     let canvas_width = screen.width() / p.scale;
     let w = (canvas_width - 520.).min(424.);
     let h = 252.;
@@ -4496,7 +4587,7 @@ fn combat_basics(p: &Panel<'_>, screen: Rect, settings: &Settings) {
         Color32::from_rgba_unmultiplied(20, 30, 35, 240),
     );
     p.text(x + 16., y + 10., 21., "COMBAT BASICS", MINT, true);
-    for (i, tip) in combat_tips(settings).into_iter().enumerate() {
+    for (i, tip) in pause_tips(settings, playing).into_iter().enumerate() {
         let top = y + 43. + i as f32 * 68.;
         painter.line_segment(
             [p.xy(x + 16., top - 4.), p.xy(x + w - 16., top - 4.)],
@@ -7522,8 +7613,7 @@ mod race_hud_tests {
                 twists.0
             )
         };
-        let mut settings: Settings =
-            serde_json::from_str(&profile(Twists::STANDARD_57)).unwrap();
+        let mut settings: Settings = serde_json::from_str(&profile(Twists::STANDARD_57)).unwrap();
         settings.migrate();
         assert_eq!(settings.twists, Twists::STANDARD);
         assert!(settings.twists.joust() && !settings.house_rules(false));

@@ -25,10 +25,10 @@ mod guest;
 mod keeps;
 #[cfg(test)]
 mod menu_art;
+mod passes;
 mod pickups;
 mod practice_pace;
 mod profile;
-mod passes;
 mod progression;
 mod relays;
 mod rider_cues;
@@ -38,10 +38,10 @@ mod scene;
 mod social;
 mod sound;
 mod spring_return;
-mod wall_wedge;
 mod steering;
 mod ui;
 mod viewer;
+mod wall_wedge;
 use controls::BindingEdit;
 use desktop_host::DesktopHost;
 use egui_winit::accesskit_winit::{
@@ -431,9 +431,9 @@ impl GameApp {
         };
         let launched_link = matches!(initial, Some(Choice::Address | Choice::OpenFriendLink))
             && args.len() == 2
-            && args[1].to_str().is_some_and(|a| {
-                keeps::is_pass_link(a) || account::is_friend_link(a)
-            });
+            && args[1]
+                .to_str()
+                .is_some_and(|a| keeps::is_pass_link(a) || account::is_friend_link(a));
         let address = if launched_link {
             args[1].to_string_lossy().into_owned()
         } else if initial == Some(Choice::Address) {
@@ -1575,12 +1575,14 @@ impl GameApp {
                     Ok(link) => {
                         self.address.clear();
                         if !self.account.attested() {
-                            self.account.notice =
-                                Some("Sign in with My Signet, then open the friend link again.".into());
+                            self.account.notice = Some(
+                                "Sign in with My Signet, then open the friend link again.".into(),
+                            );
                             return self.choose(Choice::Account);
                         }
-                        if link.to == nostr::PublicKey::from_slice(&self.account.runtime_key())
-                            .map_err(|e| e.to_string())?
+                        if link.to
+                            == nostr::PublicKey::from_slice(&self.account.runtime_key())
+                                .map_err(|e| e.to_string())?
                         {
                             self.account.notice = Some("That's your own friend link.".into());
                             return Ok(());
@@ -2411,8 +2413,10 @@ impl GameApp {
                 self.social.pending_link = Some(link);
             }
         }
-        if matches!(self.page, Page::Play | Page::Pause | Page::Waiting | Page::Replay)
-            || self.pending_scene.is_some()
+        if matches!(
+            self.page,
+            Page::Play | Page::Pause | Page::Waiting | Page::Replay
+        ) || self.pending_scene.is_some()
         {
             return;
         }
@@ -2954,6 +2958,22 @@ impl GameApp {
                     }
                 } else {
                     self.settings.record_match(win, frags);
+                    // A Ride from Home on the ramp's field moves the ramp.
+                    let ramp =
+                        self.standard_ride && self.mode == Choice::Bots && self.settings.on_ramp();
+                    if ramp
+                        && let Some(standing) = self.view().and_then(|v| {
+                            let own = v.latest.as_ref()?;
+                            let score = v.scores.get(&own.id)?.frags;
+                            Some(cup::Standing::in_field(
+                                own.id,
+                                score,
+                                v.scores.values().copied(),
+                            ))
+                        })
+                    {
+                        self.settings.record_ride(standing.place, standing.field);
+                    }
                     let summary = self.view().and_then(|v| {
                         let own = v.latest.as_ref()?;
                         let scores: Vec<_> = v.scores.values().copied().collect();
@@ -3836,12 +3856,9 @@ impl ApplicationHandler<AccessibilityEvent> for GameApp {
                 let result = if start == Choice::OpenRecording {
                     self.choose(Choice::ReplayLibrary)
                         .and_then(|()| self.choose(start))
-                } else if start == Choice::Address
-                    && keeps::pass_in_text(&self.address).is_some()
-                {
+                } else if start == Choice::Address && keeps::pass_in_text(&self.address).is_some() {
                     // A pass link: join from My Keeps, where a failure shows.
-                    self.choose(Choice::Keeps)
-                        .and_then(|()| self.choose(start))
+                    self.choose(Choice::Keeps).and_then(|()| self.choose(start))
                 } else if start == Choice::OpenFriendLink {
                     self.choose(Choice::Home)
                         .and_then(|()| self.choose(Choice::Friends))
@@ -4760,7 +4777,7 @@ mod training_flow_tests {
     }
 
     #[test]
-    fn a_newcomer_rides_against_a_few_rookies_until_trained_or_three_matches() -> Result<()> {
+    fn a_newcomer_starts_at_the_bottom_of_the_ride_ramp_and_a_veteran_at_the_top() -> Result<()> {
         let ride = |settings: Settings| -> Result<(u8, u8)> {
             let mut app = app();
             app.settings = settings;
@@ -4771,12 +4788,20 @@ mod training_flow_tests {
         };
         let fresh = Settings::default();
         assert_eq!(ride(fresh.clone())?, ui::NEWCOMER_FIELD);
+        // Finishing training no longer jumps straight to seven Club bots.
         let mut trained = fresh.clone();
         trained.complete_training();
-        assert_eq!(ride(trained)?, (fresh.bots, fresh.difficulty));
+        assert_eq!(ride(trained)?, ui::NEWCOMER_FIELD);
+        // A profile with matches behind it, from before the ramp: the top.
         let mut played = fresh.clone();
         played.matches = ui::NEWCOMER_MATCHES;
         assert_eq!(ride(played)?, (fresh.bots, fresh.difficulty));
+        // Each rung, as Home names it.
+        for (rung, field) in ui::RIDE_FIELDS.into_iter().enumerate() {
+            let mut on = fresh.clone();
+            on.ride_step = Some(rung as u8);
+            assert_eq!(ride(on)?, field);
+        }
         // A field the player picked is theirs, newcomer or not.
         let mut picked = fresh.clone();
         picked.bots = 11;
@@ -4791,6 +4816,38 @@ mod training_flow_tests {
     }
 
     #[test]
+    fn the_ride_ramp_steps_up_on_a_top_two_finish_and_down_after_two_last_places() {
+        let mut s = Settings::default();
+        assert_eq!(s.ride_rung(), 0);
+        assert_eq!(s.ride_field_label(), "3 ROOKIE BOTS");
+        // Third of four: stays.
+        s.record_ride(3, 4);
+        assert_eq!(s.ride_rung(), 0);
+        // Second: up.
+        s.record_ride(2, 4);
+        assert_eq!(s.ride_rung(), 1);
+        assert_eq!(s.ride_field_label(), "5 MIXED BOTS");
+        // One last place: stays; a middling finish resets the count.
+        s.record_ride(6, 6);
+        s.record_ride(4, 6);
+        s.record_ride(6, 6);
+        assert_eq!(s.ride_rung(), 1);
+        // Two last places in a row: down.
+        s.record_ride(6, 6);
+        assert_eq!(s.ride_rung(), 0);
+        // Wins climb to the top and stay there.
+        for _ in 0..6 {
+            s.record_ride(1, 8);
+        }
+        assert_eq!(s.ride_rung(), 3);
+        assert_eq!(s.ride_field(), (s.bots, s.difficulty));
+        assert_eq!(s.ride_field_label(), "7 CLUB BOTS");
+        // A ramp step survives a save.
+        let saved: Settings = serde_json::from_str(&serde_json::to_string(&s).unwrap()).unwrap();
+        assert_eq!(saved.ride_rung(), 3);
+    }
+
+    #[test]
     fn the_session_never_borrows_the_skirmish_settings() {
         let mut app = app();
         app.settings.bots = 15;
@@ -4798,7 +4855,11 @@ mod training_flow_tests {
         app.settings.map = peck_session::ArenaId::RedGorge;
         app.settings.skirmish_mode = peck_session::Mode::Teams;
         let rules = basic_training::rules();
-        assert_eq!((rules.bots, rules.difficulty), (1, 0));
+        assert_eq!((rules.bots, rules.difficulty), (1, peck_session::TRAINER));
+        assert_eq!(
+            rules.twists.0 & !peck_session::Twists::JOUST,
+            peck_session::Twists::STANDARD.0 & !peck_session::Twists::JOUST
+        );
         assert_eq!(rules.map, peck_session::ArenaId::Coop);
         assert_eq!(rules.mode, peck_session::Mode::FreeForAll);
     }

@@ -1,7 +1,7 @@
 //! Drawing for Basic training: the offer before a first heat, the objective
 //! panel while it runs, the "step cleared" note and the completion card.
 use super::*;
-use crate::basic_training::{CLEARED_TICKS, Hint, LASER_SPEED, Objective, Phase, Step};
+use crate::basic_training::{CLEARED_TICKS, Hint, LASER_SPEED, Objective, Phase, STEER_DISTANCE, Step};
 
 /// What the interface needs to know about Basic training this frame.
 #[derive(Clone, Copy, Default)]
@@ -25,47 +25,54 @@ pub struct Lines {
     pub hint: Option<String>,
 }
 
-fn movement(settings: &Settings) -> String {
+/// Run, and steer: the keys or stick that drive the bird under speed kills.
+fn run_and_steer(settings: &Settings) -> (String, String) {
     if settings.controller_active {
-        let (steer, camera) = settings.controller_sticks.names();
-        format!("{steer} / {camera}")
+        let (steer, _) = settings.controller_sticks.names();
+        (settings.key(0).to_owned(), steer.to_owned())
     } else {
-        [0, 2, 1, 3].map(|action| settings.key(action)).join(" / ")
+        (
+            settings.key(0).to_owned(),
+            format!("{} / {}", settings.key(2), settings.key(3)),
+        )
     }
 }
 
 pub fn lines(settings: &Settings, objective: &Objective) -> Lines {
     let fire = settings.key(crate::controls::PRIMARY_FIRE);
-    let jump = settings.key(4);
-    // Training rides the classic rules, whatever the skirmish settings say.
-    let tips = combat_tips_for(settings, crate::basic_training::rules().twists);
-    let peck = tips[0].control.as_str();
-    let remount = tips[1].control.as_str();
+    let peck = settings.key(7);
+    let back = settings.key(1);
+    let (run, steer) = run_and_steer(settings);
     let hint = objective.hint;
     let step = objective.step;
     let (body, help) = match (step, objective.phase) {
-        (Step::Laser, _) => (
+        (Step::Steer, _) => (
             format!(
-                "Build speed to {LASER_SPEED:.0} m/s, then hit the Rookie with Laser Eyes. Move: {}. Hop: {jump}. Fire: {fire}. Speed kills: the faster you ride, the harder you hit.",
-                movement(settings)
+                "Hold {run} to run and steer with {steer}. The bird turns like a car: wider the faster it runs. Ride {STEER_DISTANCE:.0} m at a trot or faster, round the oval.{}",
+                objective
+                    .progress
+                    .map(|p| format!(" {p}% done."))
+                    .unwrap_or_default()
             ),
             format!(
-                "Run in a straight line and hop with {jump} on the ramps to keep your speed. Fire as the Rookie crosses your sight."
+                "Turn in early for the bends. Stuck nose-first on a wall? Hold {back} to back off, then steer away and run again."
             ),
         ),
-        (Step::Peck, _) => (
+        (Step::RunToFire, _) => (
             format!(
-                "Close in on the Rookie, face it and peck: {peck}. A fast approach hits hardest."
+                "Below a trot nothing fires. Keep {run} held to stay above {LASER_SPEED:.0} m/s, then hit the Rookie with Laser Eyes: {fire}. The faster you ride, the harder you hit."
             ),
-            tips[0].detail.clone(),
+            format!(
+                "At a gallop the eyes fire steadily. Ride straight behind a rival to catch its slipstream and reach the redline. Keep {run} held while you shoot."
+            ),
         ),
-        (Step::Weapon, Phase::Fire(weapon)) => {
+        (Step::Egg, Phase::Fire(weapon)) => {
             // A collected weapon is not in hand until it is selected.
             let cycle = settings.key(8);
-            let (collected, select) = match objective.equip {
+            match objective.equip {
                 Some(equip) if !equip.selected => (
                     format!(
-                        "{} collected. Equip it with {} or cycle with {cycle}, then fire with {fire}.",
+                        "{} collected. Equip it with {} or cycle with {cycle}, then keep running.",
                         weapon.name(),
                         settings.key(equip.action)
                     ),
@@ -75,51 +82,45 @@ pub fn lines(settings: &Settings, objective: &Objective) -> Lines {
                         weapon.name()
                     ),
                 ),
-                _ if weapon == Weapon::Zap => (
-                    format!(
-                        "{} in hand. Hold {fire} to charge it, then release to fire.",
-                        weapon.name()
-                    ),
-                    format!("Hold {fire} until the charge fills, then let go."),
-                ),
                 _ => (
-                    format!("{} in hand. Fire it with {fire}.", weapon.name()),
-                    format!("Aim at the Rookie and press {fire}."),
+                    format!(
+                        "{} in hand. Keep running: the egg grows until it glows. Fire it at the Rookie with {fire} once it is charged.{}",
+                        weapon.name(),
+                        objective
+                            .progress
+                            .map(|p| format!(" Charge {p}%."))
+                            .unwrap_or_default()
+                    ),
+                    format!(
+                        "The egg only grows at a trot or faster, and fastest at a gallop. Hold {run}, wait for the glow, then {fire}."
+                    ),
                 ),
-            };
-            (collected, select)
+            }
         }
-        (Step::Weapon, _) => (
-            format!(
-                "Ride over a weapon pad, marked on screen, to collect it. Then fire it with {fire}."
-            ),
-            "Pads recharge after use. If one is empty, try another. You collect a weapon by riding over its pad.".to_owned(),
+        (Step::Egg, _) => (
+            "Ride over the egg launcher, marked on screen, to pick it up.".to_owned(),
+            "Ride straight over the marker. If its egg is gone, another one comes back after a while."
+                .to_owned(),
         ),
-        (Step::Remount, Phase::Climb) => (
+        (Step::Joust, _) => (
             format!(
-                "Knocked off. Get beside your ostrich and press {remount} to remount at full health."
+                "Catch the Rookie at a gallop, hold {peck} to lower the beak, and ride through it from behind or the side. At a gallop a joust kills."
             ),
-            "Follow the YOUR OSTRICH marker. The Rookie will finish you off if you stay on foot.".to_owned(),
-        ),
-        (Step::Remount, _) => (
-            "Let the Rookie knock you off: ride in its sights and keep your guard down. Then climb back on.".to_owned(),
-            "The Rookie needs a few hits to unseat you. Stay close and let it shoot.".to_owned(),
+            format!(
+                "Hold {peck} until BEAK DOWN shows, keep {run} held, and steer straight into the Rookie. With the beak down you can't shoot."
+            ),
         ),
         (Step::Frag, _) => (
             format!(
-                "Knock the Rookie off, then land one more hit while it is on foot. Fire: {fire}. Peck: {peck}."
+                "Take the Rookie out: shoot it at speed, egg it or joust it. Fire: {fire}. Beak: hold {peck}."
             ),
-            "A rider on foot has one hit left. Chase it down before it climbs back on.".to_owned(),
+            format!("Keep moving: a slow rider can't fire back. Hold {run} and close in."),
         ),
     };
     let hint = match hint {
-        Some(Hint::Slow(speed)) => Some(format!(
-            "That hit landed at {speed} m/s. Keep above {LASER_SPEED:.0} m/s when you fire."
+        Some(Hint::Weak(charge)) => Some(format!(
+            "That egg was only {charge}% charged. Keep running until it glows before you fire."
         )),
-        Some(Hint::Fragged) => Some(
-            "The Rookie finished you on foot. Stay in its sights, and when you are knocked off run for your ostrich first."
-                .to_owned(),
-        ),
         Some(Hint::Stalled) => Some(help),
         None => None,
     };
@@ -293,7 +294,7 @@ pub(super) fn offer(p: &mut Panel<'_>, screen: Rect) -> Option<Choice> {
         MINT,
         false,
     );
-    let blurb = "A guided ride on The Coop against one Rookie, where speed kills. Hit at speed, peck, grab a weapon, get unseated and remount, then score your first frag. Leave from the pause menu any time. You can return to it from the Field guide and the main menu.";
+    let blurb = "A guided ride on The Coop against one Rookie, where speed kills. Steer round the oval, run to fire, charge an egg, joust, then score your first frag. Leave from the pause menu any time. You can return to it from the Field guide and the main menu.";
     let galley = wrapped(p, blurb, 17., PAPER, width - 60.);
     p.ui.painter()
         .galley(p.xy(x + 30., y + 114.), galley, PAPER);
@@ -381,7 +382,78 @@ mod tests {
             can_skip: false,
             marker: None,
             equip: None,
+            progress: None,
         }
+    }
+
+    /// Every training text a rider can be shown, on keyboard and controller.
+    fn every_line() -> Vec<String> {
+        let mut out = Vec::new();
+        for settings in [
+            Settings::default(),
+            Settings {
+                controller_active: true,
+                ..Default::default()
+            },
+        ] {
+            for step in Step::ALL {
+                for phase in [Phase::Main, Phase::Fire(Weapon::Egg)] {
+                    for hint in [None, Some(Hint::Stalled), Some(Hint::Weak(30))] {
+                        for selected in [false, true] {
+                            let mut o = objective(step, phase, hint);
+                            o.equip = Some(crate::basic_training::Equip {
+                                action: 13,
+                                selected,
+                            });
+                            o.progress = Some(40);
+                            let words = lines(&settings, &o);
+                            out.push(words.title.to_owned());
+                            out.push(words.body);
+                            out.extend(words.hint);
+                        }
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    /// Training teaches the standard game: nothing about strafing or
+    /// weapon pads, which speed kills doesn't have.
+    #[test]
+    fn no_training_text_mentions_strafing_or_pads() {
+        for line in every_line() {
+            // A controller's "D-pad" is a button, not a weapon pad.
+            let lower = line.to_lowercase().replace("d-pad", "dpad");
+            let words: Vec<&str> = lower
+                .split(|c: char| !c.is_alphanumeric())
+                .filter(|w| !w.is_empty())
+                .collect();
+            for banned in ["strafe", "strafing", "pad", "pads", "remount"] {
+                assert!(!words.contains(&banned), "{banned:?} in {line:?}");
+            }
+        }
+    }
+
+    /// The pause page during training lists the same game the card
+    /// describes: "Run and steer" in the controls, and the speed-kills
+    /// tips, never the classic "Move and strafe" or "Peck"/"Remount" cards.
+    #[test]
+    fn the_training_pause_card_agrees_with_its_controls_list() {
+        let twists = crate::basic_training::rules().twists;
+        assert_eq!(movement_label(twists), "Run and steer");
+        let tips = combat_tips_for(&Settings::default(), twists);
+        let titles: Vec<_> = tips.iter().map(|t| t.title).collect();
+        assert_eq!(titles[0], "Steer the bird", "{titles:?}");
+        assert!(titles.contains(&"Speed kills"), "{titles:?}");
+        assert!(!titles.contains(&"Remount"), "{titles:?}");
+        // A house rule picked for skirmishes doesn't leak into training's card.
+        let house = Settings {
+            twists: peck_session::Twists(peck_session::Twists::NOBODY_DIES),
+            ..Default::default()
+        };
+        let shown = pause_tips(&house, Some(twists));
+        assert_eq!(shown[0].title, "Steer the bird");
     }
 
     /// The card is drawn on every page an offer can be raised from, and
@@ -414,15 +486,19 @@ mod tests {
     #[test]
     fn keyboard_and_mouse_prompts_name_the_bound_keys() {
         let settings = Settings::default();
-        let words = lines(&settings, &objective(Step::Laser, Phase::Main, None));
-        assert!(words.body.contains("12 m/s"), "{}", words.body);
+        let steer = lines(&settings, &objective(Step::Steer, Phase::Main, None));
+        for key in [0, 2, 3] {
+            assert!(steer.body.contains(settings.key(key)), "{}", steer.body);
+        }
+        let fire = lines(&settings, &objective(Step::RunToFire, Phase::Main, None));
+        assert!(fire.body.contains("10 m/s"), "{}", fire.body);
         assert!(
-            words
-                .body
+            fire.body
                 .contains(settings.key(crate::controls::PRIMARY_FIRE))
         );
-        assert!(words.body.contains(settings.key(4)));
-        assert!(words.hint.is_none());
+        let joust = lines(&settings, &objective(Step::Joust, Phase::Main, None));
+        assert!(joust.body.contains(settings.key(7)), "{}", joust.body);
+        assert!(fire.hint.is_none());
     }
 
     #[test]
@@ -435,34 +511,27 @@ mod tests {
         for step in Step::ALL {
             let a = lines(&keyboard, &objective(step, Phase::Main, None)).body;
             let b = lines(&pad, &objective(step, Phase::Main, None)).body;
-            // Every step either names a binding or the text differs by device.
             assert!(!b.is_empty() && !a.is_empty());
         }
-        let on_pad = lines(&pad, &objective(Step::Laser, Phase::Main, None)).body;
+        let on_pad = lines(&pad, &objective(Step::RunToFire, Phase::Main, None)).body;
         assert!(
             on_pad.contains(pad.key(crate::controls::PRIMARY_FIRE)),
             "{on_pad}"
         );
-        assert!(on_pad.contains(pad.key(4)), "{on_pad}");
-        let on_keys = lines(&keyboard, &objective(Step::Laser, Phase::Main, None)).body;
+        let on_keys = lines(&keyboard, &objective(Step::RunToFire, Phase::Main, None)).body;
         assert_ne!(on_pad, on_keys);
-        let remount = lines(&pad, &objective(Step::Remount, Phase::Climb, None)).body;
-        assert!(remount.contains(pad.key(4)), "{remount}");
+        let steer = lines(&pad, &objective(Step::Steer, Phase::Main, None)).body;
+        assert!(steer.contains(pad.controller_sticks.names().0), "{steer}");
     }
 
     #[test]
     fn hints_say_what_went_wrong() {
         let settings = Settings::default();
-        let slow = lines(
+        let weak = lines(
             &settings,
-            &objective(Step::Laser, Phase::Main, Some(Hint::Slow(9))),
+            &objective(Step::Egg, Phase::Fire(Weapon::Egg), Some(Hint::Weak(30))),
         );
-        assert!(slow.hint.unwrap().contains("9 m/s"));
-        let fragged = lines(
-            &settings,
-            &objective(Step::Remount, Phase::Main, Some(Hint::Fragged)),
-        );
-        assert!(fragged.hint.unwrap().contains("finished you on foot"));
+        assert!(weak.hint.unwrap().contains("30%"));
         for step in Step::ALL {
             let stalled = lines(
                 &settings,
@@ -470,6 +539,18 @@ mod tests {
             );
             assert!(stalled.hint.is_some_and(|h| !h.is_empty()), "{step:?}");
         }
+        // A stalled steering step says how to get off a wall.
+        let wall = lines(
+            &settings,
+            &objective(Step::Steer, Phase::Main, Some(Hint::Stalled)),
+        );
+        assert!(wall.hint.unwrap().contains(settings.key(1)));
+        // The slipstream gets its mention.
+        let fire = lines(
+            &settings,
+            &objective(Step::RunToFire, Phase::Main, Some(Hint::Stalled)),
+        );
+        assert!(fire.hint.unwrap().contains("slipstream"));
     }
 
     #[test]
@@ -477,19 +558,19 @@ mod tests {
         let settings = Settings::default();
         let text = spoken(
             &settings,
-            &objective(Step::Peck, Phase::Main, Some(Hint::Stalled)),
+            &objective(Step::RunToFire, Phase::Main, Some(Hint::Stalled)),
         );
         assert!(
-            text.starts_with("Basic training, step 2 of 5. Peck up close."),
+            text.starts_with("Basic training, step 2 of 5. Run to fire."),
             "{text}"
         );
         assert!(text.contains("Hint:"));
     }
 
     #[test]
-    fn the_weapon_step_says_to_equip_a_pickup_before_firing_it() {
+    fn the_egg_step_says_to_equip_it_then_charge_it() {
         let settings = Settings::default();
-        let mut collected = objective(Step::Weapon, Phase::Fire(Weapon::Egg), None);
+        let mut collected = objective(Step::Egg, Phase::Fire(Weapon::Egg), None);
         collected.equip = Some(crate::basic_training::Equip {
             action: 13,
             selected: false,
@@ -507,11 +588,13 @@ mod tests {
             action: 13,
             selected: true,
         });
+        collected.progress = Some(45);
         let text = lines(&settings, &collected).body;
         assert!(
-            text.starts_with("Egg Launcher in hand. Fire it with"),
+            text.starts_with("Egg Launcher in hand. Keep running"),
             "{text}"
         );
+        assert!(text.contains("Charge 45%"), "{text}");
     }
 
     /// The offer, the objective panel with keyboard and gamepad prompts, and the
@@ -570,6 +653,7 @@ mod tests {
                 can_skip: false,
                 marker: None,
                 equip: None,
+                progress: Some(40),
             }),
             ..Default::default()
         };
@@ -596,13 +680,13 @@ mod tests {
                 "training-step-keyboard.png",
                 Page::Play,
                 Settings::default(),
-                active(Step::Peck, Phase::Main, None, Some((Step::Laser, 20))),
+                active(Step::RunToFire, Phase::Main, None, Some((Step::Steer, 20))),
             ),
             shot(
                 "training-step-hint.png",
                 Page::Play,
                 Settings::default(),
-                active(Step::Laser, Phase::Main, Some(Hint::Slow(9)), None),
+                active(Step::Steer, Phase::Main, Some(Hint::Stalled), None),
             ),
             shot(
                 "training-step-large-hud.png",
@@ -612,13 +696,13 @@ mod tests {
                     large.accessibility.large_hud = true;
                     large
                 },
-                active(Step::Weapon, Phase::Fire(Weapon::Egg), None, None),
+                active(Step::Egg, Phase::Fire(Weapon::Egg), Some(Hint::Weak(30)), None),
             ),
             shot(
                 "training-step-gamepad.png",
                 Page::Play,
                 pad.clone(),
-                active(Step::Peck, Phase::Main, None, None),
+                active(Step::Joust, Phase::Main, None, None),
             ),
             shot(
                 "training-complete.png",

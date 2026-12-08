@@ -1,6 +1,10 @@
 //! Bots perceive visible opponents periodically; their steering and firing use normal input frames.
 use super::*;
 
+/// Basic training's Rookie ([`TRAINER`]) keeps under this speed, m/s: a
+/// trot, so a newcomer at a gallop catches it.
+pub const TRAINER_SPEED: f32 = 14.;
+
 #[derive(Clone, Copy, Default, Serialize, Deserialize)]
 pub(super) struct Mind {
     opponent: u64,
@@ -197,7 +201,7 @@ impl Game {
     /// A bot's phase and the ticks between its looks around.
     pub(super) fn perception(&self, id: u64) -> (u32, u32) {
         let phase = (self.seed ^ id) as u32 % 1_000_003;
-        let skill = u32::from(self.rules.difficulty.min(2));
+        let skill = self.bot_skill(id);
         (phase, 18 - 5 * skill + phase % 4)
     }
     pub(super) fn think(&self, id: u64, s: &Seat) -> (Input, Mind) {
@@ -205,7 +209,8 @@ impl Game {
         let r = s.r;
         let mut mind = s.mind;
         let (phase, interval) = self.perception(id);
-        let skill = u32::from(self.rules.difficulty.min(2));
+        let skill = self.bot_skill(id);
+        let trainer = self.trainer();
         let personality = phase % 4;
         // From v36 bots ride the momentum game and contest pickups, scaled by skill.
         let modern = self.schema >= 36;
@@ -745,7 +750,8 @@ impl Game {
         // A run for the Zap Cannon gives way to the cake.
         let power_run = power_run && !chasing_cake && !carrying_cake;
         // Breakaway (v52): flee the siren, fetch crates, pass the hot egg.
-        if let Some(g) = self.bot_breakaway_goal(id, &r, skill) {
+        // Basic training's Rookie leaves crates and the egg to the newcomer.
+        if !trainer && let Some(g) = self.bot_breakaway_goal(id, &r, skill) {
             goal = g;
         }
         // A fast rider looks further ahead for the wall it is about to meet.
@@ -1286,7 +1292,7 @@ impl Game {
                 }
             }
         }
-        let (forward, side) = if jousting {
+        let (mut forward, side) = if jousting {
             // Full tilt at the rival: never ease off with the beak down.
             (127, (Vec3::Y.cross(front).dot(steer) * 127.) as i8)
         } else if strafing {
@@ -1297,6 +1303,24 @@ impl Game {
                 (Vec3::Y.cross(front).dot(steer) * 127.) as i8,
             )
         };
+        if trainer {
+            // Basic training's Rookie: a steady trot a newcomer can catch,
+            // Laser Eyes only, a shot now and then, never at a rider on
+            // foot, and no pecks, jousts, gadgets or hops.
+            if r.speed() > TRAINER_SPEED {
+                forward = forward.min(0);
+            }
+            slot = 0;
+            let rival_on_foot = self
+                .seats
+                .iter()
+                .any(|(&other, o)| other != id && o.r.hp > 0 && o.r.kit.foot_ticks > 0);
+            let shooting = (t / 120 + phase).is_multiple_of(3) && !rival_on_foot;
+            buttons &= FIRE;
+            if !shooting {
+                buttons = 0;
+            }
+        }
         (
             Input {
                 seq: t,
