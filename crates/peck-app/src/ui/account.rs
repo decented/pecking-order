@@ -37,6 +37,8 @@ pub struct AccountView {
     pub app_link: Option<String>,
     /// The `nostrconnect://` URI for the QR (the other way).
     pub qr: Option<String>,
+    /// Signing in with a pasted bunker:// (nothing to open or scan).
+    pub bunker: bool,
     pub pair: PairStage,
     /// (web link, `signet-grant://` for a phone's QR).
     pub pair_links: Option<(String, String)>,
@@ -63,6 +65,7 @@ impl Default for AccountView {
             stage: SignInStage::Idle,
             app_link: None,
             qr: None,
+            bunker: false,
             pair: PairStage::Idle,
             pair_links: None,
             has_grant: false,
@@ -109,6 +112,22 @@ pub(super) fn qr(p: &Panel<'_>, x: f32, y: f32, size: f32, data: &str) {
     );
 }
 
+/// "Got a bunker:// link?": paste your signer's own address and sign in
+/// with it. The field hides what's pasted: the link carries a secret.
+fn bunker_field(p: &mut Panel<'_>, y: f32, bunker: &mut String) -> Option<Choice> {
+    p.text(40., y, 15., "GOT A BUNKER:// LINK?", MINT, true);
+    let field = p.ui.put(
+        p.rect(40., y + 22., 287., 32.),
+        egui::TextEdit::singleline(bunker)
+            .password(true)
+            .hint_text("Paste it from your signer"),
+    );
+    accessible_name(field.clone(), "Bunker link");
+    let enter = field.lost_focus() && p.ui.input(|i| i.key_pressed(egui::Key::Enter));
+    let go = p.button(335., y + 22., 112., "Sign in", false);
+    ((go || enter) && !bunker.trim().is_empty()).then_some(Choice::SignInBunker)
+}
+
 /// A copy button whose label says when it has copied.
 fn copy_button(p: &mut Panel<'_>, x: f32, y: f32, w: f32, label: &str, text: &str) {
     let ctx = p.ui.ctx().clone();
@@ -152,6 +171,7 @@ pub(super) fn account_menu(
     screen: Rect,
     base: f32,
     a: &AccountView,
+    bunker: &mut String,
 ) -> Option<Choice> {
     let bw = 297.;
     let mut y = base + 150.;
@@ -212,9 +232,13 @@ pub(super) fn account_menu(
                     MINT,
                     false,
                 );
+                if let Some(c) = bunker_field(p, y + 136., bunker) {
+                    return Some(c);
+                }
             }
             SignInStage::Preparing => {
-                p.text(40., y, 18., "Finding a relay…", MINT, false);
+                let line = if a.bunker { "Reaching your signer…" } else { "Finding a relay…" };
+                p.text(40., y, 18., line, MINT, false);
                 if p.button(40., y + 40., bw, "Cancel", false) {
                     return Some(Choice::CancelSignIn);
                 }
@@ -233,6 +257,16 @@ pub(super) fn account_menu(
                     qr(p, screen.width() / p.scale - 330., base + 146., 290., uri);
                     copy_button(p, 40., y, bw, "Copy the link", uri);
                     y += 52.;
+                } else if a.bunker {
+                    y += para(
+                        p,
+                        40.,
+                        y,
+                        400.,
+                        16.,
+                        "Approve Pecking Order in your signer if it asks. Then it carries on by itself.",
+                        PAPER,
+                    ) + 14.;
                 } else {
                     y += para(
                         p,
@@ -240,7 +274,7 @@ pub(super) fn account_menu(
                         y,
                         400.,
                         16.,
-                        "Open My Signet in your browser and approve Pecking Order. Then come back here: it carries on by itself.",
+                        "Open My Signet in your browser and approve Pecking Order, or scan the code with your phone. Then it carries on by itself.",
                         PAPER,
                     ) + 12.;
                     if p.primary_button(40., y, bw, "Open My Signet") {
@@ -248,6 +282,12 @@ pub(super) fn account_menu(
                     }
                     if let Some(link) = &a.app_link {
                         copy_button(p, 40., y + 52., bw, "Copy the link", link);
+                        // From the couch: scan it with a phone, approve there.
+                        let x = screen.width() / p.scale - 330.;
+                        qr(p, x, base + 146., 290., link);
+                        p.ui.painter()
+                            .rect_filled(p.rect(x, base + 442., 290., 30.), 3., INK);
+                        p.text(x + 10., base + 448., 14., "Scan with your phone to approve there", PAPER, false);
                     }
                     y += 104.;
                 }
@@ -276,6 +316,9 @@ pub(super) fn account_menu(
                 }
                 if p.button(40., y + 52., bw, "Sign in another way", false) {
                     return Some(Choice::SignInOtherWay);
+                }
+                if let Some(c) = bunker_field(p, y + 110., bunker) {
+                    return Some(c);
                 }
             }
         }
@@ -712,6 +755,43 @@ pub(in crate::ui) mod tests {
     }
 
     #[test]
+    fn signed_out_a_bunker_link_can_be_pasted() {
+        let mut s = shot(Page::Account, AccountView::default());
+        let b = buttons(&mut s);
+        assert!(b.iter().any(|l| l == "Sign in"), "{b:?}");
+        assert!(texts(&mut s).iter().any(|t| t == "Bunker link"));
+        // And after a failed sign-in, too.
+        let failed = AccountView {
+            stage: SignInStage::Failed("No answer".into()),
+            ..Default::default()
+        };
+        assert!(buttons(&mut shot(Page::Account, failed)).iter().any(|l| l == "Sign in"));
+        // Signed in: no bunker field.
+        assert!(!texts(&mut shot(Page::Account, view())).iter().any(|t| t == "Bunker link"));
+    }
+
+    #[test]
+    fn sign_in_with_my_signet_shows_a_qr_for_the_couch() {
+        let a = AccountView {
+            stage: SignInStage::Approve,
+            app_link: Some("https://mysignet.app/?auth=1&challenge=abc".into()),
+            ..Default::default()
+        };
+        let t = texts(&mut shot(Page::Account, a));
+        assert!(t.iter().any(|l| l == "QR code to scan with My Signet"), "{t:?}");
+        // A pasted bunker: nothing to open or scan.
+        let a = AccountView {
+            stage: SignInStage::Approve,
+            bunker: true,
+            ..Default::default()
+        };
+        let mut s = shot(Page::Account, a);
+        assert!(!buttons(&mut s).iter().any(|l| l == "Open My Signet"));
+        assert!(!texts(&mut s).iter().any(|l| l == "QR code to scan with My Signet"));
+        assert!(buttons(&mut s).iter().any(|l| l == "Cancel"));
+    }
+
+    #[test]
     fn signed_in_the_account_page_offers_contacts_and_sign_out() {
         let b = buttons(&mut shot(Page::Account, view()));
         for want in ["Contacts", "Sign out", "Back"] {
@@ -1062,6 +1142,15 @@ pub(in crate::ui) mod tests {
                 AccountView {
                     stage: SignInStage::Approve,
                     qr: Some(qr.into()),
+                    ..Default::default()
+                },
+            ),
+            (
+                "account-approve-couch",
+                Page::Account,
+                AccountView {
+                    stage: SignInStage::Approve,
+                    app_link: Some("https://mysignet.app/?auth=1&challenge=7c2f6e1d9a8b4c3e2f1a0b9c8d7e6f5a&origin=https%3A%2F%2Fdecented.org&name=Pecking+Order&relay=wss%3A%2F%2Frelay.primal.net&callback=pecking-order%3A%2F%2Fsignin&online=1&app=pecking-order&runtime=8ee964a40639b78d14c16eb11db152b34742212f4198bd14cbccb765e15ebeeb".into()),
                     ..Default::default()
                 },
             ),

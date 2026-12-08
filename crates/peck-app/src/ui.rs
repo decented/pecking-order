@@ -191,6 +191,8 @@ pub enum Choice {
     Contacts,
     SignIn,
     SignInOtherWay,
+    /// Sign in with the bunker:// link pasted on the My Signet page.
+    SignInBunker,
     OpenSignInLink,
     CancelSignIn,
     SignOut,
@@ -1390,6 +1392,8 @@ pub struct Menu<'a> {
     pub relay_view: &'a RelaysView,
     /// What's typed in the Relays page's "Add a relay" field.
     pub relay_input: &'a mut String,
+    /// What's pasted in the My Signet page's bunker:// field (a secret).
+    pub bunker_input: &'a mut String,
 }
 impl Menu<'_> {
     /// Rows that carry each rider's team: the live standings, or the replay roster.
@@ -2359,7 +2363,7 @@ pub fn paint(ui: &mut Ui, m: Menu<'_>) -> Option<Choice> {
                         }
                     }
                 }
-                Page::Account => return account::account_menu(&mut p, screen, base, m.account),
+                Page::Account => return account::account_menu(&mut p, screen, base, m.account, m.bunker_input),
                 Page::Contacts => return account::contacts_menu(&mut p, screen, base, m.account),
                 Page::Relays => {
                     return relays::relays_menu(&mut p, screen, base, m.relay_view, m.relay_input);
@@ -8157,8 +8161,8 @@ fn paint_page_with(
     blank: &egui::TextureHandle,
     events: Vec<egui::Event>,
 ) -> egui::FullOutput {
-    let (mut replay_path, mut address, mut relay_input) =
-        (String::new(), String::new(), String::new());
+    let (mut replay_path, mut address, mut relay_input, mut bunker_input) =
+        (String::new(), String::new(), String::new(), String::new());
     let camera = TEST_CAMERA.with(std::cell::Cell::get);
     ctx.run_ui(
         egui::RawInput {
@@ -8242,6 +8246,7 @@ fn paint_page_with(
                     account: &shot.account,
                     relay_view: &shot.relays,
                     relay_input: &mut relay_input,
+                    bunker_input: &mut bunker_input,
                 },
             );
         },
