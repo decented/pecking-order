@@ -1,5 +1,6 @@
 #![cfg_attr(target_os = "windows", windows_subsystem = "windows")]
 mod account;
+mod added_me;
 mod aim_assist;
 mod autopilot;
 mod assets;
@@ -1624,6 +1625,7 @@ impl GameApp {
             Choice::AcceptHello(i) | Choice::DeclineHello(i) => {
                 if let Some(h) = self.account.friend_hellos().get(i) {
                     if matches!(opt, Choice::AcceptHello(_)) {
+                        self.social.added_at = None;
                         self.account.accept_hello(&h.id);
                     } else {
                         self.account.decline_hello(&h.id);
@@ -1643,6 +1645,7 @@ impl GameApp {
                 {
                     self.account.notice = Some(e);
                 }
+                self.social.added_at = None;
             }
             Choice::InviteFriend(i) => {
                 let code = match &self.link {
@@ -1708,6 +1711,7 @@ impl GameApp {
                 {
                     self.account.notice = Some(e);
                 }
+                self.social.added_at = None;
             }
             Choice::ForgetPlayed(i) => {
                 let rider = self.account.played_riders().get(i).cloned();
@@ -2493,16 +2497,25 @@ impl GameApp {
             self.status = e.to_string();
         }
     }
-    /// Check the hosted room's riders' attestations when they change.
+    /// Check the hosted room's riders' attestations when they change. A
+    /// guest meets the host and the other signed-in riders the host passed
+    /// on (each attestation checked here: a host can't make one up).
     fn check_roster(&mut self) {
         if let Some(Link::Lan {
             host: None,
             client: Some(c),
         }) = &self.link
-            && let Some(h) = &c.host
-            && !self.social.met.iter().any(|m| m.pubkey == h.pubkey)
         {
-            self.social.meet([h.clone()]);
+            let new: Vec<peck_session::PeerPersona> = c
+                .host
+                .iter()
+                .cloned()
+                .chain(c.riders())
+                .filter(|p| !self.social.met.iter().any(|m| m.pubkey == p.pubkey))
+                .collect();
+            if !new.is_empty() {
+                self.social.meet(new);
+            }
         }
         let personas = match &self.link {
             Some(Link::Lan { host: Some(h), .. }) => &h.personas,
@@ -2533,11 +2546,69 @@ impl GameApp {
             Some(Link::Lan { host: Some(h), .. }) => h.personas.values().cloned().collect(),
             Some(Link::Lan {
                 client: Some(c), ..
-            }) => c.host.iter().cloned().collect(),
+            }) => c.host.iter().cloned().chain(c.riders()).collect(),
             _ => Vec::new(),
         };
         self.account.record_played_with(&peers);
         self.account.record_played(&peers);
+    }
+    /// "I have added you", both ways, while signed-in riders share a room:
+    /// check what the host passed on, and tell each rider in the room you
+    /// have added (once per room; at once after Add friend). Nothing goes to
+    /// a host that hasn't shown it takes it.
+    fn exchange_added_you(&mut self) {
+        let (room, riders, incoming) = match &mut self.link {
+            Some(Link::Lan { host: Some(h), .. }) => (
+                h.host_key,
+                h.personas.values().cloned().collect::<Vec<_>>(),
+                std::mem::take(&mut h.added_you),
+            ),
+            Some(Link::Lan {
+                host: None,
+                client: Some(c),
+            }) if c.id.is_some() && c.host_shares_riders => {
+                let Some(host) = c.host.clone() else { return };
+                let mut riders = c.riders();
+                riders.push(host.clone());
+                (host.pubkey, riders, std::mem::take(&mut c.added_you))
+            }
+            _ => return,
+        };
+        for statement in incoming {
+            self.account.take_added_you(&statement, &riders, &room);
+        }
+        let due = self
+            .social
+            .added_at
+            .is_none_or(|at| at.elapsed() >= std::time::Duration::from_secs(1));
+        if !due || !self.account.attested() {
+            return;
+        }
+        self.social.added_at = Some(Instant::now());
+        for peer in &riders {
+            if self.social.told.contains(&(room, peer.pubkey)) {
+                continue;
+            }
+            let Some((to, statement)) = self.account.added_you_for(peer, &room) else {
+                continue;
+            };
+            let sent = match &mut self.link {
+                Some(Link::Lan { host: Some(h), .. }) => {
+                    h.send_added_you(to, statement);
+                    true
+                }
+                Some(Link::Lan {
+                    client: Some(c), ..
+                }) => c.send_added_you(to, &statement),
+                _ => false,
+            };
+            if sent {
+                if self.social.told.len() >= 256 {
+                    self.social.told.clear();
+                }
+                self.social.told.insert((room, peer.pubkey));
+            }
+        }
     }
     fn advance(&mut self, dt: f32) -> Result<()> {
         // Split-screen players belong to a LAN room or a course on this
@@ -2668,6 +2739,7 @@ impl GameApp {
         }
         self.account.poll();
         self.check_roster();
+        self.exchange_added_you();
         self.save_keep();
         self.open_forwarded_link();
         if self.page == Page::Waiting && self.view().is_some_and(|v| v.latest.is_some()) {

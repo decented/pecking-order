@@ -122,6 +122,8 @@ pub struct Account {
     /// Played with: riders shared a match with, on this computer only. A
     /// shortcut to Add friend; it grants nothing.
     played: crate::played::PlayedWith,
+    /// Friends known to have added this player too, on this computer only.
+    added_me: crate::added_me::AddedMe,
 }
 
 enum FriendTask {
@@ -294,6 +296,7 @@ impl Account {
             lookup: None,
             friend_tasks: Vec::new(),
             played: crate::played::PlayedWith::open(data_dir, None),
+            added_me: crate::added_me::AddedMe::open(data_dir, None),
         };
         a.publish_inbox_relays();
         if a.signed_in() {
@@ -751,6 +754,74 @@ impl Account {
         self.add_friend(&peer)
     }
 
+    // ── Added me: who has this player in their book (this computer only) ──
+
+    fn added_list(&mut self) -> &mut crate::added_me::AddedMe {
+        let owner = self.signet.persona().map(|k| k.to_hex());
+        if !self.added_me.is_open_for(&self.data_dir, owner.as_deref()) {
+            self.added_me = crate::added_me::AddedMe::open(&self.data_dir, owner.as_deref());
+        }
+        &mut self.added_me
+    }
+
+    /// Has this rider added you (said so in a room, sent you an invite, or
+    /// added you from your friend link)?
+    pub fn has_added_me(&mut self, persona: &PublicKey) -> bool {
+        self.signed_in() && self.added_list().contains(&persona.to_hex())
+    }
+
+    /// Note that `persona` has added you; `true` when that is news.
+    fn note_added_me(&mut self, persona: &PublicKey, how: crate::added_me::How) -> bool {
+        if !self.signed_in() || self.signet.persona() == Some(*persona) {
+            return false;
+        }
+        self.added_list().insert(&persona.to_hex(), how, unix_now())
+    }
+
+    /// "I have added you", for a rider in this room whose host key is
+    /// `room`: only for a signed-in rider you have added, and only while you
+    /// are signed in with a live attestation (the statement is signed with
+    /// the key it vouches for). The rider's runtime key and the statement.
+    pub fn added_you_for(&self, peer: &PeerPersona, room: &[u8; 32]) -> Option<([u8; 32], String)> {
+        if !self.attested() {
+            return None;
+        }
+        let info = verify_peer(peer)?;
+        if self.signet.persona() == Some(info.persona) || !self.is_friend(&info.persona) {
+            return None;
+        }
+        let statement = crate::added_me::statement(
+            self.identity.keys(),
+            APP_ID,
+            &info.persona,
+            room,
+            unix_now(),
+        )?;
+        Some((peer.pubkey, statement))
+    }
+
+    /// A statement the host passed on: if one of `riders` (the signed-in
+    /// riders in this room, whose host key is `room`) really signed it for
+    /// you, note that they have added you.
+    pub fn take_added_you(&mut self, statement: &str, riders: &[PeerPersona], room: &[u8; 32]) {
+        let Some(me) = self.signet.persona() else {
+            return;
+        };
+        let Some(them) =
+            crate::added_me::check(statement, riders, APP_ID, &me, room, unix_now())
+        else {
+            return;
+        };
+        if self.note_added_me(&them, crate::added_me::How::Room) {
+            let name = clean(&self.name_of(&them));
+            self.notice = Some(if self.is_friend(&them) {
+                format!("{name} has added you too. You're friends both ways.")
+            } else {
+                format!("{name} has added you as a friend. Add them back to invite each other.")
+            });
+        }
+    }
+
     pub fn forget_played(&mut self, persona_hex: &str) {
         self.played_list().remove(persona_hex);
     }
@@ -805,6 +876,7 @@ impl Account {
         ) {
             let _ = book.forget(&pk);
         }
+        self.added_list().remove(persona_hex);
     }
 
     /// Invite a friend from the book into this internet room, by its code.
@@ -902,6 +974,7 @@ impl Account {
         for ev in self.signet.take_friend_events() {
             match ev {
                 FriendEvent::Added { name, persona } => {
+                    self.note_added_me(&persona, crate::added_me::How::Link);
                     let who = if name.is_empty() {
                         decented_signet::contacts::short_npub(&persona)
                     } else {
@@ -1026,6 +1099,7 @@ impl Account {
                 }
             }
         }
+        let mut invited_by = Vec::new();
         if let Some(inbox) = &self.inbox {
             let now = unix_now();
             while let Some(inv) = inbox.poll() {
@@ -1034,12 +1108,19 @@ impl Account {
                 {
                     let _ = book.rekey(&inv.persona, &runtime, &inv.attestation, now);
                 }
+                // Only riders who have you in their book can invite you.
+                if self.signet.still_admits(&inv) {
+                    invited_by.push(inv.persona);
+                }
                 self.invites
                     .retain(|i| i.id != inv.id && i.persona != inv.persona);
                 self.invites.push(inv);
             }
             self.invites
                 .retain(|i| !i.is_expired(now) && self.signet.still_admits(i));
+        }
+        for persona in invited_by {
+            self.note_added_me(&persona, crate::added_me::How::Invite);
         }
         let mut done = Vec::new();
         for (k, (name, t)) in self.sends.iter().enumerate() {
@@ -1405,7 +1486,72 @@ mod tests {
             std::thread::sleep(Duration::from_millis(10));
         }
         assert_eq!(sam.invites[0].payload.code, "KMTRWX");
+        // Only someone with you in their book can invite you: Sam now knows
+        // Alex added them.
+        let alex_persona = fake_signer::persona_keys("Alex").public_key();
+        assert!(sam.has_added_me(&alex_persona));
         for d in [d1, d2] {
+            let _ = std::fs::remove_dir_all(&d);
+        }
+    }
+
+    #[test]
+    fn a_rider_who_added_you_says_so_in_the_room_and_nobody_else_can() {
+        let net = FakeNetwork::new();
+        let (d1, d2, d3) = (dir("ay-a"), dir("ay-b"), dir("ay-c"));
+        let mut alex = Account::with_fake_network(&d1, net.clone(), Some("Alex"));
+        let mut sam = Account::with_fake_network(&d2, net.clone(), Some("Sam"));
+        let mut kim = Account::with_fake_network(&d3, net.clone(), Some("Kim"));
+        sign_in(&mut alex, false);
+        sign_in(&mut sam, false);
+        sign_in(&mut kim, false);
+        let room = [7; 32];
+        let alex_persona = fake_signer::persona_keys("Alex").public_key();
+        let sam_persona = fake_signer::persona_keys("Sam").public_key();
+        // Nothing to say to a rider you haven't added.
+        assert!(alex.added_you_for(&shown(&sam), &room).is_none());
+        alex.add_friend(&shown(&sam)).unwrap();
+        let (to, statement) = alex.added_you_for(&shown(&sam), &room).expect("a statement");
+        assert_eq!(to, shown(&sam).pubkey);
+        // Kim, in the same room, can't use it: it names Sam.
+        kim.take_added_you(&statement, &[shown(&alex)], &room);
+        assert!(!kim.has_added_me(&alex_persona));
+        // From another room, or from a rider who isn't in this one, it's nothing.
+        sam.take_added_you(&statement, &[shown(&alex)], &[8; 32]);
+        sam.take_added_you(&statement, &[shown(&kim)], &room);
+        assert!(!sam.has_added_me(&alex_persona));
+        // Kim (the host, say) signs one for Alex herself: it isn't Alex's.
+        let (_, forged) = {
+            kim.add_friend(&shown(&sam)).unwrap();
+            kim.added_you_for(&shown(&sam), &room).unwrap()
+        };
+        let alex_as_kim = PeerPersona {
+            pubkey: shown(&kim).pubkey,
+            ..shown(&alex)
+        };
+        sam.take_added_you(&forged, &[alex_as_kim], &room);
+        assert!(!sam.has_added_me(&alex_persona));
+        // The real one counts, once.
+        sam.take_added_you(&statement, &[shown(&kim), shown(&alex)], &room);
+        assert!(sam.has_added_me(&alex_persona));
+        assert!(sam.notice.as_deref().unwrap().contains("Add them back"));
+        sam.notice = None;
+        sam.take_added_you(&statement, &[shown(&alex)], &room);
+        assert!(sam.notice.is_none(), "no news the second time");
+        // Sam adds back; Alex hears it and the pair are friends both ways.
+        sam.add_friend(&shown(&alex)).unwrap();
+        let (_, back) = sam.added_you_for(&shown(&alex), &room).unwrap();
+        alex.take_added_you(&back, &[shown(&sam)], &room);
+        assert!(alex.has_added_me(&sam_persona));
+        assert!(alex.notice.as_deref().unwrap().contains("both ways"));
+        // Removing a friend forgets that they added you.
+        alex.remove_friend(&sam_persona.to_hex());
+        assert!(!alex.has_added_me(&sam_persona));
+        // Signed out, nothing is said or kept.
+        sam.sign_out();
+        assert!(!sam.has_added_me(&alex_persona));
+        assert!(sam.added_you_for(&shown(&alex), &room).is_none());
+        for d in [d1, d2, d3] {
             let _ = std::fs::remove_dir_all(&d);
         }
     }
@@ -1443,6 +1589,13 @@ mod tests {
             std::thread::sleep(Duration::from_millis(10));
         }
         assert_eq!(alex.played_with()[0].games, 0, "added by link, not played yet");
+        // The answer to Sam's hello says Alex added Sam.
+        while !sam.has_added_me(&alex_persona) {
+            sam.poll();
+            assert!(Instant::now() < deadline, "Alex added Sam from the link");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(!alex.has_added_me(&sam_persona), "a hello is not an add");
         for d in [d1, d2] {
             let _ = std::fs::remove_dir_all(&d);
         }

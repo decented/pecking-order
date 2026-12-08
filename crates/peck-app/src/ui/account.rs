@@ -164,7 +164,7 @@ pub(super) fn account_menu(
         y += 66.;
         let line = match &a.stage {
             SignInStage::Done { warning: Some(w) } => w.clone(),
-            _ if a.attested => "Riders who host or join your rooms can see it's really you.".into(),
+            _ if a.attested => "Everyone in a room with you can see it's really you.".into(),
             _ => "This computer isn't confirmed yet. Sign out and in again to confirm it.".into(),
         };
         y += para(p, 40., y, 400., 15., &line, PAPER) + 14.;
@@ -673,6 +673,35 @@ pub(in crate::ui) mod tests {
             .collect()
     }
 
+    /// Every piece of text a page shows that assistive tech can read.
+    pub(in crate::ui) fn texts(shot: &mut MenuCapture<'_>) -> Vec<String> {
+        let ctx = egui::Context::default();
+        let mut fonts = egui::FontDefinitions::default();
+        let proportional = fonts.families[&FontFamily::Proportional].clone();
+        fonts
+            .families
+            .insert(FontFamily::Name("Display".into()), proportional);
+        ctx.set_fonts(fonts);
+        ctx.enable_accesskit();
+        let blank = ctx.load_texture(
+            "blank",
+            egui::ColorImage::new([1, 1], vec![INK]),
+            Default::default(),
+        );
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(1280., 720.));
+        paint_page(&ctx, screen, shot, &blank);
+        let out = paint_page(&ctx, screen, shot, &blank);
+        out.platform_output
+            .accesskit_update
+            .unwrap()
+            .nodes
+            .iter()
+            .flat_map(|(_, n)| [n.label(), n.value()])
+            .flatten()
+            .map(str::to_owned)
+            .collect()
+    }
+
     #[test]
     fn signed_out_the_account_page_offers_both_ways_in() {
         let b = buttons(&mut shot(Page::Account, AccountView::default()));
@@ -716,25 +745,39 @@ pub(in crate::ui) mod tests {
                     detail: "2 matches · yesterday".into(),
                     status: PlayedStatus::Add,
                 },
+                PlayedRow {
+                    name: "Rae".into(),
+                    detail: "1 match · just now".into(),
+                    status: PlayedStatus::AddBack,
+                },
             ],
             friends: vec![
                 FriendRow {
                     name: "Sam Jones".into(),
                     games: 3,
+                    both_ways: true,
                 },
                 FriendRow {
                     name: "Dee".into(),
                     games: 0,
+                    both_ways: false,
                 },
             ],
             met: vec![
                 MetRow {
                     name: "Sam Jones".into(),
                     friend: true,
+                    added_you: true,
                 },
                 MetRow {
                     name: "Lee".into(),
                     friend: false,
+                    added_you: false,
+                },
+                MetRow {
+                    name: "Rae".into(),
+                    friend: false,
+                    added_you: true,
                 },
             ],
             hellos: vec!["Kit".into()],
@@ -812,6 +855,11 @@ pub(in crate::ui) mod tests {
         };
         let b = buttons(&mut shot(Page::Results, a));
         assert_eq!(b.iter().filter(|l| *l == "Add friend").count(), 1, "{b:?}");
+        assert_eq!(
+            b.iter().filter(|l| *l == "Add back").count(),
+            1,
+            "a rider who added you is added back: {b:?}"
+        );
         // Signed out, the card is not shown.
         let a = AccountView {
             social: social(),
@@ -827,6 +875,9 @@ pub(in crate::ui) mod tests {
             social: social(),
             ..view()
         };
+        let t = texts(&mut shot(Page::Friends, a.clone()));
+        assert!(t.iter().any(|l| l == "Friends both ways"), "{t:?}");
+        assert!(t.iter().any(|l| l == "Waiting for them to add you"), "{t:?}");
         let b = buttons(&mut shot(Page::Friends, a));
         for want in [
             "Invite Sam Jones",
@@ -863,7 +914,7 @@ pub(in crate::ui) mod tests {
             ..view()
         };
         let b = buttons(&mut shot(Page::PlayedWith, a.clone()));
-        for want in ["Add friend Lee", "Add back Kit", "Remove Lee", "Remove Sam Jones", "Clear the list", "Friends", "Back"] {
+        for want in ["Add friend Lee", "Add back Kit", "Add back Rae", "Remove Lee", "Remove Sam Jones", "Clear the list", "Friends", "Back"] {
             assert!(b.iter().any(|l| l == want), "{want} missing from {b:?}");
         }
         assert!(!b.iter().any(|l| l == "Add friend Sam Jones"), "a friend shows Friend: {b:?}");

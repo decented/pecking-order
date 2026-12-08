@@ -13,6 +13,42 @@ use std::{
 const HELLO: &[u8] = &[b'P', b'E', b'C', b'K', VERSION, b'J', b'O', b'I', b'N'];
 const FINAL_FRAME: &[u8] = b"PECKFIN";
 const GRID_STATUS: &[u8] = b"PECKGRD";
+/// Host to guest, from 0.9.57: the runtime keys of the other signed-in riders
+/// seated now ([`RoomRiders`]). Sent to every guest when it gets its seat (an
+/// empty list too: it tells the guest this host understands [`ADDED_YOU`]) and
+/// whenever the riders change. A 0.9.56 guest hands anything it doesn't know
+/// to its standings, which want the version byte first: `P` is not it, so it
+/// is ignored.
+const ROOM_RIDERS: &[u8] = b"PECKRDR";
+/// Host to guest, from 0.9.57: one piece of what a rider showed of itself
+/// ([`PersonaPart`]), sent before the [`ROOM_RIDERS`] list that names it.
+const PERSONA_PART: &[u8] = b"PECKPSN";
+/// From 0.9.57, both ways. Guest to host: a signed "I have added you"
+/// statement and the runtime key it is for ([`AddedYouTo`]). Host to guest:
+/// the statement alone. A guest only ever sends it to a host that has sent it
+/// [`ROOM_RIDERS`]: a 0.9.56 host turns away any message it doesn't know.
+const ADDED_YOU: &[u8] = b"PECKADD";
+/// Largest reliable message either end carries: the transport's default, which
+/// a 0.9.56 build keeps (a longer one is dropped by the sender).
+const RELIABLE_MAX: usize = net::MAX_RELIABLE_LEN;
+/// Bytes of a persona in one [`PersonaPart`]: with the key and framing the
+/// message stays under [`RELIABLE_MAX`].
+const PART_BYTES: usize = 900;
+/// Most pieces one persona may take, and so its largest encoded size.
+const MAX_PARTS: u8 = 4;
+/// Longest attestation passed on (Fray's own cap).
+pub const MAX_SHARED_ATTESTATION: usize = 2048;
+/// Inbox relays passed on per rider, and the longest address.
+const MAX_SHARED_RELAYS: usize = 3;
+const MAX_RELAY_URL: usize = 256;
+/// Most riders a [`RoomRiders`] list names.
+pub const MAX_ROOM_RIDERS: usize = 24;
+/// Longest "I have added you" statement carried.
+pub const MAX_ADDED_YOU: usize = 900;
+/// Statements a seat may pass through the host while it is seated, and
+/// statements waiting for either app to take them.
+const ADDED_YOU_PER_SEAT: u16 = 64;
+const ADDED_YOU_QUEUE: usize = 32;
 const COMPACT_INPUT: u8 = 0xf0;
 // One version byte, one received tick and four 24-byte commands.
 const INPUT_BYTES: usize = 1 + 4 + 4 * 24;
@@ -93,6 +129,158 @@ impl PeerPersona {
             attestation,
             inbox_relays,
         }
+    }
+}
+
+/// The other signed-in riders in the room, by runtime key (see [`ROOM_RIDERS`]).
+#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct RoomRiders {
+    pub keys: Vec<[u8; 32]>,
+}
+/// A piece of one rider's encoded `(attestation, inbox relays)`.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+struct PersonaPart {
+    key: [u8; 32],
+    part: u8,
+    parts: u8,
+    bytes: Vec<u8>,
+}
+/// A guest's "I have added you" for the rider with runtime key `to`.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+struct AddedYouTo {
+    to: [u8; 32],
+    statement: String,
+}
+
+/// The messages that tell a guest about `persona`: its pieces, each under
+/// [`RELIABLE_MAX`]. `None` for an unsigned or oversized persona.
+fn persona_parts(persona: &PeerPersona) -> Option<Vec<Vec<u8>>> {
+    let attestation = persona
+        .attestation
+        .as_ref()
+        .filter(|a| !a.is_empty() && a.len() <= MAX_SHARED_ATTESTATION)?;
+    let relays: Vec<&String> = persona
+        .inbox_relays
+        .iter()
+        .filter(|r| r.len() <= MAX_RELAY_URL)
+        .take(MAX_SHARED_RELAYS)
+        .collect();
+    let body = encode(&(attestation, relays));
+    let chunks: Vec<&[u8]> = body.chunks(PART_BYTES).collect();
+    let parts = u8::try_from(chunks.len())
+        .ok()
+        .filter(|&n| n <= MAX_PARTS)?;
+    Some(
+        chunks
+            .into_iter()
+            .enumerate()
+            .map(|(i, chunk)| {
+                let mut message = PERSONA_PART.to_vec();
+                message.extend(encode(&PersonaPart {
+                    key: persona.pubkey,
+                    part: i as u8,
+                    parts,
+                    bytes: chunk.to_vec(),
+                }));
+                message
+            })
+            .collect(),
+    )
+}
+fn room_riders_message(keys: &[[u8; 32]]) -> Vec<u8> {
+    let mut message = ROOM_RIDERS.to_vec();
+    message.extend(encode(&RoomRiders {
+        keys: keys.to_vec(),
+    }));
+    message
+}
+fn added_you_message(statement: &str) -> Option<Vec<u8>> {
+    let mut message = ADDED_YOU.to_vec();
+    message.extend(encode(&statement));
+    (statement.len() <= MAX_ADDED_YOU && message.len() <= RELIABLE_MAX).then_some(message)
+}
+
+/// What a guest has heard of the other riders: pieces being put together and
+/// the riders complete, by runtime key.
+#[derive(Default)]
+struct RiderBook {
+    pieces: BTreeMap<[u8; 32], Vec<Option<Vec<u8>>>>,
+    known: BTreeMap<[u8; 32], PeerPersona>,
+    roster: Vec<[u8; 32]>,
+}
+impl RiderBook {
+    /// Most riders remembered or being assembled at once.
+    const MAX_KEYS: usize = 2 * MAX_ROOM_RIDERS;
+    fn part(&mut self, bytes: &[u8]) {
+        let Some(part) = decode::<PersonaPart>(bytes, RELIABLE_MAX as u64) else {
+            return;
+        };
+        if part.parts == 0
+            || part.parts > MAX_PARTS
+            || part.part >= part.parts
+            || part.bytes.len() > PART_BYTES
+        {
+            return;
+        }
+        if !self.pieces.contains_key(&part.key) && self.pieces.len() >= Self::MAX_KEYS {
+            return;
+        }
+        let slots = self
+            .pieces
+            .entry(part.key)
+            .or_insert_with(|| vec![None; usize::from(part.parts)]);
+        if slots.len() != usize::from(part.parts) {
+            // A new set of pieces for this rider: start again.
+            *slots = vec![None; usize::from(part.parts)];
+        }
+        slots[usize::from(part.part)] = Some(part.bytes);
+        if slots.iter().all(Option::is_some) {
+            let body: Vec<u8> = self
+                .pieces
+                .remove(&part.key)
+                .into_iter()
+                .flatten()
+                .flatten()
+                .flatten()
+                .collect();
+            let limit = PART_BYTES as u64 * u64::from(MAX_PARTS);
+            if let Some((attestation, relays)) = decode::<(String, Vec<String>)>(&body, limit)
+                && attestation.len() <= MAX_SHARED_ATTESTATION
+                && relays.len() <= MAX_SHARED_RELAYS
+            {
+                if !self.known.contains_key(&part.key) && self.known.len() >= Self::MAX_KEYS {
+                    // Forget riders who have left to make room.
+                    let roster = &self.roster;
+                    self.known.retain(|k, _| roster.contains(k));
+                }
+                if self.known.len() < Self::MAX_KEYS || self.known.contains_key(&part.key) {
+                    self.known.insert(
+                        part.key,
+                        PeerPersona {
+                            pubkey: part.key,
+                            attestation: Some(attestation),
+                            inbox_relays: relays,
+                        },
+                    );
+                }
+            }
+        }
+    }
+    fn roster(&mut self, bytes: &[u8]) -> bool {
+        let Some(list) = decode::<RoomRiders>(bytes, RELIABLE_MAX as u64) else {
+            return false;
+        };
+        if list.keys.len() > MAX_ROOM_RIDERS {
+            return false;
+        }
+        self.roster = list.keys;
+        true
+    }
+    fn riders(&self) -> Vec<PeerPersona> {
+        self.roster
+            .iter()
+            .filter_map(|k| self.known.get(k).cloned())
+            .collect()
     }
 }
 
@@ -321,6 +509,21 @@ pub struct Host {
     gate: Option<InviteGate>,
     /// The pass that let each connected peer in.
     admitted: BTreeMap<PeerId, net::InviteId>,
+    /// Each seat's view of the other signed-in riders: the keys whose details
+    /// it has been sent, and the last list sent to it.
+    shared: BTreeMap<u64, SharedRiders>,
+    /// Statements each seat has passed through this host.
+    added_sent: BTreeMap<u64, u16>,
+    /// "I have added you" statements for this room's own player (the host's
+    /// key), unchecked: the game checks them.
+    pub added_you: Vec<String>,
+}
+/// What one seat has been told of the other riders.
+#[derive(Default)]
+struct SharedRiders {
+    /// Each key sent, with the attestation sent for it.
+    sent: BTreeMap<[u8; 32], String>,
+    last: Option<Vec<[u8; 32]>>,
 }
 /// Decides on a joiner who proved the Keep pass with this id: `true` lets
 /// them in. It sees what the joiner showed of itself (the attestation is
@@ -409,6 +612,9 @@ impl Host {
             host_key: [0; 32],
             gate: None,
             admitted: BTreeMap::new(),
+            shared: BTreeMap::new(),
+            added_sent: BTreeMap::new(),
+            added_you: Vec::new(),
         }
     }
     /// This room's runtime public key, as a Keep pass names it. It is this
@@ -589,6 +795,9 @@ impl Host {
                     if let Some(id) = self.id(peer) {
                         self.players.remove(&id);
                         self.personas.remove(&id);
+                        self.shared.remove(&id);
+                        self.added_sent.remove(&id);
+                        self.share_riders();
                         self.characters.remove(&id);
                         self.snapshots.remove(&id);
                         if let Some(grid) = &mut self.grid {
@@ -619,12 +828,17 @@ impl Host {
                         }
                         self.handle
                             .send_reliable(peer, encode(&(VERSION, id)).into());
+                        self.share_riders();
                         if self.grid.is_some() {
                             self.publish_grid();
                         } else {
                             self.runner.events.push(Action::Join(id));
                         }
                         self.notices.push(format!("Rider {id} joined"));
+                    } else if let Some(rest) = bytes.strip_prefix(ADDED_YOU)
+                        && let Some(from) = self.id(peer)
+                    {
+                        self.pass_added_you(from, rest);
                     } else {
                         self.handle
                             .disconnect_with_reason(peer, "Incompatible Pecking Order build");
@@ -653,6 +867,80 @@ impl Host {
             }
         });
         Ok(())
+    }
+    /// Tell each seated guest about the other signed-in riders: the details
+    /// of any it hasn't had yet, then the list, when it changed. Never a
+    /// guest's own key back to it; the host's own persona each guest already
+    /// has from the welcome.
+    fn share_riders(&mut self) {
+        let seats: Vec<(u64, PeerId)> = self.players.iter().map(|(&id, &p)| (id, p)).collect();
+        for (id, peer) in seats {
+            let own = self.personas.get(&id).map(|p| p.pubkey);
+            let mut keys = Vec::new();
+            let shared = self.shared.entry(id).or_default();
+            for (&other, persona) in &self.personas {
+                if other == id
+                    || Some(persona.pubkey) == own
+                    || keys.contains(&persona.pubkey)
+                    || keys.len() >= MAX_ROOM_RIDERS
+                {
+                    continue;
+                }
+                let Some(parts) = persona_parts(persona) else {
+                    continue;
+                };
+                let attestation = persona.attestation.clone().unwrap_or_default();
+                if shared.sent.get(&persona.pubkey) != Some(&attestation) {
+                    shared.sent.insert(persona.pubkey, attestation);
+                    for part in parts {
+                        self.handle.send_reliable(peer, part.into());
+                    }
+                }
+                keys.push(persona.pubkey);
+            }
+            if shared.last.as_ref() != Some(&keys) {
+                self.handle
+                    .send_reliable(peer, room_riders_message(&keys).into());
+                shared.last = Some(keys);
+            }
+        }
+    }
+    /// A seated guest's "I have added you": to this room's own player, or on
+    /// to the seated rider it names. Anything else is dropped.
+    fn pass_added_you(&mut self, from: u64, bytes: &[u8]) {
+        let Some(added) = decode::<AddedYouTo>(bytes, RELIABLE_MAX as u64) else {
+            return;
+        };
+        let count = self.added_sent.entry(from).or_default();
+        if added.statement.len() > MAX_ADDED_YOU || *count >= ADDED_YOU_PER_SEAT {
+            return;
+        }
+        *count += 1;
+        if added.to == self.host_key {
+            if self.added_you.len() < ADDED_YOU_QUEUE {
+                self.added_you.push(added.statement);
+            }
+        } else {
+            self.send_added_you(added.to, &added.statement);
+        }
+    }
+    /// Pass an "I have added you" statement to the seated rider whose key is
+    /// `to` (this room's own player sends them this way too). `false` when no
+    /// such rider is seated or the statement is too long.
+    pub fn send_added_you(&mut self, to: [u8; 32], statement: &str) -> bool {
+        let Some(message) = added_you_message(statement) else {
+            return false;
+        };
+        let mut sent = false;
+        for (id, persona) in &self.personas {
+            if persona.pubkey == to
+                && let Some(&peer) = self.players.get(id)
+            {
+                self.handle.send_reliable(peer, message.clone().into());
+                sent = true;
+            }
+        }
+        sent
     }
     /// What each seated rider showed of itself when it connected, by rider id.
     pub fn personas(&self) -> &BTreeMap<u64, PeerPersona> {
@@ -793,6 +1081,13 @@ pub struct Client {
     pub closed: Option<String>,
     /// What the host showed of itself when we connected.
     pub host: Option<PeerPersona>,
+    /// The host has said who else is signed in here ([`ROOM_RIDERS`]): it is
+    /// a 0.9.57 or later host, so it takes [`ADDED_YOU`].
+    pub host_shares_riders: bool,
+    riders: RiderBook,
+    /// "I have added you" statements passed on by the host, unchecked: the
+    /// game checks them.
+    pub added_you: Vec<String>,
     advanced: u32,
     retry_ticks: u8,
 }
@@ -857,6 +1152,9 @@ impl Client {
             character: 0,
             closed: None,
             host: None,
+            host_shares_riders: false,
+            riders: RiderBook::default(),
+            added_you: Vec::new(),
             advanced: 0,
             retry_ticks: 0,
         }
@@ -900,6 +1198,19 @@ impl Client {
                             if self.view.latest.is_some() {
                                 self.lobby = None;
                             }
+                        }
+                    } else if let Some(part) = b.strip_prefix(PERSONA_PART) {
+                        self.riders.part(part);
+                    } else if let Some(list) = b.strip_prefix(ROOM_RIDERS) {
+                        if self.riders.roster(list) {
+                            self.host_shares_riders = true;
+                        }
+                    } else if let Some(added) = b.strip_prefix(ADDED_YOU) {
+                        if let Some(statement) = decode::<String>(added, RELIABLE_MAX as u64)
+                            && statement.len() <= MAX_ADDED_YOU
+                            && self.added_you.len() < ADDED_YOU_QUEUE
+                        {
+                            self.added_you.push(statement);
                         }
                     } else if let Some(grid) = b.strip_prefix(GRID_STATUS) {
                         let Some(id) = self.id else { continue };
@@ -979,6 +1290,31 @@ impl Client {
             self.view.queue = s.lossy_send_queue_bytes;
         }
         Ok(())
+    }
+    /// The other signed-in riders seated in this room, as the host passed
+    /// them on (unchecked: the game checks each attestation). The host itself
+    /// is [`Client::host`].
+    pub fn riders(&self) -> Vec<PeerPersona> {
+        self.riders.riders()
+    }
+    /// Send an "I have added you" statement for the rider whose runtime key
+    /// is `to`, through the host. Only once seated, and only to a host that
+    /// has shown it takes it: an older host would close the connection.
+    /// `false` when it was not sent.
+    pub fn send_added_you(&mut self, to: [u8; 32], statement: &str) -> bool {
+        if self.id.is_none() || !self.host_shares_riders || statement.len() > MAX_ADDED_YOU {
+            return false;
+        }
+        let mut message = ADDED_YOU.to_vec();
+        message.extend(encode(&AddedYouTo {
+            to,
+            statement: statement.to_owned(),
+        }));
+        if message.len() > RELIABLE_MAX {
+            return false;
+        }
+        self.handle.send_reliable(message.into());
+        true
     }
     pub fn step(&mut self, input: Input) {
         if self.id.is_some() && self.view.latest.is_some() && self.view.finished.is_none() {
@@ -1071,6 +1407,7 @@ impl Browse {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::path::PathBuf;
 
     #[test]
     fn relay_lists_parse_from_a_file_or_a_comma_list() {
@@ -1155,6 +1492,379 @@ mod tests {
         let shown = client.host.as_ref().expect("the host's welcome");
         assert_eq!(shown.attestation.as_deref(), Some("host-attestation"));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+    /// An internet room on an in-memory relay, open and with its code.
+    fn code_room(
+        name: &str,
+    ) -> (
+        Host,
+        net::relay::FakeRelayHub,
+        net::NetConfig,
+        String,
+        PathBuf,
+    ) {
+        let dir = std::env::temp_dir().join(format!("peck-{name}-{}", std::process::id()));
+        let hub = net::relay::FakeRelayHub::new();
+        let rules = Rules::default();
+        let mut cfg = online_config(&dir, 4, false);
+        cfg.relays.clear();
+        cfg.stun.clear();
+        let host_id = net::Identity::ephemeral().with_attestation("host-attestation".into());
+        let handle = net::host_with_relay(
+            &cfg,
+            &host_id,
+            net::RoomInfo {
+                name: "Code room".into(),
+                max_players: 4,
+            },
+            Some(Box::new(hub.client())),
+        );
+        let runner = Runner::new_optional(&dir, rules, 7).unwrap();
+        let mut host = Host::with_handle(rules, runner, handle, true);
+        host.host_key = host_id.pubkey().to_bytes();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let code = loop {
+            host.poll().unwrap();
+            if let Some(code) = host.room_code() {
+                break code.to_owned();
+            }
+            assert!(Instant::now() < deadline, "the room never opened");
+            std::thread::sleep(Duration::from_millis(2));
+        };
+        (host, hub, cfg, code, dir)
+    }
+    fn until(what: &str, mut step: impl FnMut() -> bool) {
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while !step() {
+            assert!(Instant::now() < deadline, "timed out: {what}");
+            std::thread::sleep(Duration::from_millis(2));
+        }
+    }
+
+    /// Guests learn every other signed-in rider from the host (never their
+    /// own key, never an unsigned rider), and "I have added you" statements
+    /// pass through the host to the rider they name, or to the host itself.
+    #[test]
+    fn guests_see_the_other_signed_in_riders_and_pass_statements() {
+        let (mut host, hub, cfg, code, dir) = code_room("room-riders");
+        // A long attestation takes several pieces; a short one, one.
+        let long = format!("{{\"att\":\"{}\"}}", "x".repeat(1900));
+        let ids = [
+            net::Identity::ephemeral().with_attestation(long.clone()),
+            net::Identity::ephemeral().with_attestation("rider-b".into()),
+            net::Identity::ephemeral(),
+        ];
+        let mut clients: Vec<Client> = ids
+            .iter()
+            .map(|id| {
+                Client::from_handle(net::join_with_relay(
+                    &cfg,
+                    id,
+                    &code,
+                    Box::new(hub.client()),
+                ))
+            })
+            .collect();
+        until("everyone seated and told", || {
+            host.poll().unwrap();
+            for c in &mut clients {
+                c.poll().unwrap();
+            }
+            clients.iter().all(|c| c.host_shares_riders)
+                && clients[0].riders().len() == 1
+                && clients[1].riders().len() == 1
+                && clients[2].riders().len() == 2
+        });
+        let key = |i: usize| ids[i].pubkey().to_bytes();
+        assert_eq!(clients[0].riders()[0].pubkey, key(1));
+        assert_eq!(
+            clients[0].riders()[0].attestation.as_deref(),
+            Some("rider-b")
+        );
+        assert_eq!(clients[1].riders()[0].pubkey, key(0));
+        assert_eq!(
+            clients[1].riders()[0].attestation.as_deref(),
+            Some(long.as_str())
+        );
+        for (i, c) in clients.iter().enumerate() {
+            assert!(
+                c.riders().iter().all(|r| r.pubkey != key(i)),
+                "a guest's own key never comes back to it"
+            );
+            assert!(
+                c.riders().iter().all(|r| r.pubkey != key(2)),
+                "unsigned riders aren't shared"
+            );
+        }
+        // Guest to guest, guest to host, host to guest.
+        assert!(clients[0].send_added_you(key(1), "to b"));
+        assert!(clients[1].send_added_you(host.host_key(), "to host"));
+        assert!(host.send_added_you(key(0), "from host"));
+        assert!(clients[2].send_added_you([9; 32], "to nobody"));
+        until("statements delivered", || {
+            host.poll().unwrap();
+            for c in &mut clients {
+                c.poll().unwrap();
+            }
+            !clients[1].added_you.is_empty()
+                && !host.added_you.is_empty()
+                && !clients[0].added_you.is_empty()
+        });
+        assert_eq!(clients[1].added_you, ["to b"]);
+        assert_eq!(host.added_you, ["to host"]);
+        assert_eq!(clients[0].added_you, ["from host"]);
+        assert!(clients[2].added_you.is_empty());
+        // A rider leaves: the others' lists drop them.
+        drop(clients.remove(1));
+        until("the list follows a leaver", || {
+            host.poll().unwrap();
+            for c in &mut clients {
+                c.poll().unwrap();
+            }
+            clients[0].riders().is_empty() && clients[1].riders().len() == 1
+        });
+        assert_eq!(host.riders(), 2, "nobody else was turned away");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A 0.9.56 host (seats a guest, says nothing of other riders) closes the
+    /// connection on any message it doesn't know: a new guest never sends one.
+    #[test]
+    fn a_new_guest_sends_nothing_new_to_an_old_host() {
+        let dir = std::env::temp_dir().join(format!("peck-old-host-{}", std::process::id()));
+        let hub = net::relay::FakeRelayHub::new();
+        let mut cfg = online_config(&dir, 4, false);
+        cfg.relays.clear();
+        cfg.stun.clear();
+        let old = net::host_with_relay(
+            &cfg,
+            &net::Identity::ephemeral().with_attestation("host-attestation".into()),
+            net::RoomInfo {
+                name: "Old room".into(),
+                max_players: 4,
+            },
+            Some(Box::new(hub.client())),
+        );
+        let mut code = None;
+        let mut heard: Vec<Vec<u8>> = Vec::new();
+        let poll_old = |code: &mut Option<String>, heard: &mut Vec<Vec<u8>>| {
+            while let Some(event) = old.poll() {
+                match event {
+                    HostEvent::Ready { code: c } => *code = Some(c),
+                    HostEvent::Reliable { peer, bytes } => {
+                        // As 0.9.56: the hello gets a seat; anything else is
+                        // an incompatible build.
+                        if hello_character(&bytes).is_some() {
+                            old.send_reliable(peer, encode(&(VERSION, 1u64)).into());
+                        }
+                        heard.push(bytes.to_vec());
+                    }
+                    _ => {}
+                }
+            }
+        };
+        until("the old room opens", || {
+            poll_old(&mut code, &mut heard);
+            code.is_some()
+        });
+        let rider = net::Identity::ephemeral().with_attestation("rider".into());
+        let mut client = Client::from_handle(net::join_with_relay(
+            &cfg,
+            &rider,
+            code.as_deref().unwrap(),
+            Box::new(hub.client()),
+        ));
+        until("seated in the old room", || {
+            poll_old(&mut code, &mut heard);
+            client.poll().unwrap();
+            client.id.is_some()
+        });
+        assert!(!client.host_shares_riders);
+        assert!(
+            !client.send_added_you([7; 32], "statement"),
+            "never to an old host"
+        );
+        let quiet = Instant::now() + Duration::from_millis(300);
+        while Instant::now() < quiet {
+            poll_old(&mut code, &mut heard);
+            client.poll().unwrap();
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(heard.len(), 1, "only the hello reached the old host");
+        assert!(hello_character(&heard[0]).is_some());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A 0.9.56 guest gives every reliable message it doesn't know to its
+    /// standings (after the seat and the two prefixes it knows). Every new
+    /// message must leave it untouched, and fit what it accepts.
+    #[test]
+    fn old_guests_ignore_the_new_messages() {
+        fn as_0_9_56(view: &mut ClientView, id: &mut Option<u64>, b: &[u8]) {
+            if let Some((VERSION, seat)) = decode::<(u8, u64)>(b, 32)
+                && id.is_none()
+            {
+                *id = Some(seat);
+            } else if let Some(frame) = b.strip_prefix(FINAL_FRAME) {
+                view.receive(frame);
+            } else if b.strip_prefix(GRID_STATUS).is_some() {
+                panic!("taken for the lobby");
+            } else {
+                view.standings(b);
+            }
+        }
+        let persona = PeerPersona {
+            pubkey: [3; 32],
+            attestation: Some("a".repeat(MAX_SHARED_ATTESTATION)),
+            inbox_relays: vec!["wss://".to_owned() + &"r".repeat(MAX_RELAY_URL - 6); 5],
+        };
+        let mut messages = persona_parts(&persona).expect("fits in pieces");
+        assert!(messages.len() > 1);
+        messages.extend(
+            persona_parts(&PeerPersona {
+                attestation: Some("{}".into()),
+                ..persona.clone()
+            })
+            .unwrap(),
+        );
+        messages.push(room_riders_message(&[]));
+        messages.push(room_riders_message(&[[0; 32]; MAX_ROOM_RIDERS]));
+        messages.push(room_riders_message(&[[VERSION; 32]; 1]));
+        messages.push(added_you_message(&"s".repeat(MAX_ADDED_YOU)).unwrap());
+        messages.push(added_you_message("").unwrap());
+        assert!(added_you_message(&"s".repeat(MAX_ADDED_YOU + 1)).is_none());
+        for b in &messages {
+            assert!(
+                b.len() <= RELIABLE_MAX,
+                "a {}-byte message is dropped",
+                b.len()
+            );
+            for (seated, mut id) in [(false, None), (true, Some(4))] {
+                let mut view = ClientView::default();
+                as_0_9_56(&mut view, &mut id, b);
+                assert_eq!(id, seated.then_some(4), "never taken for a seat");
+                assert!(view.finished.is_none() && view.started.is_none());
+                assert!(view.scores.is_empty() && view.kills.records().is_empty());
+                assert!(view.latest.is_none());
+            }
+        }
+        // Mid-match too: the standings already shown stay as they are.
+        let mut view = ClientView::default();
+        view.standings(&encode(&Standings {
+            version: VERSION,
+            first: true,
+            started: 5,
+            outcome: None,
+            scores: vec![ScoreEntry {
+                id: 4,
+                frags: 2,
+                rider: 0,
+                team: 0,
+            }],
+        }));
+        for b in &messages {
+            as_0_9_56(&mut view, &mut Some(4), b);
+        }
+        assert_eq!(view.scores.len(), 1);
+        assert_eq!(view.scores[&4].frags, 2);
+        assert_eq!(view.started, Some(5));
+        assert!(view.finished.is_none());
+    }
+
+    /// A guest puts pieces together whatever their order, ignores a broken or
+    /// oversized one, and keeps its memory bounded.
+    #[test]
+    fn rider_pieces_are_bounded() {
+        let persona = PeerPersona {
+            pubkey: [1; 32],
+            attestation: Some("b".repeat(1500)),
+            inbox_relays: vec!["wss://inbox.example".into()],
+        };
+        let parts = persona_parts(&persona).unwrap();
+        let mut book = RiderBook::default();
+        for part in parts.iter().rev() {
+            book.part(part.strip_prefix(PERSONA_PART).unwrap());
+        }
+        assert!(book.roster(&encode(&RoomRiders {
+            keys: vec![[1; 32]]
+        })));
+        assert_eq!(book.riders(), [persona.clone()]);
+        assert!(!book.roster(&encode(&RoomRiders {
+            keys: vec![[1; 32]; MAX_ROOM_RIDERS + 1]
+        })));
+        // Nonsense pieces are dropped.
+        for bad in [
+            PersonaPart {
+                key: [2; 32],
+                part: 0,
+                parts: 0,
+                bytes: vec![],
+            },
+            PersonaPart {
+                key: [2; 32],
+                part: 2,
+                parts: 2,
+                bytes: vec![],
+            },
+            PersonaPart {
+                key: [2; 32],
+                part: 0,
+                parts: MAX_PARTS + 1,
+                bytes: vec![],
+            },
+            PersonaPart {
+                key: [2; 32],
+                part: 0,
+                parts: 1,
+                bytes: vec![0; PART_BYTES + 1],
+            },
+            PersonaPart {
+                key: [2; 32],
+                part: 0,
+                parts: 1,
+                bytes: vec![0xff; 12],
+            },
+        ] {
+            book.part(&encode(&bad));
+        }
+        assert!(!book.known.contains_key(&[2; 32]));
+        // Strangers' half-sent pieces can't grow without end.
+        for k in 0..200u8 {
+            book.part(&encode(&PersonaPart {
+                key: [k; 32],
+                part: 0,
+                parts: 2,
+                bytes: vec![1],
+            }));
+        }
+        assert!(book.pieces.len() <= RiderBook::MAX_KEYS);
+        // Nor can finished riders.
+        for k in 0..200u8 {
+            for part in persona_parts(&PeerPersona {
+                pubkey: [k; 32],
+                ..persona.clone()
+            })
+            .unwrap()
+            {
+                book.part(part.strip_prefix(PERSONA_PART).unwrap());
+            }
+        }
+        assert!(book.known.len() <= RiderBook::MAX_KEYS);
+        // An unsigned or oversized persona is never sent.
+        assert!(
+            persona_parts(&PeerPersona {
+                attestation: None,
+                ..persona.clone()
+            })
+            .is_none()
+        );
+        assert!(
+            persona_parts(&PeerPersona {
+                attestation: Some("c".repeat(MAX_SHARED_ATTESTATION + 1)),
+                ..persona
+            })
+            .is_none()
+        );
     }
     #[test]
     fn typed_room_codes_are_cleaned_and_shown_in_two_groups() {

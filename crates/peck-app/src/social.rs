@@ -40,6 +40,11 @@ pub struct Social {
     pub inbox_at: Instant,
     /// A link that arrived while a match was on: opened after it.
     pub pending_link: Option<String>,
+    /// Riders told "I have added you", by room key and their runtime key.
+    pub told: std::collections::BTreeSet<([u8; 32], [u8; 32])>,
+    /// When the riders in the room were last looked at for that; `None`
+    /// looks again at once (a friend was just added).
+    pub added_at: Option<Instant>,
 }
 
 impl Social {
@@ -58,6 +63,8 @@ impl Social {
             before_played: Page::Home,
             inbox_at: Instant::now(),
             pending_link: None,
+            told: Default::default(),
+            added_at: None,
         }
     }
 
@@ -113,6 +120,7 @@ pub fn view(a: &mut account::Account, s: &Social, room_code: Option<&str>) -> ui
         .map(|e| ui::FriendRow {
             name: account::friend_label(e),
             games: e.games,
+            both_ways: e.persona_key().is_some_and(|k| a.has_added_me(&k)),
         })
         .collect();
     let mut met = Vec::new();
@@ -121,6 +129,7 @@ pub fn view(a: &mut account::Account, s: &Social, room_code: Option<&str>) -> ui
             met.push(ui::MetRow {
                 name: c.name,
                 friend: a.is_friend(&c.info.persona),
+                added_you: a.has_added_me(&c.info.persona),
             });
         }
     }
@@ -149,6 +158,8 @@ pub fn view(a: &mut account::Account, s: &Social, room_code: Option<&str>) -> ui
                 ui::PlayedStatus::Friend
             } else if let Some(h) = hellos.iter().position(|h| Some(h.persona) == persona) {
                 ui::PlayedStatus::AskedYou(h)
+            } else if persona.is_some_and(|k| a.has_added_me(&k)) {
+                ui::PlayedStatus::AddBack
             } else {
                 ui::PlayedStatus::Add
             };
