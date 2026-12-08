@@ -165,6 +165,37 @@ impl Rider {
         }
         r
     }
+    /// Rules v59, under Breakaway: start down the longest straight. Of the
+    /// sixteen compass headings, take the one with the longest clear run up
+    /// to [`STRAIGHT`], keeping the current heading while it has nine tenths
+    /// of that, at the usual eight-metre-per-second roll.
+    pub(crate) fn straighten(&mut self, map: ArenaId) {
+        let runway = |direction: Vec3| {
+            map.trace(
+                self.pos + Vec3::Y * 0.015,
+                direction * STRAIGHT,
+                RADIUS,
+                HEIGHT,
+            )
+            .map_or(STRAIGHT, |(t, _)| STRAIGHT * t)
+        };
+        let current = libm::atan2f(self.vel.x, self.vel.z);
+        let here = runway(Vec3::new(libm::sinf(current), 0., libm::cosf(current)));
+        let mut best = (here, current);
+        for step in 1..16 {
+            let heading = current + step as f32 * std::f32::consts::FRAC_PI_8;
+            let clear = runway(Vec3::new(libm::sinf(heading), 0., libm::cosf(heading)));
+            if clear > best.0 {
+                best = (clear, heading);
+            }
+        }
+        if here >= best.0 * 0.9 {
+            return;
+        }
+        let heading = best.1;
+        self.vel = Vec3::new(libm::sinf(heading), 0., libm::cosf(heading)) * 8.;
+        self.yaw = (heading * 10430.378) as i32 as i16;
+    }
     /// The v43 opening heading: square to the line from the arena's centre and the
     /// same way round as everyone else, like The Coop's grid, turned in eighths
     /// until there's a 12 m runway, at the usual eight-metre-per-second roll.
@@ -455,7 +486,7 @@ pub(crate) fn move_capped(
     schema: u8,
     cap: Option<f32>,
 ) -> bool {
-    move_drafting(map, r, i, practice, schema, cap, false, false)
+    move_drafting(map, r, i, practice, schema, cap, false, false, false)
 }
 
 /// Rules v58 under Breakaway, holding forward: speed above the drive fades
@@ -541,6 +572,7 @@ pub(crate) fn move_drafting(
     cap: Option<f32>,
     drafting: bool,
     carry: bool,
+    glance: bool,
 ) -> bool {
     let hold = |r: &mut Rider| {
         if let Some(cap) = cap {
@@ -710,6 +742,7 @@ pub(crate) fn move_drafting(
     r.vel.y -= 23. * DT;
     hold(r);
     let speed_before_contact = r.speed();
+    let mut struck = None;
     let mut remaining = DT;
     for _ in 0..4 {
         let delta = r.vel * remaining;
@@ -727,7 +760,12 @@ pub(crate) fn move_drafting(
                 break;
             }
             r.pos += delta * t + n * 0.001;
+            let before = r.vel;
             r.vel -= n * r.vel.dot(n).min(0.);
+            if glance && r.kit.foot_ticks == 0 && n.y < 0.68 && n.y > -0.5 {
+                glance_off(r, before, n, wish, i.forward > 0, struck);
+                struck = Some(n);
+            }
             if n.y > 0.68 {
                 r.grounded = true;
                 r.flapped = false;
@@ -738,7 +776,16 @@ pub(crate) fn move_drafting(
             break;
         }
     }
+    let unseparated = r.vel;
     map.separate(&mut r.pos, &mut r.vel, RADIUS, height);
+    if glance && r.kit.foot_ticks == 0 {
+        // A wall met by pushing out of it rather than by the sweep.
+        let lost = (unseparated - r.vel).with_y(0.);
+        if lost.length_squared() > 0.25 {
+            let n = -lost.normalize();
+            glance_off(r, unseparated, n, wish, i.forward > 0, struck);
+        }
+    }
     let horizontal = r.speed();
     let limit = if horizontal > speed_before_contact {
         speed_before_contact + (horizontal - speed_before_contact) * taper(speed_before_contact)
@@ -756,6 +803,60 @@ pub(crate) fn move_drafting(
     hold(r);
     r.prev = i.buttons;
     jumped
+}
+
+/// Rules v59: how far ahead a Breakaway start looks for its straight.
+pub const STRAIGHT: f32 = 48.;
+
+/// Rules v59: a mounted match bird that meets a wall keeps at least this
+/// share of its speed, turned along the wall.
+pub const GLANCE_KEEP: f32 = 0.4;
+/// ... and never less than this while it was running at least as fast, or
+/// is driven into the wall: enough to hold its own line (see [`STEER_FROM`]).
+pub const GLANCE_FLOOR: f32 = 4.;
+
+/// Rules v59: turn a wall contact into a glance. `before` is the velocity
+/// that met the wall with normal `n`; the usual slide has already taken
+/// away the part into the wall. A head-on hit used to stop the bird dead,
+/// and a stopped bird can't fire under Breakaway: it now runs on along the
+/// wall, towards the side it was already sliding, else where it was driven.
+/// In a corner, where `struck` is the wall met earlier this tick, it runs
+/// out away from that wall rather than back into it.
+fn glance_off(
+    r: &mut Rider,
+    before: Vec3,
+    n: Vec3,
+    wish: Vec3,
+    driving: bool,
+    struck: Option<Vec3>,
+) {
+    let Some(wall) = Vec3::new(n.x, 0., n.z).try_normalize() else {
+        return;
+    };
+    let incoming = Vec3::new(before.x, 0., before.z).length();
+    let pushing = driving && wish.dot(wall) < -0.5;
+    let mut keep = (incoming * GLANCE_KEEP).max(incoming.min(GLANCE_FLOOR));
+    if pushing {
+        keep = keep.max(GLANCE_FLOOR);
+    }
+    let along = Vec3::new(r.vel.x, 0., r.vel.z);
+    if keep < 1. || along.length() >= keep {
+        return;
+    }
+    let mut tangent = Vec3::new(-wall.z, 0., wall.x);
+    let away = struck.map_or(0., |first| tangent.dot(first));
+    let side = if away.abs() > 0.2 {
+        away
+    } else if along.length_squared() > 0.0001 {
+        along.dot(tangent)
+    } else {
+        wish.dot(tangent)
+    };
+    if side < 0. {
+        tangent = -tangent;
+    }
+    r.vel.x = tangent.x * keep;
+    r.vel.z = tangent.z * keep;
 }
 
 fn step_up(map: ArenaId, origin: Vec3, delta: Vec3, height: f32) -> Option<Vec3> {
@@ -906,8 +1007,11 @@ pub(crate) fn move_breakaway_drafting(
     // above it ([`CARRY_FADE`]); the courses keep the old feel.
     let carry = schema >= crate::ROUND_11_VERSION && !practice && i.forward > 0;
     let drafting = drafting && carry;
+    let glance = schema >= crate::GLANCE_VERSION && !practice;
     let steered = breakaway_input(r, i, schema);
-    let jumped = move_drafting(map, r, steered, practice, schema, cap, drafting, carry);
+    let jumped = move_drafting(
+        map, r, steered, practice, schema, cap, drafting, carry, glance,
+    );
     r.yaw = i.yaw;
     r.pitch = i.pitch;
     jumped

@@ -70,7 +70,7 @@ pub fn run(
     let query = d.create_query_set(&wgpu::QuerySetDescriptor {
         label: None,
         ty: wgpu::QueryType::Timestamp,
-        count: 2,
+        count: 4,
     });
     let buf = |usage| {
         d.create_buffer(&wgpu::BufferDescriptor {
@@ -116,12 +116,18 @@ pub fn run(
         rules.map.title(),
     );
     println!(
-        "window,frames,sim_ticks,matches,peak_simultaneous_blasts,mean_fps,cpu_p50_ms,cpu_p99_ms,gpu_p50_ms,gpu_p99_ms,work_p99_ms,interval_p99_ms,alloc_peak_MiB,reserved_peak_MiB,character_draws_mean,character_triangles_mean,shots_seen,emissive_frames_pct,bloom_frames_pct"
+        "window,frames,sim_ticks,matches,peak_simultaneous_blasts,mean_fps,cpu_p50_ms,cpu_p99_ms,gpu_p50_ms,gpu_p99_ms,work_p99_ms,interval_p99_ms,alloc_peak_MiB,reserved_peak_MiB,character_draws_mean,character_triangles_mean,shots_seen,emissive_frames_pct,bloom_frames_pct,arena_p99_ms,bloom_p99_ms,resolve_p99_ms,arena_overview_p99_ms,arena_saddle_p99_ms"
     );
     for window in 1..=2 {
         let mut game = Game::new(rules, 246 + window);
         let mut cpu = Vec::new();
         let mut gpu = Vec::new();
+        // Per pass: the arena, the bloom chain (between the arena's end and
+        // the resolve's start) and the tonemap resolve.
+        let mut arena = Vec::new();
+        let mut chain = Vec::new();
+        let mut resolve = Vec::new();
+        let mut by_camera = [Vec::new(), Vec::new()];
         let mut work = Vec::new();
         let mut intervals = Vec::new();
         let mut peak = 0;
@@ -209,7 +215,7 @@ pub fn run(
                     timestamp_writes: Some(wgpu::RenderPassTimestampWrites {
                         query_set: &query,
                         beginning_of_pass_write_index: Some(0),
-                        end_of_pass_write_index: None,
+                        end_of_pass_write_index: Some(1),
                     }),
                     ..Default::default()
                 });
@@ -225,23 +231,39 @@ pub fn run(
                 scene.emissive(),
                 Some(wgpu::RenderPassTimestampWrites {
                     query_set: &query,
-                    beginning_of_pass_write_index: None,
-                    end_of_pass_write_index: Some(1),
+                    beginning_of_pass_write_index: Some(2),
+                    end_of_pass_write_index: Some(3),
                 }),
             );
-            enc.resolve_query_set(&query, 0..2, &resolved, 0);
-            enc.copy_buffer_to_buffer(&resolved, 0, &read, 0, 16);
+            enc.resolve_query_set(&query, 0..4, &resolved, 0);
+            enc.copy_buffer_to_buffer(&resolved, 0, &read, 0, 32);
             q.submit([enc.finish()]);
             cpu.push(begin.elapsed().as_secs_f64() * 1000.);
             let (tx, rx) = std::sync::mpsc::channel();
-            read.slice(..16).map_async(wgpu::MapMode::Read, move |r| {
+            read.slice(..32).map_async(wgpu::MapMode::Read, move |r| {
                 let _ = tx.send(r);
             });
             d.poll(wgpu::PollType::wait_indefinitely())?;
             rx.recv()??;
-            let bytes = read.slice(..16).get_mapped_range();
+            let bytes = read.slice(..32).get_mapped_range();
             let ts: &[u64] = bytemuck::cast_slice(&bytes);
-            gpu.push(ts[1].wrapping_sub(ts[0]) as f64 * f64::from(q.get_timestamp_period()) * 1e-6);
+            let ms = |a: usize, b: usize| {
+                ts[b].wrapping_sub(ts[a]) as f64 * f64::from(q.get_timestamp_period()) * 1e-6
+            };
+            gpu.push(ms(0, 3));
+            arena.push(ms(0, 1));
+            if std::env::var_os("PECK_BENCH_TRACE").is_some() {
+                eprintln!(
+                    "frame {} {} arena {:.2} shots {}",
+                    arena.len(),
+                    if overview { "overview" } else { "saddle" },
+                    ms(0, 1),
+                    blast
+                );
+            }
+            by_camera[usize::from(!overview)].push(ms(0, 1));
+            chain.push(ms(1, 2));
+            resolve.push(ms(2, 3));
             drop(bytes);
             read.unmap();
             work.push(begin.elapsed().as_secs_f64() * 1000.);
@@ -258,13 +280,25 @@ pub fn run(
             }
             intervals.push(begin.elapsed().as_secs_f64() * 1000.);
         }
-        for samples in [&mut cpu, &mut gpu, &mut work, &mut intervals] {
+        for samples in [
+            &mut cpu,
+            &mut gpu,
+            &mut work,
+            &mut intervals,
+            &mut arena,
+            &mut chain,
+            &mut resolve,
+        ] {
+            samples.sort_unstable_by(f64::total_cmp);
+        }
+        for samples in &mut by_camera {
             samples.sort_unstable_by(f64::total_cmp);
         }
         let n = cpu.len();
         let sample = |s: &[f64], p: f64| s[((n - 1) as f64 * p).round() as usize];
+        let p99 = |s: &[f64]| s.get(((s.len().max(1) - 1) as f64 * 0.99).round() as usize).copied().unwrap_or(0.);
         println!(
-            "{window},{n},{ticks},{matches},{blast},{:.2},{:.2},{:.2},{:.2},{:.2},{:.2},{:.2},{:.2},{:.2},{:.2},{:.0},{},{:.1},{:.1}",
+            "{window},{n},{ticks},{matches},{blast},{:.2},{:.2},{:.2},{:.2},{:.2},{:.2},{:.2},{:.2},{:.2},{:.2},{:.0},{},{:.1},{:.1},{:.2},{:.2},{:.2},{:.2},{:.2}",
             n as f64 / start.elapsed().as_secs_f64(),
             sample(&cpu, 0.5),
             sample(&cpu, 0.99),
@@ -279,6 +313,11 @@ pub fn run(
             shots.len(),
             emissive as f64 * 100. / n as f64,
             (post.bloomed_frames() - bloomed) as f64 * 100. / n as f64,
+            sample(&arena, 0.99),
+            sample(&chain, 0.99),
+            sample(&resolve, 0.99),
+            p99(&by_camera[0]),
+            p99(&by_camera[1]),
         );
     }
     Ok(())
