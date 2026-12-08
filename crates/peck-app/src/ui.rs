@@ -3215,7 +3215,9 @@ fn paint_page_body(ui: &mut Ui, m: Menu<'_>) -> Option<Choice> {
                     // in full, else under the buttons, where it collapses to
                     // one button if it must.
                     let need = friends::met_card_height(m.account);
-                    let right_room = h - 14. - right_top;
+                    // Notices waiting take the foot of the right column.
+                    let right_floor = (h - 14.).min(h - notify::results_rows_height(m.account));
+                    let right_room = right_floor - right_top;
                     let left_top = base + if m.replay_available { 511. } else { 454. } + shift;
                     // The status line takes the foot of the left column.
                     let left_floor = if m.status.is_empty() {
@@ -4320,24 +4322,28 @@ fn match_line(
     rider: u64,
 ) -> f32 {
     let line = stats::line(kills, rider);
-    let mut parts = vec![
-        format!("Best streak {}", line.best_streak),
-        format!("Unseats {}", line.unseats),
-    ];
-    if let Some((id, character, count)) = line.nemesis {
-        let name = race_name(scores, id, usize::from(character));
-        parts.push(format!("Nemesis {name} ×{count}"));
-    }
-    let text = parts.join("   ·   ");
+    let text = format!(
+        "Best streak {}   ·   Unseats {}",
+        line.best_streak, line.unseats
+    );
+    // The rival's name (a person's, with their character) is cut to the
+    // card rather than run past its edge; the count always shows.
+    let (head, count) = match line.nemesis {
+        Some((id, character, count)) => {
+            let name = race_name(scores, id, usize::from(character));
+            (format!("{text}   ·   Nemesis {name}"), format!(" ×{count}"))
+        }
+        None => (text, String::new()),
+    };
     let finishes = finishes_line(kills);
     let height = if finishes.is_some() { 52. } else { 30. };
     p.ui.painter()
         .rect_filled(p.rect(left, top, 314., height), 2., INK);
-    p.text(left + 16., top + 6., 14., &text, MINT, false);
+    p.fit_text(left + 16., top + 6., 14., (&head, &count), MINT, false, 282.);
     p.accessible_label(
         p.rect(left + 16., top + 4., 282., 22.),
         egui::Id::new("your match line"),
-        &format!("Your match: {text}"),
+        &format!("Your match: {head}{count}"),
     );
     if let Some(finishes) = finishes {
         p.text(left + 16., top + 28., 13., &finishes, PAPER, false);

@@ -72,6 +72,17 @@ pub(super) fn waiting(a: &AccountView) -> usize {
     a.invites.len() + a.social.hellos.len() + a.added_you.len()
 }
 
+/// How much of the foot of the screen, right side, the rows on Results
+/// take (with an 8 gap above): the Riders you met card keeps clear of it.
+pub(super) fn results_rows_height(a: &AccountView) -> f32 {
+    let n = waiting(a);
+    if n == 0 {
+        return 0.;
+    }
+    let shown = n.min(2) as f32;
+    24. + shown * 58. + if n > 2 { 22. } else { 0. } + 8.
+}
+
 /// Where the chip was drawn this frame, for the tests.
 fn chip_id() -> egui::Id {
     egui::Id::new("notify chip")
