@@ -3,7 +3,7 @@ use crate::{
     snapshot_wire, *,
 };
 use fray_net::{self as net, ClientEvent, HostEvent, PeerId};
-pub use fray_net::{Identity, LanRoom};
+pub use fray_net::{Identity, InviteId, LanRoom, generate_invite_secret};
 use std::{
     collections::BTreeMap,
     net::SocketAddr,
@@ -314,7 +314,18 @@ pub struct Host {
     online: bool,
     /// The room code, once the host is listening.
     code: Option<String>,
+    /// This room's runtime public key: what a Keep pass names.
+    host_key: [u8; 32],
+    /// Who decides on a joiner that proved a Keep pass. With none, such
+    /// joiners are turned away.
+    gate: Option<InviteGate>,
+    /// The pass that let each connected peer in.
+    admitted: BTreeMap<PeerId, net::InviteId>,
 }
+/// Decides on a joiner who proved the Keep pass with this id: `true` lets
+/// them in. It sees what the joiner showed of itself (the attestation is
+/// unchecked: the gate checks it). Runs on the room's own thread.
+pub type InviteGate = Box<dyn FnMut(net::InviteId, &PeerPersona) -> bool + Send>;
 impl Host {
     pub fn open(path: &Path, rules: Rules, beacon: bool, seed: u64) -> Result<Self> {
         let runner = Runner::new(path, rules, seed)?;
@@ -371,7 +382,9 @@ impl Host {
                 max_players: humans,
             },
         );
-        Self::with_handle(rules, runner, handle, online)
+        let mut host = Self::with_handle(rules, runner, handle, online);
+        host.host_key = identity.pubkey().to_bytes();
+        host
     }
     fn with_handle(rules: Rules, runner: Runner, handle: net::HostHandle, online: bool) -> Self {
         let humans = rules.seats.saturating_sub(rules.bots).max(2);
@@ -393,7 +406,45 @@ impl Host {
             notices: vec![],
             online,
             code: None,
+            host_key: [0; 32],
+            gate: None,
+            admitted: BTreeMap::new(),
         }
+    }
+    /// This room's runtime public key, as a Keep pass names it. It is this
+    /// install's own key, kept in the data folder, so a pass outlives a restart.
+    pub fn host_key(&self) -> [u8; 32] {
+        self.host_key
+    }
+    /// Let `gate` decide on everyone who comes in with a Keep pass.
+    pub fn set_invite_gate(&mut self, gate: InviteGate) {
+        self.gate = Some(gate);
+    }
+    /// Listen for joiners holding this Keep pass secret (internet rooms
+    /// only: a pass is found on the relays, as a code is).
+    pub fn hold_invite(&self, secret: [u8; 32]) -> std::result::Result<net::InviteId, String> {
+        self.handle.add_invite(secret)
+    }
+    /// Stop listening for a pass. With `kick`, the riders it let in leave too
+    /// (a revoked pass); without, they stay (an expired one).
+    pub fn drop_invite(&mut self, id: net::InviteId, kick: bool) {
+        self.handle.remove_invite(id);
+        if kick {
+            let peers: Vec<PeerId> = self
+                .admitted
+                .iter()
+                .filter(|(_, i)| **i == id)
+                .map(|(p, _)| *p)
+                .collect();
+            for peer in peers {
+                self.handle
+                    .disconnect_with_reason(peer, "The host cancelled your pass.");
+            }
+        }
+    }
+    /// The pass that let rider `id` in, if one did.
+    pub fn admitted_by(&self, id: u64) -> Option<net::InviteId> {
+        self.admitted.get(self.players.get(&id)?).copied()
     }
     /// An internet room's code, once it is live.
     pub fn room_code(&self) -> Option<&str> {
@@ -513,13 +564,26 @@ impl Host {
                     pubkey,
                     attestation,
                     inbox_relays,
+                    admitted_by,
                     ..
                 } => {
+                    let persona = PeerPersona::new(&pubkey, attestation, inbox_relays);
+                    if let net::Admission::Invite(id) = admitted_by {
+                        // A pass is checked (and its use written down) before
+                        // the joiner gets a seat. The reason stays here: the
+                        // joiner only sees the host leave.
+                        let ok = self.gate.as_mut().is_some_and(|gate| gate(id, &persona));
+                        if !ok {
+                            self.handle.disconnect(peer);
+                            continue;
+                        }
+                        self.admitted.insert(peer, id);
+                    }
                     self.pending.insert(peer, Instant::now());
-                    self.joining
-                        .insert(peer, PeerPersona::new(&pubkey, attestation, inbox_relays));
+                    self.joining.insert(peer, persona);
                 }
                 HostEvent::PeerLeft { peer, reason } => {
+                    self.admitted.remove(&peer);
                     self.pending.remove(&peer);
                     self.joining.remove(&peer);
                     if let Some(id) = self.id(peer) {
@@ -762,6 +826,25 @@ impl Client {
             code,
         ));
         client.status = "Looking for the room on the relays…".into();
+        client
+    }
+    /// Join a Keep with a pass: its host's key and the pass's secret. Found
+    /// on the relays, as a code is, and only a host whose welcome is signed by
+    /// `host_key` is joined. Keep `identity` the same from one join to the
+    /// next: a pass belongs to the first player who uses it.
+    pub fn invite_as(
+        path: &Path,
+        host_key: [u8; 32],
+        secret: &[u8; 32],
+        identity: &Identity,
+    ) -> Self {
+        let mut client = Self::from_handle(net::join_invite(
+            &online_config(path, 16, false),
+            identity,
+            secret,
+            host_key,
+        ));
+        client.status = "Looking for the Keep on the relays…".into();
         client
     }
     pub fn from_handle(handle: net::ClientHandle) -> Self {

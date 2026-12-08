@@ -7,6 +7,7 @@ edition = "2024"
 [workspace.dependencies]
 fray-net = { git = "https://github.com/forgesworn/fray", rev = "7943b249bebcb32c6e7d892dbd4f554a8715ca23" }
 fray-session = { git = "https://github.com/forgesworn/fray", rev = "7943b249bebcb32c6e7d892dbd4f554a8715ca23", default-features = false, features = ["authority"] }
+fray-keep = { git = "https://github.com/forgesworn/fray", rev = "7943b249bebcb32c6e7d892dbd4f554a8715ca23" }
 fray-netlab = { git = "https://github.com/forgesworn/fray", rev = "7943b249bebcb32c6e7d892dbd4f554a8715ca23" }
 decented-signet = { git = "https://github.com/forgesworn/signet-play", rev = "7594a05450e3224aa8fc464a6fd69f36a642d52f" }
 nostr = { version = "=0.44.8", features = ["nip44"] }
