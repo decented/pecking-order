@@ -761,7 +761,7 @@ impl Settings {
 
 /// `bots` of `difficulty` in words: "3 ROOKIE BOTS", "5 MIXED BOTS".
 pub fn field_label(bots: u8, difficulty: u8) -> String {
-    if difficulty == peck_session::MIXED_FIELD {
+    if difficulty == peck_session::MIXED_FIELD || difficulty == peck_session::MIXED_HEAVY {
         format!("{bots} MIXED BOTS")
     } else {
         let level = ["ROOKIE", "CLUB", "PRO"][usize::from(difficulty.min(2))];
@@ -6542,7 +6542,7 @@ mod race_hud_tests {
                 node.role() == Role::Label && node.value().is_some_and(|v| v.contains(text))
             })
         };
-        assert!(said("Next Ride: 4 MIXED BOTS · up a step"));
+        assert!(said("Next Ride: 3 MIXED BOTS · up a step"));
         // Without a Ride behind it, no line.
         shot.next_ride = None;
         let out = paint_page(&ctx, screen, &mut shot, &blank);

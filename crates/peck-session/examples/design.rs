@@ -669,9 +669,21 @@ fn ramp_step(bots: u8, difficulty: u8, label: &str) -> Result<(f32, u32, f32)> {
 fn ramp() -> Result<()> {
     let mut failures = Vec::new();
     let mut last: Option<(f32, String)> = None;
-    for (step, (bots, difficulty)) in RIDE_RAMP.into_iter().enumerate() {
+    // RAMP="3:0,5:3,..." tries another ramp without rebuilding the game.
+    let ramp: Vec<(u8, u8)> = match std::env::var("RAMP") {
+        Ok(list) => list
+            .split(',')
+            .filter_map(|p| {
+                let (b, d) = p.split_once(':')?;
+                Some((b.trim().parse().ok()?, d.trim().parse().ok()?))
+            })
+            .collect(),
+        Err(_) => RIDE_RAMP.to_vec(),
+    };
+    for (step, (bots, difficulty)) in ramp.into_iter().enumerate() {
         let field = match difficulty {
             MIXED_FIELD => "mixed (Rookie, Club in turn)",
+            MIXED_HEAVY => "mixed (Club, Club, Rookie in turn)",
             0 => "Rookies",
             1 => "Club",
             _ => "Pro",
