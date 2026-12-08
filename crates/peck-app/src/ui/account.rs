@@ -51,6 +51,8 @@ pub struct AccountView {
     pub roster_names: BTreeMap<u64, String>,
     /// The lobby's contact picker is open.
     pub picker: bool,
+    /// Friends, riders met, My Keeps and passes.
+    pub social: super::SocialView,
 }
 
 impl Default for AccountView {
@@ -72,6 +74,7 @@ impl Default for AccountView {
             notice: None,
             roster_names: BTreeMap::new(),
             picker: false,
+            social: Default::default(),
         }
     }
 }
@@ -165,7 +168,10 @@ pub(super) fn account_menu(
             _ => "This computer isn't confirmed yet. Sign out and in again to confirm it.".into(),
         };
         y += para(p, 40., y, 400., 15., &line, PAPER) + 14.;
-        if p.button(40., y, bw, "Contacts", false) {
+        if p.button(40., y, 145., "Friends", false) {
+            return Some(Choice::Friends);
+        }
+        if p.button(192., y, 145., "Contacts", false) {
             return Some(Choice::Contacts);
         }
         if p.confirm_button(40., y + 52., bw, "Sign out", "Again: sign out") {
@@ -177,7 +183,7 @@ pub(super) fn account_menu(
             y + 108.,
             400.,
             13.,
-            "Signing out forgets this persona and its contacts here, and gives this computer a new key.",
+            "Signing out forgets this persona and its contacts here, and gives this computer a new key: passes to your Keep stop working.",
             MINT,
         );
     } else {
@@ -497,44 +503,15 @@ fn contact_list(
     chosen
 }
 
-/// The lobby's contact picker: invite a contact into this internet room.
+/// The lobby's invite list: friends, each with Invite, into this internet room.
 pub(super) fn lobby_picker(
     p: &mut Panel<'_>,
     screen: Rect,
     base: f32,
     a: &AccountView,
-    code: &str,
+    _code: &str,
 ) -> Option<Choice> {
-    let invitable: Vec<ContactRow> = a
-        .contacts
-        .iter()
-        .filter(|c| c.may_invite)
-        .cloned()
-        .collect();
-    let chosen = contact_list(p, screen, base, &a.contacts, Some(code));
-    let left = screen.width() / p.scale - 380.;
-    if invitable.is_empty() {
-        para(
-            p,
-            left + 15.,
-            base + 500.,
-            330.,
-            13.,
-            "Only Kin and Kith can be invited. Share the room code with anyone else.",
-            PAPER,
-        );
-    } else {
-        para(
-            p,
-            left + 15.,
-            base + 500.,
-            330.,
-            13.,
-            "An invite reaches a contact you've played with before. For the rest, copy the room code and send it yourself.",
-            PAPER,
-        );
-    }
-    chosen
+    super::friends::lobby_friends(p, screen, base, a)
 }
 
 /// Invites waiting on Home, bottom right: join or dismiss.
@@ -719,32 +696,166 @@ pub(in crate::ui) mod tests {
         assert!(b.iter().any(|l| l == "My Signet"), "{b:?}");
     }
 
+    fn social() -> crate::ui::SocialView {
+        use crate::ui::{FriendRow, KeepRow, MetRow};
+        crate::ui::SocialView {
+            friends: vec![
+                FriendRow {
+                    name: "Sam Jones".into(),
+                    games: 3,
+                },
+                FriendRow {
+                    name: "Dee".into(),
+                    games: 0,
+                },
+            ],
+            met: vec![
+                MetRow {
+                    name: "Sam Jones".into(),
+                    friend: true,
+                },
+                MetRow {
+                    name: "Lee".into(),
+                    friend: false,
+                },
+            ],
+            hellos: vec!["Kit".into()],
+            room_code: Some("KMTRWX".into()),
+            keeps: vec![KeepRow {
+                name: "Sam Jones's Keep".into(),
+                when: "Last in yesterday".into(),
+            }],
+            passes: vec![
+                crate::passes::PassRow {
+                    id: "00".repeat(16),
+                    kind: crate::passes::Kind::Guest,
+                    label: None,
+                    who: "Guest pass · used by Lee".into(),
+                    state: "23 hours left".into(),
+                    live: true,
+                    link: Some(format!("pecking-order://keep/{}/{}", "ab".repeat(32), "cd".repeat(32))),
+                },
+                crate::passes::PassRow {
+                    id: "11".repeat(16),
+                    kind: crate::passes::Kind::Personal,
+                    label: Some("Dee".into()),
+                    who: "For Dee".into(),
+                    state: "Cancelled".into(),
+                    live: false,
+                    link: None,
+                },
+            ],
+            ..Default::default()
+        }
+    }
+
     #[test]
-    fn the_lobby_picker_invites_only_kin_and_kith_who_have_played() {
+    fn the_lobby_invites_friends_with_a_tap_and_offers_a_guest_pass() {
         let lobby = lobby();
         let mut s = shot(
             Page::Waiting,
             AccountView {
                 picker: true,
+                social: social(),
                 ..view()
             },
         );
         s.lobby = Some((&lobby, "KMTRWX"));
         let b = buttons(&mut s);
-        assert!(b.iter().any(|l| l == "Invite Sam"), "{b:?}");
-        assert!(
-            !b.iter().any(|l| l == "Invite Jo" || l == "Invite Pat"),
-            "{b:?}"
+        for want in ["Invite Sam Jones", "Invite Dee", "Show roster", "Guest pass"] {
+            assert!(b.iter().any(|l| l == want), "{want} missing from {b:?}");
+        }
+        // Closed, the lobby offers it (signed in, internet room), and Add
+        // friend for a rider met who isn't one yet.
+        let mut s = shot(
+            Page::Waiting,
+            AccountView {
+                social: social(),
+                ..view()
+            },
         );
-        assert!(b.iter().any(|l| l == "Show the roster"));
-        // Closed, the lobby offers it (signed in, internet room).
-        let mut s = shot(Page::Waiting, view());
         s.lobby = Some((&lobby, "KMTRWX"));
-        assert!(buttons(&mut s).iter().any(|l| l == "Invite a contact"));
-        // Signed out: no picker.
+        let b = buttons(&mut s);
+        assert!(b.iter().any(|l| l == "Invite friends"), "{b:?}");
+        assert_eq!(b.iter().filter(|l| *l == "Add friend").count(), 1, "{b:?}");
+        // Signed out: no friends, but a guest pass still works.
         let mut s = shot(Page::Waiting, AccountView::default());
         s.lobby = Some((&lobby, "KMTRWX"));
-        assert!(!buttons(&mut s).iter().any(|l| l == "Invite a contact"));
+        let b = buttons(&mut s);
+        assert!(!b.iter().any(|l| l == "Invite friends" || l == "Add friend"), "{b:?}");
+        assert!(b.iter().any(|l| l == "Copy a guest pass"), "{b:?}");
+    }
+
+    #[test]
+    fn the_results_offer_add_friend_for_riders_met() {
+        let a = AccountView {
+            social: social(),
+            ..view()
+        };
+        let b = buttons(&mut shot(Page::Results, a));
+        assert_eq!(b.iter().filter(|l| *l == "Add friend").count(), 1, "{b:?}");
+        // Signed out, the card is not shown.
+        let a = AccountView {
+            social: social(),
+            ..Default::default()
+        };
+        let b = buttons(&mut shot(Page::Results, a));
+        assert!(!b.iter().any(|l| l == "Add friend"), "{b:?}");
+    }
+
+    #[test]
+    fn the_friends_page_invites_passes_and_links() {
+        let a = AccountView {
+            social: social(),
+            ..view()
+        };
+        let b = buttons(&mut shot(Page::Friends, a));
+        for want in [
+            "Invite Sam Jones",
+            "Pass Sam Jones",
+            "Remove Sam Jones",
+            "Make a friend link",
+            "Open",
+            "Add",
+            "Decline",
+            "Back",
+        ] {
+            assert!(b.iter().any(|l| l == want), "{want} missing from {b:?}");
+        }
+        // Not hosting an internet room: no Invite.
+        let mut social = social();
+        social.room_code = None;
+        let b = buttons(&mut shot(
+            Page::Friends,
+            AccountView {
+                social,
+                ..view()
+            },
+        ));
+        assert!(!b.iter().any(|l| l.starts_with("Invite")), "{b:?}");
+        // Signed out: sign in first.
+        let b = buttons(&mut shot(Page::Friends, AccountView::default()));
+        assert!(b.iter().any(|l| l == "Sign in"), "{b:?}");
+    }
+
+    #[test]
+    fn my_keeps_rejoins_and_the_passes_page_cancels() {
+        let a = AccountView {
+            social: social(),
+            ..view()
+        };
+        let b = buttons(&mut shot(Page::Keeps, a.clone()));
+        for want in ["Join Sam Jones's Keep", "Forget Sam Jones's Keep", "Passes to my Keep", "Back"] {
+            assert!(b.iter().any(|l| l == want), "{want} missing from {b:?}");
+        }
+        let b = buttons(&mut shot(Page::Passes, a));
+        for want in ["New guest pass", "Copy Guest pass · used by Lee", "Cancel Guest pass · used by Lee", "Clear old passes"] {
+            assert!(b.iter().any(|l| l == want), "{want} missing from {b:?}");
+        }
+        assert!(!b.iter().any(|l| l.contains("For Dee") && l.starts_with("Copy")), "a cancelled pass has no link");
+        // Signed out, My Keeps works the same: passes need no sign-in.
+        let b = buttons(&mut shot(Page::Keeps, AccountView::default()));
+        assert!(b.iter().any(|l| l == "Passes to my Keep"), "{b:?}");
     }
 
     #[test]
@@ -848,10 +959,63 @@ pub(in crate::ui) mod tests {
                 Page::Waiting,
                 AccountView {
                     picker: true,
+                    social: social(),
                     ..view()
                 },
             ),
             ("settings", Page::Settings, view()),
+            (
+                "friends",
+                Page::Friends,
+                AccountView {
+                    social: social(),
+                    ..view()
+                },
+            ),
+            (
+                "friend-link-open",
+                Page::FriendLink,
+                AccountView {
+                    social: crate::ui::SocialView {
+                        link_opened: Some("Alex Rider".into()),
+                        ..social()
+                    },
+                    ..view()
+                },
+            ),
+            (
+                "my-keeps",
+                Page::Keeps,
+                AccountView {
+                    social: social(),
+                    ..view()
+                },
+            ),
+            (
+                "keep-passes",
+                Page::Passes,
+                AccountView {
+                    social: social(),
+                    ..view()
+                },
+            ),
+            (
+                "lobby-met",
+                Page::Waiting,
+                AccountView {
+                    roster_names: BTreeMap::from([(2, "Lee".into())]),
+                    social: social(),
+                    ..view()
+                },
+            ),
+            (
+                "results-met",
+                Page::Results,
+                AccountView {
+                    social: social(),
+                    ..view()
+                },
+            ),
         ];
         let mut shots: Vec<_> = pages
             .into_iter()

@@ -41,6 +41,8 @@ mod garage;
 use garage::garage_menu;
 pub mod account;
 pub use account::{AccountView, ContactRow, InviteRow};
+pub mod friends;
+pub use friends::{FriendRow, KeepRow, MetRow, SocialView};
 pub mod relays;
 pub use relays::RelaysView;
 const PICKUP_MARKER_HEIGHT: f32 = 1.65;
@@ -76,6 +78,14 @@ pub enum Page {
     Contacts,
     /// The player's Nostr relays.
     Relays,
+    /// Friends: the played-with book and friend links.
+    Friends,
+    /// A friend link opened here: send your details?
+    FriendLink,
+    /// My Keeps: Keeps this player can rejoin.
+    Keeps,
+    /// The passes this player's own Keep gives out.
+    Passes,
 }
 #[derive(Copy, Clone, PartialEq)]
 pub enum Choice {
@@ -201,6 +211,34 @@ pub enum Choice {
     RelayRestore,
     RelayCheck,
     DismissInvite(usize),
+    /// The Friends page.
+    Friends,
+    /// Make a friend link to copy.
+    ShareFriendLink,
+    /// Open the friend link in the paste field.
+    OpenFriendLink,
+    /// Send your details to the friend link's owner.
+    SendFriendHello,
+    AcceptHello(usize),
+    DeclineHello(usize),
+    /// Add the rider at this place on the "Riders you met" card.
+    AddFriend(usize),
+    /// Invite the friend at this place into the hosted internet room.
+    InviteFriend(usize),
+    /// Give the friend at this place a personal pass, and copy it.
+    PassForFriend(usize),
+    RemoveFriend(usize),
+    /// My Keeps.
+    Keeps,
+    JoinKeep(usize),
+    ForgetKeep(usize),
+    /// The passes page.
+    Passes,
+    NewGuestPass,
+    RevokePass(usize),
+    ClearPasses,
+    /// In the lobby: make a guest pass and copy its link.
+    LobbyGuestPass,
     Home,
     Rematch,
 }
@@ -1503,6 +1541,10 @@ pub fn paint(ui: &mut Ui, m: Menu<'_>) -> Option<Choice> {
                 Page::Account => "MY SIGNET",
                 Page::Contacts => "CONTACTS",
                 Page::Relays => "RELAYS",
+                Page::Friends => "FRIENDS",
+                Page::FriendLink => "FRIEND LINK",
+                Page::Keeps => "MY KEEPS",
+                Page::Passes => "KEEP PASSES",
                 Page::Waiting => "ROOM LOBBY",
                 Page::Results if m.heat => "HEAT COMPLETE",
                 Page::Results => "MATCH COMPLETE",
@@ -2009,6 +2051,14 @@ pub fn paint(ui: &mut Ui, m: Menu<'_>) -> Option<Choice> {
                 Page::Relays => {
                     return relays::relays_menu(&mut p, screen, base, m.relay_view, m.relay_input);
                 }
+                Page::Friends => {
+                    return friends::friends_menu(&mut p, screen, base, m.account, m.address);
+                }
+                Page::FriendLink => return friends::friend_link_menu(&mut p, base, m.account),
+                Page::Keeps => {
+                    return friends::keeps_menu(&mut p, screen, base, m.account, m.address);
+                }
+                Page::Passes => return friends::passes_menu(&mut p, screen, base, m.account),
                 Page::Join => {
                     if m.rooms.is_empty() {
                         p.text(
@@ -2059,7 +2109,7 @@ pub fn paint(ui: &mut Ui, m: Menu<'_>) -> Option<Choice> {
                         40.,
                         base + 341.,
                         15.,
-                        "Type an internet room's code, or paste a LAN invite.",
+                        "Type a room code, or paste a pass link or LAN invite.",
                         PAPER,
                         false,
                     );
@@ -2073,6 +2123,8 @@ pub fn paint(ui: &mut Ui, m: Menu<'_>) -> Option<Choice> {
                     let typed_code = peck_session::room_code(m.address).is_some();
                     let join = if typed_code {
                         "Join by code"
+                    } else if crate::keeps::pass_in_text(m.address).is_some() {
+                        "Join with pass"
                     } else {
                         "Join with invite"
                     };
@@ -2082,10 +2134,13 @@ pub fn paint(ui: &mut Ui, m: Menu<'_>) -> Option<Choice> {
                     if p.button(40., base + 431., bw, join, true) || entered {
                         return Some(Choice::Address);
                     }
-                    if p.button(40., base + 490., 171., "Relays", false) {
+                    if p.button(40., base + 528., 145., "Relays", false) {
                         return Some(Choice::Relays);
                     }
-                    if p.button(40., base + 549., bw, "Main menu", false) {
+                    if p.button(192., base + 528., 145., "My Keeps", false) {
+                        return Some(Choice::Keeps);
+                    }
+                    if p.button(40., base + 578., bw, "Main menu", false) {
                         return Some(Choice::Home);
                     }
                 }
@@ -2101,7 +2156,7 @@ pub fn paint(ui: &mut Ui, m: Menu<'_>) -> Option<Choice> {
                                 return Some(c);
                             }
                         } else {
-                            room_roster(
+                            let bottom = room_roster(
                                 &p,
                                 screen,
                                 base,
@@ -2109,6 +2164,12 @@ pub fn paint(ui: &mut Ui, m: Menu<'_>) -> Option<Choice> {
                                 m.lobby_rider,
                                 &m.account.roster_names,
                             );
+                            let left = screen.width() / p.scale - 304.;
+                            if let (_, Some(c)) =
+                                friends::met_card(&mut p, left, bottom + 10., 280., m.account)
+                            {
+                                return Some(c);
+                            }
                         }
                         p.announce(
                             p.rect(40., base + 151., bw, 92.),
@@ -2179,14 +2240,33 @@ pub fn paint(ui: &mut Ui, m: Menu<'_>) -> Option<Choice> {
                     if let Some((address, invite)) = m.invite {
                         room_invite(&mut p, base + 376., bw, address, invite);
                     }
-                    if hosting && m.room_code.is_some() && m.account.name.is_some() {
-                        let label = if m.account.picker {
-                            "Show the roster"
-                        } else {
-                            "Invite a contact"
+                    if hosting && m.room_code.is_some() {
+                        let half = (bw - 8.) / 2.;
+                        if m.account.name.is_some() {
+                            let label = if m.account.picker {
+                                "Show roster"
+                            } else {
+                                "Invite friends"
+                            };
+                            if p.button(40., base + 446., half, label, false) {
+                                return Some(Choice::InvitePicker);
+                            }
+                        }
+                        let ctx = p.ui.ctx().clone();
+                        let id = egui::Id::new("lobby pass copied");
+                        let now = ctx.input(|i| i.time);
+                        let copied = ctx
+                            .data(|d| d.get_temp::<f64>(id))
+                            .is_some_and(|at| now - at < 2.);
+                        let (x, w, label) = match (m.account.name.is_some(), copied) {
+                            (true, false) => (48. + half, half, "Guest pass"),
+                            (true, true) => (48. + half, half, "Copied"),
+                            (false, false) => (40., bw, "Copy a guest pass"),
+                            (false, true) => (40., bw, "Guest pass copied"),
                         };
-                        if p.button(40., base + 446., bw, label, false) {
-                            return Some(Choice::InvitePicker);
+                        if p.button(x, base + 446., w, label, false) {
+                            ctx.data_mut(|d| d.insert_temp(id, now));
+                            return Some(Choice::LobbyGuestPass);
                         }
                     }
                     if let Some(notice) = m
@@ -2204,7 +2284,13 @@ pub fn paint(ui: &mut Ui, m: Menu<'_>) -> Option<Choice> {
                     } else {
                         "Cancel"
                     };
-                    if p.button(40., base + 497., bw, back, false) {
+                    // An internet room's host can see and cancel its passes.
+                    let passes = hosting && m.room_code.is_some();
+                    let back_w = if passes { (bw - 8.) / 2. } else { bw };
+                    if passes && p.button(48. + back_w, base + 497., back_w, "Passes", false) {
+                        return Some(Choice::Passes);
+                    }
+                    if p.button(40., base + 497., back_w, back, false) {
                         return Some(if hosting {
                             Choice::Home
                         } else {
@@ -2663,6 +2749,10 @@ pub fn paint(ui: &mut Ui, m: Menu<'_>) -> Option<Choice> {
                     if p.button(40., base + 397. + shift, bw, "Main menu", false) {
                         return Some(Choice::Home);
                     }
+                    let met_y = base + if m.replay_available { 510. } else { 454. } + shift;
+                    if let (_, Some(c)) = friends::met_card(&mut p, 40., met_y, bw, m.account) {
+                        return Some(c);
+                    }
                 }
                 Page::TrainingDone => {
                     if let Some(choice) = training::complete(&mut p, base, m.training, bw) {
@@ -2675,7 +2765,7 @@ pub fn paint(ui: &mut Ui, m: Menu<'_>) -> Option<Choice> {
     }
     if !m.status.is_empty() {
         let (r, size, color) = if m.page == Page::Join {
-            (p.rect(40., base + 482., 385., 64.), 16., ORANGE)
+            (p.rect(40., base + 476., 400., 50.), 15., ORANGE)
         } else {
             (p.rect(38., h - 65., width - 70., 58.), 13., MINT)
         };
@@ -2787,7 +2877,7 @@ fn room_roster(
     riders: &[peck_session::LobbyRider],
     local: Option<u64>,
     personas: &std::collections::BTreeMap<u64, String>,
-) {
+) -> f32 {
     let left = screen.width() / p.scale - 304.;
     let shown = riders.len().min(16);
     let extra = usize::from(riders.len() > shown);
@@ -2836,6 +2926,7 @@ fn room_roster(
             false,
         );
     }
+    base + 146. + height
 }
 
 /// An internet room's code, large, with how many relays carry it.

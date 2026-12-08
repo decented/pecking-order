@@ -16,7 +16,7 @@ use std::sync::Arc;
 
 use decented_signet::relay::FakeNetwork;
 use decented_signet::{
-    Contact, ContactsPairing, ContactsSync, Invite, InviteInbox, InvitePayload, PairingEvent,
+    Contact, ContactsPairing, FriendEvent, FriendHello, FriendLink, ContactsSync, Invite, InviteInbox, InvitePayload, PairingEvent,
     PersonaInfo, PlayedWithEntry, RUNTIME_KEY_USED, SignIn, SignInEvent, Signet, SignetConfig,
     Task, verify_attestation,
 };
@@ -117,6 +117,44 @@ pub struct Account {
     names: HashMap<PublicKey, String>,
     lookups: Vec<PublicKey>,
     lookup: Option<(PublicKey, Task<Option<String>>)>,
+    /// Friend-link work under way: adding a hello's sender, sending ours.
+    friend_tasks: Vec<FriendTask>,
+}
+
+enum FriendTask {
+    Accept(Task<Result<PlayedWithEntry, String>>),
+    Send(Task<Result<(), String>>),
+}
+
+/// The scheme and host of a friend link this game shares.
+pub const FRIEND_LINK_PREFIX: &str = "pecking-order://friend";
+
+/// The line a copied friend link carries.
+pub fn friend_copy_line(link: &FriendLink) -> String {
+    format!(
+        "Ride with me in Pecking Order: {}",
+        link.encode(FRIEND_LINK_PREFIX)
+    )
+}
+
+/// A friend link in pasted text (the link alone or the whole line), or why not.
+pub fn friend_link_in(text: &str, now: u64) -> Result<FriendLink, &'static str> {
+    use decented_signet::FriendLinkError as E;
+    if text.len() > 8192 {
+        return Err("That doesn't look like a friend link.");
+    }
+    FriendLink::find_in(text, now).map_err(|e| match e {
+        E::NotFound => "No friend link found there.",
+        E::Expired => "That friend link has expired.",
+        _ => "That friend link isn't valid.",
+    })
+}
+
+/// Is this launch argument a friend link (good or not)?
+pub fn is_friend_link(arg: &str) -> bool {
+    arg.trim()
+        .to_ascii_lowercase()
+        .starts_with(FRIEND_LINK_PREFIX)
 }
 
 fn signet_config(dir: &Path, relays: &[String], signin_relays: &[String]) -> SignetConfig {
@@ -251,6 +289,7 @@ impl Account {
             names: HashMap::new(),
             lookups: Vec::new(),
             lookup: None,
+            friend_tasks: Vec::new(),
         };
         a.publish_inbox_relays();
         if a.signed_in() {
@@ -609,9 +648,191 @@ impl Account {
         decented_signet::contacts::short_npub(persona)
     }
 
-    /// Note a shared match with each signed-in rider (their attestation
-    /// verified), so they can be invited later.
+    /// This install's runtime public key: what a Keep pass names when this
+    /// player hosts. Kept in the data folder; signing out makes a new one.
+    pub fn runtime_key(&self) -> [u8; 32] {
+        self.identity.pubkey().to_bytes()
+    }
+
+    /// The key to join a Keep as: the signed-in one with its attestation, else
+    /// this install's own (never a throwaway: a pass belongs to the first
+    /// player who uses it, and they must be the same player next time).
+    pub fn identity_for_keep(&self) -> Identity {
+        self.identity_for_play()
+            .unwrap_or_else(|| self.identity.clone())
+    }
+
+    /// Note a shared match with each signed-in rider who is already a friend
+    /// (in the played-with book) or a My Signet contact. Everyone else is
+    /// added only with Add friend.
     pub fn record_played_with(&mut self, peers: &[PeerPersona]) {
+        let known: Vec<PeerPersona> = peers
+            .iter()
+            .filter(|p| {
+                verify_peer(p).is_some_and(|info| {
+                    self.is_friend(&info.persona) || self.is_contact(&info.persona)
+                })
+            })
+            .cloned()
+            .collect();
+        self.record(&known);
+    }
+
+    fn is_contact(&self, persona: &PublicKey) -> bool {
+        self.signet.contact_book().is_some_and(|b| {
+            b.all()
+                .iter()
+                .any(|c| !c.blocked && c.identities.contains(persona))
+        })
+    }
+
+    /// In the played-with book: a friend this game can invite.
+    pub fn is_friend(&self, persona: &PublicKey) -> bool {
+        self.signet
+            .played_with()
+            .is_some_and(|b| b.by_persona(persona).is_some())
+    }
+
+    /// Add a rider met in a room as a friend: they go in the played-with
+    /// book, so you can invite them. Their game lets your invites in once
+    /// they have added you too.
+    pub fn add_friend(&mut self, peer: &PeerPersona) -> Result<String, String> {
+        if !self.signed_in() {
+            return Err("Sign in with My Signet to add friends.".into());
+        }
+        let info = verify_peer(peer).ok_or("That rider isn't signed in with My Signet.")?;
+        if self.signet.persona() == Some(info.persona) {
+            return Err("That's you.".into());
+        }
+        self.record(std::slice::from_ref(peer));
+        if !self.is_friend(&info.persona) {
+            return Err("Couldn't add them. Try again after the next match.".into());
+        }
+        let name = self.name_of(&info.persona);
+        self.notice = Some(format!(
+            "{} added. Invites reach them once they've added you too.",
+            clean(&name)
+        ));
+        Ok(name)
+    }
+
+    /// Take a friend out of the played-with book.
+    pub fn remove_friend(&mut self, persona_hex: &str) {
+        if let (Some(book), Ok(pk)) = (
+            self.signet.played_with(),
+            PublicKey::from_hex(persona_hex),
+        ) {
+            let _ = book.forget(&pk);
+        }
+    }
+
+    /// Invite a friend from the book into this internet room, by its code.
+    pub fn invite_friend(
+        &mut self,
+        entry: &PlayedWithEntry,
+        host_name: &str,
+        code: &str,
+    ) -> Result<(), String> {
+        if entry.persona_key().is_some_and(|k| self.is_blocked(&k)) {
+            return Err("My Signet doesn't let this game invite them.".into());
+        }
+        let name = friend_label(entry);
+        let payload = InvitePayload {
+            host_name: host_name.into(),
+            code: code.into(),
+            expires_at: unix_now() + INVITE_LIFETIME_SECS,
+        };
+        self.sends
+            .push((name.clone(), self.signet.send_invite(entry, payload)));
+        self.notice = Some(format!("Sending the invite to {name}…"));
+        Ok(())
+    }
+
+    fn is_blocked(&self, persona: &PublicKey) -> bool {
+        self.signet.contact_book().is_some_and(|b| {
+            b.all()
+                .iter()
+                .any(|c| c.blocked && c.identities.contains(persona))
+        })
+    }
+
+    // ── Friend links (friend-link-kit, as Twang Thang) ──
+
+    /// A new friend link to this install, as the line to copy.
+    pub fn create_friend_link(&mut self) -> Result<String, String> {
+        let link = self.signet.create_friend_link()?;
+        Ok(friend_copy_line(&link))
+    }
+
+    /// The name a friend link's hello carries for you.
+    pub fn friend_name(&self) -> Option<String> {
+        self.signet.friend_name()
+    }
+
+    /// Send your details to the owner of `link`.
+    pub fn use_friend_link(&mut self, link: &FriendLink) -> Result<(), String> {
+        if link.to == self.identity.pubkey() {
+            return Err("That's your own friend link.".into());
+        }
+        if !self.attested() {
+            return Err("Sign in with My Signet first.".into());
+        }
+        self.friend_tasks
+            .push(FriendTask::Send(self.signet.use_friend_link(link)));
+        self.notice = Some("Sending…".into());
+        Ok(())
+    }
+
+    /// People who used one of your friend links and wait for Add or Decline.
+    pub fn friend_hellos(&self) -> Vec<FriendHello> {
+        self.signet.friend_hellos()
+    }
+
+    pub fn accept_hello(&mut self, id: &str) {
+        self.friend_tasks
+            .push(FriendTask::Accept(self.signet.accept_hello(id)));
+    }
+
+    pub fn decline_hello(&mut self, id: &str) {
+        self.signet.decline_hello(id);
+    }
+
+    fn poll_friends(&mut self) {
+        let mut i = 0;
+        while i < self.friend_tasks.len() {
+            let line = match &self.friend_tasks[i] {
+                FriendTask::Accept(t) => t.poll().map(|r| match r {
+                    Ok(e) => format!("{} added.", friend_label(&e)),
+                    Err(e) => e,
+                }),
+                FriendTask::Send(t) => t.poll().map(|r| match r {
+                    Ok(()) => "Sent. You'll be friends once they add you.".to_string(),
+                    Err(e) => format!("Couldn't send: {e}"),
+                }),
+            };
+            match line {
+                Some(l) => {
+                    self.friend_tasks.remove(i);
+                    self.notice = Some(l);
+                }
+                None => i += 1,
+            }
+        }
+        for ev in self.signet.take_friend_events() {
+            match ev {
+                FriendEvent::Added { name, persona } => {
+                    let who = if name.is_empty() {
+                        decented_signet::contacts::short_npub(&persona)
+                    } else {
+                        clean(&name)
+                    };
+                    self.notice = Some(format!("{who} added you. You're friends now."));
+                }
+            }
+        }
+    }
+
+    fn record(&mut self, peers: &[PeerPersona]) {
         let Some(book) = self.signet.played_with() else {
             return;
         };
@@ -700,6 +921,7 @@ impl Account {
     pub fn poll(&mut self) {
         self.poll_sign_in();
         self.poll_pairing();
+        self.poll_friends();
         self.reopen_if_idle();
         if let Some(t) = &self.profile_task
             && t.poll().is_some()
@@ -785,6 +1007,17 @@ pub fn verify_peer(peer: &PeerPersona) -> Option<PersonaInfo> {
     let att = peer.attestation.as_deref()?;
     let runtime = PublicKey::from_slice(&peer.pubkey).ok()?;
     verify_attestation(APP_ID, att.as_bytes(), &runtime, unix_now()).ok()
+}
+
+/// A friend's name as the game shows it: the name they gave, else the short npub.
+pub fn friend_label(entry: &PlayedWithEntry) -> String {
+    if !entry.name.trim().is_empty() {
+        return clean(&entry.name);
+    }
+    entry
+        .persona_key()
+        .map(|k| decented_signet::contacts::short_npub(&k))
+        .unwrap_or_else(|| "A friend".into())
 }
 
 /// The verified persona names of a room's riders, by rider id.
@@ -973,38 +1206,152 @@ mod tests {
         let _ = std::fs::remove_dir_all(&d);
     }
 
+    fn shown(a: &Account) -> PeerPersona {
+        let id = a.identity_for_play().unwrap();
+        PeerPersona {
+            pubkey: id.pubkey().to_bytes(),
+            attestation: id.attestation().map(str::to_owned),
+            inbox_relays: vec![FAKE_RELAY.into()],
+        }
+    }
+
     #[test]
-    fn a_shared_match_with_a_signed_in_rider_goes_in_the_played_with_book() {
+    fn add_friend_puts_a_rider_in_the_book_and_only_friends_count_matches() {
         let net = FakeNetwork::new();
         let (d1, d2) = (dir("book-a"), dir("book-b"));
         let mut alex = Account::with_fake_network(&d1, net.clone(), Some("Alex"));
         let mut sam = Account::with_fake_network(&d2, net.clone(), Some("Sam"));
         sign_in(&mut alex, false);
         sign_in(&mut sam, false);
-        let sam_id = sam.identity_for_play().unwrap();
-        let peer = PeerPersona {
-            pubkey: sam_id.pubkey().to_bytes(),
-            attestation: sam_id.attestation().map(str::to_owned),
-            inbox_relays: vec!["wss://nos.lol".into()],
-        };
-        // A rider with no attestation is skipped.
+        let peer = shown(&sam);
         let anon = PeerPersona {
             pubkey: Identity::ephemeral().pubkey().to_bytes(),
             ..Default::default()
         };
-        alex.record_played_with(&[peer.clone(), anon]);
+        // A shared match alone adds nobody: friends are added with a tap.
+        alex.record_played_with(&[peer.clone(), anon.clone()]);
+        assert!(alex.played_with().is_empty());
+        // A rider with no My Signet note, or yourself, can't be added.
+        assert!(alex.add_friend(&anon).is_err());
+        assert_eq!(alex.add_friend(&shown(&alex)), Err("That's you.".into()));
+        // Add friend: in the book, so an invite can reach them.
+        alex.add_friend(&peer).expect("added");
         let book = alex.played_with();
         assert_eq!(book.len(), 1);
-        assert_eq!(
-            book[0].persona_key(),
-            Some(fake_signer::persona_keys("Sam").public_key())
-        );
-        assert_eq!(book[0].games, 1);
+        let sam_persona = fake_signer::persona_keys("Sam").public_key();
+        assert_eq!(book[0].persona_key(), Some(sam_persona));
+        assert!(alex.is_friend(&sam_persona));
+        let games = book[0].games;
+        // From now on each shared match counts.
+        alex.record_played_with(&[peer.clone()]);
+        assert_eq!(alex.played_with()[0].games, games + 1);
         let names = roster_names(&mut alex, &BTreeMap::from([(3, peer)]));
         assert!(names.contains_key(&3));
+        // Remove takes them out again.
+        alex.remove_friend(&sam_persona.to_hex());
+        assert!(alex.played_with().is_empty());
+        // Signed out, nobody can be added.
+        sam.sign_out();
+        assert!(sam.add_friend(&shown(&alex)).is_err());
         for d in [d1, d2] {
             let _ = std::fs::remove_dir_all(&d);
         }
+    }
+
+    #[test]
+    fn friends_who_added_each_other_can_invite_each_other() {
+        let net = FakeNetwork::new();
+        let (d1, d2) = (dir("inv-a"), dir("inv-b"));
+        let mut alex = Account::with_fake_network(&d1, net.clone(), Some("Alex"));
+        let mut sam = Account::with_fake_network(&d2, net.clone(), Some("Sam"));
+        sign_in(&mut alex, false);
+        sign_in(&mut sam, false);
+        alex.add_friend(&shown(&sam)).unwrap();
+        sam.add_friend(&shown(&alex)).unwrap();
+        let entry = alex.played_with().remove(0);
+        alex.invite_friend(&entry, "Alex", "KMTRWX").unwrap();
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while sam.invites.is_empty() {
+            alex.poll();
+            sam.poll();
+            assert!(Instant::now() < deadline, "the invite never came");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(sam.invites[0].payload.code, "KMTRWX");
+        for d in [d1, d2] {
+            let _ = std::fs::remove_dir_all(&d);
+        }
+    }
+
+    #[test]
+    fn a_friend_link_makes_two_strangers_friends_after_a_tap_each() {
+        let net = FakeNetwork::new();
+        let (d1, d2) = (dir("fl-a"), dir("fl-b"));
+        let mut alex = Account::with_fake_network(&d1, net.clone(), Some("Alex"));
+        let mut sam = Account::with_fake_network(&d2, net.clone(), Some("Sam"));
+        sign_in(&mut alex, false);
+        sign_in(&mut sam, false);
+        let line = alex.create_friend_link().expect("a link");
+        let link = friend_link_in(&line, unix_now()).unwrap();
+        // Your own link is refused.
+        assert!(alex.use_friend_link(&link).is_err());
+        sam.use_friend_link(&link).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while alex.friend_hellos().is_empty() {
+            alex.poll();
+            sam.poll();
+            assert!(Instant::now() < deadline, "the hello never came");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        // Nothing is added before the tap.
+        assert!(alex.played_with().is_empty());
+        let id = alex.friend_hellos()[0].id.clone();
+        alex.accept_hello(&id);
+        let sam_persona = fake_signer::persona_keys("Sam").public_key();
+        let alex_persona = fake_signer::persona_keys("Alex").public_key();
+        while !(alex.is_friend(&sam_persona) && sam.is_friend(&alex_persona)) {
+            alex.poll();
+            sam.poll();
+            assert!(Instant::now() < deadline, "not friends both ways");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(alex.played_with()[0].games, 0, "added by link, not played yet");
+        for d in [d1, d2] {
+            let _ = std::fs::remove_dir_all(&d);
+        }
+    }
+
+    #[test]
+    fn a_keep_is_joined_as_the_installs_own_key_signed_in_or_not() {
+        let d = dir("keepkey");
+        let net = FakeNetwork::new();
+        let a = Account::with_fake_network(&d, net, Some("Alex"));
+        let before = a.identity_for_keep().pubkey();
+        assert_eq!(before.to_bytes(), a.runtime_key(), "not a throwaway key");
+        drop(a);
+        let a = Account::with_fake_network(&d, FakeNetwork::new(), Some("Alex"));
+        assert_eq!(a.runtime_key(), before.to_bytes(), "the same key after a restart");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn friend_links_are_found_and_named() {
+        let now = unix_now();
+        let link = FriendLink::new(
+            nostr::Keys::generate().public_key(),
+            vec!["wss://r.example".into()],
+            APP_ID,
+            now,
+            7 * 86_400,
+        )
+        .unwrap();
+        let line = friend_copy_line(&link);
+        assert!(line.starts_with("Ride with me in Pecking Order: pecking-order://friend#"));
+        assert_eq!(friend_link_in(&line, now).unwrap(), link);
+        assert!(is_friend_link(&link.encode(FRIEND_LINK_PREFIX)));
+        assert!(!is_friend_link("pecking-order://keep/ab"));
+        assert_eq!(friend_link_in("nothing", now), Err("No friend link found there."));
+        assert_eq!(friend_link_in(&line, link.exp), Err("That friend link has expired."));
     }
 
     #[test]

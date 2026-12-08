@@ -1,0 +1,503 @@
+//! Friends and Keeps: the Friends page (the played-with book, friend links),
+//! the "Riders you met" card on the results and in the lobby, My Keeps (the
+//! Keeps this player can rejoin) and the passes this player's own Keep gives
+//! out. Everything comes from [`SocialView`], built each frame.
+
+use super::account::{AccountView, para};
+use super::*;
+
+/// A friend: someone in the played-with book.
+#[derive(Clone, Debug, PartialEq)]
+pub struct FriendRow {
+    pub name: String,
+    /// Shared matches (0: added by a friend link, not played yet).
+    pub games: u32,
+}
+
+/// A signed-in rider in this room or match.
+#[derive(Clone, Debug, PartialEq)]
+pub struct MetRow {
+    pub name: String,
+    /// Already a friend.
+    pub friend: bool,
+}
+
+/// A saved Keep, as My Keeps lists it.
+#[derive(Clone, Debug, PartialEq)]
+pub struct KeepRow {
+    pub name: String,
+    /// "joined 2 days ago".
+    pub when: String,
+}
+
+/// What the Friends and Keeps pages show this frame.
+#[derive(Clone, Debug, Default)]
+pub struct SocialView {
+    pub friends: Vec<FriendRow>,
+    pub met: Vec<MetRow>,
+    /// Names of people who used one of your friend links, waiting for Add.
+    pub hellos: Vec<String>,
+    /// The friend link you just made, as the line to copy.
+    pub friend_link: Option<String>,
+    /// A friend link opened here: the name they would see.
+    pub link_opened: Option<String>,
+    /// The hosted internet room's code: friends can be invited to it.
+    pub room_code: Option<String>,
+    pub keeps: Vec<KeepRow>,
+    pub passes: Vec<crate::passes::PassRow>,
+    /// Passes are off (invites.json can't be read): why.
+    pub passes_problem: Option<String>,
+    /// The pass just made: its link, shown until the page is left.
+    pub pass_made: Option<String>,
+    /// One line about the last Keep action.
+    pub keep_notice: Option<String>,
+}
+
+/// A small button inside a list row.
+fn row_button(u: &mut egui::Ui, scale: f32, w: f32, label: &str, name: &str) -> bool {
+    let b = u.add_sized(
+        vec2(w, 26.) * scale,
+        egui::Button::new(egui::RichText::new(label).size(14. * scale)),
+    );
+    accessible_name(b.clone(), &format!("{label} {name}"));
+    b.clicked()
+}
+
+/// A button that asks to be pressed again before it acts.
+fn row_confirm(u: &mut egui::Ui, scale: f32, w: f32, id: egui::Id, label: &str, name: &str) -> bool {
+    let now = u.ctx().input(|i| i.time);
+    let armed = u
+        .ctx()
+        .data(|d| d.get_temp::<f64>(id))
+        .is_some_and(|at| now - at < 3.);
+    let text = if armed { "Again" } else { label };
+    let b = u.add_sized(
+        vec2(w, 26.) * scale,
+        egui::Button::new(egui::RichText::new(text).size(14. * scale)),
+    );
+    let said = if armed { format!("Again: {label} {name}") } else { format!("{label} {name}") };
+    accessible_name(b.clone(), &said);
+    if b.clicked() {
+        if armed {
+            u.ctx().data_mut(|d| d.remove::<f64>(id));
+            return true;
+        }
+        u.ctx().data_mut(|d| d.insert_temp(id, now));
+    }
+    false
+}
+
+/// A titled card on the right with a scrolling list; `row` draws each line
+/// and may pick a choice.
+fn list_card(
+    p: &mut Panel<'_>,
+    screen: Rect,
+    base: f32,
+    title: &str,
+    empty: &str,
+    rows: usize,
+    mut row: impl FnMut(&mut egui::Ui, usize, f32) -> Option<Choice>,
+) -> Option<Choice> {
+    let left = screen.width() / p.scale - 420.;
+    p.ui.painter()
+        .rect_filled(p.rect(left, base + 146., 396., 420.), 3., INK);
+    p.text(left + 15., base + 155., 21., title, MINT, true);
+    if rows == 0 {
+        para(p, left + 15., base + 190., 366., 15., empty, PAPER);
+        return None;
+    }
+    let list = p.rect(left + 10., base + 188., 380., 370.);
+    let scale = p.scale;
+    let mut chosen = None;
+    let mut child = p.ui.new_child(egui::UiBuilder::new().max_rect(list));
+    egui::ScrollArea::vertical()
+        .max_height(list.height())
+        .show(&mut child, |u| {
+            for i in 0..rows {
+                u.horizontal(|u| {
+                    u.set_min_height(30. * scale);
+                    if let Some(c) = row(u, i, scale) {
+                        chosen = Some(c);
+                    }
+                });
+            }
+        });
+    chosen
+}
+
+/// A name cell `w` wide, cut short when it doesn't fit.
+fn name_cell(u: &mut egui::Ui, scale: f32, w: f32, text: &str, color: Color32) {
+    let left = egui::Layout::left_to_right(egui::Align::Center);
+    let name = egui::RichText::new(text).size(16. * scale).color(color);
+    u.allocate_ui_with_layout(vec2(w, 26.) * scale, left, |u| {
+        u.set_width(w * scale);
+        u.add(egui::Label::new(name).truncate());
+    });
+}
+
+/// The Friends page.
+pub(super) fn friends_menu(
+    p: &mut Panel<'_>,
+    screen: Rect,
+    base: f32,
+    a: &AccountView,
+    paste: &mut String,
+) -> Option<Choice> {
+    let s = &a.social;
+    let bw = 297.;
+    let mut y = base + 150.;
+    if let Some(notice) = &a.notice {
+        y += para(p, 40., y, 400., 15., notice, ORANGE) + 10.;
+    }
+    if a.name.is_none() {
+        para(
+            p,
+            40.,
+            y,
+            400.,
+            16.,
+            "Sign in with My Signet to keep friends. After a match, add the riders you liked, then invite them to your rooms with a tap.",
+            PAPER,
+        );
+        if p.primary_button(40., y + 90., bw, "Sign in") {
+            return Some(Choice::Account);
+        }
+        if p.button(40., base + 570., bw, "Back", false) {
+            return Some(Choice::Back);
+        }
+        return None;
+    }
+    y += para(
+        p,
+        40.,
+        y,
+        400.,
+        15.,
+        "Add riders after a match, or send a friend link to someone you haven't played with yet. You can invite each other once you've both added each other.",
+        PAPER,
+    ) + 14.;
+    match &s.friend_link {
+        Some(line) => {
+            copy_line_button(p, 40., y, bw, "Copy my friend link", line);
+            y += 46.;
+            y += para(p, 40., y, 400., 13., "Lasts a week. Whoever opens it is asked to send you their details; you add them here.", MINT) + 10.;
+        }
+        None => {
+            if p.primary_button(40., y, bw, "Make a friend link") {
+                return Some(Choice::ShareFriendLink);
+            }
+            y += 56.;
+        }
+    }
+    p.text(40., y, 15., "GOT A FRIEND LINK?", MINT, true);
+    let field = p.ui.put(
+        p.rect(40., y + 22., 297., 32.),
+        egui::TextEdit::singleline(paste).hint_text("Paste it here"),
+    );
+    accessible_name(field, "Friend link");
+    if p.button(345., y + 22., 90., "Open", false) && !paste.trim().is_empty() {
+        return Some(Choice::OpenFriendLink);
+    }
+    y += 66.;
+    for (i, name) in s.hellos.iter().enumerate().take(3) {
+        p.text(40., y + 6., 15., &format!("{} wants to be friends", crate::account::clean(name)), PAPER, false);
+        if p.button_with_id(egui::Id::new(("hello add", i)), 40., y + 28., 140., "Add", true).clicked() {
+            return Some(Choice::AcceptHello(i));
+        }
+        if p.button_with_id(egui::Id::new(("hello no", i)), 190., y + 28., 140., "Decline", false).clicked() {
+            return Some(Choice::DeclineHello(i));
+        }
+        y += 74.;
+    }
+    let invite = s.room_code.is_some();
+    let chosen = list_card(
+        p,
+        screen,
+        base,
+        "FRIENDS",
+        "No friends yet. After a match, Add friend puts a signed-in rider here.",
+        s.friends.len(),
+        |u, i, scale| {
+            let f = &s.friends[i];
+            name_cell(u, scale, 150., &crate::account::clean(&f.name), PAPER);
+            let games = match f.games {
+                0 => "new".to_owned(),
+                1 => "1 match".to_owned(),
+                n => format!("{n} matches"),
+            };
+            u.allocate_ui_with_layout(vec2(70., 26.) * scale, egui::Layout::left_to_right(egui::Align::Center), |u| {
+                u.set_width(70. * scale);
+                u.label(egui::RichText::new(games).size(13. * scale).color(MINT));
+            });
+            if invite && row_button(u, scale, 60., "Invite", &f.name) {
+                return Some(Choice::InviteFriend(i));
+            }
+            if row_button(u, scale, 50., "Pass", &f.name) {
+                return Some(Choice::PassForFriend(i));
+            }
+            if row_confirm(u, scale, 60., egui::Id::new(("unfriend", i)), "Remove", &f.name) {
+                return Some(Choice::RemoveFriend(i));
+            }
+            None
+        },
+    );
+    if chosen.is_some() {
+        return chosen;
+    }
+    if p.button(40., base + 570., bw, "Back", false) {
+        return Some(Choice::Back);
+    }
+    None
+}
+
+/// A copy button whose label says when it has copied.
+pub(super) fn copy_line_button(p: &mut Panel<'_>, x: f32, y: f32, w: f32, label: &str, text: &str) {
+    let ctx = p.ui.ctx().clone();
+    let id = egui::Id::new(("copied", label, text.len()));
+    let now = ctx.input(|i| i.time);
+    let copied = ctx
+        .data(|d| d.get_temp::<f64>(id))
+        .is_some_and(|at| now - at < 2.);
+    if p.button_with_id(id, x, y, w, if copied { "Copied" } else { label }, true)
+        .clicked()
+    {
+        ctx.copy_text(text.to_owned());
+        ctx.data_mut(|d| d.insert_temp(id, now));
+    }
+}
+
+/// A friend link opened here: send your details so they can add you?
+pub(super) fn friend_link_menu(p: &mut Panel<'_>, base: f32, a: &AccountView) -> Option<Choice> {
+    let bw = 297.;
+    let mut y = base + 150.;
+    y += para(p, 40., y, 400., 18., "Friend link. Send your details so they can add you?", PAPER) + 14.;
+    let name = a
+        .social
+        .link_opened
+        .clone()
+        .unwrap_or_else(|| "Someone".into());
+    p.text(40., y, 13., "THEY WILL SEE", MINT, true);
+    p.text(40., y + 18., 26., &crate::account::clean(&name), ORANGE, true);
+    y += 64.;
+    if p.primary_button(40., y, bw, "Send") {
+        return Some(Choice::SendFriendHello);
+    }
+    if p.button(40., y + 52., bw, "Cancel", false) {
+        return Some(Choice::Back);
+    }
+    None
+}
+
+/// The signed-in riders of this room or match, each with Add friend.
+/// Returns the height used.
+pub(super) fn met_card(
+    p: &mut Panel<'_>,
+    x: f32,
+    y: f32,
+    w: f32,
+    a: &AccountView,
+) -> (f32, Option<Choice>) {
+    let rows = &a.social.met;
+    if rows.is_empty() || a.name.is_none() {
+        return (0., None);
+    }
+    let shown = rows.len().min(4);
+    let h = 30. + shown as f32 * 34.;
+    p.ui.painter().rect_filled(p.rect(x, y, w, h), 3., INK);
+    p.text(x + 12., y + 6., 14., "RIDERS YOU MET", MINT, true);
+    let mut chosen = None;
+    for (i, r) in rows.iter().enumerate().take(shown) {
+        let ry = y + 28. + i as f32 * 34.;
+        let name = crate::account::clean(&r.name);
+        p.text(x + 12., ry + 6., 16., &name, PAPER, false);
+        if r.friend {
+            p.text(x + w - 110., ry + 6., 15., "Friend", MINT, true);
+        } else if p
+            .button_with_id(egui::Id::new(("add friend", i)), x + w - 130., ry, 118., "Add friend", false)
+            .clicked()
+        {
+            chosen = Some(Choice::AddFriend(i));
+        }
+    }
+    (h, chosen)
+}
+
+/// My Keeps: the Keeps this player can go back to.
+pub(super) fn keeps_menu(
+    p: &mut Panel<'_>,
+    screen: Rect,
+    base: f32,
+    a: &AccountView,
+    paste: &mut String,
+) -> Option<Choice> {
+    let s = &a.social;
+    let bw = 297.;
+    let mut y = base + 150.;
+    if let Some(notice) = &s.keep_notice {
+        y += para(p, 40., y, 400., 15., notice, ORANGE) + 10.;
+    }
+    y += para(
+        p,
+        40.,
+        y,
+        400.,
+        15.,
+        "A Keep is a friend's game. Join one once with a pass link and it stays here: come back any time its host has an internet room open.",
+        PAPER,
+    ) + 14.;
+    p.text(40., y, 15., "GOT A PASS LINK?", MINT, true);
+    let field = p.ui.put(
+        p.rect(40., y + 22., 297., 32.),
+        egui::TextEdit::singleline(paste).hint_text("pecking-order://keep/…"),
+    );
+    accessible_name(field, "Pass link");
+    if p.button(345., y + 22., 90., "Join", true) && !paste.trim().is_empty() {
+        return Some(Choice::Address);
+    }
+    y += 70.;
+    if p.button(40., y, bw, "Passes to my Keep", false) {
+        return Some(Choice::Passes);
+    }
+    let chosen = list_card(
+        p,
+        screen,
+        base,
+        "MY KEEPS",
+        "None yet. Open a pass link a friend sent you, and their Keep is saved here.",
+        s.keeps.len(),
+        |u, i, scale| {
+            let k = &s.keeps[i];
+            u.vertical(|u| {
+                u.set_width(200. * scale);
+                u.add(egui::Label::new(egui::RichText::new(&k.name).size(16. * scale).color(PAPER)).truncate());
+                u.label(egui::RichText::new(&k.when).size(12. * scale).color(MINT));
+            });
+            if row_button(u, scale, 70., "Join", &k.name) {
+                return Some(Choice::JoinKeep(i));
+            }
+            if row_confirm(u, scale, 70., egui::Id::new(("forget keep", i)), "Forget", &k.name) {
+                return Some(Choice::ForgetKeep(i));
+            }
+            None
+        },
+    );
+    if chosen.is_some() {
+        return chosen;
+    }
+    if p.button(40., base + 570., bw, "Back", false) {
+        return Some(Choice::Back);
+    }
+    None
+}
+
+/// The passes this player's Keep gives out.
+pub(super) fn passes_menu(p: &mut Panel<'_>, screen: Rect, base: f32, a: &AccountView) -> Option<Choice> {
+    let s = &a.social;
+    let bw = 297.;
+    let mut y = base + 150.;
+    if let Some(problem) = &s.passes_problem {
+        y += para(
+            p,
+            40.,
+            y,
+            400.,
+            15.,
+            &format!("Passes are off: {problem}. Fix or move the file and restart."),
+            ORANGE,
+        ) + 10.;
+    } else if let Some(notice) = &s.keep_notice {
+        y += para(p, 40., y, 400., 15., notice, ORANGE) + 10.;
+    }
+    y += para(
+        p,
+        40.,
+        y,
+        400.,
+        15.,
+        "A pass lets someone into your internet rooms without a code, now and after a restart. A guest pass lasts a day and is for the first person who uses it. Cancel one and whoever it let in leaves.",
+        PAPER,
+    ) + 14.;
+    match &s.pass_made {
+        Some(link) => {
+            copy_line_button(p, 40., y, bw, "Copy the pass link", link);
+            y += 50.;
+        }
+        None => {
+            if p.primary_button(40., y, bw, "New guest pass") {
+                return Some(Choice::NewGuestPass);
+            }
+            y += 56.;
+        }
+    }
+    para(p, 40., y, 400., 13., "Passes work in internet rooms. To give a friend a pass of their own (30 days), use Pass on the Friends page.", MINT);
+    let chosen = list_card(
+        p,
+        screen,
+        base,
+        "PASSES",
+        "No passes yet.",
+        s.passes.len(),
+        |u, i, scale| {
+            let r = &s.passes[i];
+            let who = match &r.label {
+                Some(l) => format!("{l} · {}", r.who),
+                None => r.who.clone(),
+            };
+            u.vertical(|u| {
+                u.set_width(190. * scale);
+                u.add(egui::Label::new(egui::RichText::new(&who).size(15. * scale).color(if r.live { PAPER } else { MINT })).truncate());
+                u.label(egui::RichText::new(&r.state).size(12. * scale).color(MINT));
+            });
+            if let Some(link) = &r.link {
+                if row_button(u, scale, 64., "Copy", &who) {
+                    u.ctx().copy_text(link.clone());
+                }
+                if row_confirm(u, scale, 80., egui::Id::new(("revoke", i)), "Cancel", &who) {
+                    return Some(Choice::RevokePass(i));
+                }
+            }
+            None
+        },
+    );
+    if chosen.is_some() {
+        return chosen;
+    }
+    if s.passes.iter().any(|r| !r.live) && p.button(40., base + 518., bw, "Clear old passes", false) {
+        return Some(Choice::ClearPasses);
+    }
+    if p.button(40., base + 570., bw, "Back", false) {
+        return Some(Choice::Back);
+    }
+    None
+}
+
+/// The lobby's invite list: each friend with Invite, into this internet room.
+pub(super) fn lobby_friends(p: &mut Panel<'_>, screen: Rect, base: f32, a: &AccountView) -> Option<Choice> {
+    let s = &a.social;
+    let chosen = list_card(
+        p,
+        screen,
+        base,
+        "INVITE FRIENDS",
+        "No friends yet. Add riders after a match, or send a friend link from the Friends page. Anyone else: copy a guest pass or the room code.",
+        s.friends.len(),
+        |u, i, scale| {
+            let f = &s.friends[i];
+            name_cell(u, scale, 230., &crate::account::clean(&f.name), PAPER);
+            row_button(u, scale, 110., "Invite", &f.name).then_some(Choice::InviteFriend(i))
+        },
+    );
+    let left = screen.width() / p.scale - 420.;
+    if !s.friends.is_empty() {
+        para(
+            p,
+            left + 15.,
+            base + 520.,
+            366.,
+            13.,
+            "An invite reaches a friend who has added you too. Anyone else: copy a guest pass or the room code.",
+            PAPER,
+        );
+    }
+    chosen
+}

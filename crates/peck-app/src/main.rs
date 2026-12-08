@@ -22,16 +22,19 @@ mod garage;
 mod ghost;
 mod gpu;
 mod guest;
+mod keeps;
 #[cfg(test)]
 mod menu_art;
 mod pickups;
 mod practice_pace;
 mod profile;
+mod passes;
 mod progression;
 mod relays;
 mod rival_marker;
 mod rumble;
 mod scene;
+mod social;
 mod sound;
 mod spring_return;
 mod steering;
@@ -387,6 +390,8 @@ struct GameApp {
     roster_at: Option<Instant>,
     /// This match's riders went in the played-with book.
     played_recorded: bool,
+    /// Friends, My Keeps and this player's own Keep passes.
+    social: social::Social,
 }
 impl GameApp {
     fn new() -> Self {
@@ -405,6 +410,9 @@ impl GameApp {
             Some("--replay") => Some(Choice::OpenRecording),
             // My Signet's sign-in callback: open on the Account page.
             Some(link) if account::is_signin_link(link) => Some(Choice::Account),
+            // A pass to a friend's Keep, or a friend link.
+            Some(link) if keeps::is_pass_link(link) => Some(Choice::Address),
+            Some(link) if account::is_friend_link(link) => Some(Choice::OpenFriendLink),
             Some("--join") => Some(if args.len() >= 3 {
                 Choice::Address
             } else {
@@ -412,7 +420,14 @@ impl GameApp {
             }),
             _ => None,
         };
-        let address = if initial == Some(Choice::Address) {
+        let launched_link = matches!(initial, Some(Choice::Address | Choice::OpenFriendLink))
+            && args.len() == 2
+            && args[1].to_str().is_some_and(|a| {
+                keeps::is_pass_link(a) || account::is_friend_link(a)
+            });
+        let address = if launched_link {
+            args[1].to_string_lossy().into_owned()
+        } else if initial == Some(Choice::Address) {
             args.iter()
                 .skip(2)
                 .map(|arg| arg.to_string_lossy())
@@ -522,6 +537,7 @@ impl GameApp {
             roster_checked: Default::default(),
             roster_at: None,
             played_recorded: false,
+            social: social::Social::open(&data_dir()),
         }
     }
     fn set_page(&mut self, page: Page) {
@@ -1019,6 +1035,7 @@ impl GameApp {
                 }
                 self.invite_picker = false;
                 self.played_recorded = false;
+                self.social.new_room();
                 let host = DesktopHost::open_as(
                     &data_dir(),
                     Rules {
@@ -1032,6 +1049,7 @@ impl GameApp {
                     134,
                     self.settings.lan_online,
                     self.account.identity_for_play(),
+                    Some(self.social.passes.clone()),
                 )?;
                 self.link = Some(Link::Lan {
                     host: Some(Box::new(host)),
@@ -1071,6 +1089,15 @@ impl GameApp {
                 });
                 self.set_page(Page::Waiting);
             }
+            Choice::Address if keeps::pass_in_text(&self.address).is_some() => {
+                match keeps::pass_in_text(&self.address) {
+                    Some(keeps::Pass::Join { host_key, secret }) => {
+                        self.address.clear();
+                        self.join_keep(host_key, secret)?;
+                    }
+                    _ => return Err(keeps::NOT_A_PASS.into()),
+                }
+            }
             Choice::Address if peck_session::room_code(&self.address).is_some() => {
                 if !self.account.online_allowed() {
                     self.status = "Sign in with My Signet to join an internet room.".into();
@@ -1079,6 +1106,7 @@ impl GameApp {
                 let code = peck_session::room_code(&self.address).unwrap_or_default();
                 self.lan_door = Some(guest::Door::Code(code.clone()));
                 self.played_recorded = false;
+                self.social.new_room();
                 let me = self.account.identity_for_play();
                 self.link = Some(Link::Lan {
                     host: None,
@@ -1095,6 +1123,7 @@ impl GameApp {
                 let (addr, token) = parse_invitation(&self.address)?;
                 self.lan_door = Some(guest::Door::Dial(addr, token.to_owned()));
                 self.played_recorded = false;
+                self.social.new_room();
                 let me = self.account.identity_for_play();
                 self.link = Some(Link::Lan {
                     host: None,
@@ -1349,7 +1378,18 @@ impl GameApp {
                 }
                 self.set_page(Page::Settings);
             }
-            Choice::Back if matches!(self.page, Page::Account | Page::Contacts | Page::Relays) => {
+            Choice::Back
+                if matches!(
+                    self.page,
+                    Page::Account
+                        | Page::Contacts
+                        | Page::Relays
+                        | Page::Friends
+                        | Page::FriendLink
+                        | Page::Keeps
+                        | Page::Passes
+                ) =>
+            {
                 return self.go_back();
             }
             Choice::Back => {
@@ -1470,6 +1510,209 @@ impl GameApp {
                 }
             }
             Choice::DismissInvite(index) => self.account.dismiss_invite(index),
+            Choice::Friends | Choice::Keeps => {
+                if !Self::social_page(self.page) {
+                    self.social.before = self.page;
+                }
+                self.account.notice = None;
+                self.social.keep_notice = None;
+                if opt == Choice::Keeps {
+                    self.social.keeps = keeps::load(&data_dir());
+                    self.set_page(Page::Keeps);
+                } else {
+                    self.set_page(Page::Friends);
+                }
+            }
+            Choice::Passes => {
+                if self.page != Page::Passes {
+                    self.social.before_passes = self.page;
+                    if !Self::social_page(self.page) {
+                        self.social.before = self.page;
+                    }
+                }
+                self.social.pass_made = None;
+                self.social.keep_notice = None;
+                self.set_page(Page::Passes);
+            }
+            Choice::ShareFriendLink => match self.account.create_friend_link() {
+                Ok(line) => {
+                    if let Some(d) = &self.display {
+                        d.ctx.copy_text(line.clone());
+                    }
+                    self.account.notice = Some("Friend link copied. Send it to them.".into());
+                    self.social.friend_link = Some(line);
+                }
+                Err(e) => self.account.notice = Some(e),
+            },
+            Choice::OpenFriendLink => {
+                match account::friend_link_in(&self.address, account::unix_now()) {
+                    Ok(link) => {
+                        self.address.clear();
+                        if !self.account.attested() {
+                            self.account.notice =
+                                Some("Sign in with My Signet, then open the friend link again.".into());
+                            return self.choose(Choice::Account);
+                        }
+                        if link.to == nostr::PublicKey::from_slice(&self.account.runtime_key())
+                            .map_err(|e| e.to_string())?
+                        {
+                            self.account.notice = Some("That's your own friend link.".into());
+                            return Ok(());
+                        }
+                        self.social.link_opened = Some(link);
+                        self.set_page(Page::FriendLink);
+                    }
+                    Err(e) => self.account.notice = Some(e.into()),
+                }
+            }
+            Choice::SendFriendHello => {
+                if let Some(link) = self.social.link_opened.take()
+                    && let Err(e) = self.account.use_friend_link(&link)
+                {
+                    self.account.notice = Some(e);
+                }
+                self.set_page(Page::Friends);
+            }
+            Choice::AcceptHello(i) | Choice::DeclineHello(i) => {
+                if let Some(h) = self.account.friend_hellos().get(i) {
+                    if matches!(opt, Choice::AcceptHello(_)) {
+                        self.account.accept_hello(&h.id);
+                    } else {
+                        self.account.decline_hello(&h.id);
+                    }
+                }
+            }
+            Choice::AddFriend(i) => {
+                let met: Vec<_> = self
+                    .social
+                    .met
+                    .iter()
+                    .filter(|p| self.account.check(p).is_some())
+                    .cloned()
+                    .collect();
+                if let Some(peer) = met.get(i)
+                    && let Err(e) = self.account.add_friend(peer)
+                {
+                    self.account.notice = Some(e);
+                }
+            }
+            Choice::InviteFriend(i) => {
+                let code = match &self.link {
+                    Some(Link::Lan { host: Some(h), .. }) => {
+                        h.online.as_ref().and_then(|o| o.code.clone())
+                    }
+                    _ => None,
+                };
+                let friend = social::friends(&self.account).get(i).cloned();
+                match (code, friend) {
+                    (Some(code), Some(friend)) => {
+                        let host_name = self
+                            .account
+                            .display_name()
+                            .unwrap_or_else(|| "A rider".into());
+                        if let Err(e) = self.account.invite_friend(&friend, &host_name, &code) {
+                            self.account.notice = Some(e);
+                        }
+                    }
+                    _ => {
+                        self.account.notice =
+                            Some("Open an internet room first, then invite friends to it.".into())
+                    }
+                }
+            }
+            Choice::PassForFriend(i) => {
+                if let Some(friend) = social::friends(&self.account).get(i).cloned() {
+                    let name = account::friend_label(&friend);
+                    match self.social.passes.new_personal(
+                        &friend.persona,
+                        &name,
+                        passes::PERSONAL_DEFAULT_DAYS,
+                        account::unix_now(),
+                        &self.account.runtime_key(),
+                    ) {
+                        Ok(made) => {
+                            if let Some(d) = &self.display {
+                                d.ctx.copy_text(made.link);
+                            }
+                            self.account.notice = Some(format!(
+                                "A pass for {name} is copied. Send it to them: it lets them into your internet rooms for {} days.",
+                                passes::PERSONAL_DEFAULT_DAYS
+                            ));
+                        }
+                        Err(e) => self.account.notice = Some(e),
+                    }
+                }
+            }
+            Choice::RemoveFriend(i) => {
+                if let Some(friend) = social::friends(&self.account).get(i) {
+                    let name = account::friend_label(friend);
+                    self.account.remove_friend(&friend.persona);
+                    self.account.notice = Some(format!("{name} is no longer a friend here."));
+                }
+            }
+            Choice::JoinKeep(i) => {
+                let keys = self.social.keeps.get(i).and_then(|k| k.keys());
+                if let Some((host_key, secret)) = keys {
+                    self.join_keep(host_key, secret)?;
+                }
+            }
+            Choice::ForgetKeep(i) => {
+                if let Some(k) = self.social.keeps.get(i) {
+                    let name = k.name.clone();
+                    match keeps::forget(&data_dir(), &k.host_key) {
+                        Ok(()) => self.social.keep_notice = Some(format!("Forgot {name}.")),
+                        Err(e) => self.social.keep_notice = Some(e),
+                    }
+                }
+                self.social.keeps = keeps::load(&data_dir());
+            }
+            Choice::NewGuestPass | Choice::LobbyGuestPass => {
+                match self.social.passes.new_guest(
+                    "",
+                    account::unix_now(),
+                    &self.account.runtime_key(),
+                ) {
+                    Ok(made) => {
+                        if let Some(d) = &self.display {
+                            d.ctx.copy_text(made.link.clone());
+                        }
+                        if opt == Choice::NewGuestPass {
+                            self.social.keep_notice = Some(
+                                "Guest pass copied. Send it to one person: it's theirs for a day."
+                                    .into(),
+                            );
+                            self.social.pass_made = Some(made.link);
+                        } else {
+                            self.account.notice = Some(
+                                "Guest pass copied. Send it to one person: it's theirs for a day."
+                                    .into(),
+                            );
+                        }
+                    }
+                    Err(e) => {
+                        self.social.keep_notice = Some(e.clone());
+                        self.account.notice = Some(e);
+                    }
+                }
+            }
+            Choice::RevokePass(i) => {
+                let rows = self.social.passes.rows(
+                    account::unix_now(),
+                    &self.account.runtime_key(),
+                    &|h| h.to_owned(),
+                );
+                if let Some(row) = rows.get(i) {
+                    self.social.keep_notice = Some(match self.social.passes.revoke(&row.id) {
+                        Ok(_) => "Pass cancelled. Anyone it let in has left your room.".into(),
+                        Err(e) => e,
+                    });
+                }
+            }
+            Choice::ClearPasses => {
+                if let Err(e) = self.social.passes.clear_dead(account::unix_now()) {
+                    self.social.keep_notice = Some(e);
+                }
+            }
             Choice::Home => {
                 self.training = None;
                 self.training_after = None;
@@ -1643,6 +1886,29 @@ impl GameApp {
             Page::Relays => {
                 self.relays.notice = None;
                 self.set_page(self.before_relays);
+                return Ok(());
+            }
+            Page::FriendLink => {
+                self.social.link_opened = None;
+                self.set_page(Page::Friends);
+                return Ok(());
+            }
+            Page::Passes => {
+                self.social.pass_made = None;
+                self.social.keep_notice = None;
+                let back = if self.social.before_passes == Page::Passes {
+                    self.social.before
+                } else {
+                    self.social.before_passes
+                };
+                self.set_page(back);
+                return Ok(());
+            }
+            Page::Friends | Page::Keeps => {
+                self.account.notice = None;
+                self.social.keep_notice = None;
+                self.social.friend_link = None;
+                self.set_page(self.social.before);
                 return Ok(());
             }
             Page::Account | Page::Contacts => {
@@ -2043,8 +2309,104 @@ impl GameApp {
             None => browse,
         })
     }
+    fn social_page(page: Page) -> bool {
+        matches!(
+            page,
+            Page::Friends | Page::FriendLink | Page::Keeps | Page::Passes
+        )
+    }
+    /// Join a Keep with a pass, as this install's own key (signed in or not):
+    /// a pass belongs to the first player who uses it.
+    fn join_keep(&mut self, host_key: [u8; 32], secret: [u8; 32]) -> Result<()> {
+        if !self.account.online_allowed() {
+            self.status = "Sign in with My Signet to join an internet room.".into();
+            return self.choose(Choice::Account);
+        }
+        eprintln!("keeps: joining {}", keeps::describe(&host_key));
+        // Split-screen players can't follow: a pass is for one player.
+        self.lan_door = None;
+        self.played_recorded = false;
+        self.social.new_room();
+        self.social.joining = Some((host_key, secret));
+        let me = self.account.identity_for_keep();
+        self.link = Some(Link::Lan {
+            host: None,
+            client: Some(
+                Client::invite_as(&data_dir(), host_key, &secret, &me)
+                    .with_character(self.character()),
+            ),
+        });
+        self.mode = Choice::Address;
+        self.reset();
+        self.set_page(Page::Waiting);
+        Ok(())
+    }
+    /// Seated in a Keep joined with a pass: save it to My Keeps.
+    fn save_keep(&mut self) {
+        let Some((host_key, secret)) = self.social.joining else {
+            return;
+        };
+        let host = match &self.link {
+            Some(Link::Lan {
+                client: Some(c), ..
+            }) if c.id.is_some() => c.host.clone(),
+            _ => return,
+        };
+        self.social.joining = None;
+        let name = host
+            .as_ref()
+            .and_then(|h| self.account.check(h))
+            .map(|c| format!("{}'s Keep", account::clean(&c.name)));
+        match keeps::record_join(
+            &data_dir(),
+            &host_key,
+            &secret,
+            name.as_deref(),
+            account::unix_now(),
+        ) {
+            Ok(_) => eprintln!("keeps: saved {}", keeps::describe(&host_key)),
+            Err(e) => eprintln!("keeps: couldn't save {}: {e}", keeps::describe(&host_key)),
+        }
+    }
+    /// A link another launch handed over, or one that waited for a match to end.
+    fn open_forwarded_link(&mut self) {
+        if self.social.inbox_at.elapsed() >= std::time::Duration::from_secs(1) {
+            self.social.inbox_at = Instant::now();
+            if let Some(link) = social::take_forwarded(&data_dir()) {
+                self.social.pending_link = Some(link);
+            }
+        }
+        if matches!(self.page, Page::Play | Page::Pause | Page::Waiting | Page::Replay)
+            || self.pending_scene.is_some()
+        {
+            return;
+        }
+        let Some(link) = self.social.pending_link.take() else {
+            return;
+        };
+        self.address = link;
+        let result = if keeps::is_pass_link(&self.address) {
+            self.choose(Choice::Keeps)
+                .and_then(|()| self.choose(Choice::Address))
+        } else {
+            self.choose(Choice::Friends)
+                .and_then(|()| self.choose(Choice::OpenFriendLink))
+        };
+        if let Err(e) = result {
+            self.status = e.to_string();
+        }
+    }
     /// Check the hosted room's riders' attestations when they change.
     fn check_roster(&mut self) {
+        if let Some(Link::Lan {
+            host: None,
+            client: Some(c),
+        }) = &self.link
+            && let Some(h) = &c.host
+            && !self.social.met.iter().any(|m| m.pubkey == h.pubkey)
+        {
+            self.social.meet([h.clone()]);
+        }
         let personas = match &self.link {
             Some(Link::Lan { host: Some(h), .. }) => &h.personas,
             _ => {
@@ -2058,6 +2420,7 @@ impl GameApp {
             .roster_at
             .is_none_or(|at| at.elapsed() >= std::time::Duration::from_secs(1));
         if *personas != self.roster_checked || (due && !personas.is_empty()) {
+            self.social.meet(personas.values().cloned());
             self.roster_checked = personas.clone();
             self.roster_names = account::roster_names(&mut self.account, &self.roster_checked);
             self.roster_at = Some(Instant::now());
@@ -2171,6 +2534,10 @@ impl GameApp {
                 if c.closed.is_none()
                     && let Err(error) = c.poll()
                 {
+                    if c.id.is_none() && self.social.joining.is_some() {
+                        self.social.joining = None;
+                        return Err(keeps::failure_text(&error.to_string()).into());
+                    }
                     if c.view.finished.is_none() {
                         return Err(error);
                     }
@@ -2203,6 +2570,8 @@ impl GameApp {
         }
         self.account.poll();
         self.check_roster();
+        self.save_keep();
+        self.open_forwarded_link();
         if self.page == Page::Waiting && self.view().is_some_and(|v| v.latest.is_some()) {
             self.set_page(Page::Play);
             self.invite_picker = false;
@@ -3189,7 +3558,13 @@ impl GameApp {
         };
         let hosted_online = hosted_online.as_ref();
         let large_hud = self.settings.accessibility.large_hud;
-        let account_view = account_view(&mut self.account, &self.roster_names, self.invite_picker);
+        let mut account_view =
+            account_view(&mut self.account, &self.roster_names, self.invite_picker);
+        account_view.social = social::view(
+            &mut self.account,
+            &self.social,
+            hosted_online.and_then(|o| o.code.as_deref()),
+        );
         let relays_view = ui::RelaysView::of(&self.relays);
         let mut choice = None;
         let output = d.ctx.run_ui(raw, |u| {
@@ -3421,6 +3796,16 @@ impl ApplicationHandler<AccessibilityEvent> for GameApp {
                     });
                 let result = if start == Choice::OpenRecording {
                     self.choose(Choice::ReplayLibrary)
+                        .and_then(|()| self.choose(start))
+                } else if start == Choice::Address
+                    && keeps::pass_in_text(&self.address).is_some()
+                {
+                    // A pass link: join from My Keeps, where a failure shows.
+                    self.choose(Choice::Keeps)
+                        .and_then(|()| self.choose(start))
+                } else if start == Choice::OpenFriendLink {
+                    self.choose(Choice::Home)
+                        .and_then(|()| self.choose(Choice::Friends))
                         .and_then(|()| self.choose(start))
                 } else {
                     self.choose(start)
@@ -3940,6 +4325,16 @@ fn main() -> Result<()> {
                 parse_invitation(&typed)?;
             }
         }
+        Some(link)
+            if (keeps::is_pass_link(link) || account::is_friend_link(link)) && args.len() == 2 =>
+        {
+            // The game is already open: hand it the link and go.
+            if !first_instance() {
+                social::forward(&data_dir(), link)?;
+                println!("Pecking Order is already open; the link is opening there.");
+                return Ok(());
+            }
+        }
         Some(link) if account::is_signin_link(link) && args.len() == 2 => {
             // My Signet's callback while the game is open: that window
             // finishes the sign-in over the relay by itself.
@@ -4016,6 +4411,7 @@ fn account_view(
         notice: a.notice.clone(),
         roster_names: roster_names.clone(),
         picker,
+        social: Default::default(),
     }
 }
 
