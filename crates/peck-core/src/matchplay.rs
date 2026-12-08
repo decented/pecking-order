@@ -396,6 +396,20 @@ pub fn team_totals(scores: impl IntoIterator<Item = ScoreEntry>) -> (i32, i32) {
 /// Club bots. Earlier builds read any value above 2 as Pro, and none ever
 /// sent one, so no recording changes.
 pub const MIXED_FIELD: u8 = 3;
+/// The Ride ramp, bottom to top, as (bots, [`Rules::difficulty`]): three
+/// Rookies, then four, five and six bots of a [`MIXED_FIELD`], then seven
+/// Club bots. Each rung adds one bot and, from the second, one Club bot in
+/// two. `PROBE=ramp` checks that a newcomer who never fires dies at most
+/// half a time a minute more on each rung (v59: 0.77, 1.14, 1.53, 1.85 and
+/// 2.21 a minute), and that every rung's matches end on target in four to
+/// eight minutes.
+pub const RIDE_RAMP: [(u8, u8); 5] = [
+    (3, 0),
+    (4, MIXED_FIELD),
+    (5, MIXED_FIELD),
+    (6, MIXED_FIELD),
+    (7, 1),
+];
 /// [`Rules::difficulty`] on an arena: Basic training's cooperative Rookie.
 /// It trots round, shoots now and then, never shoots a rider on foot, and
 /// never pecks, jousts or grabs a gadget, so a newcomer can try each move
@@ -1437,7 +1451,7 @@ impl Game {
             return u32::from(d.min(2));
         }
         match d {
-            MIXED_FIELD => u32::from(id.saturating_sub(1001) % 2 == 0),
+            MIXED_FIELD => u32::from(id.saturating_sub(1001) % 2 == 1),
             TRAINER => 0,
             _ => u32::from(d.min(2)),
         }

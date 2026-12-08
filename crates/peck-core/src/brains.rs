@@ -4,6 +4,26 @@ use super::*;
 /// Basic training's Rookie ([`TRAINER`]) keeps under this speed, m/s: a
 /// trot, so a newcomer at a gallop catches it.
 pub const TRAINER_SPEED: f32 = 14.;
+/// A Coop spring throws a rider about this far in from its deck, metres.
+const SPRING_LANDING: f32 = 22.4;
+
+impl Game {
+    /// Basic training's Rookie: where a mounted newcomer out in The Coop's
+    /// service lane will land once a spring throws them back over the bank,
+    /// so the Rookie can wait for them there.
+    fn trainer_wait(&self, id: u64) -> Option<Vec3> {
+        if self.rules.map != ArenaId::Coop {
+            return None;
+        }
+        self.seats
+            .iter()
+            .filter(|(other, s)| **other != id && s.r.hp > 0 && s.r.kit.foot_ticks == 0)
+            .find_map(|(_, s)| {
+                let deck = crate::coop_return::guided_return_deck(&s.r)?;
+                Some(deck + crate::coop_return::inward(deck) * SPRING_LANDING)
+            })
+    }
+}
 
 #[derive(Clone, Copy, Default, Serialize, Deserialize)]
 pub(super) struct Mind {
@@ -754,6 +774,12 @@ impl Game {
         if !trainer && let Some(g) = self.bot_breakaway_goal(id, &r, skill) {
             goal = g;
         }
+        // Basic training's Rookie waits where a newcomer out in the service
+        // lane lands when a spring throws them back.
+        let waiting = trainer.then(|| self.trainer_wait(id)).flatten();
+        if let Some(spot) = waiting {
+            goal = spot;
+        }
         // A fast rider looks further ahead for the wall it is about to meet.
         let look_ahead = if modern && skill > 0 && r.kit.foot_ticks == 0 {
             (r.speed() * 0.35).max(3.)
@@ -1308,6 +1334,10 @@ impl Game {
             // Laser Eyes only, a shot now and then, never at a rider on
             // foot, and no pecks, jousts, gadgets or hops.
             if r.speed() > TRAINER_SPEED {
+                forward = forward.min(0);
+            }
+            // At the landing spot: ease off and wait there.
+            if waiting.is_some_and(|spot| horizontal(spot - r.pos).length() < 6.) {
                 forward = forward.min(0);
             }
             slot = 0;

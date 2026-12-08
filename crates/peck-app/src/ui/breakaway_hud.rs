@@ -7,6 +7,37 @@ fn gadget_colour(gadget: peck_session::Gadget) -> Color32 {
     Color32::from_rgb((r * 255.) as u8, (g * 255.) as u8, (b * 255.) as u8)
 }
 
+/// The held gadget's prompt shows for this long after the gadget (or its use
+/// count) changes, ticks…
+const GADGET_PROMPT_TICKS: u32 = 3 * 60;
+/// …and for this long after a rival was last in its reach…
+const GADGET_LINGER_TICKS: u32 = 60;
+/// …then fades out over this long.
+const GADGET_FADE_TICKS: u32 = 30;
+
+/// How much of the held gadget's prompt shows this frame, 0 to 1: full for
+/// three seconds after it changes and while a rival is in reach, then it
+/// fades, so it doesn't sit under the sight for a whole match. `held` is the
+/// gadget's code and use count.
+pub(super) fn gadget_prompt(ctx: &egui::Context, tick: u32, held: (u8, u8), in_range: bool) -> f32 {
+    // What was held, the last tick seen, and the tick the prompt shows until.
+    let id = egui::Id::new("gadget prompt");
+    let until = ctx.data_mut(|d| {
+        let (was, last, until) =
+            d.get_temp_mut_or_insert_with(id, || (held, tick, tick + GADGET_PROMPT_TICKS));
+        // A new gadget, a use spent, or a new match (the clock went back).
+        if *was != held || tick < *last {
+            *until = tick + GADGET_PROMPT_TICKS;
+        }
+        if in_range {
+            *until = (*until).max(tick + GADGET_LINGER_TICKS);
+        }
+        (*was, *last) = (held, tick);
+        *until
+    });
+    (until.saturating_sub(tick) as f32 / GADGET_FADE_TICKS as f32).min(1.)
+}
+
 fn plate(
     painter: &egui::Painter,
     at: Pos2,
@@ -195,9 +226,10 @@ pub(super) fn overlay(
         let half = 150. * scale;
         let y = screen.bottom() - 128. * scale;
         let mid = pos2(screen.center().x, y);
-        HudLoad::panel(painter.ctx());
+        let strip = Rect::from_center_size(mid, vec2(half * 2. + 12. * scale, 14. * scale));
+        HudLoad::panel(painter.ctx(), strip);
         painter.rect_filled(
-            Rect::from_center_size(mid, vec2(half * 2. + 12. * scale, 14. * scale)),
+            strip,
             3.,
             INK.gamma_multiply(0.55),
         );
@@ -246,7 +278,32 @@ pub(super) fn overlay(
     }
     // The gadget in hand, and what Use does with it.
     let gadget = b.gadget();
-    if mounted && gadget != peck_session::Gadget::None {
+    let shown = if mounted && gadget != peck_session::Gadget::None {
+        // A rival in the gadget's reach: for the lasso, in front too; the
+        // rod's EMP wants a crowd, two or more.
+        let in_range = gadget.reach().is_some_and(|reach| {
+            let near = s
+                .others
+                .iter()
+                .filter(|r| {
+                    let to = peck_session::unpack(r.xyz) - s.own.pos;
+                    r.id != s.id
+                        && r.hp > 0
+                        && to.length() < reach
+                        && (gadget != peck_session::Gadget::Lasso
+                            || to.normalize_or_zero().dot(aim.normalize_or_zero()) > 0.9)
+                })
+                .count();
+            near >= if gadget == peck_session::Gadget::Rod { 2 } else { 1 }
+        });
+        gadget_prompt(painter.ctx(), s.tick, (b.gadget, b.uses), in_range)
+    } else {
+        0.
+    };
+    if shown > 0. {
+        let mut faded = painter.clone();
+        faded.multiply_opacity(shown);
+        let painter = &faded;
         let uses = if gadget.uses() > 1 {
             format!(" ×{}", b.uses)
         } else {
@@ -332,11 +389,8 @@ pub(super) fn overlay(
             .and_then(|project| project(at))
             .filter(|pt| edge.contains(*pt));
         let text = format!("{}  {distance:.0} m", gadget.name().to_uppercase());
-        HudLoad::world_label(painter.ctx());
-        match point {
-            Some(point) => {
-                plate(painter, point, text, 13. * scale, colour, INK);
-            }
+        HudLoad::world_label(painter, true, || match point {
+            Some(point) => plate(painter, point, text, 13. * scale, colour, INK),
             None => {
                 // Off screen: an arrow at the edge, pointing the way.
                 let look = aim.with_y(0.).normalize_or_zero();
@@ -360,7 +414,8 @@ pub(super) fn overlay(
                     colour,
                     Stroke::NONE,
                 ));
+                rect
             }
-        }
+        });
     }
 }

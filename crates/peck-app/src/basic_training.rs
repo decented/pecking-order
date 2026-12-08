@@ -6,7 +6,8 @@
 //! records, one sim tick at a time, and decides when each of the five steps has
 //! really happened:
 //!
-//! 1. Steer the oval: [`STEER_DISTANCE`] metres ridden at a trot or faster.
+//! 1. Steer the oval: [`STEER_DISTANCE`] metres ridden at a trot or faster
+//!    on the racing surface (the service lane outside the bank doesn't count).
 //! 2. Run to fire: a Laser Eyes hit, which under speed kills needs a trot.
 //! 3. Charge an egg: the egg launcher collected, then an egg fired with at
 //!    least [`EGG_CHARGED`] of its charge.
@@ -16,6 +17,8 @@
 //! Every event counts only if it happened after the step became active, so a
 //! hit thrown during step 2 never completes a later step. A step that stalls
 //! shows a hint, and after a longer wait the pause menu offers to skip it.
+//! A rider who has been out in The Coop's service lane for
+//! [`LANE_TICKS`] is told to follow SPRING TO ARENA back, whatever the step.
 use glam::Vec3;
 use peck_session::{
     ArenaId, KillRecord, Mode, Rules, Slot, Snapshot, SpeedBand, TRAINER, Twists, Weapon,
@@ -39,6 +42,14 @@ pub const SKIP_TICKS: u32 = 75 * 60;
 pub const CLEARED_TICKS: u32 = 150;
 /// How long the note about a weak egg stays up.
 const NOTE_TICKS: u32 = 8 * 60;
+/// A rider this long in the service lane outside The Coop's bank, mounted
+/// or on foot, is told the way back: follow SPRING TO ARENA.
+pub const LANE_TICKS: u32 = 2 * 60;
+
+/// The rider is out in The Coop's service lane, beyond the oval's outer lip.
+pub fn in_service_lane(pos: Vec3) -> bool {
+    peck_session::coop_return::return_deck(pos).is_some()
+}
 
 /// The rules every training session uses, whatever the skirmish settings
 /// say: the standard rules with the joust, against Basic training's
@@ -117,6 +128,9 @@ pub enum Hint {
     Weak(u8),
     /// The step has stalled.
     Stalled,
+    /// Out in the service lane for [`LANE_TICKS`]: the card points the way
+    /// back instead of at the step.
+    Lane,
 }
 
 /// Where a collected weapon sits: pickups are not equipped on their own, so the
@@ -213,6 +227,8 @@ pub struct Training {
     /// Step 3: an egg fired with too little charge, and when.
     weak: Option<(u8, u32)>,
     cleared: Option<(Step, u32)>,
+    /// Ticks in a row the rider has spent in the service lane.
+    lane: u32,
 }
 impl Default for Training {
     fn default() -> Self {
@@ -230,6 +246,7 @@ impl Training {
             ridden: 0.,
             weak: None,
             cleared: None,
+            lane: 0,
         }
     }
     pub fn step(&self) -> Option<Step> {
@@ -282,6 +299,8 @@ impl Training {
             return None;
         }
         let prev = prev?;
+        let lane = now.own.hp > 0 && now.own.dead == 0 && in_service_lane(mark.pos);
+        self.lane = if lane { self.lane.saturating_add(1) } else { 0 };
         if self
             .cleared
             .is_some_and(|(_, at)| now.tick.saturating_sub(at) > CLEARED_TICKS)
@@ -302,7 +321,9 @@ impl Training {
         };
         let done = match step {
             Step::Steer => {
-                if prev.mounted && mark.mounted && mark.speed >= SpeedBand::TROT {
+                // Only the racing surface: a lap of the service lane is not
+                // the oval.
+                if prev.mounted && mark.mounted && mark.speed >= SpeedBand::TROT && !lane {
                     // A respawn's jump across the arena is not riding.
                     let step = (mark.pos - prev.pos).with_y(0.).length();
                     if step < 2. {
@@ -361,7 +382,9 @@ impl Training {
     pub fn objective(&self, now: &Snapshot) -> Option<Objective> {
         let step = self.step()?;
         let age = now.tick.saturating_sub(self.began);
-        let hint = if let Some((charge, at)) = self.weak
+        let hint = if self.lane >= LANE_TICKS {
+            Some(Hint::Lane)
+        } else if let Some((charge, at)) = self.weak
             && now.tick.saturating_sub(at) < NOTE_TICKS
         {
             Some(Hint::Weak(charge))
@@ -473,12 +496,49 @@ mod tests {
         s.own.kit.last_weapon = Weapon::Laser;
         s
     }
-    /// Riding along x at `speed` m/s, at `x` metres, on tick `tick`.
+    /// Riding at `speed` m/s, `x` metres along, on tick `tick`: up and down
+    /// the infield (each 80 m wraps, a jump that doesn't count), never out
+    /// in the service lane.
     fn riding(tick: u32, x: f32, speed: f32) -> Snapshot {
         let mut s = frame(tick);
-        s.own.vel = Vec3::new(speed, 0., 0.);
-        s.own.pos = Vec3::new(x, 0., 0.);
+        s.own.vel = Vec3::new(0., 0., speed);
+        s.own.pos = Vec3::new(0., 0., x.rem_euclid(80.) - 40.);
         s
+    }
+
+    #[test]
+    fn the_service_lane_is_not_the_oval_and_the_card_points_the_way_back() {
+        let mut t = at(0);
+        // Lapping the lane behind the east spring, at a gallop: no metres,
+        // and after LANE_TICKS the card says how to get back.
+        let lane = |tick: u32, z: f32| {
+            let mut s = frame(tick);
+            s.own.vel = Vec3::new(0., 0., 18.);
+            s.own.pos = Vec3::new(65., 0.01, z);
+            s
+        };
+        assert!(in_service_lane(lane(0, 0.).own.pos));
+        let mut z = -20.;
+        for tick in 101..100 + LANE_TICKS {
+            z += 0.3;
+            t.observe(&lane(tick, z), &[]);
+            assert_ne!(t.objective(&lane(tick, z)).unwrap().hint, Some(Hint::Lane));
+        }
+        t.observe(&lane(100 + LANE_TICKS, z), &[]);
+        let o = t.objective(&lane(100 + LANE_TICKS, z)).unwrap();
+        assert_eq!(o.hint, Some(Hint::Lane));
+        assert_eq!(o.progress, Some(0));
+        // Back on the oval, the hint goes and the metres count again.
+        let back = 102 + LANE_TICKS;
+        t.observe(&riding(back, 0., 15.), &[]);
+        let mut x = 0.;
+        for tick in back + 1..back + 200 {
+            x += 0.25;
+            t.observe(&riding(tick, x, 15.), &[]);
+        }
+        let o = t.objective(&riding(back + 200, x, 15.)).unwrap();
+        assert_eq!(o.hint, None);
+        assert!(o.progress.unwrap() > 15, "{:?}", o.progress);
     }
 
     #[test]
@@ -878,6 +938,173 @@ mod tests {
         }
         let _ = std::fs::remove_dir_all(dir);
         cleared
+    }
+
+    /// An unguided newcomer on the real simulation: holds forward, taps the
+    /// steering keys at random, looks at the Rookie and fires once the card
+    /// asks for a hit, and follows SPRING TO ARENA when the card says so.
+    /// Returns the steps cleared with their ticks, the mounted ticks spent in
+    /// the service lane, and the ticks played.
+    /// One unguided run: the steps cleared (and when), ticks mounted in the
+    /// service lane, ticks played, and the HUD audit taken every two
+    /// seconds: (world labels left on a panel or card, labels hidden).
+    fn newcomer(seed: u64, ticks: u32) -> (Vec<(Step, u32)>, u32, u32, (u32, u32)) {
+        use peck_session::{
+            Action, ClientView, FIRE, Input, Offline, Runner, USE, JUMP, bot_breakaway_input,
+            coop_return,
+        };
+        let dir = std::env::temp_dir().join(format!(
+            "peck-train-newcomer-{}-{seed}",
+            std::process::id()
+        ));
+        let mut o = Offline {
+            runner: Runner::new_optional(&dir, rules(), seed).unwrap(),
+            view: ClientView::default(),
+            locals: Vec::new(),
+            mail: Vec::new(),
+        };
+        o.runner.events.push(Action::Join(1));
+        let mut t = Training::new();
+        let mut cleared = Vec::new();
+        let mut input = Input::default();
+        // A small xorshift: the same taps for the same seed.
+        let mut rng = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1;
+        let mut next = || {
+            rng ^= rng << 13;
+            rng ^= rng >> 7;
+            rng ^= rng << 17;
+            rng
+        };
+        let (mut side, mut hold) = (0i8, 0u32);
+        let (mut lane, mut played) = (0u32, 0u32);
+        let mut audit = (0u32, 0u32);
+        let settings = crate::ui::Settings::default();
+        for _ in 0..ticks {
+            o.step(input).unwrap();
+            let Some(s) = o.view.latest.clone() else {
+                continue;
+            };
+            played += 1;
+            if let Some(step) = t.observe(&s, o.view.kills.records()) {
+                cleared.push((step, s.tick));
+            }
+            if cleared.len() >= 2 {
+                break;
+            }
+            if played % 120 == 0 {
+                let view = crate::ui::training::View {
+                    active: true,
+                    objective: t.objective(&s),
+                    ..Default::default()
+                };
+                let drawn = crate::ui::hud_audit::draw_with(
+                    &s,
+                    &[],
+                    o.view.kills.records(),
+                    &settings,
+                    view,
+                );
+                audit.0 += drawn.load.overlaps;
+                audit.1 += drawn.load.hidden;
+            }
+            let mounted = s.own.kit.foot_ticks == 0 && s.own.hp > 0;
+            lane += u32::from(mounted && in_service_lane(s.own.pos));
+            input = Input::default();
+            input.livery = s.own.livery;
+            if !mounted {
+                // Back to the bird and climb on, as the HUD says.
+                if let Some(bird) = s
+                    .arena
+                    .objects
+                    .iter()
+                    .filter(|object| object.kind.is_bird())
+                    .map(|object| peck_session::unpack(object.xyz))
+                    .min_by(|a, b| {
+                        a.distance_squared(s.own.pos)
+                            .total_cmp(&b.distance_squared(s.own.pos))
+                    })
+                {
+                    (input.yaw, input.pitch) = aim(s.own.eye(), bird + Vec3::Y);
+                    input.forward = 127;
+                    input.buttons = USE | JUMP;
+                }
+                continue;
+            }
+            let objective = t.objective(&s);
+            if objective.is_some_and(|o| o.hint == Some(Hint::Lane)) {
+                // Follow SPRING TO ARENA: the HUD's waypoint, then the deck.
+                if let Some(deck) = coop_return::guided_return_deck(&s.own) {
+                    let goal = coop_return::approach_waypoint(s.own.pos, deck).unwrap_or(deck);
+                    (input.yaw, input.pitch) = aim(s.own.eye(), goal + Vec3::Y);
+                    input.forward = 127;
+                    let steered = bot_breakaway_input(&s.own, input);
+                    input.side = steered.side;
+                    input.forward = steered.forward;
+                    input.slot |= steered.slot;
+                    continue;
+                }
+            }
+            // Hold W, and tap A or D now and then.
+            if hold == 0 {
+                side = [-127, 0, 0, 127][(next() % 4) as usize];
+                hold = 30 + (next() % 60) as u32;
+            }
+            hold -= 1;
+            input.forward = 127;
+            input.side = side;
+            let game = &o.runner.game;
+            if let Some(rookie) = game
+                .scores()
+                .map(|row| row.id)
+                .find(|&id| id != 1)
+                .and_then(|id| game.rider(id))
+            {
+                (input.yaw, input.pitch) = aim(s.own.eye(), rookie.pos + Vec3::Y * 1.2);
+                if t.step() == Some(Step::RunToFire) {
+                    input.buttons = FIRE;
+                }
+            }
+        }
+        let _ = std::fs::remove_dir_all(dir);
+        (cleared, lane, played, audit)
+    }
+
+    /// Round 13: an unguided newcomer clears steps 1 and 2 within 90 s in at
+    /// least 9 seeds of 10, spends at most a tenth of the time out in the
+    /// service lane, and never has a world label painted over a HUD card.
+    #[test]
+    fn an_unguided_newcomer_clears_the_first_two_steps_in_ninety_seconds() {
+        let (mut ok, mut lane, mut played) = (0, 0, 0);
+        let (mut overlaps, mut hidden) = (0, 0);
+        let mut report = Vec::new();
+        for seed in 1..=10 {
+            let (cleared, in_lane, ticks, audit) = newcomer(seed, 90 * 60);
+            overlaps += audit.0;
+            hidden += audit.1;
+            let both = cleared.len() >= 2;
+            ok += u32::from(both);
+            lane += in_lane;
+            played += ticks;
+            report.push(format!(
+                "seed {seed}: {:?} lane {:.0}%",
+                cleared,
+                100. * in_lane as f32 / ticks.max(1) as f32
+            ));
+        }
+        let share = lane as f32 / played as f32;
+        eprintln!(
+            "{}\nlane {:.1}%; labels hidden off cards {hidden}",
+            report.join("\n"),
+            share * 100.
+        );
+        assert_eq!(overlaps, 0, "world labels painted over a HUD card");
+        assert!(ok >= 9, "{ok} of 10 cleared both\n{}", report.join("\n"));
+        // Under v59 a glance along The Coop's outer wall carries riders over
+        // the lip again and again (12-21% of the time here even with the card's
+        // prompt); from v60 the lip turns a mounted rider back.
+        if peck_session::VERSION >= 60 {
+            assert!(share <= 0.10, "lane {:.1}%", share * 100.);
+        }
     }
 
     #[test]

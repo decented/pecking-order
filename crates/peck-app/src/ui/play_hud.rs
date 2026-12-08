@@ -3,10 +3,17 @@ use super::*;
 /// The riding HUD: speed and score, weapons, health, compass and course
 /// cues, feed, banners, scoreboard and the camera notice.
 pub(super) fn play_hud(p: Panel<'_>, screen: Rect, scale: f32, m: Menu<'_>) -> Option<Choice> {
-    HudLoad::reset(p.ui.ctx());
+    let ctx = p.ui.ctx().clone();
+    HudLoad::reset(&ctx);
+    let choice = riding_hud(p, screen, scale, m);
+    HudLoad::settle(&ctx);
+    choice
+}
+
+fn riding_hud(p: Panel<'_>, screen: Rect, scale: f32, m: Menu<'_>) -> Option<Choice> {
     let panel = |p: &Panel, x, y, w, h| {
-        HudLoad::panel(p.ui.ctx());
         let rect = p.rect(x, y, w, h);
+        HudLoad::panel(p.ui.ctx(), rect);
         p.ui.painter()
             .rect_filled(rect, 2., Color32::from_rgba_unmultiplied(20, 30, 35, 224));
         rect
@@ -195,9 +202,11 @@ pub(super) fn play_hud(p: Panel<'_>, screen: Rect, scale: f32, m: Menu<'_>) -> O
                 continue;
             }
             painter.multiply_opacity(opacity);
-            HudLoad::world_label(p.ui.ctx());
-            painter.rect_filled(plate, 2., INK);
-            painter.galley(plate.center() - text.size() * 0.5, text, PAPER);
+            HudLoad::world_label(&painter, true, || {
+                painter.rect_filled(plate, 2., INK);
+                painter.galley(plate.center() - text.size() * 0.5, text, PAPER);
+                plate
+            });
         }
         if let Some(pickup) = nearby_pickup
             .as_ref()
@@ -583,7 +592,7 @@ pub(super) fn play_hud(p: Panel<'_>, screen: Rect, scale: f32, m: Menu<'_>) -> O
         }
         if m.debug.is_none() && !peck_session::gallery::is_course(s.arena.map) {
             upper_panel = circuit_map(&p, w, s, &m, recovery_guide, companion);
-            HudLoad::panel(p.ui.ctx());
+            HudLoad::panel(p.ui.ctx(), upper_panel);
         }
         let top = if upper_panel.is_finite() {
             (upper_panel.bottom() - screen.top()) / scale + 8.
@@ -592,7 +601,7 @@ pub(super) fn play_hud(p: Panel<'_>, screen: Rect, scale: f32, m: Menu<'_>) -> O
         };
         let feed = kill_feed(&p, w - 20., top, s.tick, s.id, m.kills, m.roster, &awards);
         if feed.is_positive() {
-            HudLoad::panel(p.ui.ctx());
+            HudLoad::panel(p.ui.ctx(), feed);
         }
         upper_panel = upper_panel.union(feed);
         if let Some(cake) = cake {
@@ -616,8 +625,10 @@ pub(super) fn play_hud(p: Panel<'_>, screen: Rect, scale: f32, m: Menu<'_>) -> O
             upper_panel = upper_panel.union(p.rect(w - 220., below, 200., bottom - below));
         }
     }
+    let mut card = Rect::NOTHING;
     if let Some(objective) = m.training.objective {
-        training::objective(&p, m.settings, &objective, 172.);
+        card = training::objective(&p, m.settings, &objective, 172.);
+        HudLoad::card(p.ui.ctx(), card);
         if let Some((step, age)) = objective.cleared {
             training::cleared(&p, w, step, age, m.settings.accessibility.reduce_motion);
         }
@@ -1031,7 +1042,7 @@ pub(super) fn play_hud(p: Panel<'_>, screen: Rect, scale: f32, m: Menu<'_>) -> O
     let mut remount = Rect::NOTHING;
     if !s.practice && s.own.hp > 0 {
         slots = loadout_strip(&p, w - 20., h - 144., kit, primary, m.settings);
-        HudLoad::panel(p.ui.ctx());
+        HudLoad::panel(p.ui.ctx(), slots);
         if kit.foot_ticks > 0 && s.version >= 19 {
             let close = companion.is_some_and(|bird| bird.in_reach);
             let recovering = kit.recovering_on_foot();
@@ -1290,15 +1301,17 @@ pub(super) fn play_hud(p: Panel<'_>, screen: Rect, scale: f32, m: Menu<'_>) -> O
         meter(w - 145., h - 40., 110., 3., shield, MINT);
     }
     for marker in markers.into_iter().flatten() {
-        HudLoad::world_label(p.ui.ctx());
-        world_marker(
-            &p,
-            screen,
-            &m,
-            marker,
-            upper_panel,
-            &[slots, remount, equipment],
-        );
+        // Markers steer round the panels and the training card.
+        HudLoad::world_label(p.ui.painter(), true, || {
+            world_marker(
+                &p,
+                screen,
+                &m,
+                marker,
+                upper_panel.union(card),
+                &[slots, remount, equipment],
+            )
+        });
     }
     let hit_centre = if s.confirmed_peck {
         project(s.own.beam)

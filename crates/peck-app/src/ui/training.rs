@@ -41,7 +41,6 @@ fn run_and_steer(settings: &Settings) -> (String, String) {
 pub fn lines(settings: &Settings, objective: &Objective) -> Lines {
     let fire = settings.key(crate::controls::PRIMARY_FIRE);
     let peck = settings.key(7);
-    let back = settings.key(1);
     let (run, steer) = run_and_steer(settings);
     let hint = objective.hint;
     let step = objective.step;
@@ -54,9 +53,8 @@ pub fn lines(settings: &Settings, objective: &Objective) -> Lines {
                     .map(|p| format!(" {p}% done."))
                     .unwrap_or_default()
             ),
-            format!(
-                "Turn in early for the bends. Stuck nose-first on a wall? Hold {back} to back off, then steer away and run again."
-            ),
+            "Turn in early for the bends: the faster you run, the wider the bird turns. Only the oval counts, not the service lane outside the bank."
+                .to_owned(),
         ),
         (Step::RunToFire, _) => (
             format!(
@@ -117,12 +115,18 @@ pub fn lines(settings: &Settings, objective: &Objective) -> Lines {
             format!("Keep moving: a slow rider can't fire back. Hold {run} and close in."),
         ),
     };
+    // Out in the service lane: the way back comes first, whatever the step.
+    let body = if hint == Some(Hint::Lane) {
+        "You're in the service lane, outside the oval. Follow SPRING TO ARENA onto a spring deck: it throws you back over the bank, where the Rookie waits.".to_owned()
+    } else {
+        body
+    };
     let hint = match hint {
         Some(Hint::Weak(charge)) => Some(format!(
             "That egg was only {charge}% charged. Keep running until it glows before you fire."
         )),
         Some(Hint::Stalled) => Some(help),
-        None => None,
+        Some(Hint::Lane) | None => None,
     };
     Lines {
         title: step.title(),
@@ -398,7 +402,7 @@ mod tests {
         ] {
             for step in Step::ALL {
                 for phase in [Phase::Main, Phase::Fire(Weapon::Egg)] {
-                    for hint in [None, Some(Hint::Stalled), Some(Hint::Weak(30))] {
+                    for hint in [None, Some(Hint::Stalled), Some(Hint::Weak(30)), Some(Hint::Lane)] {
                         for selected in [false, true] {
                             let mut o = objective(step, phase, hint);
                             o.equip = Some(crate::basic_training::Equip {
@@ -432,6 +436,21 @@ mod tests {
             for banned in ["strafe", "strafing", "pad", "pads", "remount"] {
                 assert!(!words.contains(&banned), "{banned:?} in {line:?}");
             }
+            // The v58 wedge recovery: from v59 a wall glances the bird.
+            for banned in ["nose-first", "back off"] {
+                assert!(!lower.contains(banned), "{banned:?} in {line:?}");
+            }
+        }
+    }
+
+    /// Out in the service lane, the card points the way back whatever the
+    /// step, by the HUD's own words.
+    #[test]
+    fn in_the_service_lane_the_card_points_to_spring_to_arena() {
+        for step in Step::ALL {
+            let words = lines(&Settings::default(), &objective(step, Phase::Main, Some(Hint::Lane)));
+            assert!(words.body.contains("SPRING TO ARENA"), "{}", words.body);
+            assert!(words.hint.is_none());
         }
     }
 
@@ -539,12 +558,14 @@ mod tests {
             );
             assert!(stalled.hint.is_some_and(|h| !h.is_empty()), "{step:?}");
         }
-        // A stalled steering step says how to get off a wall.
-        let wall = lines(
+        // A stalled steering step says how to take the bends, and that the
+        // service lane doesn't count.
+        let bends = lines(
             &settings,
             &objective(Step::Steer, Phase::Main, Some(Hint::Stalled)),
         );
-        assert!(wall.hint.unwrap().contains(settings.key(1)));
+        let bends = bends.hint.unwrap();
+        assert!(bends.contains("Turn in early") && bends.contains("service lane"));
         // The slipstream gets its mention.
         let fire = lines(
             &settings,
@@ -627,6 +648,7 @@ mod tests {
                 1280u32,
                 720u32,
                 MenuCapture {
+                    next_ride: None,
                     account: AccountView::default(),
                     relays: RelaysView::default(),
                     lobby: None,

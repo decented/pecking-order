@@ -1,5 +1,6 @@
 //! Per-rider match statistics drawn from the kill log the client already
-//! keeps: deaths, unseats, best frag streak and nemesis.
+//! keeps: deaths, unseats, best frag streak and nemesis, and for the match,
+//! how quickly a thrown rider is finished off.
 //!
 //! The log holds every frag and unseat with killer and victim, so these need
 //! nothing new from the authority and replays show them unchanged. Two limits:
@@ -68,6 +69,43 @@ pub(super) fn line(kills: &[KillRecord], id: u64) -> Line {
     out
 }
 
+/// Under speed kills a hit throws a rider off the bird and one more hit
+/// finishes them. For designers: how many throws the log holds, how many
+/// ended in that rider's death before they were thrown again, and the median
+/// time from throw to death, in ticks.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) struct Finishes {
+    pub thrown: u16,
+    pub killed: u16,
+    pub median_ticks: Option<u32>,
+}
+
+/// [`Finishes`] for the whole match.
+pub(super) fn thrown_to_killed(kills: &[KillRecord]) -> Finishes {
+    let mut out = Finishes::default();
+    let mut pending: Vec<(u64, u32)> = Vec::new();
+    let mut gaps = Vec::new();
+    for r in kills {
+        let at = pending.iter().position(|(v, _)| *v == r.victim);
+        if is_frag(r) {
+            if let Some(i) = at {
+                gaps.push(r.tick.saturating_sub(pending.swap_remove(i).1));
+                out.killed += 1;
+            }
+        } else {
+            out.thrown += 1;
+            match at {
+                // Thrown again: they got back up from the last one.
+                Some(i) => pending[i].1 = r.tick,
+                None => pending.push((r.victim, r.tick)),
+            }
+        }
+    }
+    gaps.sort_unstable();
+    out.median_ticks = gaps.get(gaps.len() / 2).copied();
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -86,6 +124,29 @@ mod tests {
             speed: 0,
             distance: 0,
         }
+    }
+
+    #[test]
+    fn throws_are_timed_to_the_kill_that_finishes_them() {
+        let at = |seq, tick, victim, unseat| KillRecord {
+            tick,
+            ..rec(seq, 9, victim, unseat)
+        };
+        let log = [
+            at(0, 100, 1, true),
+            at(1, 124, 1, false), // 24 ticks
+            at(2, 200, 2, true),
+            at(3, 500, 2, true), // got back up, thrown again
+            at(4, 560, 2, false), // 60 ticks
+            at(5, 600, 3, false), // a kill with no throw
+            at(6, 700, 4, true),  // still running at the end
+            at(7, 710, 5, true),
+            at(8, 722, 5, false), // 12 ticks
+        ];
+        let f = thrown_to_killed(&log);
+        assert_eq!((f.thrown, f.killed), (5, 3));
+        assert_eq!(f.median_ticks, Some(24));
+        assert_eq!(thrown_to_killed(&[]), Finishes::default());
     }
 
     #[test]

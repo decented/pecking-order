@@ -628,6 +628,7 @@ pub(in crate::ui) mod tests {
 
     pub(in crate::ui) fn shot(page: Page, account: AccountView) -> MenuCapture<'static> {
         MenuCapture {
+            next_ride: None,
             account,
             relays: super::RelaysView::default(),
             lobby: None,

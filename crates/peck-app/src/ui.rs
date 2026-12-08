@@ -15,7 +15,7 @@ mod breakaway_hud;
 mod cake_hud;
 mod gallery_hud;
 #[cfg(test)]
-mod hud_audit;
+pub(crate) mod hud_audit;
 mod hurt;
 mod options;
 mod play_hud;
@@ -386,18 +386,18 @@ fn camera_notice(
 /// A newcomer's Ride field: three Rookie bots.
 #[cfg(test)]
 pub const NEWCOMER_FIELD: (u8, u8) = RIDE_FIELDS[0];
-/// The Ride ramp, bottom to top, as (bots, difficulty): three Rookies,
-/// five then seven of Club and Rookie bots in turn, then seven Club. A win
-/// or a top-two finish steps up a rung; two last places in a row step
-/// down. `PROBE=ramp` checks that a newcomer who never fires dies at most
-/// half a time a minute more on each rung, and that every rung's matches
-/// end on target in four to eight minutes.
-pub const RIDE_FIELDS: [(u8, u8); 4] = [
-    (3, 0),
-    (5, peck_session::MIXED_FIELD),
-    (7, peck_session::MIXED_FIELD),
-    (7, 1),
-];
+/// The Ride ramp, bottom to top, as (bots, difficulty): see
+/// [`peck_session::RIDE_RAMP`], which `PROBE=ramp` checks. A win or a
+/// top-two finish steps up a rung; two last places in a row step down.
+pub const RIDE_FIELDS: [(u8, u8); peck_session::RIDE_RAMP.len()] = peck_session::RIDE_RAMP;
+
+/// How a Ride moved the ramp, for the results card.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RampMove {
+    Up,
+    Stay,
+    Down,
+}
 /// Matches after which a rider who skipped training meets their own field.
 pub const NEWCOMER_MATCHES: u32 = 3;
 
@@ -685,21 +685,10 @@ impl Settings {
     }
 
     /// The field a Ride from Home meets: the rung of the Ride ramp this
-    /// rider has reached ([`RIDE_FIELDS`]), unless they picked a field of
-    /// their own.
+    /// rider has reached ([`RIDE_FIELDS`]). Arena skirmish is where a player
+    /// picks a field of their own; it never moves the ramp.
     pub fn ride_field(&self) -> (u8, u8) {
-        if self.on_ramp() {
-            RIDE_FIELDS[usize::from(self.ride_rung())]
-        } else {
-            (self.bots, self.difficulty)
-        }
-    }
-
-    /// Ride meets the ramp's field: the player hasn't picked a field of
-    /// their own (the skirmish page's opponents and level are untouched).
-    pub fn on_ramp(&self) -> bool {
-        let default = Settings::default();
-        self.bots == default.bots && self.difficulty == default.difficulty
+        RIDE_FIELDS[usize::from(self.ride_rung())]
     }
 
     /// This rider's rung on the Ride ramp ([`RIDE_FIELDS`]). Before a first
@@ -720,7 +709,7 @@ impl Settings {
     /// A Ride ended at `place` of `field` (1 is first): a win or a top-two
     /// finish steps the ramp up a rung, a second last place in a row steps
     /// it down. A tie counts as the place above it.
-    pub fn record_ride(&mut self, place: u8, field: u8) {
+    pub fn record_ride(&mut self, place: u8, field: u8) -> RampMove {
         let top = (RIDE_FIELDS.len() - 1) as u8;
         let rung = self.ride_rung();
         let next = if place <= 2 {
@@ -739,20 +728,48 @@ impl Settings {
             rung
         };
         self.ride_step = Some(next);
-    }
-
-    /// The Ride field in words, for Home: "3 ROOKIE BOTS", "5 MIXED BOTS"
-    /// (Club and Rookie in turn).
-    pub fn ride_field_label(&self) -> String {
-        let (bots, difficulty) = self.ride_field();
-        if difficulty == peck_session::MIXED_FIELD {
-            format!("{bots} MIXED BOTS")
-        } else {
-            let level = ["ROOKIE", "CLUB", "PRO"][usize::from(difficulty.min(2))];
-            format!("{bots} {level} BOT{}", if bots == 1 { "" } else { "S" })
+        match next.cmp(&rung) {
+            std::cmp::Ordering::Greater => RampMove::Up,
+            std::cmp::Ordering::Less => RampMove::Down,
+            std::cmp::Ordering::Equal => RampMove::Stay,
         }
     }
 
+    /// The Ride field in words, for Home: "3 ROOKIE BOTS", "5 MIXED BOTS"
+    /// (Rookie and Club in turn).
+    pub fn ride_field_label(&self) -> String {
+        let (bots, difficulty) = self.ride_field();
+        field_label(bots, difficulty)
+    }
+
+    /// The results card's line on the ramp after a Ride: the next field and
+    /// why, short enough for the button column ("Next Ride: 5 MIXED BOTS ·
+    /// up a step").
+    pub fn next_ride_line(&self, moved: RampMove) -> String {
+        let next = self.ride_field_label();
+        let top = self.ride_rung() as usize == RIDE_FIELDS.len() - 1;
+        let why = match moved {
+            RampMove::Up => "up a step",
+            RampMove::Down => "down a step",
+            RampMove::Stay if top => "top of the ramp",
+            RampMove::Stay if self.ride_lasts > 0 => "last again steps down",
+            RampMove::Stay => "top two steps up",
+        };
+        format!("Next Ride: {next} · {why}")
+    }
+}
+
+/// `bots` of `difficulty` in words: "3 ROOKIE BOTS", "5 MIXED BOTS".
+pub fn field_label(bots: u8, difficulty: u8) -> String {
+    if difficulty == peck_session::MIXED_FIELD {
+        format!("{bots} MIXED BOTS")
+    } else {
+        let level = ["ROOKIE", "CLUB", "PRO"][usize::from(difficulty.min(2))];
+        format!("{bots} {level} BOT{}", if bots == 1 { "" } else { "S" })
+    }
+}
+
+impl Settings {
     /// Neither Basic training finished nor three matches played yet.
     pub fn newcomer(&self) -> bool {
         !self.training.completed && self.matches < NEWCOMER_MATCHES
@@ -789,23 +806,116 @@ impl Settings {
 /// What the riding HUD drew this frame: its panels (screen-fixed boxes) and
 /// its world labels (plates pinned to things in the arena). Counted so tests
 /// can hold the first-match HUD to a budget.
+///
+/// World labels never sit on a panel: each label's shapes are remembered,
+/// and [`HudLoad::settle`], once the panels are all drawn, blanks any label
+/// that lands on one.
 #[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
 pub(crate) struct HudLoad {
     pub panels: u32,
+    /// Counted world labels left showing.
     pub world_labels: u32,
+    /// Labels blanked this frame for landing on a panel or card.
+    pub hidden: u32,
+    /// Labels still painted on a panel or card after [`HudLoad::settle`],
+    /// read back from the painted shapes: kept at 0.
+    pub overlaps: u32,
+}
+/// Where this frame's panels and world labels are, for [`HudLoad::settle`].
+#[derive(Clone, Default)]
+struct HudPlates {
+    panels: Vec<Rect>,
+    /// Each label: its layer, the range of shapes it painted, its rect, and
+    /// whether it counts toward the label budget.
+    labels: Vec<(egui::LayerId, usize, usize, Rect, bool)>,
 }
 impl HudLoad {
     fn id() -> egui::Id {
         egui::Id::new("hud load")
     }
+    fn plates() -> egui::Id {
+        egui::Id::new("hud plates")
+    }
     pub(crate) fn reset(ctx: &egui::Context) {
-        ctx.data_mut(|d| d.insert_temp(Self::id(), Self::default()));
+        ctx.data_mut(|d| {
+            d.insert_temp(Self::id(), Self::default());
+            d.insert_temp(Self::plates(), HudPlates::default());
+        });
     }
-    pub(crate) fn panel(ctx: &egui::Context) {
+    /// A screen-fixed panel at `rect`.
+    pub(crate) fn panel(ctx: &egui::Context, rect: Rect) {
         ctx.data_mut(|d| d.get_temp_mut_or_default::<Self>(Self::id()).panels += 1);
+        Self::card(ctx, rect);
     }
-    pub(crate) fn world_label(ctx: &egui::Context) {
-        ctx.data_mut(|d| d.get_temp_mut_or_default::<Self>(Self::id()).world_labels += 1);
+    /// A screen-fixed card that world labels keep off but that isn't counted
+    /// in the panel budget (the training card, a step's cleared banner).
+    pub(crate) fn card(ctx: &egui::Context, rect: Rect) {
+        ctx.data_mut(|d| {
+            if rect.is_positive() {
+                d.get_temp_mut_or_default::<HudPlates>(Self::plates())
+                    .panels
+                    .push(rect);
+            }
+        });
+    }
+    /// A plate pinned to something in the arena, drawn by `draw` with
+    /// `painter`; `draw` returns the rect it covers. `counted` labels count toward the
+    /// first-match budget (a rival's name tag doesn't).
+    pub(crate) fn world_label(painter: &egui::Painter, counted: bool, draw: impl FnOnce() -> Rect) {
+        let ctx = painter.ctx();
+        let layer = painter.layer_id();
+        let start = ctx.graphics_mut(|g| g.entry(layer).next_idx().0);
+        let rect = draw();
+        let end = ctx.graphics_mut(|g| g.entry(layer).next_idx().0);
+        ctx.data_mut(|d| {
+            if counted {
+                d.get_temp_mut_or_default::<Self>(Self::id()).world_labels += 1;
+            }
+            d.get_temp_mut_or_default::<HudPlates>(Self::plates())
+                .labels
+                .push((layer, start, end, rect, counted));
+        });
+    }
+    /// Once the panels are drawn: blank every world label that lands on one.
+    pub(crate) fn settle(ctx: &egui::Context) {
+        let plates = ctx.data(|d| d.get_temp::<HudPlates>(Self::plates()).unwrap_or_default());
+        let on_panel = |rect: Rect| plates.panels.iter().any(|panel| panel.intersects(rect));
+        let mut hidden = 0;
+        let mut hidden_counted = 0;
+        for &(layer, start, end, rect, counted) in &plates.labels {
+            if !on_panel(rect) {
+                continue;
+            }
+            hidden += 1;
+            hidden_counted += u32::from(counted);
+            ctx.graphics_mut(|g| {
+                let list = g.entry(layer);
+                for idx in start..end {
+                    list.reset_shape(egui::layers::ShapeIdx(idx));
+                }
+            });
+        }
+        // Read back what is still painted, so a test can trust it.
+        let overlaps = plates
+            .labels
+            .iter()
+            .filter(|&&(layer, start, end, rect, _)| {
+                on_panel(rect)
+                    && ctx.graphics_mut(|g| {
+                        g.entry(layer)
+                            .all_entries()
+                            .skip(start)
+                            .take(end - start)
+                            .any(|clipped| !matches!(clipped.shape, egui::Shape::Noop))
+                    })
+            })
+            .count() as u32;
+        ctx.data_mut(|d| {
+            let load = d.get_temp_mut_or_default::<Self>(Self::id());
+            load.world_labels = load.world_labels.saturating_sub(hidden_counted);
+            load.hidden = hidden;
+            load.overlaps = overlaps;
+        });
     }
     #[cfg(test)]
     pub(crate) fn get(ctx: &egui::Context) -> Self {
@@ -1185,6 +1295,8 @@ pub struct Menu<'a> {
     /// On a course: the ghost of your best run there.
     pub ghost: GhostLine,
     pub missed_gate: bool,
+    /// After a Ride: the ramp's next field and why ("Next Ride: …").
+    pub next_ride: Option<&'a str>,
     pub spring_cue: Option<crate::spring_return::SpringCue>,
     /// The rider is pinned against a wall holding forward (see `wall_wedge`).
     pub wall_wedged: bool,
@@ -2886,7 +2998,12 @@ pub fn paint(ui: &mut Ui, m: Menu<'_>) -> Option<Choice> {
                             &p,
                             left,
                             base + 128.,
-                            (((h - base - 269. - award_room) / 22.) as usize).max(2),
+                            (((h - base
+                                - 269.
+                                - award_room
+                                - if finishes_line(m.kills).is_some() { 22. } else { 0. })
+                                / 22.) as usize)
+                                .max(2),
                             m.scores,
                             m.kills,
                             s,
@@ -2918,6 +3035,13 @@ pub fn paint(ui: &mut Ui, m: Menu<'_>) -> Option<Choice> {
                             m.status
                         };
                         p.text(40., base + 312. + shift, 15., note, MINT, false);
+                    } else if let Some(line) = m.next_ride {
+                        p.text(40., base + 312. + shift, 15., line, MINT, false);
+                        p.announce(
+                            p.rect(40., base + 304. + shift, bw, 24.),
+                            egui::Id::new("next ride"),
+                            line,
+                        );
                     }
                     if p.primary_button(40., base + 338. + shift, bw, again) {
                         return Some(action);
@@ -3389,8 +3513,8 @@ pub const HUD_GLOSSARY: &[(&str, &str)] = &[
         "Your health; LOW HEALTH warns you. At 0 you are knocked off. ON FOOT you fire the SLING (SLINGSHOT) until you remount. SHIELD: back in the saddle after a frag, shielded until you fire.",
     ),
     (
-        "EGG · SEED · ZAP",
-        "Weapons from a WEAPON PAD, in slots 2 and 3 with their rounds. The EGG LAUNCHER grows as you ride: a FULL EGG is a BIG BLAST. SHOT is how fast it leaves you; ZAP needs a CHARGE and says ZAP READY on its pad. A pad's timer shows when it refills.",
+        "EGG PADS",
+        "In the standard rules the only weapon pads are the two EGG pads: ride over one for the EGG LAUNCHER, in slot 2 or 3 with its rounds. The egg grows as you ride: a FULL EGG is a BIG BLAST. SHOT is how fast it leaves you. Gadgets come in CRATES. With Breakaway off (house rules), every WEAPON PAD is live and hands out the SEED and ZAP too; ZAP needs a CHARGE and says ZAP READY on its pad. A pad's timer shows when it refills.",
     ),
     (
         "PECK",
@@ -3746,7 +3870,7 @@ fn race_position(scores: &[ScoreEntry], id: u64, own: i16, target: i16) -> (Stri
         std::cmp::Ordering::Greater if point => "Match point · you".into(),
         std::cmp::Ordering::Greater => format!("You lead by {}", own - rival.frags),
         std::cmp::Ordering::Equal if point => "Joint match point".into(),
-        std::cmp::Ordering::Equal if own == 0 => format!("Level on 0 · {} riders", scores.len()),
+        std::cmp::Ordering::Equal if own == 0 => format!("Tied at 0 · {} riders", scores.len()),
         std::cmp::Ordering::Equal => {
             format!("Joint lead · {own} {}", wording::point(i32::from(own)))
         }
@@ -3998,15 +4122,38 @@ fn match_line(
         parts.push(format!("Nemesis {name} ×{count}"));
     }
     let text = parts.join("   ·   ");
+    let finishes = finishes_line(kills);
+    let height = if finishes.is_some() { 52. } else { 30. };
     p.ui.painter()
-        .rect_filled(p.rect(left, top, 314., 30.), 2., INK);
+        .rect_filled(p.rect(left, top, 314., height), 2., INK);
     p.text(left + 16., top + 6., 14., &text, MINT, false);
     p.accessible_label(
         p.rect(left + 16., top + 4., 282., 22.),
         egui::Id::new("your match line"),
         &format!("Your match: {text}"),
     );
-    top + 30.
+    if let Some(finishes) = finishes {
+        p.text(left + 16., top + 28., 13., &finishes, PAPER, false);
+        p.accessible_label(
+            p.rect(left + 16., top + 26., 282., 22.),
+            egui::Id::new("thrown to killed"),
+            &finishes,
+        );
+    }
+    top + height
+}
+
+/// The match's throws and how quickly they were finished off, for the
+/// results card; None when nobody was thrown.
+fn finishes_line(kills: &[KillRecord]) -> Option<String> {
+    let f = stats::thrown_to_killed(kills);
+    (f.thrown > 0).then(|| {
+        let median = f.median_ticks.map_or_else(
+            || "none killed".to_owned(),
+            |ticks| format!("median {:.1} s", ticks as f32 / peck_session::HZ as f32),
+        );
+        format!("Thrown → killed: {} of {} · {median}", f.killed, f.thrown)
+    })
 }
 /// Team Frag standings: the team totals on top, then each side's riders under
 /// its own heading, leading side first. `scores` is sorted by frags.
@@ -4134,8 +4281,10 @@ fn world_marker(
     (target, height, guide): (glam::Vec3, f32, &str),
     upper_panel: Rect,
     lower_panels: &[Rect],
-) {
-    let Some(frame) = m.frame else { return };
+) -> Rect {
+    let Some(frame) = m.frame else {
+        return Rect::NOTHING;
+    };
     let delta = target - frame.own.pos;
     let distance = delta.length();
     let clip = m.matrix * crate::scene::graphics(target + glam::Vec3::Y * height).extend(1.);
@@ -4213,6 +4362,7 @@ fn world_marker(
             tint.gamma_multiply(cue),
         );
     }
+    plate
 }
 
 /// Visible pins follow their world projection. Offscreen pins travel around the
@@ -6364,6 +6514,45 @@ mod race_hud_tests {
     }
 
     #[test]
+    fn the_results_card_says_where_the_ride_ramp_goes_next() {
+        use egui::accesskit::Role;
+        let mut s = Settings::default();
+        let moved = s.record_ride(2, 4);
+        let mut shot = crate::ui::account::tests::shot(Page::Results, AccountView::default());
+        shot.next_ride = Some(s.next_ride_line(moved));
+        let ctx = egui::Context::default();
+        let mut fonts = egui::FontDefinitions::default();
+        let proportional = fonts.families[&FontFamily::Proportional].clone();
+        fonts
+            .families
+            .insert(FontFamily::Name("Display".into()), proportional);
+        ctx.set_fonts(fonts);
+        ctx.enable_accesskit();
+        let blank = ctx.load_texture(
+            "blank",
+            egui::ColorImage::new([1, 1], vec![INK]),
+            Default::default(),
+        );
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(1280., 720.));
+        paint_page(&ctx, screen, &mut shot, &blank);
+        let out = paint_page(&ctx, screen, &mut shot, &blank);
+        let nodes = out.platform_output.accesskit_update.unwrap().nodes;
+        let said = |text: &str| {
+            nodes.iter().any(|(_, node)| {
+                node.role() == Role::Label && node.value().is_some_and(|v| v.contains(text))
+            })
+        };
+        assert!(said("Next Ride: 4 MIXED BOTS · up a step"));
+        // Without a Ride behind it, no line.
+        shot.next_ride = None;
+        let out = paint_page(&ctx, screen, &mut shot, &blank);
+        let nodes = out.platform_output.accesskit_update.unwrap().nodes;
+        assert!(!nodes.iter().any(|(_, node)| {
+            node.value().is_some_and(|v| v.contains("Next Ride"))
+        }));
+    }
+
+    #[test]
     fn the_field_guide_exposes_its_instructions_and_actions_to_screen_readers() {
         use egui::accesskit::Role;
 
@@ -7754,6 +7943,8 @@ struct MenuCapture<'a> {
     relays: RelaysView,
     /// A hosted internet room's lobby, for the Waiting page.
     lobby: Option<(&'a peck_session::LobbyStatus, &'a str)>,
+    /// After a Ride: the results card's "Next Ride" line.
+    next_ride: Option<String>,
 }
 
 /// The Field guide's tab before any press: How to ride, or in a capture
@@ -7954,6 +8145,7 @@ fn paint_page_with(
                     prior_course_best: CourseBest::default(),
                     ghost: GhostLine::default(),
                     missed_gate: false,
+                    next_ride: shot.next_ride.as_deref(),
                     spring_cue: None,
                     wall_wedged: false,
                     rooms: &[],
@@ -8081,6 +8273,7 @@ fn capture_results_medal_list() -> Result<(), Box<dyn std::error::Error>> {
             width,
             height,
             MenuCapture {
+                next_ride: None,
                 account: AccountView::default(),
                 relays: RelaysView::default(),
                 lobby: None,
@@ -8137,6 +8330,7 @@ fn capture_team_frag_pages() -> Result<(), Box<dyn std::error::Error>> {
             1280,
             720,
             MenuCapture {
+                next_ride: None,
                 account: AccountView::default(),
                 relays: RelaysView::default(),
                 lobby: None,
@@ -8157,6 +8351,7 @@ fn capture_team_frag_pages() -> Result<(), Box<dyn std::error::Error>> {
             1280,
             720,
             MenuCapture {
+                next_ride: None,
                 account: AccountView::default(),
                 relays: RelaysView::default(),
                 lobby: None,
@@ -8177,6 +8372,7 @@ fn capture_team_frag_pages() -> Result<(), Box<dyn std::error::Error>> {
             660,
             440,
             MenuCapture {
+                next_ride: None,
                 account: AccountView::default(),
                 relays: RelaysView::default(),
                 lobby: None,
@@ -8339,6 +8535,7 @@ fn capture_progression_pages() -> Result<(), Box<dyn std::error::Error>> {
             width,
             height,
             MenuCapture {
+                next_ride: None,
                 account: AccountView::default(),
                 relays: RelaysView::default(),
                 lobby: None,
@@ -8381,6 +8578,7 @@ fn the_mode_selector_is_a_keyboard_radio_set_in_the_skirmish_house_rules_only() 
     );
     let screen = Rect::from_min_size(Pos2::ZERO, vec2(1280., 720.));
     let mut shot = MenuCapture {
+        next_ride: None,
         account: AccountView::default(),
         relays: RelaysView::default(),
         lobby: None,
@@ -8502,6 +8700,7 @@ fn capture_front_door() -> Result<(), Box<dyn std::error::Error>> {
             1280,
             720,
             MenuCapture {
+                next_ride: None,
                 account: AccountView::default(),
                 relays: RelaysView::default(),
                 lobby: None,
@@ -8530,6 +8729,7 @@ fn capture_front_door() -> Result<(), Box<dyn std::error::Error>> {
         1280,
         720,
         MenuCapture {
+            next_ride: None,
             account: AccountView::default(),
             relays: RelaysView::default(),
             lobby: None,

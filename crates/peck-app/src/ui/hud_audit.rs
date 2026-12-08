@@ -15,7 +15,7 @@ const FIRST_MATCH_PANELS: u32 = 7;
 const FIRST_MATCH_LABELS: u32 = 2;
 
 /// What one HUD frame put on screen.
-pub(super) struct Drawn {
+pub(crate) struct Drawn {
     pub texts: Vec<String>,
     pub load: HudLoad,
 }
@@ -56,6 +56,20 @@ pub(super) fn draw(
     kills: &[KillRecord],
     settings: &Settings,
 ) -> Drawn {
+    draw_with(frame, scores, kills, settings, Default::default())
+}
+
+thread_local! {
+    /// While [`first_match`] runs, its frames share one egui context, as the
+    /// desktop's do, so HUD state held between frames (such as how long a
+    /// gadget's prompt has shown) carries over.
+    static MATCH_CTX: std::cell::RefCell<Option<egui::Context>> = const { std::cell::RefCell::new(None) };
+}
+
+fn audit_context() -> egui::Context {
+    if let Some(ctx) = MATCH_CTX.with(|c| c.borrow().clone()) {
+        return ctx;
+    }
     let ctx = egui::Context::default();
     let mut fonts = egui::FontDefinitions::default();
     let proportional = fonts.families[&FontFamily::Proportional].clone();
@@ -63,6 +77,18 @@ pub(super) fn draw(
         .families
         .insert(FontFamily::Name("Display".into()), proportional);
     ctx.set_fonts(fonts);
+    ctx
+}
+
+/// [`draw`] with a Basic training view: its objective card and marker.
+pub(crate) fn draw_with(
+    frame: &Snapshot,
+    scores: &[ScoreEntry],
+    kills: &[KillRecord],
+    settings: &Settings,
+    training: super::training::View,
+) -> Drawn {
+    let ctx = audit_context();
     let blank = ctx.load_texture(
         "blank",
         egui::ColorImage::new([1, 1], vec![INK]),
@@ -70,6 +96,7 @@ pub(super) fn draw(
     );
     let screen = Rect::from_min_size(Pos2::ZERO, vec2(1280., 720.));
     let mut shot = MenuCapture {
+        next_ride: None,
         account: AccountView::default(),
         relays: RelaysView::default(),
         lobby: None,
@@ -82,7 +109,7 @@ pub(super) fn draw(
         award: None,
         xp_seconds: 0.,
         now: 0,
-        training: Default::default(),
+        training,
     };
     TEST_CAMERA.with(|c| c.set(Some(camera(frame, 1280. / 720.))));
     paint_page(&ctx, screen, &mut shot, &blank);
@@ -120,6 +147,9 @@ pub(super) fn first_match(
         11,
     );
     let mut log = peck_session::KillLog::default();
+    MATCH_CTX.with(|c| *c.borrow_mut() = None);
+    let ctx = audit_context();
+    MATCH_CTX.with(|c| *c.borrow_mut() = Some(ctx));
     for tick in 1..=seconds * peck_session::HZ {
         game.tick(Time::at_tick(u64::from(tick), peck_session::HZ).unwrap())
             .unwrap();
@@ -134,6 +164,7 @@ pub(super) fn first_match(
             check(tick, &frame, &drawn);
         }
     }
+    MATCH_CTX.with(|c| *c.borrow_mut() = None);
 }
 
 fn words(text: &str) -> impl Iterator<Item = &str> {
@@ -188,6 +219,163 @@ fn the_gauge_never_shows_a_multiplier_beside_its_damage() {
     assert!(damage > 0, "the audit saw the gauge's DMG");
 }
 
+/// Round 13: a world label that lands on a HUD card is not painted, whether
+/// the card was drawn before it or after it; one clear of every card is.
+#[test]
+fn world_labels_never_paint_over_a_hud_card() {
+    let ctx = egui::Context::default();
+    let card = Rect::from_min_size(pos2(20., 170.), vec2(360., 180.));
+    let under = Rect::from_min_size(pos2(100., 300.), vec2(150., 20.));
+    let clear = Rect::from_min_size(pos2(600., 300.), vec2(150., 20.));
+    let fills = |out: &egui::FullOutput, colour: Color32| {
+        out.shapes
+            .iter()
+            .filter(|c| matches!(&c.shape, egui::Shape::Rect(r) if r.fill == colour))
+            .count()
+    };
+    for card_first in [true, false] {
+        let out = ctx.run_ui(egui::RawInput::default(), |ui| {
+            HudLoad::reset(ui.ctx());
+            let painter = ui.painter().clone();
+            let label = |rect: Rect, colour| {
+                HudLoad::world_label(&painter, true, || {
+                    painter.rect_filled(rect, 2., colour);
+                    rect
+                });
+            };
+            if card_first {
+                HudLoad::card(ui.ctx(), card);
+            }
+            label(under, ORANGE);
+            label(clear, MINT);
+            if !card_first {
+                HudLoad::panel(ui.ctx(), card);
+            }
+            HudLoad::settle(ui.ctx());
+        });
+        let load = HudLoad::get(&ctx);
+        assert_eq!(fills(&out, ORANGE), 0, "the label under the card");
+        assert_eq!(fills(&out, MINT), 1, "the label clear of it");
+        assert_eq!((load.world_labels, load.hidden, load.overlaps), (1, 1, 0));
+    }
+}
+
+/// Round 13: every pickup Breakaway (the standard) names on the HUD has a
+/// Field guide entry, and the pad entry describes Breakaway's pads (egg pads
+/// live, other weapons off) rather than the classic rules' seed and zap.
+#[test]
+fn the_field_guide_names_every_breakaway_pickup() {
+    let find = |term: &str| {
+        HUD_GLOSSARY
+            .iter()
+            .find(|(t, _)| *t == term)
+            .map(|(_, d)| *d)
+            .unwrap_or_else(|| panic!("no Field guide entry {term}"))
+    };
+    let crates = find("CRATES");
+    for gadget in peck_session::Gadget::ALL {
+        assert!(
+            crates.contains(&gadget.name().to_uppercase()),
+            "{}",
+            gadget.name()
+        );
+    }
+    let pads = find("EGG PADS");
+    assert!(pads.contains("EGG LAUNCHER") && pads.contains("CRATES"));
+    assert!(pads.contains("Breakaway off"), "seed and zap are house rules");
+    find("SEED POUCH");
+    // And the pad plates a first match actually shows are among them.
+    let mut plates = std::collections::BTreeSet::new();
+    first_match(120, 30, &Settings::default(), |_, _, drawn| {
+        for text in &drawn.texts {
+            for gadget in peck_session::Gadget::ALL {
+                if text.contains(&gadget.name().to_uppercase()) {
+                    plates.insert(gadget.name());
+                }
+            }
+            for weapon in [peck_session::Weapon::Seed, peck_session::Weapon::Zap] {
+                assert!(
+                    !text.starts_with(&format!("{}  ", weapon.label())) && text != "ZAP READY",
+                    "a {} pad plate under Breakaway: {text}",
+                    weapon.label()
+                );
+            }
+        }
+    });
+    assert!(!plates.is_empty(), "the audit saw a crate or gadget named");
+}
+
+/// Round 13: the results card times throws to kills from the real kill log
+/// of a standard match, so designers see how two-stage the kill is.
+#[test]
+fn the_results_card_times_thrown_to_killed() {
+    let mut game = Game::new(
+        Rules {
+            map: ArenaId::Coop,
+            bots: 8,
+            difficulty: 1,
+            seats: 16,
+            twists: Twists::STANDARD,
+            ..Rules::default()
+        },
+        7,
+    );
+    let mut log = peck_session::KillLog::default();
+    for tick in 1..=180 * peck_session::HZ {
+        game.tick(Time::at_tick(u64::from(tick), peck_session::HZ).unwrap())
+            .unwrap();
+        log.merge(game.kill_records().copied());
+    }
+    let f = super::stats::thrown_to_killed(log.records());
+    assert!(f.thrown > 0 && f.killed > 0, "{f:?}");
+    let line = finishes_line(log.records()).unwrap();
+    eprintln!("{line}");
+    assert!(
+        line.starts_with(&format!("Thrown → killed: {} of {} · median ", f.killed, f.thrown)),
+        "{line}"
+    );
+    assert_eq!(finishes_line(&[]), None);
+}
+
+/// Round 13: the status line says the score in plain words.
+#[test]
+fn the_status_line_speaks_plainly() {
+    let settings = Settings::default();
+    let mut tied = 0;
+    first_match(30, 20, &settings, |tick, _, drawn| {
+        assert!(
+            !drawn.texts.iter().any(|t| t.contains("Level on")),
+            "tick {tick}: {:?}",
+            drawn.texts
+        );
+        tied += usize::from(drawn.texts.iter().any(|t| t.starts_with("Tied at 0")));
+    });
+    assert!(tied > 0, "the audit saw the opening status line");
+}
+
+/// Round 13: a held gadget's prompt doesn't sit under the sight all match:
+/// over a five-minute first match it shows at most a fifth of the time.
+#[test]
+fn a_held_gadgets_prompt_leaves_the_sight() {
+    let settings = Settings::default();
+    let (mut frames, mut held, mut shown) = (0, 0, 0);
+    first_match(300, 10, &settings, |_, frame, drawn| {
+        frames += 1;
+        let gadget = frame.breakaway.map_or(peck_session::Gadget::None, |b| b.gadget());
+        if gadget == peck_session::Gadget::None {
+            return;
+        }
+        held += 1;
+        shown += usize::from(drawn.texts.iter().any(|t| t == gadget.hint()));
+    });
+    eprintln!("gadget held {held} of {frames} frames, prompt shown {shown}");
+    assert!(held > 0, "the first seat picked up a gadget");
+    assert!(
+        shown * 5 <= frames,
+        "prompt on {shown} of {frames} frames (held {held})"
+    );
+}
+
 #[test]
 fn a_newcomers_first_match_stays_inside_the_hud_budget() {
     let settings = Settings::default();
@@ -201,7 +389,8 @@ fn a_newcomers_first_match_stays_inside_the_hud_budget() {
         worst.world_labels = worst.world_labels.max(drawn.load.world_labels);
         assert!(
             drawn.load.panels <= FIRST_MATCH_PANELS
-                && drawn.load.world_labels <= FIRST_MATCH_LABELS,
+                && drawn.load.world_labels <= FIRST_MATCH_LABELS
+                && drawn.load.overlaps == 0,
             "tick {tick}: {:?}: {:?}",
             drawn.load,
             drawn.texts
@@ -280,6 +469,7 @@ fn hud_shot<'a>(
         1280,
         720,
         MenuCapture {
+            next_ride: None,
             account: AccountView::default(),
             relays: RelaysView::default(),
             lobby: None,
