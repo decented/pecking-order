@@ -350,7 +350,7 @@ fn capture_rider_cues() -> Result<(), Box<dyn std::error::Error>> {
     first_match(300, 1, &settings, |_, frame, _| {
         let threats = crate::rider_cues::joust_threats(frame);
         let picks = [
-            crate::rider_cues::slipstream(frame).is_some(),
+            crate::rider_cues::drafting(frame),
             threats.first().is_some_and(|t| !t.down && t.distance > 9.),
             threats.first().is_some_and(|t| t.down && t.distance > 9.),
         ];

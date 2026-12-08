@@ -1344,14 +1344,21 @@ pub(super) fn wake_ribbons(rays: &mut Vec<Ray>, at: Vec3, dir: Vec3, clock: f32,
     for flank in [-1., 1.] {
         for k in 0..8 {
             let start = (k as f32 + (clock * 2.4).fract()) * 1.6;
-            let end = start + 0.9;
+            let end = start + 1.3;
             let wave = |d: f32| (d * 0.7 + clock * 5. + flank).sin() * 0.12;
+            // The ribbons fan out and sink as they trail back, so the rider
+            // drafting straight behind sees a V on the track, not two dots
+            // end on (round 13: they covered 0.01% of the view from 12 m).
             let point = |d: f32| {
-                at + Vec3::Y * (1.15 + wave(d)) + side * flank * (0.55 + d * 0.025) - dir * (0.8 + d)
+                at + Vec3::Y * (1.15 - d * 0.06 + wave(d)).max(0.25)
+                    + side * flank * (0.55 + d * 0.16)
+                    - dir * (0.8 + d)
             };
             let fade = (1. - start / 14.).max(0.) * strength;
             rays.push(
-                Ray::new(point(start), point(end), [0.43, 0.93, 0.81], 0.03, fade).glow(1.6),
+                // Under 1, so the ribbons keep their mint and stay out of
+                // the bloom chain (it whitens their core).
+                Ray::new(point(start), point(end), [0.43, 0.93, 0.81], 0.16, fade).glow(0.9),
             );
         }
     }

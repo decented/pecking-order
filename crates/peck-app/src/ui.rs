@@ -18,7 +18,7 @@ mod gallery_hud;
 mod hud_audit;
 mod hurt;
 mod options;
-mod play_hud;
+pub(crate) mod play_hud;
 mod progress;
 mod replay_hud;
 mod run_hud;
