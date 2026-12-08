@@ -60,12 +60,15 @@ pub use cake::{
     CAKE_TARGET_TICKS, CAKE_TOUCH, CAKE_VERSION, CakeEvent, CakeEventKind, CakeView,
     cake_reset_ticks, cake_spawns, cake_target_points, cake_target_ticks,
 };
-pub const VERSION: u8 = 58;
+pub const VERSION: u8 = 59;
 /// Rules v58: the joust as a house rule under kills ([`Twists::JOUST`]), a
 /// slipstream that reaches the redline under Breakaway
 /// ([`crate::SLIPSTREAM_TOP`]), and a speed-kills target sized by the bots'
 /// level as well as the field ([`score_target_at`]).
 pub const ROUND_11_VERSION: u8 = 58;
+/// Rules v59 (round 12): under Breakaway a wall is a glance, not a dead
+/// stop, and a rider starts and comes back down the longest straight.
+pub const GLANCE_VERSION: u8 = 59;
 /// Whether the standard rules include the joust ([`Twists::JOUST`]). On,
 /// because with it eight Club bots lower the beak about 14 times a minute,
 /// jousts make about 15% of kills and Laser Eyes under 60% of scoring hits,
@@ -1028,11 +1031,19 @@ impl Game {
         g
     }
     fn grid_start(&self, id: u64, life: u32) -> Rider {
-        if self.schema == 8 {
+        let mut r = if self.schema == 8 {
             Rider::grid_start(self.rules.map, id, life)
         } else {
             Rider::spawn_for(self.rules.map, id, life)
+        };
+        if self.straight_starts() {
+            r.straighten(self.rules.map);
         }
+        r
+    }
+    /// Rules v59: Breakaway riders start and come back down a straight.
+    fn straight_starts(&self) -> bool {
+        self.schema >= GLANCE_VERSION && self.breakaway_on() && !self.gallery()
     }
 
     fn respawn_sites(&self) -> BTreeMap<u64, Rider> {
@@ -1267,6 +1278,9 @@ impl Game {
                 }
             }
             seat.r.face_around(self.rules.map);
+            if self.straight_starts() {
+                seat.r.straighten(self.rules.map);
+            }
             seat.last.yaw = seat.r.yaw;
         }
         seat
@@ -2380,6 +2394,9 @@ mod joust_tests;
 #[cfg(test)]
 #[path = "round_11_tests.rs"]
 mod round_11_tests;
+#[cfg(test)]
+#[path = "round_12_tests.rs"]
+mod round_12_tests;
 #[cfg(test)]
 #[path = "mischief_tests.rs"]
 mod mischief_tests;
