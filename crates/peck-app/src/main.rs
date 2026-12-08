@@ -27,6 +27,7 @@ mod keeps;
 #[cfg(test)]
 mod menu_art;
 mod passes;
+mod played;
 mod pickups;
 mod practice_pace;
 mod profile;
@@ -1430,6 +1431,7 @@ impl GameApp {
                         | Page::Relays
                         | Page::Friends
                         | Page::FriendLink
+                        | Page::PlayedWith
                         | Page::Keeps
                         | Page::Passes
                 ) =>
@@ -1688,6 +1690,34 @@ impl GameApp {
                         Err(e) => self.account.notice = Some(e),
                     }
                 }
+            }
+            Choice::PlayedWith => {
+                if self.page != Page::PlayedWith {
+                    self.social.before_played = self.page;
+                    if !Self::social_page(self.page) {
+                        self.social.before = self.page;
+                    }
+                }
+                self.account.notice = None;
+                self.set_page(Page::PlayedWith);
+            }
+            Choice::AddPlayed(i) => {
+                let rider = self.account.played_riders().get(i).cloned();
+                if let Some(r) = rider
+                    && let Err(e) = self.account.add_played(&r.persona)
+                {
+                    self.account.notice = Some(e);
+                }
+            }
+            Choice::ForgetPlayed(i) => {
+                let rider = self.account.played_riders().get(i).cloned();
+                if let Some(r) = rider {
+                    self.account.forget_played(&r.persona);
+                }
+            }
+            Choice::ClearPlayed => {
+                self.account.clear_played();
+                self.account.notice = Some("Played with is cleared.".into());
             }
             Choice::RemoveFriend(i) => {
                 if let Some(friend) = social::friends(&self.account).get(i) {
@@ -1954,6 +1984,16 @@ impl GameApp {
                     self.social.before
                 } else {
                     self.social.before_passes
+                };
+                self.set_page(back);
+                return Ok(());
+            }
+            Page::PlayedWith => {
+                self.account.notice = None;
+                let back = if self.social.before_played == Page::PlayedWith {
+                    self.social.before
+                } else {
+                    self.social.before_played
                 };
                 self.set_page(back);
                 return Ok(());
@@ -2367,7 +2407,7 @@ impl GameApp {
     fn social_page(page: Page) -> bool {
         matches!(
             page,
-            Page::Friends | Page::FriendLink | Page::Keeps | Page::Passes
+            Page::Friends | Page::FriendLink | Page::PlayedWith | Page::Keeps | Page::Passes
         )
     }
     /// Join a Keep with a pass, as this install's own key (signed in or not):
@@ -2497,6 +2537,7 @@ impl GameApp {
             _ => Vec::new(),
         };
         self.account.record_played_with(&peers);
+        self.account.record_played(&peers);
     }
     fn advance(&mut self, dt: f32) -> Result<()> {
         // Split-screen players belong to a LAN room or a course on this

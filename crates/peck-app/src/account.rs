@@ -119,6 +119,9 @@ pub struct Account {
     lookup: Option<(PublicKey, Task<Option<String>>)>,
     /// Friend-link work under way: adding a hello's sender, sending ours.
     friend_tasks: Vec<FriendTask>,
+    /// Played with: riders shared a match with, on this computer only. A
+    /// shortcut to Add friend; it grants nothing.
+    played: crate::played::PlayedWith,
 }
 
 enum FriendTask {
@@ -290,6 +293,7 @@ impl Account {
             lookups: Vec::new(),
             lookup: None,
             friend_tasks: Vec::new(),
+            played: crate::played::PlayedWith::open(data_dir, None),
         };
         a.publish_inbox_relays();
         if a.signed_in() {
@@ -676,6 +680,83 @@ impl Account {
             .cloned()
             .collect();
         self.record(&known);
+    }
+
+    // ── Played with (this computer only; grants nothing) ──
+
+    fn played_list(&mut self) -> &mut crate::played::PlayedWith {
+        let owner = self.signet.persona().map(|k| k.to_hex());
+        if !self.played.is_open_for(&self.data_dir, owner.as_deref()) {
+            self.played = crate::played::PlayedWith::open(&self.data_dir, owner.as_deref());
+        }
+        &mut self.played
+    }
+
+    /// Note one shared match with every signed-in rider in it (attestation
+    /// verified, not this player). Friends or not: this list grants nothing.
+    pub fn record_played(&mut self, peers: &[PeerPersona]) {
+        if !self.signed_in() {
+            return;
+        }
+        let me = self.signet.persona();
+        let now = unix_now();
+        for peer in peers {
+            let Some(info) = verify_peer(peer) else {
+                continue;
+            };
+            if me == Some(info.persona) {
+                continue;
+            }
+            let name = self.name_of(&info.persona);
+            let name = if name.starts_with("npub") { String::new() } else { name };
+            self.played_list()
+                .record(&info.persona.to_hex(), peer, &name, now);
+        }
+    }
+
+    /// Played with, newest first, with names brought up to date.
+    pub fn played_riders(&mut self) -> Vec<crate::played::Rider> {
+        if !self.signed_in() {
+            return Vec::new();
+        }
+        let riders = self.played_list().riders().to_vec();
+        for r in &riders {
+            if let Ok(pk) = PublicKey::from_hex(&r.persona) {
+                let name = self.name_of(&pk);
+                if !name.starts_with("npub") && name != r.name {
+                    self.played_list().set_name(&r.persona, &name);
+                }
+            }
+        }
+        self.played_list().riders().to_vec()
+    }
+
+    /// Add friend from Played with: the same as from a room, while their
+    /// sign-in (attestation) still holds.
+    pub fn add_played(&mut self, persona_hex: &str) -> Result<String, String> {
+        let rider = self
+            .played_list()
+            .riders()
+            .iter()
+            .find(|r| r.persona == persona_hex)
+            .cloned()
+            .ok_or("They're not on the list any more.")?;
+        let peer = rider.peer().ok_or("Couldn't read their details.")?;
+        if verify_peer(&peer).is_none() {
+            return Err(
+                "Their sign-in from that match has run out. Play them again, or send them a friend link."
+                    .into(),
+            );
+        }
+        self.add_friend(&peer)
+    }
+
+    pub fn forget_played(&mut self, persona_hex: &str) {
+        self.played_list().remove(persona_hex);
+    }
+
+    pub fn clear_played(&mut self) {
+        self.played_list().clear();
     }
 
     fn is_contact(&self, persona: &PublicKey) -> bool {
@@ -1212,6 +1293,52 @@ mod tests {
             pubkey: id.pubkey().to_bytes(),
             attestation: id.attestation().map(str::to_owned),
             inbox_relays: vec![FAKE_RELAY.into()],
+        }
+    }
+
+    #[test]
+    fn played_with_lists_everyone_and_grants_nothing() {
+        let net = FakeNetwork::new();
+        let (d1, d2) = (dir("played-a"), dir("played-b"));
+        let mut alex = Account::with_fake_network(&d1, net.clone(), Some("Alex"));
+        let mut sam = Account::with_fake_network(&d2, net.clone(), Some("Sam"));
+        let anon = PeerPersona {
+            pubkey: Identity::ephemeral().pubkey().to_bytes(),
+            ..Default::default()
+        };
+        // Signed out, nothing is kept.
+        sign_in(&mut sam, false);
+        let peer = shown(&sam);
+        alex.record_played(&[peer.clone()]);
+        sign_in(&mut alex, false);
+        assert!(alex.played_riders().is_empty());
+        // A shared match lists the signed-in rider (not anon, not yourself)…
+        alex.record_played(&[peer.clone(), anon, shown(&alex)]);
+        alex.record_played(&[peer.clone()]);
+        let list = alex.played_riders();
+        let sam_persona = fake_signer::persona_keys("Sam").public_key();
+        assert_eq!(list.len(), 1);
+        assert_eq!(list[0].persona, sam_persona.to_hex());
+        assert_eq!(list[0].games, 2);
+        // …and grants nothing: not a friend, not in the book.
+        assert!(!alex.is_friend(&sam_persona));
+        assert!(alex.played_with().is_empty());
+        // One tap: Add friend from the list.
+        alex.add_played(&sam_persona.to_hex()).expect("added");
+        assert!(alex.is_friend(&sam_persona));
+        assert_eq!(alex.played_riders().len(), 1, "still listed");
+        // Remove and clear touch only the list.
+        alex.forget_played(&sam_persona.to_hex());
+        assert!(alex.played_riders().is_empty());
+        assert!(alex.is_friend(&sam_persona), "removing from the list keeps the friend");
+        alex.record_played(&[peer]);
+        alex.clear_played();
+        assert!(alex.played_riders().is_empty());
+        // Another player signing in here has their own list.
+        alex.sign_out();
+        assert!(alex.played_riders().is_empty());
+        for d in [d1, d2] {
+            let _ = std::fs::remove_dir_all(&d);
         }
     }
 

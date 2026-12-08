@@ -34,6 +34,8 @@ pub struct Social {
     /// Where Back goes from Friends and My Keeps, and from the passes page.
     pub before: Page,
     pub before_passes: Page,
+    /// Where Back goes from Played with.
+    pub before_played: Page,
     /// When the link inbox was last looked at.
     pub inbox_at: Instant,
     /// A link that arrived while a match was on: opened after it.
@@ -53,6 +55,7 @@ impl Social {
             link_opened: None,
             before: Page::Home,
             before_passes: Page::Home,
+            before_played: Page::Home,
             inbox_at: Instant::now(),
             pending_link: None,
         }
@@ -136,9 +139,41 @@ pub fn view(a: &mut account::Account, s: &Social, room_code: Option<&str>) -> ui
                     .unwrap_or_else(|_| "a rider".into())
             })
     };
+    let hellos = a.friend_hellos();
+    let played = a
+        .played_riders()
+        .into_iter()
+        .map(|r| {
+            let persona = nostr::PublicKey::from_hex(&r.persona).ok();
+            let status = if persona.is_some_and(|k| a.is_friend(&k)) {
+                ui::PlayedStatus::Friend
+            } else if let Some(h) = hellos.iter().position(|h| Some(h.persona) == persona) {
+                ui::PlayedStatus::AskedYou(h)
+            } else {
+                ui::PlayedStatus::Add
+            };
+            let name = if r.name.is_empty() {
+                persona
+                    .map(|k| decented_signet::contacts::short_npub(&k))
+                    .unwrap_or_else(|| "a rider".into())
+            } else {
+                r.name.clone()
+            };
+            let games = match r.games {
+                1 => "1 match".to_owned(),
+                n => format!("{n} matches"),
+            };
+            ui::PlayedRow {
+                name,
+                detail: format!("{games} · {}", keeps::ago(r.last_played, now)),
+                status,
+            }
+        })
+        .collect();
     ui::SocialView {
         friends,
         met,
+        played,
         hellos: a
             .friend_hellos()
             .into_iter()

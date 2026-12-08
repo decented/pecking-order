@@ -698,8 +698,25 @@ pub(in crate::ui) mod tests {
     }
 
     fn social() -> crate::ui::SocialView {
-        use crate::ui::{FriendRow, KeepRow, MetRow};
+        use crate::ui::{FriendRow, KeepRow, MetRow, PlayedRow, PlayedStatus};
         crate::ui::SocialView {
+            played: vec![
+                PlayedRow {
+                    name: "Sam Jones".into(),
+                    detail: "3 matches · just now".into(),
+                    status: PlayedStatus::Friend,
+                },
+                PlayedRow {
+                    name: "Kit".into(),
+                    detail: "1 match · 2 d ago".into(),
+                    status: PlayedStatus::AskedYou(0),
+                },
+                PlayedRow {
+                    name: "Lee".into(),
+                    detail: "2 matches · yesterday".into(),
+                    status: PlayedStatus::Add,
+                },
+            ],
             friends: vec![
                 FriendRow {
                     name: "Sam Jones".into(),
@@ -836,6 +853,36 @@ pub(in crate::ui) mod tests {
         assert!(!b.iter().any(|l| l.starts_with("Invite")), "{b:?}");
         // Signed out: sign in first.
         let b = buttons(&mut shot(Page::Friends, AccountView::default()));
+        assert!(b.iter().any(|l| l == "Sign in"), "{b:?}");
+    }
+
+    #[test]
+    fn played_with_adds_friends_with_a_tap_and_is_reachable() {
+        let a = AccountView {
+            social: social(),
+            ..view()
+        };
+        let b = buttons(&mut shot(Page::PlayedWith, a.clone()));
+        for want in ["Add friend Lee", "Add back Kit", "Remove Lee", "Remove Sam Jones", "Clear the list", "Friends", "Back"] {
+            assert!(b.iter().any(|l| l == want), "{want} missing from {b:?}");
+        }
+        assert!(!b.iter().any(|l| l == "Add friend Sam Jones"), "a friend shows Friend: {b:?}");
+        // Reached from Friends, the results and the lobby.
+        for page in [Page::Friends, Page::Results] {
+            let b = buttons(&mut shot(page, a.clone()));
+            assert!(b.iter().any(|l| l == "Played with"), "{b:?}");
+        }
+        let lobby = lobby();
+        let mut s = shot(Page::Waiting, a.clone());
+        s.lobby = Some((&lobby, "KMTRWX"));
+        assert!(buttons(&mut s).iter().any(|l| l == "Played with"));
+        // Nobody signed in at the results: still one tap to the list.
+        let mut quiet = social();
+        quiet.met.clear();
+        let b = buttons(&mut shot(Page::Results, AccountView { social: quiet, ..view() }));
+        assert!(b.iter().any(|l| l == "Played with"), "{b:?}");
+        // Signed out: sign in first.
+        let b = buttons(&mut shot(Page::PlayedWith, AccountView::default()));
         assert!(b.iter().any(|l| l == "Sign in"), "{b:?}");
     }
 
