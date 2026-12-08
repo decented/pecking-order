@@ -899,6 +899,18 @@ fn hold_to_oval(r: &mut Rider, start: Vec3, wish: Vec3, driving: bool, height: f
     let before = r.vel;
     r.vel -= n * r.vel.dot(n).min(0.);
     glance_off(r, before, n, wish, driving, None, Some(speed));
+    // Pinned between the lip and something on the bank (the glance keeps
+    // its speed but the bird hasn't moved): turn it in, down the bank,
+    // instead of running on the spot.
+    let flat = r.vel.with_y(0.);
+    let moved = (r.pos - start).with_y(0.).length();
+    if driving && flat.length() > 1. && moved < flat.length() * crate::DT * 0.25 {
+        // Something on the bank blocks the way along the lip too, so the
+        // only clear way is in.
+        let turned = n * flat.length();
+        r.vel.x = turned.x;
+        r.vel.z = turned.z;
+    }
     // Back on the bank, which falls away inward: keep a bird that was
     // running on it on the ground, so it can still drive along the lip.
     let lift = Vec3::Y * 0.6;
