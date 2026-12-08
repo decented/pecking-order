@@ -1302,7 +1302,7 @@ impl Client {
                             "That isn’t a room code. Codes are six letters, like KMT RWX.".into()
                         }
                         net::FailReason::RelayUnreachable => {
-                            "Couldn’t reach any relay. Check the internet connection, or choose other relays in Settings → Relays.".into()
+                            "Couldn’t reach any relay. Check the internet connection, or choose other relays in Settings, under Relays.".into()
                         }
                         net::FailReason::NoAnswer => {
                             "No room answered that code. Check it with the host: a code changes when its room closes.".into()

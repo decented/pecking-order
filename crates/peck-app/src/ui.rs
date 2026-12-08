@@ -4180,7 +4180,7 @@ fn finishes_line(kills: &[KillRecord]) -> Option<String> {
             || "none killed".to_owned(),
             |ticks| format!("median {:.1} s", ticks as f32 / peck_session::HZ as f32),
         );
-        format!("Thrown → killed: {} of {} · {median}", f.killed, f.thrown)
+        format!("Killed after a throw: {} of {} · {median}", f.killed, f.thrown)
     })
 }
 /// Team Frag standings: the team totals on top, then each side's riders under

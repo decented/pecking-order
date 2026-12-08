@@ -331,7 +331,7 @@ fn the_results_card_times_thrown_to_killed() {
     let line = finishes_line(log.records()).unwrap();
     eprintln!("{line}");
     assert!(
-        line.starts_with(&format!("Thrown → killed: {} of {} · median ", f.killed, f.thrown)),
+        line.starts_with(&format!("Killed after a throw: {} of {} · median ", f.killed, f.thrown)),
         "{line}"
     );
     assert_eq!(finishes_line(&[]), None);

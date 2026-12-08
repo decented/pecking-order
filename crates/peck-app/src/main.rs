@@ -2507,13 +2507,11 @@ impl GameApp {
                     eprintln!("keeps: saved {} from its pass back", keeps::describe(&host_key));
                     self.social.keeps = keeps::load(&data_dir());
                     if !known {
-                        let name = self
-                            .social
-                            .keeps
-                            .iter()
-                            .find(|k| k.keys().is_some_and(|(h, _)| h == host_key))
-                            .map_or_else(|| "The host's Keep".to_owned(), |k| k.name.clone());
-                        self.social.keep_saved = Some(format!("{name} is in My Keeps"));
+                        // A signed-out host has no name, only a key: say what it is.
+                        self.social.keep_saved = Some(match &keep {
+                            Some(name) => format!("{name} is in My Keeps"),
+                            None => "A pass back to this room is in My Keeps".to_owned(),
+                        });
                     }
                 }
                 Err(e) => eprintln!("keeps: couldn't save {}: {e}", keeps::describe(&host_key)),

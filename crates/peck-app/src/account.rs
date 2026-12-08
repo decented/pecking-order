@@ -1248,7 +1248,7 @@ fn friendly(reason: &str) -> String {
     } else if reason.contains("install's key") || reason.contains("install key") {
         "Couldn't start the sign-in on this computer. Try again.".into()
     } else if reason.contains("relays") {
-        "Couldn't reach the relays. Check your connection, or choose other relays in Settings → Relays.".into()
+        "Couldn't reach the relays. Check your connection, or choose other relays in Settings, under Relays.".into()
     } else {
         reason.to_string()
     }
