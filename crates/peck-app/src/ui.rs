@@ -1047,6 +1047,8 @@ pub struct Menu<'a> {
     pub ghost: GhostLine,
     pub missed_gate: bool,
     pub spring_cue: Option<crate::spring_return::SpringCue>,
+    /// The rider is pinned against a wall holding forward (see `wall_wedge`).
+    pub wall_wedged: bool,
     pub rooms: &'a [peck_session::LanRoom],
     pub page: Page,
     pub pending_scene: Option<Choice>,
@@ -7589,6 +7591,7 @@ fn paint_page_with(
                     ghost: GhostLine::default(),
                     missed_gate: false,
                     spring_cue: None,
+                    wall_wedged: false,
                     rooms: &[],
                     page: shot.page,
                     pending_scene: None,

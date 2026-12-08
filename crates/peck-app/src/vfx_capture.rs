@@ -696,6 +696,135 @@ fn capture_arenas() -> Result<()> {
     Ok(())
 }
 
+/// A rider held forward from a spawn until pinned to a wall, in each match
+/// arena and on the Gorge Run drop-in: the saddle view with the eye's lean off
+/// the wall (`wall-NAME-after`) and without it (`wall-NAME-before`). Prints the
+/// share of each frame that isn't the wall face, judged as pixels within a
+/// small colour distance of the frame's centre.
+#[test]
+#[ignore = "requires a GPU and PECK_CAPTURE_DIR"]
+fn capture_wall_wedge() -> Result<()> {
+    let Ok(dir) = std::env::var("PECK_CAPTURE_DIR") else {
+        println!("Set PECK_CAPTURE_DIR to save the wall views");
+        return Ok(());
+    };
+    let dir = std::path::PathBuf::from(dir);
+    std::fs::create_dir_all(&dir)?;
+    let mut rig = Rig::new()?;
+    let mut settings = Settings {
+        output: 1,
+        ..Settings::default()
+    };
+    crate::ui::GraphicsPreset::High.apply(&mut settings);
+    for (map, id) in [
+        (ArenaId::Coop, 1),
+        (ArenaId::RedGorge, 3),
+        (ArenaId::Thornwatch, 2),
+        (ArenaId::GorgeRun, 1),
+    ] {
+        let mut rider = Rider::spawn_for(map, id, 0);
+        let yaw = rider.yaw;
+        let mut wedged = 0;
+        for _ in 0..60 * 30 {
+            move_on(
+                map,
+                &mut rider,
+                Input {
+                    forward: 1,
+                    yaw,
+                    ..Default::default()
+                },
+                map == ArenaId::GorgeRun,
+            );
+            let mut probe = arena();
+            probe.arena.map = map;
+            probe.own = rider;
+            if crate::wall_wedge::pressed_to_wall(&probe) {
+                wedged += 1;
+                if wedged > 30 {
+                    break;
+                }
+            }
+        }
+        let name = format!("{map:?}").to_lowercase();
+        if wedged <= 30 {
+            println!("{name}: spawn {id} never met a wall");
+            continue;
+        }
+        let mut snap = arena();
+        snap.arena.map = map;
+        snap.others.clear();
+        snap.own = rider;
+        for (lean, label) in [(false, "before"), (true, "after")] {
+            crate::wall_wedge::NO_CLEARANCE.store(!lean, std::sync::atomic::Ordering::Relaxed);
+            let (frame, _, _) = rig.after(&snap, &settings)?;
+            let image = image::RgbaImage::from_raw(W, H, frame).ok_or("frame size")?;
+            let centre = *image.get_pixel(W / 2, H / 3);
+            let wall = image
+                .pixels()
+                .filter(|p| {
+                    (0..3)
+                        .map(|c| (i32::from(p[c]) - i32::from(centre[c])).abs())
+                        .sum::<i32>()
+                        < 60
+                })
+                .count();
+            println!(
+                "{name} {label}: {:.0}% of the frame is not the wall face",
+                100. * (1. - wall as f64 / f64::from(W * H))
+            );
+            image.save(dir.join(format!("wall-{name}-{label}.png")))?;
+        }
+    }
+    crate::wall_wedge::NO_CLEARANCE.store(false, std::sync::atomic::Ordering::Relaxed);
+    Ok(())
+}
+
+/// A kill at a gallop from the saddle, frame by frame over its punch
+/// (`punch-shake-TT`), and the same frames with Reduce motion on
+/// (`punch-still-TT`), which must not move at all.
+#[test]
+#[ignore = "requires a GPU and PECK_CAPTURE_DIR"]
+fn capture_kill_punch() -> Result<()> {
+    let Ok(dir) = std::env::var("PECK_CAPTURE_DIR") else {
+        println!("Set PECK_CAPTURE_DIR to save the kill punch");
+        return Ok(());
+    };
+    let dir = std::path::PathBuf::from(dir);
+    std::fs::create_dir_all(&dir)?;
+    let mut rig = Rig::new()?;
+    let mut snap = arena();
+    snap.own.pos = Vec3::new(0., 0.01, -60.);
+    snap.own.yaw = 0;
+    snap.own.vel = Vec3::new(0., 0., 22.);
+    snap.last_frag.tick = 400;
+    for (label, reduce) in [("shake", false), ("still", true)] {
+        let mut settings = Settings {
+            output: 1,
+            ..Settings::default()
+        };
+        crate::ui::GraphicsPreset::High.apply(&mut settings);
+        settings.accessibility.reduce_motion = reduce;
+        let mut frames = Vec::new();
+        for age in [0u32, 1, 3, 5, 8, 14, 23, 30] {
+            snap.tick = 400 + age;
+            let (frame, _, _) = rig.after(&snap, &settings)?;
+            frames.push(frame.clone());
+            image::RgbaImage::from_raw(W, H, frame)
+                .ok_or("frame size")?
+                .save(dir.join(format!("punch-{label}-{age:02}.png")))?;
+        }
+        // Pixels that differ from the settled frame, per frame.
+        let settled = frames.last().unwrap();
+        let moved: Vec<usize> = frames
+            .iter()
+            .map(|f| f.chunks(4).zip(settled.chunks(4)).filter(|(a, b)| a != b).count())
+            .collect();
+        println!("{label}: pixels off the settled frame {moved:?}");
+    }
+    Ok(())
+}
+
 /// Rivals at 15, 30 and 50 m ahead in each match arena, to judge how well a
 /// rider stands out against the ground and the backdrop at range.
 #[test]
