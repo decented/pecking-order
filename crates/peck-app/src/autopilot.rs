@@ -71,6 +71,9 @@ const KEYS: [(&str, u8, bool); 9] = [
 const KILL_DELAY: u32 = 5;
 /// Ticks in a wake before the draft picture, for the air and ribbons to swell.
 const DRAFT_TICKS: u32 = peck_session::HZ;
+/// Ticks a beak-down warning holds before its picture, so it is still up
+/// when the frame is drawn.
+const JOUST_TICKS: u32 = 6;
 
 struct Watch {
     event: Event,
@@ -93,6 +96,7 @@ pub struct Script {
     shots: Vec<(u32, PathBuf)>,
     last_frag: Option<u32>,
     drafting: u32,
+    jousting: u32,
     quit: bool,
     /// Quit once every watch has its pictures.
     quit_done: bool,
@@ -210,6 +214,7 @@ impl Script {
             shots: Vec::new(),
             last_frag: None,
             drafting: 0,
+            jousting: 0,
             quit: false,
             quit_done: false,
         })
@@ -291,12 +296,13 @@ impl Script {
         let joust = crate::rider_cues::joust_threats(frame)
             .iter()
             .any(|t| t.down);
+        self.jousting = if joust { self.jousting + 1 } else { 0 };
         let mut due = Vec::new();
         for w in &mut self.watches {
             let now = match w.event {
                 Event::Kill => killed,
                 Event::Draft => self.drafting == DRAFT_TICKS,
-                Event::Joust => joust,
+                Event::Joust => self.jousting == JOUST_TICKS,
             };
             if now && w.left > 0 {
                 w.left -= 1;
