@@ -61,6 +61,97 @@ pub fn load_bird(bytes: &[u8], texture_limit: u32) -> std::result::Result<Charac
     }
     Ok(bird)
 }
+/// A copy of `asset` holding only the primitives of the parts in `mask`, for
+/// drawing as its own instanced batch with the full asset's joint palette.
+///
+/// The renderer instances runs of draws that share an asset and a part mask,
+/// with one draw call per primitive (two with the outline). A bird's kit (cap,
+/// goggles, scarf) varies by rider, so a whole bird under a part mask splits
+/// the field into one run per rider. Drawn as a body plus separate kit pieces,
+/// every bird of a breed shares one body run.
+///
+/// The copy is always drawn whole, so primitives that differ only in their
+/// base-colour factor merge into one: the factor moves into the vertex colour,
+/// which the shader multiplies by exactly the same way. Primitives still differ
+/// by texture, alpha mode, sidedness and tint slot. Only the vertices and
+/// textures the copy uses are kept.
+pub fn split_parts(asset: &CharacterAsset, mask: u64) -> CharacterAsset {
+    use character_render::{AlphaMode, Material};
+    let mut out = asset.clone();
+    let material = |p: &character_render::Prim| {
+        &asset.materials[p.material.min(asset.materials.len().saturating_sub(1))]
+    };
+    // Everything about a material but its colour factor.
+    let key = |m: &Material| {
+        let alpha = match m.alpha {
+            AlphaMode::Opaque => (0, 0),
+            AlphaMode::Mask(cut) => (1, cut.to_bits()),
+            AlphaMode::Blend => (2, 0),
+        };
+        (m.texture, alpha, m.double_sided, m.tint_slot)
+    };
+    let kept: Vec<_> = asset
+        .prims
+        .iter()
+        .filter(|p| p.part < 64 && mask >> p.part & 1 == 1)
+        .collect();
+    let mut groups: Vec<_> = kept.iter().map(|p| key(material(p))).collect();
+    groups.sort_unstable();
+    groups.dedup();
+    let mut remap = vec![u32::MAX; asset.vertices.len()];
+    out.vertices.clear();
+    out.indices.clear();
+    out.prims.clear();
+    out.materials.clear();
+    for group in &groups {
+        let first = out.indices.len() as u32;
+        let mut part = usize::MAX;
+        let mut template = None;
+        for p in kept.iter().filter(|p| key(material(p)) == *group) {
+            let m = material(p);
+            template.get_or_insert(m);
+            part = part.min(p.part);
+            // A tint slot replaces the factor's colour; its alpha still counts.
+            let factor = if m.tint_slot.is_some() {
+                [1., 1., 1., m.base[3]]
+            } else {
+                m.base
+            };
+            for &i in &asset.indices[p.first as usize..(p.first + p.count) as usize] {
+                let slot = &mut remap[i as usize];
+                if *slot == u32::MAX {
+                    *slot = out.vertices.len() as u32;
+                    let mut v = asset.vertices[i as usize];
+                    for (c, f) in v.color.iter_mut().zip(factor) {
+                        *c *= f;
+                    }
+                    out.vertices.push(v);
+                }
+                out.indices.push(*slot);
+            }
+        }
+        let mut merged = template.expect("a group has a primitive").clone();
+        merged.base = [1.; 4];
+        out.prims.push(character_render::Prim {
+            first,
+            count: out.indices.len() as u32 - first,
+            material: out.materials.len(),
+            part,
+        });
+        out.materials.push(merged);
+    }
+    // Images this copy's materials never sample shrink to a texel.
+    for (i, image) in out.images.iter_mut().enumerate() {
+        if !out.materials.iter().any(|m| m.texture == Some(i)) {
+            *image = character_render::Image {
+                w: 1,
+                h: 1,
+                rgba: vec![255; 4],
+            };
+        }
+    }
+    out
+}
 pub fn check(dir: &Path) -> Result<()> {
     std::fs::create_dir_all(dir)?;
     let crest = image::load_from_memory(CREST)?.to_rgba8();
@@ -201,4 +292,76 @@ pub fn check(dir: &Path) -> Result<()> {
         );
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod draw_stats {
+    use super::*;
+
+    type Corner = ([u32; 3], [u16; 4], [u32; 4], Option<usize>);
+    /// Every triangle of a part: each corner's position, joints, colour as the
+    /// shader sees it (vertex colour times factor, rounded), and texture.
+    fn triangles(a: &CharacterAsset, mask: u64) -> Vec<[Corner; 3]> {
+        let mut out: Vec<_> = a
+            .prims
+            .iter()
+            .filter(|p| p.part < 64 && mask >> p.part & 1 == 1)
+            .flat_map(|p| {
+                let m = &a.materials[p.material];
+                let factor = if m.tint_slot.is_some() {
+                    [1., 1., 1., m.base[3]]
+                } else {
+                    m.base
+                };
+                a.indices[p.first as usize..(p.first + p.count) as usize]
+                    .chunks_exact(3)
+                    .map(move |t| {
+                        [t[0], t[1], t[2]].map(|i| {
+                            let v = &a.vertices[i as usize];
+                            let mut colour = [0; 4];
+                            for k in 0..4 {
+                                colour[k] = (v.color[k] * factor[k] * 4096.).round() as u32;
+                            }
+                            (v.pos.map(f32::to_bits), v.joints, colour, m.texture)
+                        })
+                    })
+            })
+            .collect();
+        out.sort_unstable();
+        out
+    }
+
+    /// A bird split into body and kit pieces holds exactly the triangles of
+    /// those parts, coloured and textured the same, and in under half the
+    /// primitives.
+    #[test]
+    fn a_split_bird_keeps_every_triangle_of_its_parts_and_no_more() {
+        for (name, bytes) in crate::scene::BIRDS.iter().chain(&crate::scene::LODS) {
+            let asset = load_bird(bytes, 64).unwrap();
+            let body = asset.part_mask(&["Copper Kite plumage"]);
+            let mut whole = 0;
+            for mask in [
+                body,
+                asset.part_mask(&["crown_plumes"]),
+                asset.part_mask(&["kit_cap"]),
+                asset.part_mask(&["kit_helmet"]),
+                asset.part_mask(&["kit_goggles"]),
+                asset.part_mask(&["kit_visor"]),
+                asset.part_mask(&["kit_scarf"]),
+                asset.part_mask(&["kit_kerchief"]),
+            ] {
+                assert_ne!(mask, 0, "{name}");
+                let piece = split_parts(&asset, mask);
+                assert_eq!(
+                    triangles(&piece, character_render::ALL_PARTS),
+                    triangles(&asset, mask),
+                    "{name}"
+                );
+                assert!(piece.vertices.len() <= asset.vertices.len());
+                whole += piece.prims.len();
+            }
+            println!("{name}: {} primitives drawn as {whole}", asset.prims.len());
+            assert!(whole * 2 < asset.prims.len(), "{name}");
+        }
+    }
 }

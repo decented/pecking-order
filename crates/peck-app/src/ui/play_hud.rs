@@ -678,8 +678,11 @@ pub(super) fn play_hud(p: Panel<'_>, screen: Rect, scale: f32, m: Menu<'_>) -> O
                 && peck_session::unpack(o.xyz).distance(s.own.pos) < peck_session::HONK_RANGE
         }))
     .then(|| format!("Loose bird nearby · {} to honk it away", m.settings.key(9)));
+    let back_off = wall_wedge_notice(m.wall_wedged, m.settings.key(1));
     let rider_notice = if m.connection_stalled {
         Some(("Waiting for host updates", ORANGE))
+    } else if let Some(back_off) = &back_off {
+        Some((back_off.as_str(), ORANGE))
     } else if knocked_off(s) && s.twists.nobody_dies() {
         Some(("Thrown · Run back to your bird", ORANGE))
     } else if knocked_off(s) {
@@ -1488,4 +1491,22 @@ pub(super) fn play_hud(p: Panel<'_>, screen: Rect, scale: f32, m: Menu<'_>) -> O
         gallery_hud::results(&p, screen, scale, g, &m);
     }
     return None;
+}
+
+/// Pinned head-on against a wall: under run to fire a stopped rider can't
+/// shoot, so say how to get out. Holding back (`back_key`) reverses the bird.
+fn wall_wedge_notice(wedged: bool, back_key: &str) -> Option<String> {
+    wedged.then(|| format!("{back_key} · Back off the wall"))
+}
+
+#[cfg(test)]
+mod wall_wedge_tests {
+    #[test]
+    fn a_wedged_rider_is_told_which_key_backs_off() {
+        assert_eq!(
+            super::wall_wedge_notice(true, "S").as_deref(),
+            Some("S · Back off the wall")
+        );
+        assert_eq!(super::wall_wedge_notice(false, "S"), None);
+    }
 }

@@ -37,6 +37,7 @@ mod scene;
 mod social;
 mod sound;
 mod spring_return;
+mod wall_wedge;
 mod steering;
 mod ui;
 mod viewer;
@@ -323,6 +324,9 @@ struct GameApp {
     last_gate: u8,
     gate_visit: ui::GateVisit,
     spring_return: spring_return::SpringReturn,
+    wall_wedge: wall_wedge::WallWedge,
+    /// Whether the last riding tick held forward (for the wall-wedge cue).
+    held_forward: bool,
     rumble: rumble::Watch,
     /// Extra local players (split-screen), each a guest in the LAN room.
     guests: Vec<guest::Guest>,
@@ -493,6 +497,8 @@ impl GameApp {
             last_gate: 0,
             gate_visit: Default::default(),
             spring_return: Default::default(),
+            wall_wedge: Default::default(),
+            held_forward: false,
             rumble: Default::default(),
             guests: Vec::new(),
             lan_door: None,
@@ -1829,6 +1835,7 @@ impl GameApp {
         self.last_gate = 0;
         self.gate_visit = Default::default();
         self.spring_return = Default::default();
+        self.wall_wedge = Default::default();
         self.rumble.reset();
         self.circuit_map = Default::default();
         self.accum = 0.;
@@ -2278,6 +2285,7 @@ impl GameApp {
     }
     fn tick_input(&mut self) -> Input {
         if !self.riding_input() {
+            self.held_forward = false;
             return self.aim();
         }
         let actions = self.controls.next_tick() | self.pad_controls.next_tick();
@@ -2285,9 +2293,9 @@ impl GameApp {
         let carrying = matches!(&self.link, Some(Link::Local(o))
             if o.runner.game.cake_carrier().is_some()
                 && o.runner.game.cake_carrier() == o.view.latest.as_ref().map(|s| s.id));
-        Input {
-            ..controls::ride_input(actions, self.pad_drive, carrying, self.aim())
-        }
+        let input = controls::ride_input(actions, self.pad_drive, carrying, self.aim());
+        self.held_forward = input.forward > 0;
+        input
     }
     fn view(&self) -> Option<&ClientView> {
         match &self.link {
@@ -3130,7 +3138,7 @@ impl GameApp {
                     sound.hit_bell(volume);
                 }
                 if now.2 > before.2 {
-                    sound.grid_signal(volume);
+                    sound.rock_smash(volume);
                 }
             }
             self.gallery_heard = Some(now);
@@ -3143,6 +3151,10 @@ impl GameApp {
         let spring_cue = self
             .spring_return
             .observe(frame.as_ref().filter(|_| self.page == Page::Play));
+        let wall_wedged = self.wall_wedge.observe(
+            frame.as_ref().filter(|_| self.page == Page::Play),
+            self.held_forward && self.riding_input() && self.grid_ticks == 0,
+        );
         self.update_rumble(frame.as_ref());
         let companion = frame.as_ref().and_then(|s| {
             let confirmed = self.view().and_then(|v| v.latest.as_ref()).unwrap_or(s);
@@ -3629,6 +3641,7 @@ impl GameApp {
                     ghost: self.ghost_line,
                     missed_gate,
                     spring_cue,
+                    wall_wedged,
                     crest: d.crest.id(),
                     plans: d.plans.each_ref().map(|plan| plan.id()),
                     menu_art: &d.menu_art,

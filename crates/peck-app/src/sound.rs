@@ -93,6 +93,118 @@ fn emp_boom() -> Clip {
     SamplesBuffer::new(1, RATE, oneshot(samples, RATE))
 }
 
+/// Scale `samples` so the loudest is `peak`.
+fn normalised(mut samples: Vec<f32>, peak: f32) -> Vec<f32> {
+    let top = samples.iter().fold(0_f32, |m, s| m.max(s.abs()));
+    if top > 0. {
+        for s in &mut samples {
+            *s *= peak / top;
+        }
+    }
+    samples
+}
+
+/// The Gallop Gallery's hit: a wooden tock and a bright, short ping from two
+/// inharmonic partials, nothing like the round start bell.
+fn target_ping() -> Vec<f32> {
+    const RATE: u32 = 24000;
+    let len = (RATE as f32 * 0.32) as usize;
+    let mut noise = 0x2468_ace1_u32;
+    let samples = (0..len)
+        .map(|i| {
+            let t = i as f32 / RATE as f32;
+            noise ^= noise << 13;
+            noise ^= noise >> 17;
+            noise ^= noise << 5;
+            let hiss = (noise as f32 / u32::MAX as f32 - 0.5) * 2.;
+            let tock = hiss * (-t * 160.).exp() * 0.5
+                + (t * 620. * std::f32::consts::TAU).sin() * (-t * 55.).exp() * 0.5;
+            let ping = ((t * 1760. * std::f32::consts::TAU).sin()
+                + 0.45 * (t * 1760. * 2.76 * std::f32::consts::TAU).sin())
+                * (-t * 14.).exp()
+                * 0.42;
+            tock + ping
+        })
+        .collect();
+    normalised(samples, 0.8)
+}
+fn target_ding() -> Clip {
+    SamplesBuffer::new(1, 24000, oneshot(target_ping(), 24000))
+}
+
+/// A rockfall broken by an egg: a crack, then rubble tumbling down low.
+fn rock_rubble() -> Vec<f32> {
+    const RATE: u32 = 24000;
+    let len = (RATE as f32 * 0.9) as usize;
+    let mut noise = 0x1357_9bdf_u32;
+    let mut low = 0_f32;
+    let mut phase = 0_f32;
+    let samples = (0..len)
+        .map(|i| {
+            let t = i as f32 / RATE as f32;
+            noise ^= noise << 13;
+            noise ^= noise >> 17;
+            noise ^= noise << 5;
+            let hiss = (noise as f32 / u32::MAX as f32 - 0.5) * 2.;
+            // Rubble: low-passed noise in uneven bursts.
+            low += (hiss - low) * 0.08;
+            let bursts = 0.55 + 0.45 * (t * 23.).sin() * (t * 7.3).cos();
+            let rubble = low * 2.4 * bursts * (-t * 3.2).exp();
+            let crack = hiss * (-t * 90.).exp() * 0.8;
+            phase += (55. + 60. * (-t * 9.).exp()) / RATE as f32;
+            let thud = (phase * std::f32::consts::TAU).sin() * (-t * 6.).exp() * 0.7;
+            rubble + crack + thud
+        })
+        .collect();
+    normalised(samples, 0.85)
+}
+fn rock_smash() -> Clip {
+    SamplesBuffer::new(1, 24000, oneshot(rock_rubble(), 24000))
+}
+
+/// Laid over the kill sound for a kill at a gallop or faster: an airy whoosh
+/// that rises into a whip-crack. `redline` makes it brighter and longer.
+fn speed_snap(redline: bool) -> Vec<f32> {
+    const RATE: u32 = 24000;
+    let length = if redline { 0.55 } else { 0.4 };
+    let len = (RATE as f32 * length) as usize;
+    let mut noise = 0x0bad_f00d_u32;
+    let mut band = 0_f32;
+    let mut prev = 0_f32;
+    let crack_at = length * 0.72;
+    let samples = (0..len)
+        .map(|i| {
+            let t = i as f32 / RATE as f32;
+            noise ^= noise << 13;
+            noise ^= noise >> 17;
+            noise ^= noise << 5;
+            let hiss = (noise as f32 / u32::MAX as f32 - 0.5) * 2.;
+            // A rising band of air: a one-pole high-pass over a swelling low-pass.
+            let open = 0.04 + 0.5 * (t / length).powi(2) * if redline { 1.3 } else { 1. };
+            band += (hiss - band) * open.min(0.9);
+            let air = (band - prev) * 2.;
+            prev = band;
+            let swell = (t / crack_at).min(1.).powi(2) * 0.6;
+            let crack = if t >= crack_at {
+                hiss * (-(t - crack_at) * 70.).exp() * 1.1
+            } else {
+                0.
+            };
+            air * swell + crack
+        })
+        .collect();
+    normalised(samples, if redline { 0.8 } else { 0.65 })
+}
+
+/// Which `speed_kill` layer a kill at `speed` gets: none below a gallop.
+fn speed_kill_layer(speed: f32) -> Option<usize> {
+    match peck_session::SpeedBand::of(speed) {
+        peck_session::SpeedBand::Gallop => Some(0),
+        peck_session::SpeedBand::Redline => Some(1),
+        _ => None,
+    }
+}
+
 fn pcm(bytes: &[u8], rate: u32) -> Clip {
     SamplesBuffer::new(1, rate, oneshot(samples(bytes), rate))
 }
@@ -1238,6 +1350,12 @@ pub struct Sound {
     rack: Clip,
     pouch: Clip,
     elimination: Clip,
+    /// The Gallop Gallery's target hit (see `target_ding`).
+    target: Clip,
+    /// A rockfall broken (see `rock_smash`).
+    smash: Clip,
+    /// Over a kill at a gallop, and at the redline (see `speed_snap`).
+    speed_kill: [Clip; 2],
     impact: Clip,
     flap: Clip,
     bird_call: Clip,
@@ -1333,6 +1451,10 @@ impl Sound {
             rack: clip!("pickup-rack"),
             pouch: clip!("pickup-pouch"),
             elimination: clip!("elimination"),
+            target: target_ding(),
+            smash: rock_smash(),
+            speed_kill: [false, true]
+                .map(|redline| SamplesBuffer::new(1, 24000, oneshot(speed_snap(redline), 24000))),
             impact: clip!("saddle-impact"),
             flap: clip!("wingbeat"),
             bird_call: clip!("return-call"),
@@ -1396,9 +1518,14 @@ impl Sound {
     pub fn click(&self, volume: f32) {
         self.effect(&self.effects[BELL], volume, 1.);
     }
-    /// A target hit on a practice course: a high ding.
+    /// A target hit on a practice course: a tock and a bright ping, its own
+    /// sound rather than the start bell.
     pub fn hit_bell(&self, volume: f32) {
-        self.effect(&self.effects[BELL], volume * 0.8, 1.45);
+        self.effect(&self.target, volume * 0.8, 1.);
+    }
+    /// A rockfall broken on a practice course.
+    pub fn rock_smash(&self, volume: f32) {
+        self.effect(&self.smash, volume, 1.);
     }
     pub fn grid_signal(&self, volume: f32) {
         self.effect(&self.effects[BELL], volume, 0.76);
@@ -1603,6 +1730,12 @@ impl Sound {
             let _ = self
                 .bus
                 .play_raw(self.elimination.clone().amplify(effects * 0.72));
+            // Speed kills: a kill at a gallop or faster cracks like a whip.
+            if let Some(snap) = speed_kill_layer(s.own.speed()) {
+                let _ = self
+                    .bus
+                    .play_raw(self.speed_kill[snap].clone().amplify(effects * 0.6));
+            }
         } else if fresh(s.last_unseat, 54) {
             let _ = self
                 .bus
@@ -1941,6 +2074,108 @@ impl Sound {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Zero crossings per second: a rough brightness, enough to tell a high
+    /// ping from a round bell or a low crash.
+    fn crossings(clip: &Clip) -> f32 {
+        let rate = clip.sample_rate() as f32;
+        let samples: Vec<f32> = clip.clone().collect();
+        let loud = samples.iter().fold(0_f32, |m, s| m.max(s.abs())) * 0.05;
+        let mut count = 0;
+        let mut last = 0_f32;
+        for &s in &samples {
+            if s.abs() > loud {
+                if last != 0. && s.signum() != last.signum() {
+                    count += 1;
+                }
+                last = s;
+            }
+        }
+        count as f32 / (samples.len() as f32 / rate)
+    }
+    fn same(a: &Clip, b: &Clip) -> bool {
+        a.clone().zip(b.clone()).all(|(x, y)| (x - y).abs() < 1e-6)
+            && a.clone().count() == b.clone().count()
+    }
+
+    /// The hit confirm, the kill confirm and the start signal are three clips,
+    /// not one bell at three pitches: the round-11 finding.
+    #[test]
+    fn hit_kill_and_start_signal_are_three_distinct_sounds() {
+        let bell = clip!("bell");
+        let kill = clip!("elimination");
+        let hit = target_ding();
+        let contact = clip!("contact");
+        for (name, clip) in [("target hit", &hit), ("combat hit", &contact), ("kill", &kill)] {
+            assert!(!same(clip, &bell), "{name} is the start bell");
+        }
+        assert!(!same(&hit, &kill) && !same(&contact, &kill));
+        // And they sound apart, not only differ in samples: the ping is far
+        // brighter than the bell, the crash of a kill is not a ring.
+        let (b, h, k) = (crossings(&bell), crossings(&hit), crossings(&kill));
+        println!("crossings per second: bell {b:.0}, target hit {h:.0}, kill {k:.0}");
+        assert!(h > b * 1.3 || h < b / 1.3, "hit {h} too close to bell {b}");
+        assert!(k > b * 1.3 || k < b / 1.3, "kill {k} too close to bell {b}");
+        // The rockfall break is not the bell either.
+        assert!(!same(&rock_smash(), &bell));
+    }
+
+    /// The new clips and the bell as 16-bit WAV files, to look at their
+    /// spectrograms (nobody here can listen).
+    #[test]
+    #[ignore = "writes WAV files to PECK_CAPTURE_DIR"]
+    fn capture_feel_sounds() {
+        let Ok(dir) = std::env::var("PECK_CAPTURE_DIR") else {
+            return;
+        };
+        let dir = std::path::PathBuf::from(dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let wav = |name: &str, clip: Clip| {
+            let rate = clip.sample_rate();
+            let data: Vec<u8> = clip
+                .flat_map(|s| ((s.clamp(-1., 1.) * 32767.) as i16).to_le_bytes())
+                .collect();
+            let mut out = Vec::new();
+            out.extend_from_slice(b"RIFF");
+            out.extend_from_slice(&(36 + data.len() as u32).to_le_bytes());
+            out.extend_from_slice(b"WAVEfmt ");
+            out.extend_from_slice(&16u32.to_le_bytes());
+            out.extend_from_slice(&1u16.to_le_bytes());
+            out.extend_from_slice(&1u16.to_le_bytes());
+            out.extend_from_slice(&rate.to_le_bytes());
+            out.extend_from_slice(&(rate * 2).to_le_bytes());
+            out.extend_from_slice(&2u16.to_le_bytes());
+            out.extend_from_slice(&16u16.to_le_bytes());
+            out.extend_from_slice(b"data");
+            out.extend_from_slice(&(data.len() as u32).to_le_bytes());
+            out.extend_from_slice(&data);
+            std::fs::write(dir.join(format!("{name}.wav")), out).unwrap();
+        };
+        wav("bell", clip!("bell"));
+        wav("target-hit", target_ding());
+        wav("rock-smash", rock_smash());
+        wav("kill", clip!("elimination"));
+        wav("contact", clip!("contact"));
+        for (redline, name) in [(false, "kill-gallop-layer"), (true, "kill-redline-layer")] {
+            wav(name, SamplesBuffer::new(1, 24000, oneshot(speed_snap(redline), 24000)));
+        }
+    }
+
+    #[test]
+    fn only_a_kill_at_a_gallop_or_faster_cracks() {
+        use peck_session::SpeedBand;
+        assert_eq!(speed_kill_layer(SpeedBand::TROT + 1.), None);
+        assert_eq!(speed_kill_layer(SpeedBand::GALLOP + 0.5), Some(0));
+        assert_eq!(speed_kill_layer(SpeedBand::REDLINE + 0.5), Some(1));
+        // The redline crack is longer and brighter than the gallop's.
+        let gallop = speed_snap(false);
+        let redline = speed_snap(true);
+        assert!(redline.len() > gallop.len());
+        // Never clips.
+        for s in gallop.iter().chain(&redline).chain(&target_ping()).chain(&rock_rubble()) {
+            assert!(s.abs() <= 1., "{s}");
+        }
+    }
 
     #[test]
     fn captions_expire_and_ignore_frames_older_than_the_listener_state() {

@@ -116,7 +116,11 @@ struct Mount {
     eye_rest_inverse: Mat4,
     saddle_view: SaddleView,
     asset: CharacterAsset,
+    /// The body (everything but the kit), loaded on its own so every bird of
+    /// this breed shares one instanced run whatever kit it wears.
     handle: usize,
+    /// Each kit piece loaded on its own, by slot and choice, where it exists.
+    kit_handles: [[Option<usize>; 3]; 3],
     saddle: usize,
     saddle_basis_inverse: Mat4,
     bit: Vec3,
@@ -129,6 +133,66 @@ impl Mount {
             | self.kit_masks[1][a.eyewear]
             | self.kit_masks[2][a.neckwear]
     }
+    /// The kit pieces a body draw with part mask `parts` wears, as draws of
+    /// their own sharing its pose. The body draw itself then draws whole.
+    fn kit_draws<'a>(&self, body: &mut CharDraw<'a>) -> Vec<CharDraw<'a>> {
+        let mut out = Vec::new();
+        for (slot, masks) in self.kit_masks.iter().enumerate() {
+            for (choice, &mask) in masks.iter().enumerate() {
+                if let Some(asset) = self.kit_handles[slot][choice]
+                    && mask != 0
+                    && body.parts & mask != 0
+                {
+                    out.push(CharDraw {
+                        asset,
+                        model: body.model,
+                        tints: body.tints,
+                        palette: body.palette,
+                        outline: body.outline,
+                        parts: character_render::ALL_PARTS,
+                    });
+                }
+            }
+        }
+        body.parts = character_render::ALL_PARTS;
+        out
+    }
+}
+/// How far (degrees) a kill's punch narrows the saddle view, and how far (m)
+/// it pushes the eye forward, at full strength.
+const KILL_ZOOM: f32 = 7.;
+const KILL_PUSH: f32 = 0.09;
+/// A kill's punch in ticks: in over two, held four (the hit-stop, about 70 ms),
+/// then out over eighteen.
+const PUNCH_IN: u32 = 2;
+const PUNCH_HOLD: u32 = 4;
+const PUNCH_OUT: u32 = 18;
+
+/// How strongly a kill of this rider's own punches the view in now, 0 to 1,
+/// times `shake`: harder at a gallop and the redline, softer below a trot.
+fn kill_punch(s: &Snapshot, shake: f32) -> f32 {
+    let frag = s.last_frag.tick;
+    if shake <= 0. || frag == 0 || frag < s.last_unseat || s.tick < frag {
+        return 0.;
+    }
+    let age = s.tick - frag;
+    let shape = if age < PUNCH_IN {
+        (age + 1) as f32 / (PUNCH_IN + 1) as f32
+    } else if age < PUNCH_IN + PUNCH_HOLD {
+        1.
+    } else if age < PUNCH_IN + PUNCH_HOLD + PUNCH_OUT {
+        let t = (age - PUNCH_IN - PUNCH_HOLD) as f32 / PUNCH_OUT as f32;
+        (1. - t) * (1. - t)
+    } else {
+        return 0.;
+    };
+    let band = match peck_session::SpeedBand::of(s.own.speed()) {
+        peck_session::SpeedBand::Walk => 0.55,
+        peck_session::SpeedBand::Trot => 0.8,
+        peck_session::SpeedBand::Gallop => 1.,
+        peck_session::SpeedBand::Redline => 1.25,
+    };
+    shape * band * shake.min(1.5)
 }
 pub const CREST: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/crest.png"));
 pub const DEPTH: wgpu::TextureFormat = wgpu::TextureFormat::Depth32Float;
@@ -1399,7 +1463,6 @@ impl Scene {
             let mut saddle_basis = asset.node_transform(&asset.rest_pose(), saddle);
             saddle_basis.w_axis = glam::Vec4::W;
             let saddle_basis_inverse = saddle_basis.inverse();
-            let handle = chars.load(d, q, &asset);
             let bit = asset
                 .node_rest_position("anchor_eyes")
                 .ok_or("missing eye anchor")?
@@ -1426,6 +1489,14 @@ impl Scene {
             if body_mask == 0 {
                 return Err("Missing bird body".into());
             }
+            // The body and each kit piece load as assets of their own: see
+            // `assets::split_parts` and `Mount::kit_draws`.
+            let handle = chars.load(d, q, &crate::assets::split_parts(&asset, body_mask));
+            let kit_handles = kit_masks.map(|masks| {
+                masks.map(|mask| {
+                    (mask != 0).then(|| chars.load(d, q, &crate::assets::split_parts(&asset, mask)))
+                })
+            });
             let eye_node = asset.node_index("anchor_eyes").ok_or("Missing eye joint")?;
             let eye_rest = asset.node_transform(&asset.rest_pose(), eye_node);
             let eye_rest_inverse = eye_rest.inverse();
@@ -1470,6 +1541,7 @@ impl Scene {
                 saddle,
                 saddle_basis_inverse,
                 handle,
+                kit_handles,
             });
         }
         let gear = crate::equipment::Equipment::load(d, q, &mut chars, texture_limit)?;
@@ -1652,6 +1724,20 @@ impl Scene {
                 pitch: s.own.pitch,
                 ..Default::default()
             });
+            // Nose to a wall, the saddle eye leans back and up off it, so the
+            // view shows the wall and its top rather than a slab of texture.
+            if !cinematic && s.own.hp > 0 && s.own.dead == 0 && s.own.kit.foot_ticks == 0 {
+                let (back, lift) =
+                    crate::wall_wedge::clearance(s.arena.map, s.own.eye(), aim.yaw);
+                let ahead = graphics(
+                    Input {
+                        yaw: aim.yaw,
+                        ..Default::default()
+                    }
+                    .direction(),
+                );
+                eye += Vec3::Y * lift - ahead * back;
+            }
             if s.own.hurt_tick > 0 && !cinematic {
                 let age = s.tick.saturating_sub(s.own.hurt_tick) as f32 / 19.;
                 let recoil = (1. - age).clamp(0., 1.).powi(2) * shake;
@@ -2064,13 +2150,18 @@ impl Scene {
                 dyns.extend_from_slice(&self.training_gates[usize::from(s.trial.gate)]);
             }
             self.boards.update(self.map, s.arena.sign_damage);
+            // A kill of your own punches the saddle view in, scaled by Shake
+            // (none with Reduce motion, which zeroes `shake`).
+            let punch = if cinematic { 0. } else { kill_punch(s, shake) };
             let fov = settings.fov
                 + if settings.speed_fov && !reduce_motion {
                     s.own.speed().min(peck_session::MAX_RIDE_SPEED) * 0.43
                 } else {
                     0.
-                };
+                }
+                - KILL_ZOOM * punch;
             let forward = graphics(aim.direction());
+            eye += forward * KILL_PUSH * punch;
             let local_shot = Shot::recent(
                 s.own.kit.last_weapon,
                 s.own.beam,
@@ -2743,13 +2834,22 @@ impl Scene {
         if !self.paddock {
             draws.retain(|draw| {
                 self.mounts
-                    .get(draw.asset)
-                    .filter(|mount| mount.handle == draw.asset)
+                    .iter()
+                    .find(|mount| mount.handle == draw.asset)
                     .map(|mount| &mount.bounds)
                     .or_else(|| self.gear.bounds(draw.asset))
                     .is_none_or(|bounds| bounds.visible(self.matrix * draw.model, draw.palette))
             });
         }
+        // Each bird's kit pieces draw beside its body, so every body of a breed
+        // shares one instanced run.
+        let mut kits = Vec::new();
+        for draw in &mut draws {
+            if let Some(mount) = self.mounts.iter().find(|m| m.handle == draw.asset) {
+                kits.extend(mount.kit_draws(draw));
+            }
+        }
+        draws.extend(kits);
         if !settings.outlines || self.paddock {
             for draw in &mut draws {
                 draw.outline = false;
@@ -3394,5 +3494,51 @@ mod mount_tests {
         assert_eq!(facing_rider(&s, far, -2.), -2.);
         s.own.kit.foot_ticks = 0;
         assert_eq!(facing_rider(&s, near, -2.), -2.);
+    }
+}
+
+#[cfg(test)]
+mod kill_punch_tests {
+    use super::*;
+    use peck_session::{Game, Rules};
+
+    #[test]
+    fn a_kill_punches_in_briefly_and_never_with_reduce_motion() {
+        let mut s = Game::new(
+            Rules {
+                bots: 1,
+                ..Default::default()
+            },
+            8,
+        )
+        .snapshot(1001)
+        .unwrap();
+        s.own.vel = Vec3::new(22., 0., 0.);
+        s.tick = 500;
+        s.last_frag.tick = 0;
+        assert_eq!(kill_punch(&s, 1.), 0., "no kill, no punch");
+        s.last_frag.tick = 500;
+        let curve: Vec<f32> = (0..30)
+            .map(|age| {
+                s.tick = 500 + age;
+                kill_punch(&s, 1.)
+            })
+            .collect();
+        // In, held for the hit-stop, out, and gone within 0.4 s.
+        assert!(curve[0] > 0. && curve[0] < 1.);
+        assert!(curve[2..6].iter().all(|&k| k == 1.));
+        assert!(curve[6..24].windows(2).all(|w| w[1] <= w[0]));
+        assert!(curve[24..].iter().all(|&k| k == 0.));
+        // Reduce motion zeroes Shake, and with it the punch.
+        s.tick = 503;
+        assert_eq!(kill_punch(&s, 0.), 0.);
+        // Faster kills punch harder.
+        s.own.vel = Vec3::new(5., 0., 0.);
+        assert!(kill_punch(&s, 1.) < 1.);
+        s.own.vel = Vec3::new(31., 0., 0.);
+        assert!(kill_punch(&s, 1.) > 1.);
+        // Thrown since the kill: the unseat takes over.
+        s.last_unseat = 502;
+        assert_eq!(kill_punch(&s, 1.), 0.);
     }
 }
