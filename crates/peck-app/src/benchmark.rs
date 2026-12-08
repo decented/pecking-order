@@ -82,11 +82,12 @@ pub fn run(
     };
     let resolved = buf(wgpu::BufferUsages::QUERY_RESOLVE | wgpu::BufferUsages::COPY_SRC);
     let read = buf(wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST);
-    let mut scene = Scene::new(
+    let mut scene = Scene::with_anisotropy(
         &d,
         &q,
         crate::composite::bloom::HDR,
         256 << settings.texture,
+        crate::scene::anisotropy(&settings),
     )?;
     let bots = rules.bots;
     println!(

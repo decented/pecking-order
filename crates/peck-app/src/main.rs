@@ -3324,7 +3324,10 @@ impl GameApp {
         self.last = now;
         if let Some(display) = &mut self.display {
             display.apply_window_size(self.settings.output);
-            if let Err(e) = display.load_scene(self.settings.texture) {
+            if let Err(e) = display.load_scene(
+                self.settings.texture,
+                crate::scene::anisotropy(&self.settings),
+            ) {
                 self.pending_scene = None;
                 self.pending_recording = None;
                 self.status = format!("Couldn’t prepare the arena. {e}");

@@ -1240,6 +1240,17 @@ pub struct ViewState {
     mount_blend: MountBlend,
 }
 
+/// Anisotropic filtering for the repeating arena textures by graphics tier:
+/// High 16, Medium 8, Low 4, Ultra low 1. A custom mix follows its texture
+/// detail.
+pub fn anisotropy(settings: &crate::ui::Settings) -> u16 {
+    if crate::composite::bloom::ultra_low(settings) {
+        1
+    } else {
+        [4, 8, 16][usize::from(settings.texture.min(2))]
+    }
+}
+
 pub struct Scene {
     training_gates: [Vec<Vertex>; GATES.len()],
     pub show_course_gates: bool,
@@ -1295,11 +1306,28 @@ pub struct Scene {
     pub view_shift: f32,
 }
 impl Scene {
+    /// An arena with the anisotropy that goes with its texture limit.
     pub fn new(
         d: &wgpu::Device,
         q: &wgpu::Queue,
         format: wgpu::TextureFormat,
         texture_limit: u32,
+    ) -> Result<Self, String> {
+        let anisotropy = match texture_limit {
+            1024.. => 16,
+            512.. => 8,
+            _ => 4,
+        };
+        Self::with_anisotropy(d, q, format, texture_limit, anisotropy)
+    }
+    /// An arena whose repeating ground, wall and board textures are
+    /// filtered with up to `anisotropy` samples (1 turns it off).
+    pub fn with_anisotropy(
+        d: &wgpu::Device,
+        q: &wgpu::Queue,
+        format: wgpu::TextureFormat,
+        texture_limit: u32,
+        anisotropy: u16,
     ) -> Result<Self, String> {
         let shader = d.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("course paint"),
@@ -1372,12 +1400,17 @@ impl Scene {
             texture_limit,
             "Marshal board lettering",
         )?;
+        // The track, walls and boards are seen at a grazing angle from the
+        // saddle: anisotropic filtering keeps them sharp along the view.
+        // wgpu needs all three filters Linear for it, and an adapter without
+        // anisotropic filtering gets 1 whatever is asked.
         let wrap = d.create_sampler(&wgpu::SamplerDescriptor {
             address_mode_u: wgpu::AddressMode::Repeat,
             address_mode_v: wgpu::AddressMode::Repeat,
             mag_filter: wgpu::FilterMode::Linear,
             min_filter: wgpu::FilterMode::Linear,
             mipmap_filter: wgpu::MipmapFilterMode::Linear,
+            anisotropy_clamp: anisotropy.clamp(1, 16),
             ..Default::default()
         });
         let sun = track_shadow::Sunlight::new(d);

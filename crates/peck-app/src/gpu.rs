@@ -31,8 +31,9 @@ pub struct Display {
     scale: f32,
     tune_frames: u16,
     elapsed: f32,
-    requested_texture: Option<u8>,
-    loaded_texture: Option<u8>,
+    /// Texture detail level and anisotropy of the arena asked for, and of the one loaded.
+    requested_texture: Option<(u8, u16)>,
+    loaded_texture: Option<(u8, u16)>,
     scene_load: Option<mpsc::Receiver<Result<Scene>>>,
     pub scene: Option<Scene>,
     eg: Renderer,
@@ -261,8 +262,8 @@ impl Display {
             views_drawn: 0,
         })
     }
-    pub fn load_scene(&mut self, texture: u8) -> Result<()> {
-        let texture = texture.min(2);
+    pub fn load_scene(&mut self, texture: u8, anisotropy: u16) -> Result<()> {
+        let texture = (texture.min(2), anisotropy);
         if let Some(load) = &self.scene_load {
             let result = match load.try_recv() {
                 Ok(result) => result,
@@ -288,11 +289,12 @@ impl Display {
             std::thread::Builder::new()
                 .name("arena-loader".into())
                 .spawn(move || {
-                    let result = Scene::new(
+                    let result = Scene::with_anisotropy(
                         &device,
                         &queue,
                         format,
-                        [256, 512, 1024][usize::from(texture)],
+                        [256, 512, 1024][usize::from(texture.0)],
+                        texture.1,
                     );
                     let _ = send.send(result.map_err(Into::into));
                 })?;
