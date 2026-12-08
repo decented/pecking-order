@@ -168,11 +168,13 @@ const PUNCH_IN: u32 = 2;
 const PUNCH_HOLD: u32 = 4;
 const PUNCH_OUT: u32 = 18;
 
-/// How strongly a kill of this rider's own punches the view in now, 0 to 1,
-/// times `shake`: harder at a gallop and the redline, softer below a trot.
-fn kill_punch(s: &Snapshot, shake: f32) -> f32 {
+/// How strongly a kill of this rider's own punches the view in now, 0 to
+/// about 1.25: harder at a gallop and the redline, softer below a trot. Its
+/// own beat, not scaled by Shake; `moving` is false under Reduce motion,
+/// which keeps the camera still.
+fn kill_punch(s: &Snapshot, moving: bool) -> f32 {
     let frag = s.last_frag.tick;
-    if shake <= 0. || frag == 0 || frag < s.last_unseat || s.tick < frag {
+    if !moving || frag == 0 || frag < s.last_unseat || s.tick < frag {
         return 0.;
     }
     let age = s.tick - frag;
@@ -192,7 +194,18 @@ fn kill_punch(s: &Snapshot, shake: f32) -> f32 {
         peck_session::SpeedBand::Gallop => 1.,
         peck_session::SpeedBand::Redline => 1.25,
     };
-    shape * band * shake.min(1.5)
+    shape * band
+}
+
+/// A kill's hit-stop on the victim: the fallen body holds the moment of
+/// the hit this many ticks (about 67 ms) before it flies, whatever Shake
+/// and Reduce motion say.
+pub(crate) const VICTIM_HOLD: u8 = 4;
+
+/// The ragdoll frame a body `age` ticks after its death shows: frozen at
+/// the hit for [`VICTIM_HOLD`] ticks, then the fall, that much later.
+pub(crate) fn held_age(age: u8) -> u8 {
+    age.saturating_sub(VICTIM_HOLD)
 }
 pub const CREST: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/crest.png"));
 pub const DEPTH: wgpu::TextureFormat = wgpu::TextureFormat::Depth32Float;
@@ -1251,6 +1264,9 @@ pub struct Scene {
     device: wgpu::Device,
     legacy_springs: bool,
     reactions: std::collections::BTreeMap<u64, Reaction>,
+    /// The slipstream's air from the saddle, 0 to 1, and the clock it was
+    /// last eased at.
+    draft_air: (f32, f32),
     /// Per-rider pose state: stride, blends, hit flinch and the last drawn body.
     jockeys: std::collections::BTreeMap<u64, crate::equipment::anim::State>,
     pipelines: [wgpu::RenderPipeline; 2],
@@ -1551,6 +1567,7 @@ impl Scene {
             npcs,
             mounts,
             reactions: Default::default(),
+            draft_air: (0., 0.),
             jockeys: Default::default(),
             training_gates: std::array::from_fn(training_gate::mesh),
             show_course_gates: true,
@@ -1856,8 +1873,22 @@ impl Scene {
                     );
                 }
                 if let Some(fall) = &fall {
-                    let joints = fall.joints(other.hurt_age);
-                    impact::dust(&mut dyns, fall, u32::from(other.hurt_age), settings.effects);
+                    // The hit-stop: the body holds the moment of the hit.
+                    let held = held_age(other.hurt_age);
+                    let joints = fall.joints(held);
+                    impact::dust(&mut dyns, fall, u32::from(held), settings.effects);
+                    // The victim flashes white through the hold.
+                    if other.hurt_age < VICTIM_HOLD + 2 && !reduce_flashes {
+                        let fade = 1. - f32::from(other.hurt_age) / f32::from(VICTIM_HOLD + 2);
+                        let body = joints[ragdoll::PELVIS].midpoint(joints[ragdoll::CHEST]);
+                        flashes.push(combat_fx::Flash::flare(
+                            body,
+                            [1., 0.96, 0.86],
+                            3.4,
+                            0.95,
+                            fade,
+                        ));
+                    }
                     impact::fallen_shadow(
                         &mut shadows,
                         self.map,
@@ -2150,9 +2181,13 @@ impl Scene {
                 dyns.extend_from_slice(&self.training_gates[usize::from(s.trial.gate)]);
             }
             self.boards.update(self.map, s.arena.sign_damage);
-            // A kill of your own punches the saddle view in, scaled by Shake
-            // (none with Reduce motion, which zeroes `shake`).
-            let punch = if cinematic { 0. } else { kill_punch(s, shake) };
+            // A kill of your own punches the saddle view in at full strength,
+            // whatever Shake says; Reduce motion keeps the camera still.
+            let punch = if cinematic {
+                0.
+            } else {
+                kill_punch(s, !reduce_motion)
+            };
             let fov = settings.fov
                 + if settings.speed_fov && !reduce_motion {
                     s.own.speed().min(peck_session::MAX_RIDE_SPEED) * 0.43
@@ -2162,6 +2197,24 @@ impl Scene {
                 - KILL_ZOOM * punch;
             let forward = graphics(aim.direction());
             eye += forward * KILL_PUSH * punch;
+            // The slipstream (v58): air streaks past the saddle while you
+            // ride a wake, and the wake itself trails behind the rival.
+            let drafted = crate::rider_cues::slipstream(s);
+            let (air, last) = self.draft_air;
+            let dt = (clock - last).clamp(0., 0.1);
+            let goal = if drafted.is_some() && !cinematic { 1. } else { 0. };
+            let air = air + (goal - air) * (1. - (-dt * 6.).exp());
+            self.draft_air = (air, clock);
+            if settings.effects > 0 {
+                let right = forward.cross(Vec3::Y).normalize_or_zero();
+                let up = right.cross(forward).normalize_or_zero();
+                combat_fx::slipstream_air(&mut rays, eye, forward, right, up, clock, air);
+                if let Some(rival) = drafted {
+                    let h = f32::from(rival.heading) / 10430.378;
+                    let dir = graphics(Vec3::new(h.sin(), 0., h.cos()));
+                    combat_fx::wake_ribbons(&mut rays, graphics(rival.position()), dir, clock, air);
+                }
+            }
             let local_shot = Shot::recent(
                 s.own.kit.last_weapon,
                 s.own.beam,
@@ -3516,12 +3569,12 @@ mod kill_punch_tests {
         s.own.vel = Vec3::new(22., 0., 0.);
         s.tick = 500;
         s.last_frag.tick = 0;
-        assert_eq!(kill_punch(&s, 1.), 0., "no kill, no punch");
+        assert_eq!(kill_punch(&s, true), 0., "no kill, no punch");
         s.last_frag.tick = 500;
         let curve: Vec<f32> = (0..30)
             .map(|age| {
                 s.tick = 500 + age;
-                kill_punch(&s, 1.)
+                kill_punch(&s, true)
             })
             .collect();
         // In, held for the hit-stop, out, and gone within 0.4 s.
@@ -3529,16 +3582,41 @@ mod kill_punch_tests {
         assert!(curve[2..6].iter().all(|&k| k == 1.));
         assert!(curve[6..24].windows(2).all(|w| w[1] <= w[0]));
         assert!(curve[24..].iter().all(|&k| k == 0.));
-        // Reduce motion zeroes Shake, and with it the punch.
+        // Reduce motion keeps the camera still.
         s.tick = 503;
-        assert_eq!(kill_punch(&s, 0.), 0.);
+        assert_eq!(kill_punch(&s, false), 0.);
         // Faster kills punch harder.
         s.own.vel = Vec3::new(5., 0., 0.);
-        assert!(kill_punch(&s, 1.) < 1.);
+        assert!(kill_punch(&s, true) < 1.);
         s.own.vel = Vec3::new(31., 0., 0.);
-        assert!(kill_punch(&s, 1.) > 1.);
+        assert!(kill_punch(&s, true) > 1.);
         // Thrown since the kill: the unseat takes over.
         s.last_unseat = 502;
-        assert_eq!(kill_punch(&s, 1.), 0.);
+        assert_eq!(kill_punch(&s, true), 0.);
+    }
+
+    /// The punch and the victim's hit-stop are their own beat: Shake does
+    /// not enter them, and the hold is about 67 ms.
+    #[test]
+    fn the_kill_beat_ignores_shake() {
+        let hold = f32::from(VICTIM_HOLD) / peck_session::HZ as f32;
+        assert!((0.06..=0.08).contains(&hold), "{hold} s");
+        assert_eq!(held_age(0), 0);
+        assert_eq!(held_age(VICTIM_HOLD), 0);
+        assert_eq!(held_age(VICTIM_HOLD + 5), 5);
+        // At default settings the punch is full strength.
+        let mut s = Game::new(
+            Rules {
+                bots: 1,
+                ..Default::default()
+            },
+            8,
+        )
+        .snapshot(1001)
+        .unwrap();
+        s.own.vel = Vec3::new(22., 0., 0.);
+        s.last_frag.tick = 500;
+        s.tick = 503;
+        assert_eq!(kill_punch(&s, true), 1.);
     }
 }

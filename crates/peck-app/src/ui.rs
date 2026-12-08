@@ -3308,11 +3308,11 @@ fn controller_reference(
 pub const HUD_GLOSSARY: &[(&str, &str)] = &[
     (
         "WALK · TROT · GALLOP · REDLINE",
-        "Your speed band, on the SPEED gauge and in your bird's eyes. Below a trot nothing fires: RUN TO FIRE. The faster the band, the harder your hits: 0.8x at a walk to 1.4x flat out. SLIDING and CROUCHED show instead while you slide or crouch.",
+        "Your speed band, on the speed gauge and in your bird's eyes. Below a trot nothing fires: RUN TO FIRE. The faster the band, the harder your hits, and the gauge's DMG is what a hit lands now. SLIDING and CROUCHED show instead while you slide or crouch.",
     ),
     (
         "LASER EYES",
-        "Always in slot 1. LASER shows the DMG one hit does now. HEAT fills as they fire; EMPTY means RUN TO REFILL. A GALLOP KILL or REDLINE KILL is a frag at speed.",
+        "Always in slot 1. LASER shows the DMG they land now: per second in DMG/S while you ride, growing with speed. HEAT fills as they fire; EMPTY means RUN TO REFILL. A GALLOP KILL or REDLINE KILL is a frag at speed.",
     ),
     (
         "HP",
@@ -3324,7 +3324,11 @@ pub const HUD_GLOSSARY: &[(&str, &str)] = &[
     ),
     (
         "PECK",
-        "Your beak, for CLOSE RANGE: ride into a rival and peck. BEAK DOWN means you are lowering it for a joust; no shooting until it is up.",
+        "Your beak, for CLOSE RANGE: ride into a rival and peck. BEAK DOWN means you are lowering it for a joust; no shooting until it is up. A gold JOUST arc and its distance mean a rival is lined up on you; thick, with gold brackets, their beak is down: turn off their line.",
+    ),
+    (
+        "SLIPSTREAM",
+        "Ride straight at a rival running away from you, close behind and both at a trot or faster: their wake pulls you on past the redline. The chip by the gauge and the streaks of air say you are in it.",
     ),
     (
         "CRATES",
@@ -3534,7 +3538,9 @@ fn hud_glossary(
     let column = (width - 78. - 24.) / 2.;
     let mut y = [base + 172.; 2];
     for (i, (term, detail)) in HUD_GLOSSARY.iter().enumerate() {
-        let col = i % 2;
+        // Each entry goes under the shorter column, so both end level above
+        // the Back button.
+        let col = usize::from(y[1] < y[0]);
         let left = inset + col as f32 * (column + 24.);
         let painter = p.ui.painter();
         let label = painter.layout(
@@ -3549,7 +3555,7 @@ fn hud_glossary(
             carbon,
             column * p.scale,
         );
-        let tall = (label.size().y + body.size().y) / p.scale + 10.;
+        let tall = (label.size().y + body.size().y) / p.scale + 7.;
         p.accessible_label(
             p.rect(left, y[col], column, tall),
             egui::Id::new(("hud glossary", i)),
