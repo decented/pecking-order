@@ -195,9 +195,10 @@ pub(super) fn overlay(
         let half = 150. * scale;
         let y = screen.bottom() - 128. * scale;
         let mid = pos2(screen.center().x, y);
-        HudLoad::panel(painter.ctx());
+        let strip = Rect::from_center_size(mid, vec2(half * 2. + 12. * scale, 14. * scale));
+        HudLoad::panel(painter.ctx(), strip);
         painter.rect_filled(
-            Rect::from_center_size(mid, vec2(half * 2. + 12. * scale, 14. * scale)),
+            strip,
             3.,
             INK.gamma_multiply(0.55),
         );
@@ -332,11 +333,8 @@ pub(super) fn overlay(
             .and_then(|project| project(at))
             .filter(|pt| edge.contains(*pt));
         let text = format!("{}  {distance:.0} m", gadget.name().to_uppercase());
-        HudLoad::world_label(painter.ctx());
-        match point {
-            Some(point) => {
-                plate(painter, point, text, 13. * scale, colour, INK);
-            }
+        HudLoad::world_label(painter, true, || match point {
+            Some(point) => plate(painter, point, text, 13. * scale, colour, INK),
             None => {
                 // Off screen: an arrow at the edge, pointing the way.
                 let look = aim.with_y(0.).normalize_or_zero();
@@ -360,7 +358,8 @@ pub(super) fn overlay(
                     colour,
                     Stroke::NONE,
                 ));
+                rect
             }
-        }
+        });
     }
 }

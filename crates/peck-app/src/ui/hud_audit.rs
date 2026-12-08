@@ -15,7 +15,7 @@ const FIRST_MATCH_PANELS: u32 = 7;
 const FIRST_MATCH_LABELS: u32 = 2;
 
 /// What one HUD frame put on screen.
-pub(super) struct Drawn {
+pub(crate) struct Drawn {
     pub texts: Vec<String>,
     pub load: HudLoad,
 }
@@ -56,6 +56,17 @@ pub(super) fn draw(
     kills: &[KillRecord],
     settings: &Settings,
 ) -> Drawn {
+    draw_with(frame, scores, kills, settings, Default::default())
+}
+
+/// [`draw`] with a Basic training view: its objective card and marker.
+pub(crate) fn draw_with(
+    frame: &Snapshot,
+    scores: &[ScoreEntry],
+    kills: &[KillRecord],
+    settings: &Settings,
+    training: super::training::View,
+) -> Drawn {
     let ctx = egui::Context::default();
     let mut fonts = egui::FontDefinitions::default();
     let proportional = fonts.families[&FontFamily::Proportional].clone();
@@ -83,7 +94,7 @@ pub(super) fn draw(
         award: None,
         xp_seconds: 0.,
         now: 0,
-        training: Default::default(),
+        training,
     };
     TEST_CAMERA.with(|c| c.set(Some(camera(frame, 1280. / 720.))));
     paint_page(&ctx, screen, &mut shot, &blank);
@@ -189,6 +200,47 @@ fn the_gauge_never_shows_a_multiplier_beside_its_damage() {
     assert!(damage > 0, "the audit saw the gauge's DMG");
 }
 
+/// Round 13: a world label that lands on a HUD card is not painted, whether
+/// the card was drawn before it or after it; one clear of every card is.
+#[test]
+fn world_labels_never_paint_over_a_hud_card() {
+    let ctx = egui::Context::default();
+    let card = Rect::from_min_size(pos2(20., 170.), vec2(360., 180.));
+    let under = Rect::from_min_size(pos2(100., 300.), vec2(150., 20.));
+    let clear = Rect::from_min_size(pos2(600., 300.), vec2(150., 20.));
+    let fills = |out: &egui::FullOutput, colour: Color32| {
+        out.shapes
+            .iter()
+            .filter(|c| matches!(&c.shape, egui::Shape::Rect(r) if r.fill == colour))
+            .count()
+    };
+    for card_first in [true, false] {
+        let out = ctx.run_ui(egui::RawInput::default(), |ui| {
+            HudLoad::reset(ui.ctx());
+            let painter = ui.painter().clone();
+            let label = |rect: Rect, colour| {
+                HudLoad::world_label(&painter, true, || {
+                    painter.rect_filled(rect, 2., colour);
+                    rect
+                });
+            };
+            if card_first {
+                HudLoad::card(ui.ctx(), card);
+            }
+            label(under, ORANGE);
+            label(clear, MINT);
+            if !card_first {
+                HudLoad::panel(ui.ctx(), card);
+            }
+            HudLoad::settle(ui.ctx());
+        });
+        let load = HudLoad::get(&ctx);
+        assert_eq!(fills(&out, ORANGE), 0, "the label under the card");
+        assert_eq!(fills(&out, MINT), 1, "the label clear of it");
+        assert_eq!((load.world_labels, load.hidden, load.overlaps), (1, 1, 0));
+    }
+}
+
 #[test]
 fn a_newcomers_first_match_stays_inside_the_hud_budget() {
     let settings = Settings::default();
@@ -202,7 +254,8 @@ fn a_newcomers_first_match_stays_inside_the_hud_budget() {
         worst.world_labels = worst.world_labels.max(drawn.load.world_labels);
         assert!(
             drawn.load.panels <= FIRST_MATCH_PANELS
-                && drawn.load.world_labels <= FIRST_MATCH_LABELS,
+                && drawn.load.world_labels <= FIRST_MATCH_LABELS
+                && drawn.load.overlaps == 0,
             "tick {tick}: {:?}: {:?}",
             drawn.load,
             drawn.texts

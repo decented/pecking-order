@@ -15,7 +15,7 @@ mod breakaway_hud;
 mod cake_hud;
 mod gallery_hud;
 #[cfg(test)]
-mod hud_audit;
+pub(crate) mod hud_audit;
 mod hurt;
 mod options;
 mod play_hud;
@@ -806,23 +806,116 @@ impl Settings {
 /// What the riding HUD drew this frame: its panels (screen-fixed boxes) and
 /// its world labels (plates pinned to things in the arena). Counted so tests
 /// can hold the first-match HUD to a budget.
+///
+/// World labels never sit on a panel: each label's shapes are remembered,
+/// and [`HudLoad::settle`], once the panels are all drawn, blanks any label
+/// that lands on one.
 #[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
 pub(crate) struct HudLoad {
     pub panels: u32,
+    /// Counted world labels left showing.
     pub world_labels: u32,
+    /// Labels blanked this frame for landing on a panel or card.
+    pub hidden: u32,
+    /// Labels still painted on a panel or card after [`HudLoad::settle`],
+    /// read back from the painted shapes: kept at 0.
+    pub overlaps: u32,
+}
+/// Where this frame's panels and world labels are, for [`HudLoad::settle`].
+#[derive(Clone, Default)]
+struct HudPlates {
+    panels: Vec<Rect>,
+    /// Each label: its layer, the range of shapes it painted, its rect, and
+    /// whether it counts toward the label budget.
+    labels: Vec<(egui::LayerId, usize, usize, Rect, bool)>,
 }
 impl HudLoad {
     fn id() -> egui::Id {
         egui::Id::new("hud load")
     }
+    fn plates() -> egui::Id {
+        egui::Id::new("hud plates")
+    }
     pub(crate) fn reset(ctx: &egui::Context) {
-        ctx.data_mut(|d| d.insert_temp(Self::id(), Self::default()));
+        ctx.data_mut(|d| {
+            d.insert_temp(Self::id(), Self::default());
+            d.insert_temp(Self::plates(), HudPlates::default());
+        });
     }
-    pub(crate) fn panel(ctx: &egui::Context) {
+    /// A screen-fixed panel at `rect`.
+    pub(crate) fn panel(ctx: &egui::Context, rect: Rect) {
         ctx.data_mut(|d| d.get_temp_mut_or_default::<Self>(Self::id()).panels += 1);
+        Self::card(ctx, rect);
     }
-    pub(crate) fn world_label(ctx: &egui::Context) {
-        ctx.data_mut(|d| d.get_temp_mut_or_default::<Self>(Self::id()).world_labels += 1);
+    /// A screen-fixed card that world labels keep off but that isn't counted
+    /// in the panel budget (the training card, a step's cleared banner).
+    pub(crate) fn card(ctx: &egui::Context, rect: Rect) {
+        ctx.data_mut(|d| {
+            if rect.is_positive() {
+                d.get_temp_mut_or_default::<HudPlates>(Self::plates())
+                    .panels
+                    .push(rect);
+            }
+        });
+    }
+    /// A plate pinned to something in the arena, drawn by `draw` with
+    /// `painter`; `draw` returns the rect it covers. `counted` labels count toward the
+    /// first-match budget (a rival's name tag doesn't).
+    pub(crate) fn world_label(painter: &egui::Painter, counted: bool, draw: impl FnOnce() -> Rect) {
+        let ctx = painter.ctx();
+        let layer = painter.layer_id();
+        let start = ctx.graphics_mut(|g| g.entry(layer).next_idx().0);
+        let rect = draw();
+        let end = ctx.graphics_mut(|g| g.entry(layer).next_idx().0);
+        ctx.data_mut(|d| {
+            if counted {
+                d.get_temp_mut_or_default::<Self>(Self::id()).world_labels += 1;
+            }
+            d.get_temp_mut_or_default::<HudPlates>(Self::plates())
+                .labels
+                .push((layer, start, end, rect, counted));
+        });
+    }
+    /// Once the panels are drawn: blank every world label that lands on one.
+    pub(crate) fn settle(ctx: &egui::Context) {
+        let plates = ctx.data(|d| d.get_temp::<HudPlates>(Self::plates()).unwrap_or_default());
+        let on_panel = |rect: Rect| plates.panels.iter().any(|panel| panel.intersects(rect));
+        let mut hidden = 0;
+        let mut hidden_counted = 0;
+        for &(layer, start, end, rect, counted) in &plates.labels {
+            if !on_panel(rect) {
+                continue;
+            }
+            hidden += 1;
+            hidden_counted += u32::from(counted);
+            ctx.graphics_mut(|g| {
+                let list = g.entry(layer);
+                for idx in start..end {
+                    list.reset_shape(egui::layers::ShapeIdx(idx));
+                }
+            });
+        }
+        // Read back what is still painted, so a test can trust it.
+        let overlaps = plates
+            .labels
+            .iter()
+            .filter(|&&(layer, start, end, rect, _)| {
+                on_panel(rect)
+                    && ctx.graphics_mut(|g| {
+                        g.entry(layer)
+                            .all_entries()
+                            .skip(start)
+                            .take(end - start)
+                            .any(|clipped| !matches!(clipped.shape, egui::Shape::Noop))
+                    })
+            })
+            .count() as u32;
+        ctx.data_mut(|d| {
+            let load = d.get_temp_mut_or_default::<Self>(Self::id());
+            load.world_labels = load.world_labels.saturating_sub(hidden_counted);
+            load.hidden = hidden;
+            load.overlaps = overlaps;
+        });
     }
     #[cfg(test)]
     pub(crate) fn get(ctx: &egui::Context) -> Self {
@@ -4160,8 +4253,10 @@ fn world_marker(
     (target, height, guide): (glam::Vec3, f32, &str),
     upper_panel: Rect,
     lower_panels: &[Rect],
-) {
-    let Some(frame) = m.frame else { return };
+) -> Rect {
+    let Some(frame) = m.frame else {
+        return Rect::NOTHING;
+    };
     let delta = target - frame.own.pos;
     let distance = delta.length();
     let clip = m.matrix * crate::scene::graphics(target + glam::Vec3::Y * height).extend(1.);
@@ -4239,6 +4334,7 @@ fn world_marker(
             tint.gamma_multiply(cue),
         );
     }
+    plate
 }
 
 /// Visible pins follow their world projection. Offscreen pins travel around the
