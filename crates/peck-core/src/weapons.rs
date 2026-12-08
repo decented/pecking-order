@@ -117,6 +117,35 @@ pub(super) fn prepare_attack(r: &mut Rider, input: Input, edge: u8, schema: u8) 
     schema >= 18 && r.kit.foot_ticks == 0 && r.recharge <= 1 && (primary || manual)
 }
 
+/// What one shot of `weapon` lands on a rival now, and the ticks until the
+/// next: the number the speed gauge shows. `tier` is this tick's laser tier.
+/// With `speed_hits` (speed kills) every weapon but Laser Eyes scales with
+/// the rider's speed ([`hit_scale`]); Laser Eyes grow with speed on their
+/// own. `None` when nothing fires now (under Breakaway below a trot), or
+/// for a weapon whose damage is not one direct hit (eggs and seeds burst).
+pub fn shot_damage(r: &Rider, weapon: Weapon, tier: LaserTier, speed_hits: bool) -> Option<(i16, u8)> {
+    if tier == LaserTier::Cold {
+        return None;
+    }
+    let (damage, refire) = match weapon {
+        Weapon::Laser => match tier {
+            LaserTier::Classic | LaserTier::Pulse => (r.laser_damage(), weapon.refire_ticks()),
+            LaserTier::Blink => (BLINK_DAMAGE, weapon.refire_ticks()),
+            LaserTier::Beam => (BEAM_DAMAGE, BEAM_REFIRE),
+            LaserTier::Cold => unreachable!(),
+        },
+        Weapon::Peck => (25, weapon.refire_ticks()),
+        Weapon::Sling => (15, weapon.refire_ticks()),
+        _ => return None,
+    };
+    let damage = if speed_hits && weapon != Weapon::Laser {
+        libm::roundf(f32::from(damage) * hit_scale(r.speed())) as i16
+    } else {
+        damage
+    };
+    Some((damage, refire))
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(super) fn trigger(
     id: u64,

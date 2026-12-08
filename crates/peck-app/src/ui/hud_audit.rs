@@ -159,6 +159,35 @@ fn the_hud_never_speaks_two_speed_vocabularies_in_one_frame() {
     assert!(speeds > 0, "the audit saw the gauge name a band");
 }
 
+/// A speed multiplier such as "0.8x" or "1.4×".
+fn multiplier(text: &str) -> bool {
+    let chars: Vec<char> = text.chars().collect();
+    chars.windows(2).enumerate().any(|(i, w)| {
+        w[0].is_ascii_digit()
+            && matches!(w[1], 'x' | '×')
+            && chars.get(i + 2).is_none_or(|c| !c.is_alphanumeric())
+    })
+}
+
+/// One damage number: the gauge shows the damage a hit lands, never a
+/// multiplier beside a DMG figure for the player to work out.
+#[test]
+fn the_gauge_never_shows_a_multiplier_beside_its_damage() {
+    assert!(multiplier("0.8x") && multiplier("speed 1.4×") && !multiplier("x2 LASER 30 DMG"));
+    let mut damage = 0;
+    first_match(90, 10, &Settings::default(), |tick, _, drawn| {
+        let dmg = drawn.texts.iter().any(|t| words(t).any(|w| w == "DMG"));
+        let times = drawn.texts.iter().any(|t| multiplier(t));
+        damage += usize::from(dmg);
+        assert!(
+            !(dmg && times),
+            "tick {tick}: a multiplier beside DMG: {:?}",
+            drawn.texts
+        );
+    });
+    assert!(damage > 0, "the audit saw the gauge's DMG");
+}
+
 #[test]
 fn a_newcomers_first_match_stays_inside_the_hud_budget() {
     let settings = Settings::default();

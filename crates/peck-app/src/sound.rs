@@ -196,6 +196,31 @@ fn speed_snap(redline: bool) -> Vec<f32> {
     normalised(samples, if redline { 0.8 } else { 0.65 })
 }
 
+/// A lowered beak coming at you: a short rising brass "lance" call, two
+/// notes a fifth apart, the second held. Nothing like the hit or kill sound.
+fn lance_call() -> Vec<f32> {
+    const RATE: u32 = 24000;
+    let length = 0.42;
+    let len = (RATE as f32 * length) as usize;
+    let mut phase = 0_f32;
+    let samples = (0..len)
+        .map(|i| {
+            let t = i as f32 / RATE as f32;
+            // Up a fifth after 90 ms, with a little rise into each note.
+            let (note, start) = if t < 0.09 { (523.3, 0.) } else { (784., 0.09) };
+            let bend = 1. - 0.04 * (-(t - start) * 40.).exp();
+            phase += note * bend / RATE as f32;
+            let a = phase * std::f32::consts::TAU;
+            // A brassy tone: odd and even partials, brighter as it swells.
+            let tone = a.sin() + 0.5 * (2. * a).sin() + 0.33 * (3. * a).sin() + 0.2 * (4. * a).sin();
+            let attack = ((t - start) / 0.012).min(1.);
+            let release = ((length - t) / 0.08).clamp(0., 1.);
+            tone * attack * release * if t < 0.09 { 0.7 } else { 1. }
+        })
+        .collect();
+    normalised(samples, 0.7)
+}
+
 /// Which `speed_kill` layer a kill at `speed` gets: none below a gallop.
 fn speed_kill_layer(speed: f32) -> Option<usize> {
     match peck_session::SpeedBand::of(speed) {
@@ -1357,6 +1382,9 @@ pub struct Sound {
     smash: Clip,
     /// Over a kill at a gallop, and at the redline (see `speed_snap`).
     speed_kill: [Clip; 2],
+    /// A lowered beak coming at you (see `lance_call`), and whose was heard.
+    lance: Clip,
+    lance_heard: Option<u64>,
     impact: Clip,
     flap: Clip,
     bird_call: Clip,
@@ -1379,6 +1407,11 @@ pub struct Sound {
     _bed: Sink,
     stem_gains: StemGains,
     wind: Sink,
+    /// The slipstream (v58): a higher rush of air while you ride a wake,
+    /// eased in and out.
+    draft: Sink,
+    draft_level: f32,
+    draft_seen: f32,
     /// The redline whine (v47): your own bird's, or the nearest rival's.
     whine: Sink,
     slide: Sink,
@@ -1411,6 +1444,10 @@ impl Sound {
         let wind = bus.sink();
         wind.set_volume(0.);
         wind.append(clip_loop!("wind").repeat_infinite());
+        let draft = bus.sink();
+        draft.set_volume(0.);
+        draft.set_speed(1.55);
+        draft.append(clip_loop!("wind").repeat_infinite());
         let whine = bus.sink();
         whine.set_volume(0.);
         whine.append(
@@ -1435,6 +1472,9 @@ impl Sound {
             _bed: bed,
             stem_gains,
             wind,
+            draft,
+            draft_level: 0.,
+            draft_seen: 0.,
             whine,
             slide,
             fire: [
@@ -1456,6 +1496,8 @@ impl Sound {
             smash: rock_smash(),
             speed_kill: [false, true]
                 .map(|redline| SamplesBuffer::new(1, 24000, oneshot(speed_snap(redline), 24000))),
+            lance: SamplesBuffer::new(1, 24000, oneshot(lance_call(), 24000)),
+            lance_heard: None,
             impact: clip!("saddle-impact"),
             flap: clip!("wingbeat"),
             bird_call: clip!("return-call"),
@@ -1653,6 +1695,16 @@ impl Sound {
                     0.035
                 },
         );
+        // The slipstream: a higher rush of air swells while you ride a wake.
+        let drafting = s
+            .filter(|_| active)
+            .is_some_and(|s| crate::rider_cues::slipstream(s).is_some());
+        let dt = (now - self.draft_seen).clamp(0., 0.1);
+        self.draft_seen = now;
+        let goal = if drafting { 1. } else { 0. };
+        self.draft_level += (goal - self.draft_level) * (1. - (-dt * 5.).exp());
+        self.draft.set_speed(1.45 + 0.25 * self.draft_level);
+        self.draft.set_volume(effects * 0.5 * self.draft_level);
         // The redline whine rises with speed past the redline: your own, or
         // a rival's close by.
         let (whine, pitch) = s.filter(|_| active).map_or((0., 0.), redline_whine);
@@ -1705,6 +1757,17 @@ impl Sound {
                 .bus
                 .play_raw(self.impact.clone().speed(1.16).amplify(effects * 0.46));
         }
+        // A lowered beak coming at you: the lance call, once per rider's run.
+        let threat = crate::rider_cues::joust_threats(s)
+            .into_iter()
+            .find(|t| t.down)
+            .map(|t| t.id);
+        if let Some(id) = threat
+            && self.lance_heard != Some(id)
+        {
+            let _ = self.bus.play_raw(self.lance.clone().amplify(effects * 0.55));
+        }
+        self.lance_heard = threat;
         if let Some((_, _, new)) = collected.weapon {
             let _ = self.bus.play_raw(
                 self.rack

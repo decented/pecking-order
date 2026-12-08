@@ -31,6 +31,7 @@ mod profile;
 mod passes;
 mod progression;
 mod relays;
+mod rider_cues;
 mod rival_marker;
 mod rumble;
 mod scene;

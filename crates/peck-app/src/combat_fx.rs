@@ -491,7 +491,7 @@ pub(super) struct Flash {
     pub flare: bool,
 }
 impl Flash {
-    fn flare(centre: Vec3, color: [f32; 3], glow: f32, radius: f32, strength: f32) -> Self {
+    pub(super) fn flare(centre: Vec3, color: [f32; 3], glow: f32, radius: f32, strength: f32) -> Self {
         Self {
             color,
             glow,
@@ -1304,4 +1304,55 @@ fn cube(out: &mut Vec<Vertex>, base: Vec3, x: Vec3, z: Vec3, height: Vec3, colou
     }
     super::quad(out, [t[0], t[1], t[2], t[3]], colour, 4.);
     super::quad(out, [t[3], t[2], t[1], t[0]], colour, 4.);
+}
+
+/// The slipstream (v58) from the saddle: streaks of air rushing past the
+/// eye, kept out of the middle of the view. `forward`, `right` and `up` are
+/// the view's axes in graphics space; `strength` fades them in and out.
+pub(super) fn slipstream_air(
+    rays: &mut Vec<Ray>,
+    eye: Vec3,
+    forward: Vec3,
+    right: Vec3,
+    up: Vec3,
+    clock: f32,
+    strength: f32,
+) {
+    if strength <= 0.01 {
+        return;
+    }
+    for k in 0..22 {
+        let seed = k as f32 * 2.399_963;
+        let around = seed * 1.7;
+        let radius = 1.3 + 1.2 * (seed * 0.61).sin().abs();
+        let cycle = (clock * (2.6 + 0.9 * (seed * 1.3).cos().abs()) + k as f32 * 0.371).fract();
+        let along = 9. - cycle * 11.;
+        let head = eye
+            + forward * along
+            + (right * around.cos() + up * around.sin() * 0.7) * radius;
+        let tail = head - forward * (1.1 + 0.8 * (seed * 0.9).sin().abs());
+        let fade = (cycle * std::f32::consts::PI).sin() * strength;
+        rays.push(Ray::new(tail, head, [0.86, 0.95, 1.], 0.008, fade * 0.8));
+    }
+}
+
+/// The wake you ride: two mint ribbons trailing behind the rival, dashes
+/// running back along them. `at` is the rival's position and `dir` its
+/// flat line of travel, both in graphics space.
+pub(super) fn wake_ribbons(rays: &mut Vec<Ray>, at: Vec3, dir: Vec3, clock: f32, strength: f32) {
+    let side = dir.cross(Vec3::Y).normalize_or_zero();
+    for flank in [-1., 1.] {
+        for k in 0..8 {
+            let start = (k as f32 + (clock * 2.4).fract()) * 1.6;
+            let end = start + 0.9;
+            let wave = |d: f32| (d * 0.7 + clock * 5. + flank).sin() * 0.12;
+            let point = |d: f32| {
+                at + Vec3::Y * (1.15 + wave(d)) + side * flank * (0.55 + d * 0.025) - dir * (0.8 + d)
+            };
+            let fade = (1. - start / 14.).max(0.) * strength;
+            rays.push(
+                Ray::new(point(start), point(end), [0.43, 0.93, 0.81], 0.03, fade).glow(1.6),
+            );
+        }
+    }
 }

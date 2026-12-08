@@ -921,12 +921,14 @@ pub(super) fn play_hud(p: Panel<'_>, screen: Rect, scale: f32, m: Menu<'_>) -> O
     } else if s.own.crouched && s.own.grounded {
         ("CROUCHED", MINT)
     } else if s.own.kit.foot_ticks > 0 || band == peck_session::SpeedBand::Walk {
-        ("SPEED", MINT)
+        ("WALK", MINT)
     } else {
         (band.name(), band_shade(band))
     };
     p.text(32., h - 82., 13., movement, shade, true);
-    let power = if primary == Weapon::Peck {
+    let power = if let Some(damage) = gauge_damage(s, primary) {
+        damage
+    } else if primary == Weapon::Peck {
         "PECK".into()
     } else if let Some(speed) = armed.projectile_speed() {
         let direction = peck_session::Input {
@@ -944,10 +946,20 @@ pub(super) fn play_hud(p: Panel<'_>, screen: Rect, scale: f32, m: Menu<'_>) -> O
         )
     } else if kit.foot_ticks > 0 {
         "ON FOOT".into()
+    } else if s.breakaway.is_some() {
+        // Breakaway below a trot: nothing fires.
+        "RUN TO FIRE".into()
     } else {
         format!("LASER  {} DMG", s.own.laser_damage())
     };
-    p.text(94., h - 82., 13., &power, ORANGE, true);
+    // One number: the damage a hit lands now, in the colour of your band
+    // under speed kills, where it grows with speed.
+    let power_shade = if speed_hits(s) && band != peck_session::SpeedBand::Walk {
+        band_shade(band)
+    } else {
+        ORANGE
+    };
+    p.text(94., h - 82., 13., &power, power_shade, true);
     p.text(
         31.,
         h - 69.,
@@ -957,21 +969,12 @@ pub(super) fn play_hud(p: Panel<'_>, screen: Rect, scale: f32, m: Menu<'_>) -> O
         true,
     );
     p.text(112., h - 52., 13., "m/s", PAPER, false);
-    // Speed kills: how hard a hit lands at this speed, shaded by band.
-    if speed_hits(s) && s.own.kit.foot_ticks == 0 {
-        let scale = peck_session::hit_scale(s.own.speed());
-        p.text(
-            142.,
-            h - 55.,
-            16.,
-            &format!("{scale:.1}x"),
-            if band == peck_session::SpeedBand::Walk {
-                PAPER
-            } else {
-                band_shade(band)
-            },
-            true,
-        );
+    // The slipstream (v58): riding a rival's wake lifts your top speed.
+    if crate::rider_cues::slipstream(s).is_some() {
+        let pulse = 0.8 + 0.2 * (s.tick as f32 * 0.3).sin();
+        let chip = p.rect(20., h - 114., 120., 22.);
+        p.ui.painter().rect_filled(chip, 3., MINT.gamma_multiply(pulse));
+        p.text(30., h - 111., 15., "SLIPSTREAM", INK, true);
     }
     if s.own.kit.foot_ticks == 0 {
         let rail = p.rect(31., h - 32., 127., 5.);
@@ -1361,6 +1364,20 @@ pub(super) fn play_hud(p: Panel<'_>, screen: Rect, scale: f32, m: Menu<'_>) -> O
         scale,
         m.settings.accessibility.reduce_flashes,
     );
+    // The joust: a rival lined up on you, or with the beak down, gets a gold
+    // arc on its side and its distance; a lowered beak also gets brackets.
+    for threat in crate::rider_cues::joust_threats(s).iter().take(2) {
+        joust_warning(
+            p.ui.painter(),
+            screen,
+            scale,
+            threat,
+            m.viewpoint.yaw,
+            &project,
+            s.tick,
+            m.settings.accessibility.reduce_flashes,
+        );
+    }
     if s.own.confirmed_hit > 0 && s.tick.saturating_sub(s.own.confirmed_hit) < 13 {
         let t = s.tick.saturating_sub(s.own.confirmed_hit) as f32 / 13.;
         for d in [vec2(1., 1.), vec2(-1., 1.), vec2(-1., -1.), vec2(1., -1.)] {
@@ -1508,5 +1525,171 @@ mod wall_wedge_tests {
             Some("S · Back off the wall")
         );
         assert_eq!(super::wall_wedge_notice(false, "S"), None);
+    }
+}
+
+/// The gauge's one damage number for `weapon`: what a hit lands now, from
+/// the rules' own [`peck_session::shot_damage`] (speed-scaled under speed
+/// kills). Under Breakaway, Laser Eyes read per second, since a gallop's
+/// beam lands many small hits where a trot lands fewer big ones. `None`
+/// when nothing fires now or the weapon is not one direct hit.
+pub(super) fn gauge_damage(s: &Snapshot, weapon: Weapon) -> Option<String> {
+    use peck_session::LaserTier;
+    if s.own.kit.foot_ticks > 0 {
+        return None;
+    }
+    let tier = match s.breakaway {
+        None => LaserTier::Classic,
+        Some(b) => match LaserTier::at(s.own.speed()) {
+            _ if b.beam => LaserTier::Beam,
+            LaserTier::Blink if s.version >= peck_session::ARMED_VERSION => LaserTier::Cold,
+            tier => tier,
+        },
+    };
+    let (damage, refire) = peck_session::shot_damage(&s.own, weapon, tier, speed_hits(s))?;
+    match (weapon, tier) {
+        (Weapon::Laser, LaserTier::Classic) => Some(format!("LASER  {damage} DMG")),
+        (Weapon::Laser, _) => Some(format!(
+            "LASER  {:.0} DMG/s",
+            f32::from(damage) * peck_session::HZ as f32 / f32::from(refire)
+        )),
+        (Weapon::Peck, _) => Some(format!("PECK  {damage} DMG")),
+        _ => None,
+    }
+}
+
+#[cfg(test)]
+mod gauge_tests {
+    use super::*;
+    use peck_session::{ArenaId, Game, Rules, Twists};
+
+    /// The gauge's number is the rules' damage at ten sampled speeds, laser
+    /// and peck, and it never prints a separate multiplier.
+    #[test]
+    fn the_gauge_reads_the_damage_a_hit_lands() {
+        let mut s = Game::new(
+            Rules {
+                map: ArenaId::Coop,
+                bots: 1,
+                twists: Twists::STANDARD,
+                ..Rules::default()
+            },
+            4,
+        )
+        .snapshot(1001)
+        .unwrap();
+        assert!(s.breakaway.is_some() && speed_hits(&s));
+        for speed in [4., 9.9, 10., 13.5, 16., 19.9, 20., 24., 30., 34.] {
+            s.own.vel = glam::Vec3::Z * speed;
+            if let Some(b) = s.breakaway.as_mut() {
+                b.beam = speed >= peck_session::BEAM_SPEED;
+            }
+            let laser = gauge_damage(&s, Weapon::Laser);
+            let peck = gauge_damage(&s, Weapon::Peck);
+            if speed < peck_session::SpeedBand::TROT {
+                assert_eq!((laser, peck), (None, None), "{speed} m/s: run to fire");
+                continue;
+            }
+            let (beam, refire) = if speed >= peck_session::BEAM_SPEED {
+                (peck_session::BEAM_DAMAGE, peck_session::BEAM_REFIRE)
+            } else {
+                (s.own.laser_damage(), Weapon::Laser.refire_ticks())
+            };
+            let per_second = f32::from(beam) * 60. / f32::from(refire);
+            assert_eq!(laser.unwrap(), format!("LASER  {per_second:.0} DMG/s"));
+            let pecked = (25. * peck_session::hit_scale(speed)).round();
+            assert_eq!(peck.unwrap(), format!("PECK  {pecked} DMG"));
+        }
+    }
+}
+
+/// A lowered beak coming at you: a gold arc round the sight on the side it
+/// comes from, with the rider's distance, and gold brackets on the rider
+/// when they are on screen. Steady under Reduce combat flashes, else it
+/// pulses.
+#[allow(clippy::too_many_arguments)]
+fn joust_warning(
+    painter: &egui::Painter,
+    screen: Rect,
+    scale: f32,
+    threat: &crate::rider_cues::JoustThreat,
+    camera_yaw: i16,
+    project: &dyn Fn(glam::Vec3) -> Option<Pos2>,
+    tick: u32,
+    calm: bool,
+) {
+    let gold = run_hud::CROWN_GOLD;
+    // Lined up with the beak still up: a thinner, steady arc. Beak down: full
+    // gold, pulsing unless combat flashes are reduced.
+    let glow = if !threat.down {
+        0.7
+    } else if calm {
+        1.
+    } else {
+        0.75 + 0.25 * (tick as f32 * 0.5).sin()
+    };
+    let centre = screen.center();
+    let bearing = (threat.from.x.atan2(threat.from.z) * 10430.378) as i32 as i16;
+    let angle = f32::from(bearing.wrapping_sub(camera_yaw)) * std::f32::consts::PI / 32768.;
+    let radius = 128. * scale;
+    let half = 32_f32.to_radians();
+    let points: Vec<Pos2> = (0..=12)
+        .map(|k| {
+            let a = angle - half + 2. * half * k as f32 / 12.;
+            centre + vec2(a.sin(), -a.cos()) * radius
+        })
+        .collect();
+    let weight = if threat.down { 8. } else { 4.5 };
+    for (width, colour) in [(weight + 5., INK), (weight, gold.gamma_multiply(glow))] {
+        painter.add(egui::Shape::line(points.clone(), Stroke::new(width * scale, colour)));
+    }
+    let out = vec2(angle.sin(), -angle.cos());
+    let across = vec2(-out.y, out.x);
+    let base = centre + out * (radius + 5. * scale);
+    painter.add(egui::Shape::convex_polygon(
+        vec![
+            base + across * 11. * scale,
+            base + out * 14. * scale,
+            base - across * 11. * scale,
+        ],
+        gold,
+        Stroke::new(2. * scale, INK),
+    ));
+    let text = painter.layout_no_wrap(
+        format!("JOUST  {:.0} m", threat.distance),
+        FontId::new(15. * scale, FontFamily::Name("Display".into())),
+        INK,
+    );
+    let plate = Rect::from_center_size(
+        centre + out * (radius + 34. * scale),
+        text.size() + vec2(14., 5.) * scale,
+    );
+    let plate = plate.translate(screen.shrink(8. * scale).clamp(plate.center()) - plate.center());
+    painter.rect_filled(plate, 3., gold.gamma_multiply(glow));
+    painter.galley(plate.center() - text.size() * 0.5, text, INK);
+    // Gold brackets on a rider with the beak down, corner by corner.
+    if threat.down
+        && let (Some(foot), Some(head)) = (
+        project(threat.at),
+        project(threat.at + glam::Vec3::Y * 2.7),
+        )
+        && screen.contains(foot)
+    {
+        let tall = (foot.y - head.y).abs().max(18. * scale);
+        let frame = Rect::from_center_size(
+            pos2(foot.x, (foot.y + head.y) * 0.5),
+            vec2(tall * 0.9, tall * 1.1),
+        );
+        let arm = (frame.width() * 0.28).max(6. * scale);
+        let stroke = Stroke::new(3. * scale, gold.gamma_multiply(glow));
+        for (corner, dx, dy) in [
+            (frame.left_top(), 1., 1.),
+            (frame.right_top(), -1., 1.),
+            (frame.left_bottom(), 1., -1.),
+            (frame.right_bottom(), -1., -1.),
+        ] {
+            painter.line_segment([corner, corner + vec2(arm * dx, 0.)], stroke);
+            painter.line_segment([corner, corner + vec2(0., arm * dy)], stroke);
+        }
     }
 }

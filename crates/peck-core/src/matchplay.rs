@@ -55,6 +55,7 @@ mod return_route;
 mod rider_contact;
 #[path = "weapons.rs"]
 mod weapons;
+pub use weapons::shot_damage;
 pub use cake::{
     CAKE_IMMUNITY_TICKS, CAKE_PACING_VERSION, CAKE_RESET_TICKS, CAKE_SPEED_CAP, CAKE_TARGET_POINTS,
     CAKE_TARGET_TICKS, CAKE_TOUCH, CAKE_VERSION, CakeEvent, CakeEventKind, CakeView,
@@ -2380,6 +2381,9 @@ mod joust_tests;
 #[cfg(test)]
 #[path = "round_11_tests.rs"]
 mod round_11_tests;
+#[cfg(test)]
+#[path = "gauge_tests.rs"]
+mod gauge_tests;
 #[cfg(test)]
 #[path = "mischief_tests.rs"]
 mod mischief_tests;
