@@ -1228,7 +1228,6 @@ dependencies = [
 [[package]]
 name = "decented-signet"
 version = "0.8.19"
-source = "git+https://github.com/forgesworn/signet-play?rev=7594a05450e3224aa8fc464a6fd69f36a642d52f#7594a05450e3224aa8fc464a6fd69f36a642d52f"
 dependencies = [
  "aes-gcm",
  "base64 0.22.1",

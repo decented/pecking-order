@@ -390,6 +390,9 @@ struct GameApp {
     /// The player's relays (Settings → Relays), and what's typed to add one.
     relays: relays::Relays,
     relay_input: String,
+    /// The bunker:// link being pasted on the My Signet page. It holds a
+    /// secret: cleared as soon as it is used or the page is left.
+    bunker_input: String,
     /// Where Back goes from the Relays page.
     before_relays: Page,
     /// Where Back goes from the Account and Contacts pages.
@@ -555,6 +558,7 @@ impl GameApp {
             account: open_account(&relay_lists),
             relays: relay_lists,
             relay_input: String::new(),
+            bunker_input: String::new(),
             before_relays: Page::Home,
             before_account: Page::Home,
             invite_picker: false,
@@ -568,6 +572,10 @@ impl GameApp {
     }
     fn set_page(&mut self, page: Page) {
         let changed = self.page != page;
+        if changed && self.page == Page::Account {
+            // A pasted bunker:// holds a secret: it doesn't outlive the page.
+            self.bunker_input.clear();
+        }
         if self.page == Page::Garage && page != Page::Garage {
             self.settings.inspection = ui::Inspection::Full;
         }
@@ -1501,6 +1509,12 @@ impl GameApp {
             }
             Choice::SignIn => self.account.begin_sign_in(false),
             Choice::SignInOtherWay => self.account.begin_sign_in(true),
+            Choice::SignInBunker => {
+                let uri = std::mem::take(&mut self.bunker_input);
+                if !uri.trim().is_empty() {
+                    self.account.begin_sign_in_bunker(&uri);
+                }
+            }
             Choice::OpenSignInLink => {
                 if let Some(link) = self.account.app_link()
                     && let Err(e) = account::open_url(&link)
@@ -4016,6 +4030,7 @@ impl GameApp {
                     account: &account_view,
                     relay_view: &relays_view,
                     relay_input: &mut self.relay_input,
+                    bunker_input: &mut self.bunker_input,
                 },
             );
             if split {
@@ -4753,6 +4768,7 @@ fn account_view(
         stage: a.stage.clone(),
         app_link: a.app_link(),
         qr: a.nostrconnect_uri(),
+        bunker: a.signing_in_with_bunker(),
         pair: a.pair.clone(),
         pair_links: a.pairing_links(),
         has_grant: a.has_contacts_grant(),

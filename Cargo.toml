@@ -27,3 +27,8 @@ opt-level = 2
 opt-level = 2
 
 
+
+# TEMPORARY (branch only): the local signet-play with sign_in_with_bunker,
+# until that commit is pushed and pinned.
+[patch."https://github.com/forgesworn/signet-play"]
+decented-signet = { path = "/tmp/claude-1001/s/687643801142/scratchpad/signet-bunker" }

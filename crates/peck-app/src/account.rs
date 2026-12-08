@@ -101,6 +101,9 @@ pub struct Account {
     fake: Option<fake_signer::FakeSigner>,
     sign_in: Option<SignIn>,
     other_way: bool,
+    /// A pasted `bunker://` being signed in with: kept in memory only while
+    /// that sign-in runs (a key retry needs it again), never logged or saved.
+    bunker: Option<String>,
     key_retried: bool,
     pub stage: SignInStage,
     profile_task: Option<Task<Option<String>>>,
@@ -281,6 +284,7 @@ impl Account {
             fake: None,
             sign_in: None,
             other_way: false,
+            bunker: None,
             key_retried: false,
             stage: SignInStage::Idle,
             profile_task: None,
@@ -351,6 +355,7 @@ impl Account {
     pub fn begin_sign_in(&mut self, other_way: bool) {
         self.cancel_sign_in();
         self.other_way = other_way;
+        self.bunker = None;
         self.key_retried = false;
         if !self.signed_in() && self.signet.sign_in_refusal().is_some() {
             self.rotate_identity();
@@ -359,7 +364,30 @@ impl Account {
         self.stage = SignInStage::Preparing;
     }
 
+    /// Sign in with a `bunker://` link the player pasted: their signer's own
+    /// address. The signer may ask its person first; then it carries on as
+    /// the other ways do.
+    pub fn begin_sign_in_bunker(&mut self, uri: &str) {
+        self.cancel_sign_in();
+        self.other_way = false;
+        self.bunker = Some(uri.trim().to_owned());
+        self.key_retried = false;
+        if !self.signed_in() && self.signet.sign_in_refusal().is_some() {
+            self.rotate_identity();
+        }
+        self.sign_in = Some(self.start());
+        self.stage = SignInStage::Preparing;
+    }
+
+    /// Signing in with a pasted `bunker://` (no link to open, no QR).
+    pub fn signing_in_with_bunker(&self) -> bool {
+        self.bunker.is_some()
+    }
+
     fn start(&self) -> SignIn {
+        if let Some(uri) = &self.bunker {
+            return self.signet.sign_in_with_bunker(uri);
+        }
         if self.other_way {
             self.signet.sign_in()
         } else {
@@ -368,6 +396,7 @@ impl Account {
     }
 
     pub fn cancel_sign_in(&mut self) {
+        self.bunker = None;
         if let Some(si) = self.sign_in.take() {
             si.cancel();
         }
@@ -425,11 +454,13 @@ impl Account {
                 }
                 SignInEvent::Attested { .. } => {
                     self.sign_in = None;
+                    self.bunker = None;
                     self.stage = SignInStage::Done { warning: None };
                     self.signed_in_now();
                 }
                 SignInEvent::NoBunker { .. } => {
                     self.sign_in = None;
+                    self.bunker = None;
                     self.stage = SignInStage::Done {
                         warning: Some("Signed in by name only: My Signet gave this persona no signer, so other riders can't confirm it's you.".into()),
                     };
@@ -437,6 +468,7 @@ impl Account {
                 }
                 SignInEvent::AttestationFailed { reason } => {
                     self.sign_in = None;
+                    self.bunker = None;
                     self.stage = SignInStage::Done {
                         warning: Some(friendly(&reason)),
                     };
@@ -452,6 +484,7 @@ impl Account {
                         break;
                     }
                     self.sign_in = None;
+                    self.bunker = None;
                     self.stage = SignInStage::Failed(friendly(&reason));
                 }
             }
