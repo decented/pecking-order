@@ -3382,7 +3382,7 @@ pub const HUD_GLOSSARY: &[(&str, &str)] = &[
     ),
     (
         "LASER EYES",
-        "Always in slot 1. LASER shows the DMG they land now: per second in DMG/S while you ride, growing with speed. HEAT fills as they fire; EMPTY means RUN TO REFILL. A GALLOP KILL or REDLINE KILL is a frag at speed.",
+        "Always in slot 1. LASER shows the DMG they land now: per second in DMG/S while you ride, growing with speed. HEAT fills as they fire: full, they are COOLING for a moment. EMPTY means RUN TO REFILL. A GALLOP KILL or REDLINE KILL is a frag at speed.",
     ),
     (
         "HP",

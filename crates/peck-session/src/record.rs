@@ -55,7 +55,7 @@ pub fn data_dir() -> PathBuf {
 }
 /// From v43 the header names the rules version. Versions 40 to 42 all wrote
 /// `PECKRE40`; only v40 was released with it, so that header replays as v40.
-const MAGIC: &[u8; 8] = b"PECKRE59";
+const MAGIC: &[u8; 8] = b"PECKRE60";
 const MAX_FRAME_BYTES: usize = 1024 * 1024;
 
 fn frame_size(bytes: [u8; 4]) -> Result<usize> {
@@ -453,6 +453,7 @@ impl Playback {
         let mut magic = [0; 8];
         file.read_exact(&mut magic)?;
         if &magic != MAGIC
+            && &magic != b"PECKRE59"
             && &magic != b"PECKRE58"
             && &magic != b"PECKRE51"
             && &magic != b"PECKRE50"
@@ -517,9 +518,10 @@ impl Playback {
             .into());
         }
         // v38 added the match mode to the header's rules; v40 added King of
-        // the Cake; v44 added the twists. v45 to v59 kept the v44 layout.
+        // the Cake; v44 added the twists. v45 to v60 kept the v44 layout.
         let (rules, seed): (Rules, u64) = if [
             MAGIC,
+            b"PECKRE59",
             b"PECKRE58",
             b"PECKRE51",
             b"PECKRE50",
@@ -592,6 +594,7 @@ impl Playback {
                 // v51 to v57 all wrote `PECKRE51`; only the last, v57, replays.
                 b"PECKRE51" => 57,
                 b"PECKRE58" => 58,
+                b"PECKRE59" => 59,
                 _ => VERSION,
             },
         )?;

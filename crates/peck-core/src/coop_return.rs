@@ -19,7 +19,17 @@ pub fn half_depth(deck: Vec3) -> f32 {
     if deck.x == 0. { 0.80 } else { HALF_DEPTH }
 }
 
-fn radial(pos: Vec3) -> Vec3 {
+/// The oval's outer lip, from the end-bend centres: beyond it a rider is in
+/// the service lane.
+pub const LIP: f32 = 61.6;
+
+/// Rules v60: the horizontal speeds a spring gives a mounted bird once it
+/// clears the lip, inward across the bank and along the oval, so it lands
+/// on the racing line at a run instead of across the infield's edge.
+pub const SPRING_IN: f32 = 8.;
+pub const SPRING_ALONG: f32 = 13.;
+
+pub(crate) fn radial(pos: Vec3) -> Vec3 {
     Vec3::new(pos.x, 0., pos.z - pos.z.clamp(-43., 43.))
 }
 
@@ -38,7 +48,7 @@ fn nearest(pos: Vec3) -> Vec3 {
 }
 
 pub fn return_deck(pos: Vec3) -> Option<Vec3> {
-    (pos.y < 4.65 && radial(pos).length_squared() > 61.6 * 61.6).then(|| nearest(pos))
+    (pos.y < 4.65 && radial(pos).length_squared() > LIP * LIP).then(|| nearest(pos))
 }
 
 /// Allow for the distance a mounted rider will travel while reacting to the HUD.
@@ -73,7 +83,7 @@ pub fn turn_in_point(rider: &Rider) -> Option<Vec3> {
     }
     let ahead = (rider.pos + motion * 2.5).with_y(0.);
     let reach = radial(ahead);
-    (reach.length_squared() > 61.6 * 61.6)
+    (reach.length_squared() > LIP * LIP)
         .then(|| ahead - reach.normalize() * (reach.length() - RACING_LINE))
 }
 
@@ -192,7 +202,9 @@ fn foot_overlaps_deck(pos: Vec3, deck: Vec3, forward: Vec3, depth: f32) -> bool 
     dx * dx + dz * dz <= crate::RADIUS * crate::RADIUS
 }
 
-pub(crate) fn move_rider(r: &mut Rider, takeoff: Option<Vec3>, schema: u8) {
+/// `along_oval`: a mounted Breakaway bird from rules v60, which a spring
+/// throws onto the racing line running along the oval ([`SPRING_ALONG`]).
+pub(crate) fn move_rider(r: &mut Rider, takeoff: Option<Vec3>, schema: u8, along_oval: bool) {
     // The service apron is playable. Crossing the actual safety net or falling
     // below the foundation instead returns the rider to the closest spring.
     if r.pos.y < -3.
@@ -229,8 +241,20 @@ pub(crate) fn move_rider(r: &mut Rider, takeoff: Option<Vec3>, schema: u8) {
         && (-2.8..4.).contains(&along)
     {
         // Clear the tall outside lip first, then push across the racing surface.
-        r.vel.x = forward.x * 18.;
-        r.vel.z = forward.z * 18.;
+        if along_oval {
+            // Run on the way the rider faces, else anticlockwise.
+            let a = f32::from(r.yaw) * std::f32::consts::PI / 32768.;
+            let facing = Vec3::new(libm::sinf(a), 0., libm::cosf(a));
+            let mut tangent = forward.cross(Vec3::Y);
+            if facing.dot(tangent) < -0.2 {
+                tangent = -tangent;
+            }
+            r.vel.x = forward.x * SPRING_IN + tangent.x * SPRING_ALONG;
+            r.vel.z = forward.z * SPRING_IN + tangent.z * SPRING_ALONG;
+        } else {
+            r.vel.x = forward.x * 18.;
+            r.vel.z = forward.z * 18.;
+        }
     }
 }
 
