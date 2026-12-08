@@ -219,20 +219,20 @@ pub(super) fn friends_menu(
         s.friends.len(),
         |u, i, scale| {
             let f = &s.friends[i];
-            name_cell(u, scale, 150., &crate::account::clean(&f.name), PAPER);
+            name_cell(u, scale, 110., &crate::account::clean(&f.name), PAPER);
             let games = match f.games {
                 0 => "new".to_owned(),
                 1 => "1 match".to_owned(),
                 n => format!("{n} matches"),
             };
-            u.allocate_ui_with_layout(vec2(70., 26.) * scale, egui::Layout::left_to_right(egui::Align::Center), |u| {
-                u.set_width(70. * scale);
+            u.allocate_ui_with_layout(vec2(64., 26.) * scale, egui::Layout::left_to_right(egui::Align::Center), |u| {
+                u.set_width(64. * scale);
                 u.label(egui::RichText::new(games).size(13. * scale).color(MINT));
             });
-            if invite && row_button(u, scale, 60., "Invite", &f.name) {
+            if invite && row_button(u, scale, 54., "Invite", &f.name) {
                 return Some(Choice::InviteFriend(i));
             }
-            if row_button(u, scale, 50., "Pass", &f.name) {
+            if row_button(u, scale, 44., "Pass", &f.name) {
                 return Some(Choice::PassForFriend(i));
             }
             if row_confirm(u, scale, 60., egui::Id::new(("unfriend", i)), "Remove", &f.name) {
@@ -270,7 +270,7 @@ pub(super) fn copy_line_button(p: &mut Panel<'_>, x: f32, y: f32, w: f32, label:
 pub(super) fn friend_link_menu(p: &mut Panel<'_>, base: f32, a: &AccountView) -> Option<Choice> {
     let bw = 297.;
     let mut y = base + 150.;
-    y += para(p, 40., y, 400., 18., "Friend link. Send your details so they can add you?", PAPER) + 14.;
+    y += para(p, 40., y, 400., 18., "Send your details so they can add you?", PAPER) + 14.;
     let name = a
         .social
         .link_opened
@@ -301,17 +301,17 @@ pub(super) fn met_card(
     if rows.is_empty() || a.name.is_none() {
         return (0., None);
     }
-    let shown = rows.len().min(4);
-    let h = 30. + shown as f32 * 34.;
+    let shown = rows.len().min(3);
+    let h = 30. + shown as f32 * 46.;
     p.ui.painter().rect_filled(p.rect(x, y, w, h), 3., INK);
     p.text(x + 12., y + 6., 14., "RIDERS YOU MET", MINT, true);
     let mut chosen = None;
     for (i, r) in rows.iter().enumerate().take(shown) {
-        let ry = y + 28. + i as f32 * 34.;
+        let ry = y + 28. + i as f32 * 46.;
         let name = crate::account::clean(&r.name);
-        p.text(x + 12., ry + 6., 16., &name, PAPER, false);
+        p.text(x + 12., ry + 10., 16., &name, PAPER, false);
         if r.friend {
-            p.text(x + w - 110., ry + 6., 15., "Friend", MINT, true);
+            p.text(x + w - 110., ry + 10., 15., "Friend", MINT, true);
         } else if p
             .button_with_id(egui::Id::new(("add friend", i)), x + w - 130., ry, 118., "Add friend", false)
             .clicked()

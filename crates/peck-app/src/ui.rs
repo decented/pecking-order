@@ -2244,9 +2244,9 @@ pub fn paint(ui: &mut Ui, m: Menu<'_>) -> Option<Choice> {
                         let half = (bw - 8.) / 2.;
                         if m.account.name.is_some() {
                             let label = if m.account.picker {
-                                "Show roster"
+                                "Roster"
                             } else {
-                                "Invite friends"
+                                "Invite"
                             };
                             if p.button(40., base + 446., half, label, false) {
                                 return Some(Choice::InvitePicker);

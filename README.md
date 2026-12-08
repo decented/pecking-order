@@ -136,7 +136,7 @@ Signing in is optional; every room works without it. Choose **My Signet** beside
 
 **Friends** (on the My Signet page) are the people in your played-with book. After a match, the results page lists **Riders you met**: each signed-in rider whose My Signet note checked out, with **Add friend**. The lobby shows the same card under the roster. A host sees every signed-in rider; a guest sees only the host, because the other riders' notes go to the host alone. To befriend someone you haven't played with, choose **Make a friend link** on the Friends page and send the copied `pecking-order://friend#…` line (it lasts a week); when they open it, the game asks whether to send them your details, and their request waits on your Friends page for **Add** or **Decline**. This is the friend link of Twang Thang (friend-link-kit). Nobody types an npub.
 
-While hosting an internet room, **Invite friends** in the lobby lists your friends with **Invite** beside each. An invite is a sealed NIP-59 message with the room code, sent to the game key and inbox relays from your shared match, and it gets through once they have added you too. It shows on their main menu with **Join** while their game is open. For anyone else, **Copy a guest pass** or copy the room code.
+While hosting an internet room, **Invite** in the lobby lists your friends with **Invite** beside each. An invite is a sealed NIP-59 message with the room code, sent to the game key and inbox relays from your shared match, and it gets through once they have added you too. It shows on their main menu with **Join** while their game is open. For anyone else, **Copy a guest pass** or copy the room code.
 
 ### Keeps and passes
 

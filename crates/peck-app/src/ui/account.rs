@@ -762,7 +762,7 @@ pub(in crate::ui) mod tests {
         );
         s.lobby = Some((&lobby, "KMTRWX"));
         let b = buttons(&mut s);
-        for want in ["Invite Sam Jones", "Invite Dee", "Show roster", "Guest pass"] {
+        for want in ["Invite Sam Jones", "Invite Dee", "Roster", "Guest pass"] {
             assert!(b.iter().any(|l| l == want), "{want} missing from {b:?}");
         }
         // Closed, the lobby offers it (signed in, internet room), and Add
@@ -776,13 +776,13 @@ pub(in crate::ui) mod tests {
         );
         s.lobby = Some((&lobby, "KMTRWX"));
         let b = buttons(&mut s);
-        assert!(b.iter().any(|l| l == "Invite friends"), "{b:?}");
+        assert!(b.iter().any(|l| l == "Invite"), "{b:?}");
         assert_eq!(b.iter().filter(|l| *l == "Add friend").count(), 1, "{b:?}");
         // Signed out: no friends, but a guest pass still works.
         let mut s = shot(Page::Waiting, AccountView::default());
         s.lobby = Some((&lobby, "KMTRWX"));
         let b = buttons(&mut s);
-        assert!(!b.iter().any(|l| l == "Invite friends" || l == "Add friend"), "{b:?}");
+        assert!(!b.iter().any(|l| l == "Invite" || l == "Add friend"), "{b:?}");
         assert!(b.iter().any(|l| l == "Copy a guest pass"), "{b:?}");
     }
 
