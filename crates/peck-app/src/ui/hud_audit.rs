@@ -70,6 +70,7 @@ pub(super) fn draw(
     );
     let screen = Rect::from_min_size(Pos2::ZERO, vec2(1280., 720.));
     let mut shot = MenuCapture {
+        next_ride: None,
         account: AccountView::default(),
         relays: RelaysView::default(),
         lobby: None,
@@ -280,6 +281,7 @@ fn hud_shot<'a>(
         1280,
         720,
         MenuCapture {
+            next_ride: None,
             account: AccountView::default(),
             relays: RelaysView::default(),
             lobby: None,

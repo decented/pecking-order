@@ -627,6 +627,7 @@ mod tests {
                 1280u32,
                 720u32,
                 MenuCapture {
+                    next_ride: None,
                     account: AccountView::default(),
                     relays: RelaysView::default(),
                     lobby: None,

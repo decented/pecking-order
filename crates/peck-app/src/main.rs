@@ -376,6 +376,8 @@ struct GameApp {
     /// The skirmish under way came from Home's Ride: the standard rules,
     /// speed kills, whatever the house rules say. A rematch keeps it.
     standard_ride: bool,
+    /// After a Ride: the results card's line on where the ramp goes next.
+    next_ride: Option<String>,
     /// Where training leads when it ends: the heat or skirmish it was offered before.
     training_after: Option<Choice>,
     /// The XP a first finish paid, for the completion card.
@@ -537,6 +539,7 @@ impl GameApp {
             training: None,
             training_offer: None,
             standard_ride: false,
+            next_ride: None,
             training_after: None,
             training_award: None,
             account: open_account(&relay_lists),
@@ -889,6 +892,7 @@ impl GameApp {
                 if opt == Choice::Bots {
                     self.save();
                 }
+                self.next_ride = None;
                 // Ride from Home: a newcomer meets a few Rookies first.
                 let (field_bots, difficulty) = if self.standard_ride {
                     self.settings.ride_field()
@@ -2957,10 +2961,10 @@ impl GameApp {
                         self.save();
                     }
                 } else {
-                    self.settings.record_match(win, frags);
-                    // A Ride from Home on the ramp's field moves the ramp.
-                    let ramp =
-                        self.standard_ride && self.mode == Choice::Bots && self.settings.on_ramp();
+                    // A Ride from Home moves the ramp, and the results say
+                    // where it goes. Before the match is counted: a first
+                    // Ride on the newcomer's rung stays on it.
+                    let ramp = self.standard_ride && self.mode == Choice::Bots;
                     if ramp
                         && let Some(standing) = self.view().and_then(|v| {
                             let own = v.latest.as_ref()?;
@@ -2972,8 +2976,10 @@ impl GameApp {
                             ))
                         })
                     {
-                        self.settings.record_ride(standing.place, standing.field);
+                        let moved = self.settings.record_ride(standing.place, standing.field);
+                        self.next_ride = Some(self.settings.next_ride_line(moved));
                     }
+                    self.settings.record_match(win, frags);
                     let summary = self.view().and_then(|v| {
                         let own = v.latest.as_ref()?;
                         let scores: Vec<_> = v.scores.values().copied().collect();
@@ -3661,6 +3667,7 @@ impl GameApp {
                     prior_course_best: self.prior_course_best,
                     ghost: self.ghost_line,
                     missed_gate,
+                    next_ride: self.next_ride.as_deref(),
                     spring_cue,
                     wall_wedged,
                     crest: d.crest.id(),
@@ -4802,10 +4809,11 @@ mod training_flow_tests {
             on.ride_step = Some(rung as u8);
             assert_eq!(ride(on)?, field);
         }
-        // A field the player picked is theirs, newcomer or not.
+        // A field picked for Arena skirmish leaves the Ride on the ramp.
         let mut picked = fresh.clone();
         picked.bots = 11;
-        assert_eq!(ride(picked)?, (11, fresh.difficulty));
+        picked.difficulty = 2;
+        assert_eq!(ride(picked)?, ui::NEWCOMER_FIELD);
         // Arena skirmish always plays the field on its page.
         let mut app = app();
         app.settings.training.offered = true;
@@ -4823,28 +4831,41 @@ mod training_flow_tests {
         // Third of four: stays.
         s.record_ride(3, 4);
         assert_eq!(s.ride_rung(), 0);
-        // Second: up.
-        s.record_ride(2, 4);
+        // Second: up, and the results card says so.
+        assert_eq!(s.record_ride(2, 4), ui::RampMove::Up);
         assert_eq!(s.ride_rung(), 1);
-        assert_eq!(s.ride_field_label(), "5 MIXED BOTS");
+        assert_eq!(s.ride_field_label(), "4 MIXED BOTS");
+        assert_eq!(
+            s.next_ride_line(ui::RampMove::Up),
+            "Next Ride: 4 MIXED BOTS · up a step"
+        );
         // One last place: stays; a middling finish resets the count.
         s.record_ride(6, 6);
         s.record_ride(4, 6);
         s.record_ride(6, 6);
         assert_eq!(s.ride_rung(), 1);
+        assert_eq!(
+            s.next_ride_line(ui::RampMove::Stay),
+            "Next Ride: 4 MIXED BOTS · last again steps down"
+        );
         // Two last places in a row: down.
-        s.record_ride(6, 6);
+        assert_eq!(s.record_ride(6, 6), ui::RampMove::Down);
         assert_eq!(s.ride_rung(), 0);
         // Wins climb to the top and stay there.
         for _ in 0..6 {
             s.record_ride(1, 8);
         }
-        assert_eq!(s.ride_rung(), 3);
-        assert_eq!(s.ride_field(), (s.bots, s.difficulty));
+        assert_eq!(s.ride_rung(), 4);
+        assert_eq!(s.ride_field(), (7, 1));
         assert_eq!(s.ride_field_label(), "7 CLUB BOTS");
+        assert_eq!(s.record_ride(1, 8), ui::RampMove::Stay);
+        assert_eq!(
+            s.next_ride_line(ui::RampMove::Stay),
+            "Next Ride: 7 CLUB BOTS · top of the ramp"
+        );
         // A ramp step survives a save.
         let saved: Settings = serde_json::from_str(&serde_json::to_string(&s).unwrap()).unwrap();
-        assert_eq!(saved.ride_rung(), 3);
+        assert_eq!(saved.ride_rung(), 4);
     }
 
     #[test]

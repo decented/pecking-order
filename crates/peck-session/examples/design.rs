@@ -663,26 +663,21 @@ fn ramp_step(bots: u8, difficulty: u8, label: &str) -> Result<(f32, u32, f32)> {
     Ok((rate, on_target, median))
 }
 
-/// `PROBE=ramp`: the newcomer's ramp, 3 Rookies → 5 mixed → 7 Club. Each
-/// step ends on target in at least 8 of 9 matches in 4–8 minutes, and the
-/// stand-in's deaths rise by at most half a death a minute per step.
+/// `PROBE=ramp`: the newcomer's Ride ramp, [`RIDE_RAMP`] as the game plays
+/// it. Each step ends on target in at least 8 of 9 matches in 4–8 minutes,
+/// and the stand-in's deaths rise by at most half a death a minute per step.
 fn ramp() -> Result<()> {
     let mut failures = Vec::new();
-    let mut last: Option<(f32, &str)> = None;
-    for (bots, difficulty, label) in [
-        (3, 0, "Ramp step 1: 3 Rookies + newcomer"),
-        (
-            5,
-            MIXED_FIELD,
-            "Ramp step 2: 5 mixed (Club, Rookie in turn) + newcomer",
-        ),
-        (
-            7,
-            MIXED_FIELD,
-            "Ramp step 3: 7 mixed (Club, Rookie in turn) + newcomer",
-        ),
-        (7, 1, "Ramp step 4: 7 Club + newcomer"),
-    ] {
+    let mut last: Option<(f32, String)> = None;
+    for (step, (bots, difficulty)) in RIDE_RAMP.into_iter().enumerate() {
+        let field = match difficulty {
+            MIXED_FIELD => "mixed (Rookie, Club in turn)",
+            0 => "Rookies",
+            1 => "Club",
+            _ => "Pro",
+        };
+        let label = format!("Ramp step {}: {bots} {field} + newcomer", step + 1);
+        let label = label.as_str();
         let (rate, on_target, median) = ramp_step(bots, difficulty, label)?;
         if on_target < 8 {
             failures.push(format!("{label}: {on_target} of 9 on target"));
@@ -698,7 +693,7 @@ fn ramp() -> Result<()> {
                 rate - before
             ));
         }
-        last = Some((rate, label));
+        last = Some((rate, label.to_owned()));
     }
     if failures.is_empty() {
         Ok(())

@@ -386,18 +386,18 @@ fn camera_notice(
 /// A newcomer's Ride field: three Rookie bots.
 #[cfg(test)]
 pub const NEWCOMER_FIELD: (u8, u8) = RIDE_FIELDS[0];
-/// The Ride ramp, bottom to top, as (bots, difficulty): three Rookies,
-/// five then seven of Club and Rookie bots in turn, then seven Club. A win
-/// or a top-two finish steps up a rung; two last places in a row step
-/// down. `PROBE=ramp` checks that a newcomer who never fires dies at most
-/// half a time a minute more on each rung, and that every rung's matches
-/// end on target in four to eight minutes.
-pub const RIDE_FIELDS: [(u8, u8); 4] = [
-    (3, 0),
-    (5, peck_session::MIXED_FIELD),
-    (7, peck_session::MIXED_FIELD),
-    (7, 1),
-];
+/// The Ride ramp, bottom to top, as (bots, difficulty): see
+/// [`peck_session::RIDE_RAMP`], which `PROBE=ramp` checks. A win or a
+/// top-two finish steps up a rung; two last places in a row step down.
+pub const RIDE_FIELDS: [(u8, u8); peck_session::RIDE_RAMP.len()] = peck_session::RIDE_RAMP;
+
+/// How a Ride moved the ramp, for the results card.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RampMove {
+    Up,
+    Stay,
+    Down,
+}
 /// Matches after which a rider who skipped training meets their own field.
 pub const NEWCOMER_MATCHES: u32 = 3;
 
@@ -685,21 +685,10 @@ impl Settings {
     }
 
     /// The field a Ride from Home meets: the rung of the Ride ramp this
-    /// rider has reached ([`RIDE_FIELDS`]), unless they picked a field of
-    /// their own.
+    /// rider has reached ([`RIDE_FIELDS`]). Arena skirmish is where a player
+    /// picks a field of their own; it never moves the ramp.
     pub fn ride_field(&self) -> (u8, u8) {
-        if self.on_ramp() {
-            RIDE_FIELDS[usize::from(self.ride_rung())]
-        } else {
-            (self.bots, self.difficulty)
-        }
-    }
-
-    /// Ride meets the ramp's field: the player hasn't picked a field of
-    /// their own (the skirmish page's opponents and level are untouched).
-    pub fn on_ramp(&self) -> bool {
-        let default = Settings::default();
-        self.bots == default.bots && self.difficulty == default.difficulty
+        RIDE_FIELDS[usize::from(self.ride_rung())]
     }
 
     /// This rider's rung on the Ride ramp ([`RIDE_FIELDS`]). Before a first
@@ -720,7 +709,7 @@ impl Settings {
     /// A Ride ended at `place` of `field` (1 is first): a win or a top-two
     /// finish steps the ramp up a rung, a second last place in a row steps
     /// it down. A tie counts as the place above it.
-    pub fn record_ride(&mut self, place: u8, field: u8) {
+    pub fn record_ride(&mut self, place: u8, field: u8) -> RampMove {
         let top = (RIDE_FIELDS.len() - 1) as u8;
         let rung = self.ride_rung();
         let next = if place <= 2 {
@@ -739,20 +728,48 @@ impl Settings {
             rung
         };
         self.ride_step = Some(next);
-    }
-
-    /// The Ride field in words, for Home: "3 ROOKIE BOTS", "5 MIXED BOTS"
-    /// (Club and Rookie in turn).
-    pub fn ride_field_label(&self) -> String {
-        let (bots, difficulty) = self.ride_field();
-        if difficulty == peck_session::MIXED_FIELD {
-            format!("{bots} MIXED BOTS")
-        } else {
-            let level = ["ROOKIE", "CLUB", "PRO"][usize::from(difficulty.min(2))];
-            format!("{bots} {level} BOT{}", if bots == 1 { "" } else { "S" })
+        match next.cmp(&rung) {
+            std::cmp::Ordering::Greater => RampMove::Up,
+            std::cmp::Ordering::Less => RampMove::Down,
+            std::cmp::Ordering::Equal => RampMove::Stay,
         }
     }
 
+    /// The Ride field in words, for Home: "3 ROOKIE BOTS", "5 MIXED BOTS"
+    /// (Rookie and Club in turn).
+    pub fn ride_field_label(&self) -> String {
+        let (bots, difficulty) = self.ride_field();
+        field_label(bots, difficulty)
+    }
+
+    /// The results card's line on the ramp after a Ride: the next field and
+    /// why, short enough for the button column ("Next Ride: 5 MIXED BOTS ·
+    /// up a step").
+    pub fn next_ride_line(&self, moved: RampMove) -> String {
+        let next = self.ride_field_label();
+        let top = self.ride_rung() as usize == RIDE_FIELDS.len() - 1;
+        let why = match moved {
+            RampMove::Up => "up a step",
+            RampMove::Down => "down a step",
+            RampMove::Stay if top => "top of the ramp",
+            RampMove::Stay if self.ride_lasts > 0 => "last again steps down",
+            RampMove::Stay => "top two steps up",
+        };
+        format!("Next Ride: {next} · {why}")
+    }
+}
+
+/// `bots` of `difficulty` in words: "3 ROOKIE BOTS", "5 MIXED BOTS".
+pub fn field_label(bots: u8, difficulty: u8) -> String {
+    if difficulty == peck_session::MIXED_FIELD {
+        format!("{bots} MIXED BOTS")
+    } else {
+        let level = ["ROOKIE", "CLUB", "PRO"][usize::from(difficulty.min(2))];
+        format!("{bots} {level} BOT{}", if bots == 1 { "" } else { "S" })
+    }
+}
+
+impl Settings {
     /// Neither Basic training finished nor three matches played yet.
     pub fn newcomer(&self) -> bool {
         !self.training.completed && self.matches < NEWCOMER_MATCHES
@@ -1185,6 +1202,8 @@ pub struct Menu<'a> {
     /// On a course: the ghost of your best run there.
     pub ghost: GhostLine,
     pub missed_gate: bool,
+    /// After a Ride: the ramp's next field and why ("Next Ride: …").
+    pub next_ride: Option<&'a str>,
     pub spring_cue: Option<crate::spring_return::SpringCue>,
     /// The rider is pinned against a wall holding forward (see `wall_wedge`).
     pub wall_wedged: bool,
@@ -2918,6 +2937,13 @@ pub fn paint(ui: &mut Ui, m: Menu<'_>) -> Option<Choice> {
                             m.status
                         };
                         p.text(40., base + 312. + shift, 15., note, MINT, false);
+                    } else if let Some(line) = m.next_ride {
+                        p.text(40., base + 312. + shift, 15., line, MINT, false);
+                        p.announce(
+                            p.rect(40., base + 304. + shift, bw, 24.),
+                            egui::Id::new("next ride"),
+                            line,
+                        );
                     }
                     if p.primary_button(40., base + 338. + shift, bw, again) {
                         return Some(action);
@@ -6364,6 +6390,45 @@ mod race_hud_tests {
     }
 
     #[test]
+    fn the_results_card_says_where_the_ride_ramp_goes_next() {
+        use egui::accesskit::Role;
+        let mut s = Settings::default();
+        let moved = s.record_ride(2, 4);
+        let mut shot = crate::ui::account::tests::shot(Page::Results, AccountView::default());
+        shot.next_ride = Some(s.next_ride_line(moved));
+        let ctx = egui::Context::default();
+        let mut fonts = egui::FontDefinitions::default();
+        let proportional = fonts.families[&FontFamily::Proportional].clone();
+        fonts
+            .families
+            .insert(FontFamily::Name("Display".into()), proportional);
+        ctx.set_fonts(fonts);
+        ctx.enable_accesskit();
+        let blank = ctx.load_texture(
+            "blank",
+            egui::ColorImage::new([1, 1], vec![INK]),
+            Default::default(),
+        );
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(1280., 720.));
+        paint_page(&ctx, screen, &mut shot, &blank);
+        let out = paint_page(&ctx, screen, &mut shot, &blank);
+        let nodes = out.platform_output.accesskit_update.unwrap().nodes;
+        let said = |text: &str| {
+            nodes.iter().any(|(_, node)| {
+                node.role() == Role::Label && node.value().is_some_and(|v| v.contains(text))
+            })
+        };
+        assert!(said("Next Ride: 4 MIXED BOTS · up a step"));
+        // Without a Ride behind it, no line.
+        shot.next_ride = None;
+        let out = paint_page(&ctx, screen, &mut shot, &blank);
+        let nodes = out.platform_output.accesskit_update.unwrap().nodes;
+        assert!(!nodes.iter().any(|(_, node)| {
+            node.value().is_some_and(|v| v.contains("Next Ride"))
+        }));
+    }
+
+    #[test]
     fn the_field_guide_exposes_its_instructions_and_actions_to_screen_readers() {
         use egui::accesskit::Role;
 
@@ -7754,6 +7819,8 @@ struct MenuCapture<'a> {
     relays: RelaysView,
     /// A hosted internet room's lobby, for the Waiting page.
     lobby: Option<(&'a peck_session::LobbyStatus, &'a str)>,
+    /// After a Ride: the results card's "Next Ride" line.
+    next_ride: Option<String>,
 }
 
 /// The Field guide's tab before any press: How to ride, or in a capture
@@ -7954,6 +8021,7 @@ fn paint_page_with(
                     prior_course_best: CourseBest::default(),
                     ghost: GhostLine::default(),
                     missed_gate: false,
+                    next_ride: shot.next_ride.as_deref(),
                     spring_cue: None,
                     wall_wedged: false,
                     rooms: &[],
@@ -8081,6 +8149,7 @@ fn capture_results_medal_list() -> Result<(), Box<dyn std::error::Error>> {
             width,
             height,
             MenuCapture {
+                next_ride: None,
                 account: AccountView::default(),
                 relays: RelaysView::default(),
                 lobby: None,
@@ -8137,6 +8206,7 @@ fn capture_team_frag_pages() -> Result<(), Box<dyn std::error::Error>> {
             1280,
             720,
             MenuCapture {
+                next_ride: None,
                 account: AccountView::default(),
                 relays: RelaysView::default(),
                 lobby: None,
@@ -8157,6 +8227,7 @@ fn capture_team_frag_pages() -> Result<(), Box<dyn std::error::Error>> {
             1280,
             720,
             MenuCapture {
+                next_ride: None,
                 account: AccountView::default(),
                 relays: RelaysView::default(),
                 lobby: None,
@@ -8177,6 +8248,7 @@ fn capture_team_frag_pages() -> Result<(), Box<dyn std::error::Error>> {
             660,
             440,
             MenuCapture {
+                next_ride: None,
                 account: AccountView::default(),
                 relays: RelaysView::default(),
                 lobby: None,
@@ -8339,6 +8411,7 @@ fn capture_progression_pages() -> Result<(), Box<dyn std::error::Error>> {
             width,
             height,
             MenuCapture {
+                next_ride: None,
                 account: AccountView::default(),
                 relays: RelaysView::default(),
                 lobby: None,
@@ -8381,6 +8454,7 @@ fn the_mode_selector_is_a_keyboard_radio_set_in_the_skirmish_house_rules_only() 
     );
     let screen = Rect::from_min_size(Pos2::ZERO, vec2(1280., 720.));
     let mut shot = MenuCapture {
+        next_ride: None,
         account: AccountView::default(),
         relays: RelaysView::default(),
         lobby: None,
@@ -8502,6 +8576,7 @@ fn capture_front_door() -> Result<(), Box<dyn std::error::Error>> {
             1280,
             720,
             MenuCapture {
+                next_ride: None,
                 account: AccountView::default(),
                 relays: RelaysView::default(),
                 lobby: None,
@@ -8530,6 +8605,7 @@ fn capture_front_door() -> Result<(), Box<dyn std::error::Error>> {
         1280,
         720,
         MenuCapture {
+            next_ride: None,
             account: AccountView::default(),
             relays: RelaysView::default(),
             lobby: None,
