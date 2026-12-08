@@ -159,10 +159,11 @@ fn join(dir: &std::path::Path, code: &str, run: Duration) -> Result<()> {
     );
     if let Some(l) = stats {
         println!(
-            "RESULT sent_packets={} lost_packets={} loss={:.3}% (address family: this Fray revision doesn't report it; check the UDP sockets)",
+            "RESULT sent_packets={} lost_packets={} loss={:.3}% family={:?}",
             l.sent_packets,
             l.lost_packets,
             if l.sent_packets > 0 { 100. * l.lost_packets as f64 / l.sent_packets as f64 } else { 0. },
+            l.udp_address_family,
         );
     }
     Ok(())

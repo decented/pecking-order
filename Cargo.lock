@@ -1653,7 +1653,7 @@ dependencies = [
 [[package]]
 name = "fray-keep"
 version = "0.1.0"
-source = "git+https://github.com/forgesworn/fray?rev=7943b249bebcb32c6e7d892dbd4f554a8715ca23#7943b249bebcb32c6e7d892dbd4f554a8715ca23"
+source = "git+https://github.com/forgesworn/fray?rev=dd6d39044491459ba9323a2f50e1f460af0a2324#dd6d39044491459ba9323a2f50e1f460af0a2324"
 dependencies = [
  "serde",
  "serde_json",
@@ -1662,12 +1662,12 @@ dependencies = [
 [[package]]
 name = "fray-net"
 version = "0.1.0"
-source = "git+https://github.com/forgesworn/fray?rev=7943b249bebcb32c6e7d892dbd4f554a8715ca23#7943b249bebcb32c6e7d892dbd4f554a8715ca23"
+source = "git+https://github.com/forgesworn/fray?rev=dd6d39044491459ba9323a2f50e1f460af0a2324#dd6d39044491459ba9323a2f50e1f460af0a2324"
 dependencies = [
  "argon2",
  "bytes",
  "fray-keep",
- "fray-relays 0.1.0 (git+https://github.com/forgesworn/fray?rev=7943b249bebcb32c6e7d892dbd4f554a8715ca23)",
+ "fray-relays 0.1.0 (git+https://github.com/forgesworn/fray?rev=dd6d39044491459ba9323a2f50e1f460af0a2324)",
  "fray-session",
  "futures-util",
  "getrandom 0.3.4",
@@ -1690,7 +1690,7 @@ dependencies = [
 [[package]]
 name = "fray-netlab"
 version = "0.1.0"
-source = "git+https://github.com/forgesworn/fray?rev=7943b249bebcb32c6e7d892dbd4f554a8715ca23#7943b249bebcb32c6e7d892dbd4f554a8715ca23"
+source = "git+https://github.com/forgesworn/fray?rev=dd6d39044491459ba9323a2f50e1f460af0a2324#dd6d39044491459ba9323a2f50e1f460af0a2324"
 dependencies = [
  "bytes",
  "fray-net",
@@ -1724,7 +1724,7 @@ dependencies = [
 [[package]]
 name = "fray-relays"
 version = "0.1.0"
-source = "git+https://github.com/forgesworn/fray?rev=7943b249bebcb32c6e7d892dbd4f554a8715ca23#7943b249bebcb32c6e7d892dbd4f554a8715ca23"
+source = "git+https://github.com/forgesworn/fray?rev=dd6d39044491459ba9323a2f50e1f460af0a2324#dd6d39044491459ba9323a2f50e1f460af0a2324"
 dependencies = [
  "log",
 ]
@@ -1732,7 +1732,7 @@ dependencies = [
 [[package]]
 name = "fray-session"
 version = "0.1.0"
-source = "git+https://github.com/forgesworn/fray?rev=7943b249bebcb32c6e7d892dbd4f554a8715ca23#7943b249bebcb32c6e7d892dbd4f554a8715ca23"
+source = "git+https://github.com/forgesworn/fray?rev=dd6d39044491459ba9323a2f50e1f460af0a2324#dd6d39044491459ba9323a2f50e1f460af0a2324"
 dependencies = [
  "getrandom 0.3.4",
  "nostr",

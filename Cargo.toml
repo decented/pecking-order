@@ -5,10 +5,10 @@ resolver = "2"
 version = "0.9.54"
 edition = "2024"
 [workspace.dependencies]
-fray-net = { git = "https://github.com/forgesworn/fray", rev = "7943b249bebcb32c6e7d892dbd4f554a8715ca23" }
-fray-session = { git = "https://github.com/forgesworn/fray", rev = "7943b249bebcb32c6e7d892dbd4f554a8715ca23", default-features = false, features = ["authority"] }
-fray-keep = { git = "https://github.com/forgesworn/fray", rev = "7943b249bebcb32c6e7d892dbd4f554a8715ca23" }
-fray-netlab = { git = "https://github.com/forgesworn/fray", rev = "7943b249bebcb32c6e7d892dbd4f554a8715ca23" }
+fray-net = { git = "https://github.com/forgesworn/fray", rev = "dd6d39044491459ba9323a2f50e1f460af0a2324" }
+fray-session = { git = "https://github.com/forgesworn/fray", rev = "dd6d39044491459ba9323a2f50e1f460af0a2324", default-features = false, features = ["authority"] }
+fray-keep = { git = "https://github.com/forgesworn/fray", rev = "dd6d39044491459ba9323a2f50e1f460af0a2324" }
+fray-netlab = { git = "https://github.com/forgesworn/fray", rev = "dd6d39044491459ba9323a2f50e1f460af0a2324" }
 decented-signet = { git = "https://github.com/forgesworn/signet-play", rev = "7594a05450e3224aa8fc464a6fd69f36a642d52f" }
 nostr = { version = "=0.44.8", features = ["nip44"] }
 character-render = { git = "https://github.com/decented/stampede", rev = "fad9d61f62cf2976d568b86b41eaff25623948e1" }
