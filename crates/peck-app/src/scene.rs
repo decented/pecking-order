@@ -116,7 +116,11 @@ struct Mount {
     eye_rest_inverse: Mat4,
     saddle_view: SaddleView,
     asset: CharacterAsset,
+    /// The body (everything but the kit), loaded on its own so every bird of
+    /// this breed shares one instanced run whatever kit it wears.
     handle: usize,
+    /// Each kit piece loaded on its own, by slot and choice, where it exists.
+    kit_handles: [[Option<usize>; 3]; 3],
     saddle: usize,
     saddle_basis_inverse: Mat4,
     bit: Vec3,
@@ -128,6 +132,30 @@ impl Mount {
             | self.kit_masks[0][a.headwear]
             | self.kit_masks[1][a.eyewear]
             | self.kit_masks[2][a.neckwear]
+    }
+    /// The kit pieces a body draw with part mask `parts` wears, as draws of
+    /// their own sharing its pose. The body draw itself then draws whole.
+    fn kit_draws<'a>(&self, body: &mut CharDraw<'a>) -> Vec<CharDraw<'a>> {
+        let mut out = Vec::new();
+        for (slot, masks) in self.kit_masks.iter().enumerate() {
+            for (choice, &mask) in masks.iter().enumerate() {
+                if let Some(asset) = self.kit_handles[slot][choice]
+                    && mask != 0
+                    && body.parts & mask != 0
+                {
+                    out.push(CharDraw {
+                        asset,
+                        model: body.model,
+                        tints: body.tints,
+                        palette: body.palette,
+                        outline: body.outline,
+                        parts: character_render::ALL_PARTS,
+                    });
+                }
+            }
+        }
+        body.parts = character_render::ALL_PARTS;
+        out
     }
 }
 pub const CREST: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/crest.png"));
@@ -1399,7 +1427,6 @@ impl Scene {
             let mut saddle_basis = asset.node_transform(&asset.rest_pose(), saddle);
             saddle_basis.w_axis = glam::Vec4::W;
             let saddle_basis_inverse = saddle_basis.inverse();
-            let handle = chars.load(d, q, &asset);
             let bit = asset
                 .node_rest_position("anchor_eyes")
                 .ok_or("missing eye anchor")?
@@ -1426,6 +1453,14 @@ impl Scene {
             if body_mask == 0 {
                 return Err("Missing bird body".into());
             }
+            // The body and each kit piece load as assets of their own: see
+            // `assets::split_parts` and `Mount::kit_draws`.
+            let handle = chars.load(d, q, &crate::assets::split_parts(&asset, body_mask));
+            let kit_handles = kit_masks.map(|masks| {
+                masks.map(|mask| {
+                    (mask != 0).then(|| chars.load(d, q, &crate::assets::split_parts(&asset, mask)))
+                })
+            });
             let eye_node = asset.node_index("anchor_eyes").ok_or("Missing eye joint")?;
             let eye_rest = asset.node_transform(&asset.rest_pose(), eye_node);
             let eye_rest_inverse = eye_rest.inverse();
@@ -1470,6 +1505,7 @@ impl Scene {
                 saddle,
                 saddle_basis_inverse,
                 handle,
+                kit_handles,
             });
         }
         let gear = crate::equipment::Equipment::load(d, q, &mut chars, texture_limit)?;
@@ -2743,13 +2779,22 @@ impl Scene {
         if !self.paddock {
             draws.retain(|draw| {
                 self.mounts
-                    .get(draw.asset)
-                    .filter(|mount| mount.handle == draw.asset)
+                    .iter()
+                    .find(|mount| mount.handle == draw.asset)
                     .map(|mount| &mount.bounds)
                     .or_else(|| self.gear.bounds(draw.asset))
                     .is_none_or(|bounds| bounds.visible(self.matrix * draw.model, draw.palette))
             });
         }
+        // Each bird's kit pieces draw beside its body, so every body of a breed
+        // shares one instanced run.
+        let mut kits = Vec::new();
+        for draw in &mut draws {
+            if let Some(mount) = self.mounts.iter().find(|m| m.handle == draw.asset) {
+                kits.extend(mount.kit_draws(draw));
+            }
+        }
+        draws.extend(kits);
         if !settings.outlines || self.paddock {
             for draw in &mut draws {
                 draw.outline = false;
