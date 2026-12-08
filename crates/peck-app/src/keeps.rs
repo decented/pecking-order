@@ -1,10 +1,17 @@
 //! Keeps a player has joined with a pass, and the text around a pass link.
 //!
-//! A Keep is a player's own game, hosting an internet room: its key is this
-//! install's key, kept in the data folder, so the same Keep comes back after a
+//! A Keep is a player's own game, hosting a room: its key is this install's
+//! key, kept in the data folder, so the same Keep comes back after a
 //! restart. The host hands out passes (see `crate::passes`), each a link
-//! `pecking-order://keep/<host key>/<secret>`. A player joins with one, and
-//! afterwards rejoins from My Keeps with no link and no room code.
+//! `pecking-order://keep/<host key>/<secret>`, and can hand one back to a
+//! rider after a match. A player joins with one, and afterwards rejoins from
+//! My Keeps with no link and no room code.
+//!
+//! A pass join ([`Search`]) first listens for rooms on this network and
+//! tries each with the pass (a Keep's LAN room answers it; any other room
+//! refuses it, and a room that answers with another key is left), then looks
+//! for the Keep on the relays (an internet room), if this player may go
+//! online.
 //!
 //! The link format, the saved list and its file rules are Fray's
 //! (`fray-keep`, shared with Stampede and Twang Thang); this module only gives
@@ -13,7 +20,10 @@
 //! replaced atomically. Nothing here logs a secret.
 
 use fray_keep::Keeps;
+use std::collections::VecDeque;
+use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 
 pub use fray_keep::{Keep, ago};
 
@@ -22,10 +32,112 @@ pub const FILE: &str = "keeps.json";
 /// Every pass link starts with this.
 pub const LINK_PREFIX: &str = "pecking-order://keep/";
 
+/// What a pass join says when only this network could be searched.
+pub const NOT_ON_LAN: &str = "Couldn't find that Keep on this network. Sign in with My Signet to look for it on the internet too.";
+/// How long a pass join listens for rooms on this network first.
+pub const LAN_LISTEN: Duration = Duration::from_millis(1300);
+/// Most rooms on this network a pass join tries.
+pub const LAN_TRIES: usize = 8;
+
+/// One way a pass join tries to reach a Keep.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Attempt {
+    /// A room heard on this network, proving the pass for this UTC day.
+    Lan(SocketAddr, u64),
+    /// The relays, as for an internet room.
+    Relays,
+}
+
+/// The order a pass join tries: each room on this network (for each day the
+/// pass may be on), then the relays when allowed.
+pub fn plan(rooms: &[SocketAddr], days: &[u64], relays: bool) -> VecDeque<Attempt> {
+    let mut out: VecDeque<Attempt> = rooms
+        .iter()
+        .take(LAN_TRIES)
+        .flat_map(|&room| days.iter().map(move |&day| Attempt::Lan(room, day)))
+        .collect();
+    if relays {
+        out.push_back(Attempt::Relays);
+    }
+    out
+}
+
+/// A pass join under way: listening on the LAN, then trying each way in turn.
+/// `Debug` is not derived: it holds the secret.
+pub struct Search {
+    pub host_key: [u8; 32],
+    secret: [u8; 32],
+    browse: Option<peck_session::Browse>,
+    started: Instant,
+    queue: Option<VecDeque<Attempt>>,
+    relays: bool,
+}
+
+impl Search {
+    /// Start listening for rooms on this network. `relays`: the relays may
+    /// be tried too (this player may go online).
+    pub fn new(dir: &Path, host_key: [u8; 32], secret: [u8; 32], relays: bool) -> Search {
+        Search {
+            host_key,
+            secret,
+            browse: peck_session::Browse::new(dir).ok(),
+            started: Instant::now(),
+            queue: None,
+            relays,
+        }
+    }
+
+    /// Done listening: the first attempt can start.
+    pub fn ready(&mut self) -> bool {
+        if let Some(b) = &mut self.browse {
+            b.refresh();
+        }
+        self.queue.is_some() || self.browse.is_none() || self.started.elapsed() >= LAN_LISTEN
+    }
+
+    /// The next way to try, if any is left.
+    pub fn next(&mut self, unix_now: u64) -> Option<Attempt> {
+        if self.queue.is_none() {
+            let rooms: Vec<SocketAddr> = self
+                .browse
+                .take()
+                .map(|b| {
+                    b.rooms
+                        .iter()
+                        .filter(|r| r.player_count < r.max_players)
+                        .map(|r| r.addr)
+                        .collect()
+                })
+                .unwrap_or_default();
+            self.queue = Some(plan(&rooms, &peck_session::pass_days(unix_now), self.relays));
+        }
+        self.queue.as_mut()?.pop_front()
+    }
+
+    /// The client for an attempt, as `identity`.
+    pub fn client(&self, attempt: Attempt, dir: &Path, identity: &peck_session::Identity) -> peck_session::Client {
+        match attempt {
+            Attempt::Lan(addr, day) => {
+                peck_session::Client::invite_lan_as(dir, addr, self.host_key, &self.secret, day, identity)
+            }
+            Attempt::Relays => peck_session::Client::invite_as(dir, self.host_key, &self.secret, identity),
+        }
+    }
+
+    /// What to say when every way failed.
+    pub fn failure(&self, last: Option<&str>) -> String {
+        match last {
+            _ if !self.relays => NOT_ON_LAN.into(),
+            Some(why) => failure_text(why),
+            None => UNREACHABLE.into(),
+        }
+    }
+}
+
 /// What a pass join says when the Keep cannot be reached. The pass may have
 /// expired, been cancelled or belong to someone else (a Keep answers none of
 /// those), or the Keep may be closed: the player cannot tell which.
-pub const UNREACHABLE: &str = "Couldn't reach that Keep. The pass may be someone else's, cancelled or expired, or the host has no room open.";
+pub const UNREACHABLE: &str = "Couldn't reach that Keep. The pass may be someone else's, cancelled or expired, or the host has no room open (a LAN room only answers on its own network).";
 /// A `pecking-order://keep/` link that is not a whole pass.
 pub const NOT_A_PASS: &str = "That isn't a whole Pecking Order pass link.";
 
@@ -136,13 +248,14 @@ pub fn forget(dir: &Path, host_key_hex: &str) -> Result<(), String> {
 /// How a pass join failed, in the player's words: before a seat, a Keep that
 /// is not found, never answers or turns the joiner away all look alike.
 pub fn failure_text(why: &str) -> String {
-    const LIKE_NOT_FOUND: [&str; 6] = [
+    const LIKE_NOT_FOUND: [&str; 7] = [
         "No room answered",
         "Invite declined",
         "The host closed the room.",
         "The host removed you",
         "timed out",
         "Couldn’t connect to the host",
+        "That room isn't the Keep.",
     ];
     if LIKE_NOT_FOUND.iter().any(|m| why.contains(m)) {
         UNREACHABLE.into()
@@ -224,6 +337,21 @@ mod tests {
         record_join(&d, &HOST, &SECRET, None, 5).unwrap();
         assert_eq!(load(&d).len(), 1);
         let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn a_pass_join_tries_the_lan_rooms_then_the_relays() {
+        let a: SocketAddr = "192.168.1.5:4000".parse().unwrap();
+        let b: SocketAddr = "192.168.1.6:4000".parse().unwrap();
+        let p = plan(&[a, b], &[10, 9], true);
+        assert_eq!(
+            Vec::from(p),
+            vec![Attempt::Lan(a, 10), Attempt::Lan(a, 9), Attempt::Lan(b, 10), Attempt::Lan(b, 9), Attempt::Relays]
+        );
+        assert_eq!(Vec::from(plan(&[], &[10], true)), vec![Attempt::Relays]);
+        assert!(plan(&[], &[10], false).is_empty(), "signed out: the LAN only");
+        let many: Vec<SocketAddr> = (0..20).map(|i| SocketAddr::from(([10, 0, 0, i], 4000))).collect();
+        assert_eq!(plan(&many, &[1], false).len(), LAN_TRIES);
     }
 
     #[test]

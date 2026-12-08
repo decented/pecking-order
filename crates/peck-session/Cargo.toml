@@ -8,6 +8,7 @@ fray-net.workspace = true
 bincode.workspace = true
 ctrlc = { version = "3.5", features = ["termination"] }
 serde.workspace = true
+nostr.workspace = true
 same-file = "1"
 lz4_flex = { version = "=0.14.0", default-features = false, features = ["std","safe-encode","safe-decode","checked-decode"] }
 [dev-dependencies]

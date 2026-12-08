@@ -10,6 +10,8 @@ use std::{
     path::Path,
     time::{Duration, Instant},
 };
+mod keep_net;
+pub use keep_net::{NoRelay, pass_days, utc_day};
 const HELLO: &[u8] = &[b'P', b'E', b'C', b'K', VERSION, b'J', b'O', b'I', b'N'];
 const FINAL_FRAME: &[u8] = b"PECKFIN";
 const GRID_STATUS: &[u8] = b"PECKGRD";
@@ -331,7 +333,7 @@ impl Host {
         let runner = Runner::new(path, rules, seed)?;
         let identity = net::Identity::load_or_create(path)?;
         Ok(Self::open_with_runner(
-            path, rules, beacon, false, runner, &identity,
+            path, rules, beacon, false, false, runner, &identity,
         ))
     }
     /// A room hosted from the game window, on the LAN, and with `online` on
@@ -348,12 +350,25 @@ impl Host {
         online: bool,
         identity: Option<net::Identity>,
     ) -> Result<Self> {
+        Self::open_desktop_keep(path, rules, seed, online, identity, false)
+    }
+    /// [`Host::open_desktop_as`] for a Keep: with `passes`, a LAN room holds
+    /// passes too (for joiners on the same network: see [`NoRelay`]). An
+    /// internet room always can.
+    pub fn open_desktop_keep(
+        path: &Path,
+        rules: Rules,
+        seed: u64,
+        online: bool,
+        identity: Option<net::Identity>,
+        passes: bool,
+    ) -> Result<Self> {
         let runner = Runner::new_optional(path, rules, seed)?;
         let identity = identity.unwrap_or_else(|| {
             net::Identity::load_or_create(path).unwrap_or_else(|_| net::Identity::ephemeral())
         });
         Ok(
-            Self::open_with_runner(path, rules, true, online, runner, &identity)
+            Self::open_with_runner(path, rules, true, online, passes, runner, &identity)
                 .single_match()
                 .with_grid_lobby(),
         )
@@ -363,6 +378,7 @@ impl Host {
         rules: Rules,
         beacon: bool,
         online: bool,
+        lan_passes: bool,
         runner: Runner,
         identity: &net::Identity,
     ) -> Self {
@@ -374,14 +390,15 @@ impl Host {
         } else {
             config(path, humans, beacon)
         };
-        let handle = net::host(
-            &cfg,
-            identity,
-            net::RoomInfo {
-                name: rules.map.title().into(),
-                max_players: humans,
-            },
-        );
+        let info = net::RoomInfo {
+            name: rules.map.title().into(),
+            max_players: humans,
+        };
+        let handle = if !online && lan_passes {
+            net::host_with_relay(&cfg, identity, info, Some(Box::new(NoRelay)))
+        } else {
+            net::host(&cfg, identity, info)
+        };
         let mut host = Self::with_handle(rules, runner, handle, online);
         host.host_key = identity.pubkey().to_bytes();
         host
@@ -420,8 +437,9 @@ impl Host {
     pub fn set_invite_gate(&mut self, gate: InviteGate) {
         self.gate = Some(gate);
     }
-    /// Listen for joiners holding this Keep pass secret (internet rooms
-    /// only: a pass is found on the relays, as a code is).
+    /// Listen for joiners holding this Keep pass secret: found on the relays
+    /// in an internet room, and on this network in any room that holds
+    /// passes.
     pub fn hold_invite(&self, secret: [u8; 32]) -> std::result::Result<net::InviteId, String> {
         self.handle.add_invite(secret)
     }
@@ -793,6 +811,11 @@ pub struct Client {
     pub closed: Option<String>,
     /// What the host showed of itself when we connected.
     pub host: Option<PeerPersona>,
+    /// Passes back to a Keep the host sent: (its key, the secret). Only
+    /// for the key the host proved.
+    pub keep_passes: Vec<([u8; 32], [u8; 32])>,
+    /// Leave a host that does not prove this key (a pass join on the LAN).
+    pin: Option<[u8; 32]>,
     advanced: u32,
     retry_ticks: u8,
 }
@@ -857,6 +880,8 @@ impl Client {
             character: 0,
             closed: None,
             host: None,
+            keep_passes: Vec::new(),
+            pin: None,
             advanced: 0,
             retry_ticks: 0,
         }
@@ -883,6 +908,9 @@ impl Client {
                     inbox_relays,
                     ..
                 } => {
+                    if self.pin.is_some_and(|key| key != host_pubkey.to_bytes()) {
+                        return Err("That room isn't the Keep.".into());
+                    }
                     self.host = Some(PeerPersona::new(&host_pubkey, attestation, inbox_relays));
                     self.status = "Waiting for a seat…".into();
                     self.handle.send_reliable(hello(self.character).into());
@@ -913,6 +941,13 @@ impl Client {
                         if self.view.latest.is_none() {
                             self.lobby = decode::<LobbyStatus>(grid, 4096)
                                 .filter(|lobby| lobby.riders.len() <= usize::from(lobby.seats));
+                        }
+                    } else if let Some((key, secret)) = keep_net::read_keep_pass(&b) {
+                        if self.host.as_ref().is_some_and(|h| h.pubkey == key)
+                            && !self.keep_passes.contains(&(key, secret))
+                            && self.keep_passes.len() < 4
+                        {
+                            self.keep_passes.push((key, secret));
                         }
                     } else {
                         self.view.standings(&b);

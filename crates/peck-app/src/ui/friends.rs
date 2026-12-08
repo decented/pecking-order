@@ -72,6 +72,10 @@ pub struct SocialView {
     pub pass_made: Option<String>,
     /// One line about the last Keep action.
     pub keep_notice: Option<String>,
+    /// "Sam's Keep is in My Keeps": the host of this room sent a pass back.
+    pub keep_saved: Option<String>,
+    /// Riders get a pass back to this Keep after a match.
+    pub give_back: bool,
 }
 
 /// A small button inside a list row.
@@ -468,7 +472,7 @@ pub(super) fn keeps_menu(
         y,
         400.,
         15.,
-        "A Keep is a friend's game. Join one once with a pass link and it stays here: come back any time its host has an internet room open.",
+        "A Keep is a friend's game. Join one once with a pass link, or play a match in it and get a pass back, and it stays here: come back any time its host has a room open. An internet room answers from anywhere, a LAN room on its own network.",
         PAPER,
     ) + 14.;
     p.text(40., y, 15., "GOT A PASS LINK?", MINT, true);
@@ -540,7 +544,7 @@ pub(super) fn passes_menu(p: &mut Panel<'_>, screen: Rect, base: f32, a: &Accoun
         y,
         400.,
         15.,
-        "A pass lets someone into your internet rooms without a code, now and after a restart. A guest pass lasts a day and is for the first person who uses it. Cancel one and whoever it let in leaves.",
+        "A pass lets someone into your rooms without a code, now and after a restart. A guest pass lasts a day and is for the first person who uses it. Cancel one and whoever it let in leaves.",
         PAPER,
     ) + 14.;
     match &s.pass_made {
@@ -555,7 +559,39 @@ pub(super) fn passes_menu(p: &mut Panel<'_>, screen: Rect, base: f32, a: &Accoun
             y += 56.;
         }
     }
-    para(p, 40., y, 400., 13., "Passes work in internet rooms. To give a friend a pass of their own (30 days), use Pass on the Friends page.", MINT);
+    y += para(
+        p,
+        40.,
+        y,
+        400.,
+        13.,
+        "Passes work in your internet rooms from anywhere, and in your LAN rooms for riders on the same network. To give a friend a pass of their own (30 days), use Pass on the Friends page.",
+        MINT,
+    ) + 10.;
+    let mut give_back = s.give_back;
+    let scale = p.scale;
+    let check = p
+        .ui
+        .scope_builder(egui::UiBuilder::new().max_rect(p.rect(40., y, 400., 26.)), |ui| {
+            ui.checkbox(
+                &mut give_back,
+                egui::RichText::new("Give riders a pass back").size(16. * scale).color(PAPER),
+            )
+        })
+        .inner;
+    accessible_name(check.clone(), "Give riders a pass back");
+    if check.changed() {
+        return Some(Choice::GiveReturnPasses(give_back));
+    }
+    para(
+        p,
+        40.,
+        y + 30.,
+        400.,
+        13.,
+        "After a match in your room, each rider with no pass of theirs gets one, saved in their My Keeps: 30 days for a signed-in rider, a day for a guest.",
+        MINT,
+    );
     let chosen = list_card(
         p,
         screen,
