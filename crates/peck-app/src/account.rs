@@ -127,6 +127,9 @@ pub struct Account {
     played: crate::played::PlayedWith,
     /// Friends known to have added this player too, on this computer only.
     added_me: crate::added_me::AddedMe,
+    /// "Added you" news not yet seen on the Friends page, as (persona hex,
+    /// name), newest last.
+    pub added_you: Vec<(String, String)>,
 }
 
 enum FriendTask {
@@ -301,6 +304,7 @@ impl Account {
             friend_tasks: Vec::new(),
             played: crate::played::PlayedWith::open(data_dir, None),
             added_me: crate::added_me::AddedMe::open(data_dir, None),
+            added_you: Vec::new(),
         };
         a.publish_inbox_relays();
         if a.signed_in() {
@@ -512,6 +516,7 @@ impl Account {
         let _ = task.wait(std::time::Duration::from_secs(2));
         self.inbox = None;
         self.invites.clear();
+        self.added_you.clear();
         self.sends.clear();
         self.profile_task = None;
         self.contacts_task = None;
@@ -811,6 +816,16 @@ impl Account {
         self.added_list().insert(&persona.to_hex(), how, unix_now())
     }
 
+    /// "`name` added you", for the notices until the Friends page is seen.
+    fn added_you_news(&mut self, persona: &PublicKey, name: String) {
+        let hex = persona.to_hex();
+        self.added_you.retain(|(k, _)| *k != hex);
+        self.added_you.push((hex, name));
+        if self.added_you.len() > 20 {
+            self.added_you.remove(0);
+        }
+    }
+
     /// "I have added you", for a rider in this room whose host key is
     /// `room`: only for a signed-in rider you have added, and only while you
     /// are signed in with a live attestation (the statement is signed with
@@ -847,6 +862,7 @@ impl Account {
         };
         if self.note_added_me(&them, crate::added_me::How::Room) {
             let name = clean(&self.name_of(&them));
+            self.added_you_news(&them, name.clone());
             self.notice = Some(if self.is_friend(&them) {
                 format!("{name} has added you too. You're friends both ways.")
             } else {
@@ -1013,6 +1029,7 @@ impl Account {
                     } else {
                         clean(&name)
                     };
+                    self.added_you_news(&persona, who.clone());
                     self.notice = Some(format!("{who} added you. You're friends now."));
                 }
             }

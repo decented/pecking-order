@@ -55,6 +55,11 @@ pub struct AccountView {
     pub picker: bool,
     /// Friends, riders met, My Keeps and passes.
     pub social: super::SocialView,
+    /// Names of friends who added you, not yet seen on the Friends page.
+    pub added_you: Vec<String>,
+    /// Seconds since the newest invite, request or "added you" arrived:
+    /// the in-play chip shows for the first six.
+    pub notice_age: f32,
 }
 
 impl Default for AccountView {
@@ -78,6 +83,8 @@ impl Default for AccountView {
             roster_names: BTreeMap::new(),
             picker: false,
             social: Default::default(),
+            added_you: Vec::new(),
+            notice_age: 0.,
         }
     }
 }
@@ -555,61 +562,6 @@ pub(super) fn lobby_picker(
     _code: &str,
 ) -> Option<Choice> {
     super::friends::lobby_friends(p, screen, base, a)
-}
-
-/// Invites waiting on Home, bottom right: join or dismiss.
-pub(super) fn invite_cards(
-    p: &mut Panel<'_>,
-    screen: Rect,
-    invites: &[InviteRow],
-) -> Option<Choice> {
-    let mut chosen = None;
-    let w = 340.;
-    let left = screen.width() / p.scale - w - 24.;
-    let bottom = screen.height() / p.scale - 24.;
-    for (i, inv) in invites.iter().enumerate().take(3) {
-        let y = bottom - (i as f32 + 1.) * 98.;
-        p.ui.painter().rect_filled(p.rect(left, y, w, 90.), 3., INK);
-        p.text(left + 14., y + 8., 13., "ROOM INVITE", MINT, true);
-        p.text(
-            left + 14.,
-            y + 25.,
-            18.,
-            &format!("{} invited you", inv.from),
-            PAPER,
-            true,
-        );
-        p.announce(
-            p.rect(left, y, w, 90.),
-            egui::Id::new(("invite", i)),
-            &format!("{} invited you to a room", inv.from),
-        );
-        if p.button_with_id(
-            egui::Id::new(("join invite", i)),
-            left + 14.,
-            y + 46.,
-            150.,
-            "Join",
-            true,
-        )
-        .clicked()
-        {
-            chosen = Some(Choice::JoinInvite(i));
-        }
-        if p.button_with_id(
-            egui::Id::new(("dismiss invite", i)),
-            left + 174.,
-            y + 46.,
-            150.,
-            "Dismiss",
-            false,
-        )
-        .clicked()
-        {
-            chosen = Some(Choice::DismissInvite(i));
-        }
-    }
-    chosen
 }
 
 #[cfg(test)]

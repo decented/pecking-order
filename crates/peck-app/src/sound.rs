@@ -222,6 +222,87 @@ fn lance_call() -> Vec<f32> {
     normalised(samples, 0.7)
 }
 
+/// Someone wants you: a room invite, a friend request or "added you". Two
+/// soft glass notes a fourth apart, rising, with a slow fade: a question
+/// rather than a signal, and nothing like the start bell or a hit.
+fn notice_tones() -> Vec<f32> {
+    const RATE: u32 = 24000;
+    let len = (RATE as f32 * 0.75) as usize;
+    let note = |t: f32, freq: f32| {
+        if t < 0. {
+            return 0.;
+        }
+        let attack = (t / 0.012).min(1.);
+        let body = (t * freq * std::f32::consts::TAU).sin()
+            + 0.3 * (t * freq * 2. * std::f32::consts::TAU).sin() * (-t * 9.).exp()
+            + 0.12 * (t * freq * 3.01 * std::f32::consts::TAU).sin() * (-t * 14.).exp();
+        body * attack * (-t * 6.5).exp()
+    };
+    let samples = (0..len)
+        .map(|i| {
+            let t = i as f32 / RATE as f32;
+            note(t, 987.77) * 0.8 + note(t - 0.14, 1318.51)
+        })
+        .collect();
+    normalised(samples, 0.7)
+}
+fn notice_chime() -> Clip {
+    SamplesBuffer::new(1, 24000, oneshot(notice_tones(), 24000))
+}
+
+/// The gap between two notice chimes, so items that arrive together are
+/// each heard.
+const NOTICE_GAP: f32 = 0.9;
+
+/// Which waiting items (invites, friend requests, "added you") have had
+/// their chime: each new one queues exactly one, never again while the game
+/// runs. The keys never leave this struct and are never logged.
+#[derive(Default)]
+pub struct NoticeChimes {
+    heard: std::collections::HashSet<String>,
+    queued: u32,
+    next_at: f32,
+    newest: Option<f32>,
+}
+impl NoticeChimes {
+    /// What is waiting at `now` (seconds). A key not seen before counts as
+    /// new: it queues one chime when `chime`, and restarts the in-play
+    /// chip's clock either way. The number of new items.
+    pub fn note<'a>(
+        &mut self,
+        keys: impl IntoIterator<Item = &'a str>,
+        now: f32,
+        chime: bool,
+    ) -> usize {
+        let mut new = 0;
+        for key in keys {
+            if self.heard.insert(key.to_owned()) {
+                new += 1;
+            }
+        }
+        if new > 0 {
+            self.newest = Some(now);
+            if chime {
+                self.queued += new as u32;
+            }
+        }
+        new
+    }
+    /// One queued chime to play now, spaced [`NOTICE_GAP`] apart.
+    pub fn due(&mut self, now: f32) -> bool {
+        if self.queued == 0 || now < self.next_at {
+            return false;
+        }
+        self.queued -= 1;
+        self.next_at = now + NOTICE_GAP;
+        true
+    }
+    /// Seconds since the newest item arrived (none yet: forever).
+    pub fn age(&self, now: f32) -> f32 {
+        self.newest.map_or(f32::INFINITY, |at| (now - at).max(0.))
+    }
+}
+
 /// Which `speed_kill` layer a kill at `speed` gets: none below a gallop.
 fn speed_kill_layer(speed: f32) -> Option<usize> {
     match peck_session::SpeedBand::of(speed) {
@@ -1420,6 +1501,8 @@ pub struct Sound {
     elimination: Clip,
     /// The Gallop Gallery's target hit (see `target_ding`).
     target: Clip,
+    /// An invite or a friend request came in (see `notice_tones`).
+    notice: Clip,
     /// A rockfall broken (see `rock_smash`).
     smash: Clip,
     /// Over a kill at a gallop, and at the redline (see `speed_snap`).
@@ -1554,6 +1637,7 @@ impl Sound {
             pouch: clip!("pickup-pouch"),
             elimination: clip!("elimination"),
             target: target_ding(),
+            notice: notice_chime(),
             smash: rock_smash(),
             speed_kill: [false, true]
                 .map(|redline| SamplesBuffer::new(1, 24000, oneshot(speed_snap(redline), 24000))),
@@ -1662,6 +1746,10 @@ impl Sound {
     /// sound rather than the start bell.
     pub fn hit_bell(&self, volume: f32) {
         self.effect(&self.target, volume * 0.8, 1.);
+    }
+    /// An invite, friend request or "added you" came in.
+    pub fn notice_chime(&self, volume: f32) {
+        self.effect(&self.notice, volume * 0.85, 1.);
     }
     /// A rockfall broken on a practice course.
     pub fn rock_smash(&self, volume: f32) {
@@ -2286,6 +2374,66 @@ mod tests {
         assert!(!same(&rock_smash(), &bell));
     }
 
+    /// The notice chime is its own sound: not the start bell, not a hit.
+    #[test]
+    fn the_notice_chime_is_not_the_start_bell() {
+        let bell = clip!("bell");
+        let chime = notice_chime();
+        assert!(!same(&chime, &bell) && !same(&chime, &target_ding()));
+        let (b, c) = (crossings(&bell), crossings(&chime));
+        println!("crossings per second: bell {b:.0}, notice {c:.0}");
+        assert!(
+            c > b * 1.3 || c < b / 1.3,
+            "notice {c} too close to bell {b}"
+        );
+        let peak = chime.clone().fold(0_f32, |m, s| m.max(s.abs()));
+        assert!(peak > 0.3 && peak <= 0.75, "{peak}");
+    }
+
+    /// A new invite queues the chime exactly once, however many frames it
+    /// stays waiting; a friend request beside it queues one more; two at
+    /// once are heard a gap apart; nothing chimes while chimes are off, and
+    /// the chip's clock still restarts.
+    #[test]
+    fn a_new_item_queues_the_notice_chime_exactly_once() {
+        let mut n = NoticeChimes::default();
+        assert_eq!(n.age(0.), f32::INFINITY);
+        let mut played = 0;
+        let mut t = 0.;
+        for _ in 0..600 {
+            n.note(["invite:Sam"], t, true);
+            played += usize::from(n.due(t));
+            t += 1. / 60.;
+        }
+        assert_eq!(played, 1);
+        assert!((n.age(t) - t).abs() < 1e-3);
+        // The invite still waits, a friend request arrives.
+        let mut times = Vec::new();
+        for _ in 0..600 {
+            assert!(n.note(["invite:Sam", "hello:Kit"], t, true) <= 1);
+            if n.due(t) {
+                times.push(t);
+            }
+            t += 1. / 60.;
+        }
+        assert_eq!(times.len(), 1, "{times:?}");
+        // Two at once: two chimes, a gap apart.
+        let mut times = Vec::new();
+        for _ in 0..600 {
+            n.note(["invite:Jo", "added:Pat"], t, true);
+            if n.due(t) {
+                times.push(t);
+            }
+            t += 1. / 60.;
+        }
+        assert_eq!(times.len(), 2);
+        assert!(times[1] - times[0] >= NOTICE_GAP - 1e-3);
+        // Chimes off (riding, with alerts off): heard but silent.
+        assert_eq!(n.note(["invite:Lee"], t, false), 1);
+        assert!(!n.due(t + 5.));
+        assert_eq!(n.age(t), 0.);
+    }
+
     /// The new clips and the bell as 16-bit WAV files, to look at their
     /// spectrograms (nobody here can listen).
     #[test]
@@ -2321,6 +2469,7 @@ mod tests {
         wav("bell", clip!("bell"));
         wav("target-hit", target_ding());
         wav("rock-smash", rock_smash());
+        wav("notice-chime", notice_chime());
         wav("kill", clip!("elimination"));
         wav("contact", clip!("contact"));
         for (redline, name) in [(false, "kill-gallop-layer"), (true, "kill-redline-layer")] {

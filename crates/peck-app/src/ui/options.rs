@@ -161,6 +161,10 @@ pub(super) fn advanced_options(
                     &mut settings.show_practice_pace,
                     "Show personal best pace marker",
                 );
+                u.checkbox(
+                    &mut settings.alerts_in_play,
+                    "Invite pop-ups and chime while riding",
+                );
                 u.separator();
                 u.label("Skirmish bot difficulty");
                 u.horizontal(|u| {

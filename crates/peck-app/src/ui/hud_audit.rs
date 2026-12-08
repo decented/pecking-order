@@ -49,16 +49,6 @@ fn camera(s: &Snapshot, aspect: f32) -> TestCamera {
     }
 }
 
-/// Draw the riding HUD for `frame` as the desktop would at 1280×720.
-pub(super) fn draw(
-    frame: &Snapshot,
-    scores: &[ScoreEntry],
-    kills: &[KillRecord],
-    settings: &Settings,
-) -> Drawn {
-    draw_with(frame, scores, kills, settings, Default::default())
-}
-
 thread_local! {
     /// While [`first_match`] runs, its frames share one egui context, as the
     /// desktop's do, so HUD state held between frames (such as how long a
@@ -80,7 +70,8 @@ fn audit_context() -> egui::Context {
     ctx
 }
 
-/// [`draw`] with a Basic training view: its objective card and marker.
+/// Draw the riding HUD for `frame` as the desktop would at 1280×720, with
+/// a Basic training view: its objective card and marker.
 pub(crate) fn draw_with(
     frame: &Snapshot,
     scores: &[ScoreEntry],
@@ -88,6 +79,27 @@ pub(crate) fn draw_with(
     settings: &Settings,
     training: super::training::View,
 ) -> Drawn {
+    draw_for(
+        frame,
+        scores,
+        kills,
+        settings,
+        training,
+        AccountView::default(),
+    )
+    .0
+}
+
+/// [`draw_with`] for a player with `account`'s invites and requests waiting:
+/// also the context, to read back where the notice chip went.
+fn draw_for(
+    frame: &Snapshot,
+    scores: &[ScoreEntry],
+    kills: &[KillRecord],
+    settings: &Settings,
+    training: super::training::View,
+    account: AccountView,
+) -> (Drawn, egui::Context) {
     let ctx = audit_context();
     let blank = ctx.load_texture(
         "blank",
@@ -97,7 +109,7 @@ pub(crate) fn draw_with(
     let screen = Rect::from_min_size(Pos2::ZERO, vec2(1280., 720.));
     let mut shot = MenuCapture {
         next_ride: None,
-        account: AccountView::default(),
+        account,
         relays: RelaysView::default(),
         lobby: None,
         page: Page::Play,
@@ -119,10 +131,13 @@ pub(crate) fn draw_with(
     for clipped in &out.shapes {
         collect(&clipped.shape, &mut texts);
     }
-    Drawn {
-        texts,
-        load: HudLoad::get(&ctx),
-    }
+    (
+        Drawn {
+            texts,
+            load: HudLoad::get(&ctx),
+        },
+        ctx,
+    )
 }
 
 /// A newcomer's first Ride: the standard rules on The Coop against the
@@ -133,6 +148,23 @@ pub(super) fn first_match(
     every: u32,
     settings: &Settings,
     mut check: impl FnMut(u32, &Snapshot, &Drawn),
+) {
+    first_match_for(
+        seconds,
+        every,
+        settings,
+        &AccountView::default(),
+        |tick, frame, drawn, _| check(tick, frame, drawn),
+    );
+}
+
+/// [`first_match`] for a player with `account`'s notices waiting.
+pub(super) fn first_match_for(
+    seconds: u32,
+    every: u32,
+    settings: &Settings,
+    account: &AccountView,
+    mut check: impl FnMut(u32, &Snapshot, &Drawn, &egui::Context),
 ) {
     let (bots, difficulty) = settings.ride_field();
     let mut game = Game::new(
@@ -160,8 +192,15 @@ pub(super) fn first_match(
             };
             let mut scores: Vec<_> = game.scores().collect();
             scores.sort_by_key(|row| (std::cmp::Reverse(row.frags), row.id));
-            let drawn = draw(&frame, &scores, log.records(), settings);
-            check(tick, &frame, &drawn);
+            let (drawn, ctx) = draw_for(
+                &frame,
+                &scores,
+                log.records(),
+                settings,
+                Default::default(),
+                account.clone(),
+            );
+            check(tick, &frame, &drawn, &ctx);
         }
     }
     MATCH_CTX.with(|c| *c.borrow_mut() = None);
@@ -567,6 +606,113 @@ fn capture_rider_cues() -> Result<(), Box<dyn std::error::Error>> {
             Some(frame),
             &settings,
         )]);
+        TEST_CAMERA.with(|c| c.set(None));
+        result?;
+    }
+    Ok(())
+}
+
+/// An invite and a friend request waiting, the invite just in.
+pub(super) fn notified() -> AccountView {
+    AccountView {
+        name: Some("Alex Rider".into()),
+        invites: vec![InviteRow {
+            from: "Sam".into(),
+            code: "KMTRWX".into(),
+        }],
+        social: SocialView {
+            hellos: vec!["Kit".into()],
+            ..Default::default()
+        },
+        notice_age: 1.,
+        ..Default::default()
+    }
+}
+
+/// Through a first match, the in-play notice chip names the invite and never
+/// lands on a HUD panel; with the pop-ups off in Settings, it never shows,
+/// and six seconds on it has faded.
+#[test]
+fn the_in_play_notice_chip_stays_clear_of_the_hud() {
+    let settings = Settings::default();
+    let account = notified();
+    let mut frames = 0;
+    first_match_for(90, 30, &settings, &account, |tick, _, drawn, ctx| {
+        let chip = super::notify::chip_rect(ctx).expect("the chip shows");
+        let panels = super::notify::hud_panels(ctx);
+        assert!(
+            !panels.is_empty(),
+            "tick {tick}: the HUD reported its panels"
+        );
+        for panel in &panels {
+            assert!(
+                !chip.intersects(*panel),
+                "tick {tick}: chip {chip:?} on panel {panel:?}"
+            );
+        }
+        assert!(
+            chip.bottom() < 720. * 0.5,
+            "tick {tick}: chip {chip:?} too low"
+        );
+        assert!(
+            drawn.texts.iter().any(|t| t.contains("Sam invited you")),
+            "{:?}",
+            drawn.texts
+        );
+        frames += 1;
+    });
+    assert!(frames > 0);
+    let mut off = Settings::default();
+    off.alerts_in_play = false;
+    first_match_for(4, 60, &off, &account, |tick, _, drawn, ctx| {
+        assert!(super::notify::chip_rect(ctx).is_none(), "tick {tick}");
+        assert!(!drawn.texts.iter().any(|t| t.contains("invited you")));
+    });
+    let stale = AccountView {
+        notice_age: 6.5,
+        ..notified()
+    };
+    first_match_for(4, 60, &settings, &stale, |tick, _, _, ctx| {
+        assert!(super::notify::chip_rect(ctx).is_none(), "tick {tick}");
+    });
+}
+
+/// The notice chip over a live first-match HUD: `notify-in-play.png` (and
+/// earlier moments as `notify-in-play-N.png`).
+/// `PECK_CAPTURE_DIR=dir cargo test --release -p pecking-order capture_notify_in_play -- --ignored`
+#[test]
+#[ignore = "requires a GPU and PECK_CAPTURE_DIR"]
+fn capture_notify_in_play() -> Result<(), Box<dyn std::error::Error>> {
+    let dir = std::path::PathBuf::from(std::env::var("PECK_CAPTURE_DIR")?);
+    std::fs::create_dir_all(&dir)?;
+    let settings = Settings::default();
+    let mut frames = Vec::new();
+    first_match_for(
+        30,
+        300,
+        &settings,
+        &notified(),
+        |tick, frame, drawn, ctx| {
+            let chip = super::notify::chip_rect(ctx);
+            let panels = super::notify::hud_panels(ctx);
+            println!(
+                "tick {tick}: chip {chip:?}, {} panels, {:?}",
+                panels.len(),
+                drawn.load
+            );
+            frames.push(frame.clone());
+        },
+    );
+    for (i, frame) in frames.iter().enumerate() {
+        let name = if i + 1 == frames.len() {
+            "notify-in-play.png".to_owned()
+        } else {
+            format!("notify-in-play-{i}.png")
+        };
+        let mut shot = hud_shot(&dir, &name, Page::Play, Some(frame), &settings);
+        shot.3.account = notified();
+        TEST_CAMERA.with(|c| c.set(Some(camera(frame, 1280. / 720.))));
+        let result = capture_menus(&mut [shot]);
         TEST_CAMERA.with(|c| c.set(None));
         result?;
     }
