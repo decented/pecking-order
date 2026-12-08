@@ -38,7 +38,7 @@ const FRONT: f32 = 0.5;
 #[derive(Clone, Copy, Default, Serialize, Deserialize, Debug, PartialEq)]
 pub(crate) struct Joust {
     /// Ticks Peck has been held without a break.
-    held: u16,
+    pub held: u16,
     /// The beak is down.
     pub down: bool,
     /// The beak came up after a pass: Peck must be released first.

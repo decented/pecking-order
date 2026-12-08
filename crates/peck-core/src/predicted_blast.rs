@@ -35,6 +35,9 @@ pub struct RiderPredictor {
     hook: Option<(Vec3, f32)>,
     /// When our laser beam stops holding.
     beam_until: u32,
+    /// From v60: the authority has us in a wake the last snapshot left out
+    /// (a rival behind a wall), so prediction drafts as the authority does.
+    hidden_draft: bool,
 }
 
 impl RiderPredictor {
@@ -43,6 +46,16 @@ impl RiderPredictor {
         self.breakaway = current.twists.breakaway()
             && (!current.practice || crate::gallery::is_course(current.arena.map));
         self.hook = current.breakaway.and_then(|b| b.hook());
+        self.hidden_draft = current.version >= ROUND_13_VERSION
+            && current.drafting
+            && !crate::movement::in_slipstream(
+                &current.own,
+                current
+                    .others
+                    .iter()
+                    .filter(|o| o.id != current.id)
+                    .filter_map(crate::Wake::of),
+            );
         if let Some(forecast) = &mut self.contact_forecast {
             forecast.steps = 0;
         }
@@ -112,7 +125,19 @@ impl RiderPredictor {
         let edge = i.buttons & !r.prev;
         let before = r.vel;
         if self.breakaway {
-            crate::movement::move_breakaway_among(world.map, r, i, practice, others);
+            if self.hidden_draft {
+                crate::movement::move_breakaway_drafting(
+                    world.map,
+                    r,
+                    i,
+                    practice,
+                    VERSION,
+                    None,
+                    !practice,
+                );
+            } else {
+                crate::movement::move_breakaway_among(world.map, r, i, practice, others);
+            }
         } else {
             move_on(world.map, r, i, practice);
         }

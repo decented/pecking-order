@@ -62,7 +62,7 @@ pub use cake::{
     CAKE_TARGET_TICKS, CAKE_TOUCH, CAKE_VERSION, CakeEvent, CakeEventKind, CakeView,
     cake_reset_ticks, cake_spawns, cake_target_points, cake_target_ticks,
 };
-pub const VERSION: u8 = 59;
+pub const VERSION: u8 = 60;
 /// Rules v58: the joust as a house rule under kills ([`Twists::JOUST`]), a
 /// slipstream that reaches the redline under Breakaway
 /// ([`crate::SLIPSTREAM_TOP`]), and a speed-kills target sized by the bots'
@@ -71,6 +71,10 @@ pub const ROUND_11_VERSION: u8 = 58;
 /// Rules v59 (round 12): under Breakaway a wall is a glance, not a dead
 /// stop, and a rider starts and comes back down the longest straight.
 pub const GLANCE_VERSION: u8 = 59;
+/// Rules v60 (round 13): the snapshot says whether the rider rides a wake
+/// ([`Snapshot::drafting`]), and bots lower the beak earlier, so a joust is
+/// called by the lowered beak itself.
+pub const ROUND_13_VERSION: u8 = 60;
 /// Whether the standard rules include the joust ([`Twists::JOUST`]). On,
 /// because with it eight Club bots lower the beak about 14 times a minute,
 /// jousts make about 15% of kills and Laser Eyes under 60% of scoring hits,
@@ -746,6 +750,9 @@ pub struct Snapshot {
     /// The bots' level (0 Rookie, 1 Club, 2 Pro) if the match has bots:
     /// from v58 it sizes the speed-kills target ([`score_target_at`]).
     pub bot_level: Option<u8>,
+    /// From v60: the rider is in a rival's wake as the next tick begins, by
+    /// the rules' own test over every rider, carried or not.
+    pub drafting: bool,
     /// Teammates of this rider in Team Frag. Not sent: an in-process frame
     /// fills it from the game and a client fills it from the standings.
     #[serde(skip)]
@@ -1416,6 +1423,19 @@ impl Game {
             self.bot_level(),
         )
     }
+    /// QA only (`PECK_INPUT_SCRIPT` in the app): what a bot would press in
+    /// rider `id`'s saddle this tick. The seat keeps the bot's plan between
+    /// ticks; the rules read a plan only for bots, so a recording of the
+    /// inputs replays the same.
+    pub fn autopilot_input(&mut self, id: u64) -> Option<Input> {
+        let s = self.seats.get(&id)?;
+        if s.r.dead > 0 {
+            return None;
+        }
+        let (input, mind) = self.think(id, s);
+        self.seats.get_mut(&id)?.mind = mind;
+        Some(input)
+    }
     /// The bots' level (0 Rookie, 1 Club, 2 Pro), if the match has bots:
     /// it sizes the speed-kills target from v58.
     pub fn bot_level(&self) -> Option<u8> {
@@ -1517,6 +1537,7 @@ impl Game {
             furthest: self.run_view(id),
             breakaway: self.breakaway_view(id),
             bot_level: self.bot_level(),
+            drafting: self.drafting(id, &s.r),
             allies: self
                 .seats
                 .keys()
@@ -1526,6 +1547,24 @@ impl Game {
             cake: self.cake_view(),
             gallery: self.gallery_view_for(id),
         }
+    }
+    /// Whether `rider` (seat `id`) rides a wake as the next tick begins:
+    /// the test the authority runs then, over every rider's wake (v60).
+    fn drafting(&self, id: u64, rider: &Rider) -> bool {
+        self.schema >= ROUND_13_VERSION
+            && self.breakaway_on()
+            && !self.gallery()
+            && !self.rules.practice
+            && rider.dead == 0
+            && in_slipstream(
+                rider,
+                self.seats
+                    .iter()
+                    .filter(|(other, _)| **other != id)
+                    .filter_map(|(&other, o)| {
+                        Wake::of(&Remote::from_rider(other, o.r, self.tick_no))
+                    }),
+            )
     }
     pub fn snapshot(&self, id: u64) -> Option<Snapshot> {
         const MAX_BYTES: u64 = 1023;
