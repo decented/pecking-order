@@ -57,7 +57,7 @@ pub struct DesktopHost {
 impl DesktopHost {
     #[cfg(test)]
     pub fn open(directory: &Path, rules: Rules, seed: u64, online: bool) -> Result<Self> {
-        Self::open_as(directory, rules, seed, online, None)
+        Self::open_as(directory, rules, seed, online, None, None)
     }
     /// Host as `identity` (a signed-in player's key and attestation), else
     /// this install's own key.
@@ -67,8 +67,37 @@ impl DesktopHost {
         seed: u64,
         online: bool,
         identity: Option<fray_net::Identity>,
+        passes: Option<crate::passes::Passes>,
     ) -> Result<Self> {
         let mut host = Host::open_desktop_as(directory, rules, seed, online, identity)?;
+        // An internet room holds this Keep's live passes; a LAN room has no
+        // relays to be found on, so it holds none.
+        let passes = passes.filter(|_| online);
+        if let Some(passes) = &passes {
+            let table = passes.clone();
+            host.set_invite_gate(Box::new(move |id, persona| {
+                // Signed in: the persona My Signet vouches for. Signed out:
+                // the install's own key.
+                let who = crate::account::verify_peer(persona).map_or_else(
+                    || crate::keeps::hex(&persona.pubkey),
+                    |info| info.persona.to_hex(),
+                );
+                match table.admit(id, &who, "", crate::account::unix_now()) {
+                    Ok(_) => {
+                        eprintln!("passes: let a rider in with pass {}", crate::passes::id_hex(id));
+                        true
+                    }
+                    Err(r) => {
+                        eprintln!(
+                            "passes: turned a rider away ({}) at pass {}",
+                            r.code(),
+                            crate::passes::id_hex(id)
+                        );
+                        false
+                    }
+                }
+            }));
+        }
         let directory = directory.to_owned();
         let recording_path = host.runner.path.clone();
         let recording_error = host.runner.recording_error().map(str::to_owned);
@@ -77,7 +106,7 @@ impl DesktopHost {
         let worker = thread::Builder::new()
             .name("lan-authority".into())
             .spawn(move || {
-                if let Err(error) = drive(&mut host, &directory, commands, &send) {
+                if let Err(error) = drive(&mut host, &directory, commands, &send, passes) {
                     let _ = send.send(Update::HostFailed(error.to_string()));
                 }
             })?;
@@ -154,7 +183,11 @@ fn drive(
     directory: &Path,
     commands: Receiver<Command>,
     updates: &mpsc::Sender<Update>,
+    passes: Option<crate::passes::Passes>,
 ) -> Result<()> {
+    let mut held = std::collections::BTreeSet::new();
+    let mut passes_seen = None;
+    let mut passes_at = Instant::now();
     let period = Duration::from_secs_f64(1.0 / f64::from(HZ));
     let mut next = Instant::now();
     let mut announced = false;
@@ -201,6 +234,17 @@ fn drive(
                     personas = host.personas().clone();
                     let _ = updates.send(Update::Personas(personas.clone()));
                 }
+                if let Some(passes) = &passes {
+                    let generation = passes.generation();
+                    if passes_seen != Some(generation)
+                        || passes_at.elapsed() >= Duration::from_secs(30)
+                    {
+                        let changed = passes_seen != Some(generation);
+                        passes_seen = Some(generation);
+                        passes_at = Instant::now();
+                        hold_passes(host, passes, &mut held, changed);
+                    }
+                }
                 host.step()?;
                 if !recording_failed && let Some(error) = host.runner.recording_error() {
                     recording_failed = true;
@@ -211,6 +255,35 @@ fn drive(
                     next = Instant::now();
                 }
             }
+        }
+    }
+}
+
+/// Hold exactly the live passes; after a change, drop the riders that a
+/// revoked pass let in. Runs at open, at every change and every 30 s (expiry).
+fn hold_passes(
+    host: &mut Host,
+    passes: &crate::passes::Passes,
+    held: &mut std::collections::BTreeSet<peck_session::InviteId>,
+    changed: bool,
+) {
+    let (live, revoked) = passes.wanted(crate::account::unix_now());
+    let (add, remove) = crate::passes::plan(held, &live);
+    for (id, secret) in add {
+        match host.hold_invite(secret) {
+            Ok(_) => {
+                held.insert(id);
+            }
+            Err(e) => eprintln!("passes: couldn't hold pass {}: {e}", crate::passes::id_hex(id)),
+        }
+    }
+    for id in remove {
+        held.remove(&id);
+        host.drop_invite(id, revoked.contains(&id));
+    }
+    if changed {
+        for id in revoked {
+            host.drop_invite(id, true);
         }
     }
 }

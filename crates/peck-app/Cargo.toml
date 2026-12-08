@@ -6,6 +6,7 @@ edition.workspace = true
 peck-session = { path = "../peck-session" }
 character-render.workspace = true
 fray-net.workspace = true
+fray-keep.workspace = true
 decented-signet.workspace = true
 nostr.workspace = true
 qrcode = { version = "0.14", default-features = false }

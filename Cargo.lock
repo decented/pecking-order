@@ -3391,6 +3391,7 @@ dependencies = [
  "egui",
  "egui-wgpu",
  "egui-winit",
+ "fray-keep",
  "fray-net",
  "futures-util",
  "gif",
