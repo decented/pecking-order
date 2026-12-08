@@ -1776,9 +1776,16 @@ impl Scene {
             });
             // Nose to a wall, the saddle eye leans back and up off it, so the
             // view shows the wall and its top rather than a slab of texture.
-            if !cinematic && s.own.hp > 0 && s.own.dead == 0 && s.own.kit.foot_ticks == 0 {
-                let (back, lift) =
-                    crate::wall_wedge::clearance(s.arena.map, s.own.eye(), aim.yaw);
+            // On foot the eye steps back a little, without rising.
+            if !cinematic && s.own.hp > 0 && s.own.dead == 0 {
+                let (back, lift) = if s.own.kit.foot_ticks == 0 {
+                    crate::wall_wedge::clearance(s.arena.map, s.own.eye(), aim.yaw)
+                } else {
+                    (
+                        crate::wall_wedge::foot_clearance(s.arena.map, s.own.eye(), aim.yaw),
+                        0.,
+                    )
+                };
                 let ahead = graphics(
                     Input {
                         yaw: aim.yaw,
