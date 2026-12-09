@@ -106,7 +106,8 @@ pub fn choice_cue(choice: Choice) -> Option<UiCue> {
         | LobbyGuestPass
         | PublicRoom(_)
         | QuickPlay
-        | HostPublic => UiCue::Confirm,
+        | HostPublic
+        | DownloadUpdate => UiCue::Confirm,
     })
 }
 
@@ -333,6 +334,7 @@ mod tests {
             QuickPlay,
             HostPublic,
             ListPublicly(true),
+            DownloadUpdate,
             Home,
             Rematch,
         ]

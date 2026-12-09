@@ -8,7 +8,7 @@
 //! joining a listed room is a join by code, which needs a sign-in.
 
 use crate::{presence, ui};
-use peck_session::public_rooms::{Browser, Listed, PublicRoom};
+use peck_session::public_rooms::{Browser, Listed, NewerRoom, PublicRoom};
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
@@ -67,6 +67,19 @@ impl Public {
             .unwrap_or_default()
     }
 
+    /// Rooms listed on newer rules: shown greyed, never joined.
+    pub fn newer(&self, unix: u64) -> Vec<NewerRoom> {
+        self.browser
+            .as_ref()
+            .map(|b| b.newer(unix))
+            .unwrap_or_default()
+    }
+
+    /// The builds those rooms need: what tells the game a newer one is out.
+    pub fn newer_builds(&self, unix: u64) -> Vec<String> {
+        self.newer(unix).into_iter().map(|r| r.build).collect()
+    }
+
     /// The code of the room at `i` in the list, or of the fullest room.
     pub fn code(&self, i: Option<usize>, unix: u64) -> Option<String> {
         let rooms = self.rooms(unix);
@@ -88,6 +101,7 @@ impl Public {
                     build: r.ad.build,
                 })
                 .collect(),
+            newer: self.newer(unix).iter().map(NewerRoom::row).collect(),
             relays: self.browser.as_ref().map(Browser::relays),
             signed_out: !online,
             listed,

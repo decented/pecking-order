@@ -55,6 +55,7 @@ mod spring_return;
 mod steering;
 mod ui;
 mod ui_sound;
+mod update;
 mod viewer;
 mod wall_wedge;
 use controls::BindingEdit;
@@ -512,6 +513,8 @@ struct GameApp {
     played_recorded: bool,
     /// Friends, My Keeps and this player's own Keep passes.
     social: social::Social,
+    /// "Check for new versions": once a session, only while it is on.
+    update_check: update::Check,
     /// QA: `PECK_INPUT_SCRIPT` drives player 1 and takes pictures on events.
     script: Option<autopilot::Script>,
     /// Sound follows the output device (see `audio_follow`).
@@ -696,6 +699,7 @@ impl GameApp {
             loss_window: Default::default(),
             played_recorded: false,
             social: social::Social::open(&data_dir()),
+            update_check: Default::default(),
             script,
             audio_follow: Default::default(),
             audio_notice: None,
@@ -2207,6 +2211,11 @@ impl GameApp {
             | Choice::ListPublicly(_) => {
                 return self.choose_public(opt);
             }
+            Choice::DownloadUpdate => {
+                if let Err(e) = account::open_url(update::RELEASE_PAGE) {
+                    self.status = e;
+                }
+            }
             Choice::NewGuestPass | Choice::LobbyGuestPass => {
                 match self.social.passes.new_guest(
                     "",
@@ -3320,12 +3329,52 @@ impl GameApp {
             Err(e) => crate::diag!("keeps: couldn't save {}: {e}", keeps::describe(&host_key)),
         }
     }
+    /// Keep the highest build seen: named by a room listed on newer rules,
+    /// or by the opt-in update check. Home's chip follows it.
+    fn note_newer_builds(&mut self) {
+        let mut heard = self.social.public.newer_builds(account::unix_now());
+        if let Some(latest) = self
+            .update_check
+            .tick(self.settings.check_updates, || update::GitHub)
+        {
+            heard.push(latest);
+        }
+        let mut changed = false;
+        for build in heard {
+            let seen = &self.settings.newest_seen;
+            if update::newer(update::THIS, &build)
+                && (update::parse(seen).is_none() || update::newer(seen, &build))
+            {
+                self.settings.newest_seen = build;
+                changed = true;
+            }
+        }
+        if changed {
+            self.save();
+        }
+    }
+    /// Another launch asked for this window: bring it to the front.
+    fn raise_window(&self) {
+        if let Some(d) = &self.display {
+            d.window.set_minimized(false);
+            d.window.set_visible(true);
+            d.window.focus_window();
+            d.window
+                .request_user_attention(Some(winit::window::UserAttentionType::Informational));
+        }
+        self.request_redraw();
+    }
     /// A link another launch handed over, or one that waited for a match to end.
     fn open_forwarded_link(&mut self) {
         if self.social.inbox_at.elapsed() >= std::time::Duration::from_secs(1) {
             self.social.inbox_at = Instant::now();
-            if let Some(link) = social::take_forwarded(&data_dir()) {
-                self.social.pending_link = Some(link);
+            match social::take_forwarded(&data_dir()) {
+                Some(social::Forwarded::Link(link)) => {
+                    self.social.pending_link = Some(link);
+                    self.raise_window();
+                }
+                Some(social::Forwarded::Raise) => self.raise_window(),
+                None => {}
             }
         }
         if matches!(
@@ -3807,6 +3856,7 @@ impl GameApp {
         self.social
             .public
             .tick(listing, Instant::now(), account::unix_now());
+        self.note_newer_builds();
         self.open_forwarded_link();
         if self.page == Page::Waiting && self.view().is_some_and(|v| v.latest.is_some()) {
             self.set_page(Page::Play);
@@ -5020,6 +5070,11 @@ impl GameApp {
                 .map(|(text, at)| (text.as_str(), audio_age - at))
                 .filter(|(_, age)| *age < ui::AUDIO_SECONDS),
         };
+        let update_notice = update::notice(&self.settings.newest_seen);
+        let search_secs = match &self.link {
+            Some(Link::Search(search)) => search.searching_for().as_secs_f32(),
+            _ => 0.,
+        };
         let mut choice = None;
         let output = d.ctx.run_ui(raw, |u| {
             choice = ui::paint_in(
@@ -5082,6 +5137,8 @@ impl GameApp {
                     lobby_rider,
                     room_rules,
                     searching: matches!(self.link, Some(Link::Search(_))),
+                    search_secs,
+                    update: update_notice.as_ref(),
                     debug: info.clone(),
                     scores: &scores,
                     kills: &kills,
@@ -5843,7 +5900,13 @@ fn main() -> Result<()> {
     }
     match args.get(1).map(String::as_str) {
         None => {
-            first_instance();
+            // A second plain launch (a double-clicked icon, a pinned entry
+            // clicked again): bring the open window forward instead.
+            if !first_instance() {
+                social::forward_raise(&data_dir())?;
+                println!("Pecking Order is already open");
+                return Ok(());
+            }
         }
         Some(
             "--practice" | "--target-practice" | "--gallery" | "--gorge" | "--narrows" | "--daily"

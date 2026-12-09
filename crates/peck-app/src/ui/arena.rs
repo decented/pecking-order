@@ -311,11 +311,14 @@ pub(super) fn arena_menu(
             }
         }
         let seats = format!("Up to {people} riders");
-        p.text(268., base + chips_y + 6., 14., &seats, INK, false);
+        p.text_in((268., base + chips_y - 1., 96.), 13., &seats, INK, false);
+        // Guests need this very version: say which it is.
+        let version = format!("Version {}", crate::update::THIS);
+        p.text_in((268., base + chips_y + 15., 96.), 12., &version, INK, false);
         p.accessible_label(
             p.rect(268., base + chips_y, 96., 28.),
             egui::Id::new("host seats"),
-            &seats,
+            &format!("{seats}. Guests need {version}, the same as yours."),
         );
     }
     let action = if hosting && m.settings.lan_online {

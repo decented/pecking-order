@@ -231,6 +231,11 @@ pub(super) fn race_program(
     if progress::challenges_panel(p, screen, m.settings, m.now) {
         selected = Some(Choice::ServiceRecord);
     }
+    if let Some(notice) = m.update
+        && update_chip(p, notice)
+    {
+        selected = Some(Choice::DownloadUpdate);
+    }
     if p.fullscreen_button(screen, m.settings) {
         selected = Some(Choice::Fullscreen);
     }
@@ -248,6 +253,58 @@ pub(super) fn race_program(
         p.announce(bounds, egui::Id::new("programme status"), m.status);
     }
     selected
+}
+
+/// Home's quiet "a newer version is out" chip, over the art at the top left.
+/// Its Download opens the release page; an apt install is told to run its
+/// software updates instead. True when Download is pressed.
+fn update_chip(p: &mut Panel<'_>, notice: &crate::update::Notice) -> bool {
+    let (x, y, w) = (406., 18., 330.);
+    let title = format!("Pecking Order {} is out", notice.version);
+    let h = if notice.apt { 52. } else { 40. };
+    p.ui.painter().rect_filled(p.rect(x, y, w, h), 3., INK);
+    if notice.apt {
+        p.text_in((x + 12., y + 6., w - 24.), 16., &title, MINT, true);
+        p.text_in(
+            (x + 12., y + 29., w - 24.),
+            13.,
+            "Run your software updates to get it.",
+            PAPER,
+            false,
+        );
+        p.announce(
+            p.rect(x, y, w, h),
+            egui::Id::new("update chip"),
+            &format!("{title}. Run your software updates to get it."),
+        );
+        return false;
+    }
+    let button_w = 104.;
+    p.text_in(
+        (x + 12., y + 9., w - button_w - 30.),
+        16.,
+        &title,
+        MINT,
+        true,
+    );
+    p.announce(
+        p.rect(x, y, w - button_w - 18., h),
+        egui::Id::new("update chip"),
+        &title,
+    );
+    let download = p.small_button(
+        egui::Id::new("update download"),
+        x + w - button_w - 7.,
+        y + 7.,
+        button_w,
+        "Download",
+        true,
+    );
+    accessible_name(
+        download.clone(),
+        &format!("Download Pecking Order {}", notice.version),
+    );
+    download.clicked()
 }
 
 /// The Home rows' label size, when it fits.

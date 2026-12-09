@@ -120,6 +120,7 @@ fn draw(page: &mut Fixture, (w, h): (f32, f32)) -> Drawn {
         difficulty: 2,
     });
     TEST_ROOM_RULES.with(|r| r.set(guest_rules));
+    version_help(&page.name);
     let blank = ctx.load_texture(
         "blank",
         egui::ColorImage::new([1, 1], vec![INK]),
@@ -132,6 +133,7 @@ fn draw(page: &mut Fixture, (w, h): (f32, f32)) -> Drawn {
     paint_page(&ctx, screen, &mut page.shot, &blank);
     let out = paint_page(&ctx, screen, &mut page.shot, &blank);
     TEST_ROOM_RULES.with(|r| r.set(None));
+    version_help("");
     TEST_REPLAYS.with(|r| *r.borrow_mut() = Default::default());
     let mut texts = Vec::new();
     for clipped in &out.shapes {
@@ -157,6 +159,31 @@ fn draw(page: &mut Fixture, (w, h): (f32, f32)) -> Drawn {
             .collect()
     });
     Drawn { texts, controls }
+}
+
+/// Round 17's version help, by fixture name: Join a match after the search
+/// has heard nothing for 9 s (with the Windows firewall line), and Home with
+/// the update chip (download, or the apt install's line).
+pub(super) fn version_help(name: &str) {
+    let help = name.starts_with("join-empty-help");
+    TEST_SEARCH_SECS.with(|c| c.set(help.then_some(9.)));
+    TEST_WINDOWS_HELP.with(|c| c.set(help));
+    TEST_UPDATE.with(|u| {
+        *u.borrow_mut() = name
+            .starts_with("home-update-chip")
+            .then(|| crate::update::Notice {
+                version: "0.9.60".into(),
+                apt: name.ends_with("-apt"),
+            });
+    });
+}
+
+/// Join a match hearing a room listed on newer rules.
+pub(super) fn newer_room() -> AccountView {
+    let mut v = AccountView::default();
+    v.social.public.newer = vec!["Red Gorge · Speed kills · needs 0.9.60".into()];
+    v.social.public.relays = Some((3, 4));
+    v
 }
 
 /// A page to audit, with what it shows.
@@ -274,6 +301,10 @@ fn pages() -> Vec<Fixture> {
         fixture("controls", Page::Controls, AccountView::default()),
         fixture("join", Page::Join, AccountView::default()),
         fixture("join-friends-rooms", Page::Join, open()),
+        fixture("join-empty-help", Page::Join, AccountView::default()),
+        fixture("join-newer-room", Page::Join, newer_room()),
+        fixture("home-update-chip", Page::Home, AccountView::default()),
+        fixture("home-update-chip-apt", Page::Home, AccountView::default()),
         fixture("account-signed-out", Page::Account, AccountView::default()),
         fixture("account-signed-in", Page::Account, view()),
         fixture("contacts", Page::Contacts, view()),
@@ -571,6 +602,69 @@ fn the_audit_catches_a_chip_pushed_into_the_host_button() {
             .any(|f| f.contains("LAN only") && f.contains("overlaps")),
         "{faults:?}"
     );
+}
+
+/// Round 17: the Join help names this build, the newer room is greyed with
+/// no Join, and Home's chip offers Download (or, from apt, the updates).
+#[test]
+fn version_help_shows_where_it_should() {
+    let texts = |f: &mut Fixture| -> Vec<String> {
+        draw(f, (1280., 720.))
+            .texts
+            .into_iter()
+            .map(|t| t.text)
+            .collect()
+    };
+    let mut help = fixture("join-empty-help", Page::Join, AccountView::default());
+    let shown = texts(&mut help);
+    let mine = format!("you have {}", crate::update::THIS);
+    assert!(shown.iter().any(|t| t.contains(&mine)), "{shown:?}");
+    assert!(
+        shown.iter().any(|t| t.contains("Windows Firewall")),
+        "{shown:?}"
+    );
+    let mut early = fixture("join", Page::Join, AccountView::default());
+    TEST_SEARCH_SECS.with(|c| c.set(Some(3.)));
+    let ctx_free = draw(&mut early, (1280., 720.));
+    TEST_SEARCH_SECS.with(|c| c.set(None));
+    assert!(
+        !ctx_free
+            .texts
+            .iter()
+            .any(|t| t.text.contains("Same network"))
+    );
+    let mut newer = fixture("join-newer-room", Page::Join, newer_room());
+    let drawn = draw(&mut newer, (1280., 720.));
+    assert!(drawn.texts.iter().any(|t| t.text.contains("needs 0.9.60")));
+    assert!(
+        !drawn.controls.iter().any(|c| c.label.contains("Red Gorge")),
+        "no Join for a newer room"
+    );
+    let mut chip = fixture("home-update-chip", Page::Home, AccountView::default());
+    let drawn = draw(&mut chip, (1280., 720.));
+    assert!(
+        drawn
+            .texts
+            .iter()
+            .any(|t| t.text == "Pecking Order 0.9.60 is out")
+    );
+    assert!(
+        drawn
+            .controls
+            .iter()
+            .any(|c| c.label == "Download Pecking Order 0.9.60")
+    );
+    let mut apt = fixture("home-update-chip-apt", Page::Home, AccountView::default());
+    let drawn = draw(&mut apt, (1280., 720.));
+    assert!(
+        drawn
+            .texts
+            .iter()
+            .any(|t| t.text.contains("software updates"))
+    );
+    assert!(!drawn.controls.iter().any(|c| c.label.contains("Download")));
+    let mut home = fixture("home", Page::Home, AccountView::default());
+    assert!(!texts(&mut home).iter().any(|t| t.contains(" is out")));
 }
 
 #[test]

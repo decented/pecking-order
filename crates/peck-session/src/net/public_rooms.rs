@@ -25,8 +25,13 @@
 //! ["mode", "Speed kills"]
 //! ["seats", "<riders>", "<seats>"]
 //! ["build", "0.9.59"]
-//! ["rules", "60"]               the rules VERSION; other versions are hidden
+//! ["rules", "60"]               the rules VERSION; older versions are hidden
 //! ```
+//!
+//! A listing for newer rules can't be joined (its code is salted with the
+//! newer app tag), but it is kept, without its code, as a [`NewerRoom`]: Join
+//! a match shows it greyed, "needs 0.9.60", and the game learns a newer build
+//! is out.
 //!
 //! **What it shares.** Only what a room code already gives anyone who has it,
 //! plus the arena, the mode, the riders and the build. It is signed by a
@@ -183,10 +188,37 @@ fn deletion_event(keys: &Keys, d: &str, created: u64) -> Result<Event> {
     )
 }
 
+/// A listed room on newer rules: shown, not joinable. It carries no code.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct NewerRoom {
+    pub arena: String,
+    pub mode: String,
+    /// The host's build, as `0.9.60`: what a joiner would need.
+    pub build: String,
+}
+
+impl NewerRoom {
+    /// The row Join a match shows: "Red Gorge · Speed kills · needs 0.9.60".
+    pub fn row(&self) -> String {
+        format!("{} · {} · needs {}", self.arena, self.mode, self.build)
+    }
+}
+
+/// A build named the way releases are: three numbers, as `0.9.60`.
+fn release_build(text: &str) -> bool {
+    let parts: Vec<&str> = text.split('.').collect();
+    parts.len() == 3
+        && parts
+            .iter()
+            .all(|p| !p.is_empty() && p.len() <= 4 && p.bytes().all(|b| b.is_ascii_digit()))
+}
+
 /// One listing as read.
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum Heard {
     Open(RoomAd),
+    /// Open, on newer rules than these.
+    Newer(NewerRoom),
     Closed,
 }
 
@@ -226,6 +258,19 @@ fn read(ev: &Event, now: u64) -> Option<((nostr::PublicKey, String), u64, u64, H
         "closed" => Heard::Closed,
         "open" => {
             let rules = first("rules")?.parse::<u8>().ok()?;
+            if rules > VERSION {
+                let build = plain(first("build")?)?;
+                if !release_build(&build) {
+                    return None;
+                }
+                let newer = Heard::Newer(NewerRoom {
+                    arena: plain(first("arena")?)?,
+                    mode: plain(first("mode")?)?,
+                    build,
+                });
+                ev.verify().ok()?;
+                return Some(((ev.pubkey, d.to_owned()), created, expires, newer));
+            }
             if rules != VERSION {
                 return None;
             }
@@ -512,6 +557,28 @@ impl Browser {
         out
     }
 
+    /// Rooms listed on newer rules at `unix`: shown greyed, never joined.
+    /// Newest build first, then by arena.
+    pub fn newer(&self, unix: u64) -> Vec<NewerRoom> {
+        let mut out: Vec<NewerRoom> = self
+            .rooms
+            .values()
+            .filter(|e| e.expires > unix)
+            .filter_map(|e| match &e.heard {
+                Heard::Newer(room) => Some(room.clone()),
+                _ => None,
+            })
+            .collect();
+        let key = |b: &str| -> Vec<u32> { b.split('.').filter_map(|p| p.parse().ok()).collect() };
+        out.sort_by(|a, b| {
+            key(&b.build)
+                .cmp(&key(&a.build))
+                .then(a.arena.cmp(&b.arena))
+                .then(a.mode.cmp(&b.mode))
+        });
+        out
+    }
+
     /// Quick play: the fullest room open to join.
     pub fn quick_play(&self, unix: u64) -> Option<PublicRoom> {
         self.rooms(unix).into_iter().next()
@@ -782,6 +849,50 @@ mod tests {
         let rooms = browser.rooms(T0);
         assert_eq!(rooms.len(), 1, "{rooms:?}");
         assert_eq!(rooms[0].ad, ok);
+        // Quick play never offers the newer room's code.
+        assert_eq!(browser.quick_play(T0).map(|r| r.ad.code), Some(ok.code));
+    }
+
+    /// A listing on newer rules is kept as `Heard::Newer`, with its build
+    /// and without its code: shown greyed, never joined. A made-up build
+    /// isn't kept.
+    #[test]
+    fn a_newer_rules_listing_is_heard_as_newer() {
+        let keys = Keys::generate();
+        let mut newer = ad(1, 16, "KMTRWX");
+        newer.arena = "Red Gorge".into();
+        newer.rules = VERSION + 1;
+        newer.build = "0.9.60".into();
+        let ev = ad_event(&keys, "n", &newer, T0).unwrap();
+        let (_, _, _, heard) = read(&ev, T0).unwrap();
+        assert_eq!(
+            heard,
+            Heard::Newer(NewerRoom {
+                arena: "Red Gorge".into(),
+                mode: "Speed kills".into(),
+                build: "0.9.60".into(),
+            })
+        );
+        let mut odd = newer.clone();
+        odd.build = "latest!".into();
+        let ev = ad_event(&keys, "o", &odd, T0).unwrap();
+        assert_eq!(read(&ev, T0), None);
+        let hub = FakeRelayHub::new();
+        let relay = hub.client();
+        let mut browser = Browser::new(Box::new(hub.client()));
+        relay
+            .publish(&ad_event(&keys, "n", &newer, T0).unwrap())
+            .unwrap();
+        browser.poll(T0);
+        assert!(browser.rooms(T0).is_empty());
+        assert_eq!(browser.quick_play(T0), None);
+        let shown = browser.newer(T0);
+        assert_eq!(shown.len(), 1);
+        assert_eq!(shown[0].row(), "Red Gorge · Speed kills · needs 0.9.60");
+        assert!(
+            browser.newer(T0 + LIFETIME).is_empty(),
+            "runs out like any listing"
+        );
     }
 
     /// Quick play takes the fullest of the rooms open to join.

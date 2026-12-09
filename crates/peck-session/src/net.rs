@@ -1432,7 +1432,11 @@ impl Client {
                             "Couldn’t reach any relay. Check the internet connection, or choose other relays in Settings, under Relays.".into()
                         }
                         net::FailReason::NoAnswer => {
-                            "No room answered that code. Check it with the host: a code changes when its room closes.".into()
+                            format!(
+                                "No room answered that code. Check it with the host: a code changes when its room closes. Codes only work between the same version (you have {}).",
+                                env!("CARGO_PKG_VERSION")
+                            )
+                            .into()
                         }
                         net::FailReason::RoomFull => "Room full: no seat is free.".into(),
                         net::FailReason::RoomClosed => {
@@ -1511,6 +1515,7 @@ pub struct Browse {
     browser: net::LanBrowser,
     cfg: net::NetConfig,
     id: net::Identity,
+    started: Instant,
 }
 impl Browse {
     pub fn new(path: &Path) -> Result<Self> {
@@ -1525,7 +1530,12 @@ impl Browse {
             browser,
             cfg,
             id: net::Identity::ephemeral(),
+            started: Instant::now(),
         })
+    }
+    /// How long this search has been listening.
+    pub fn searching_for(&self) -> Duration {
+        self.started.elapsed()
     }
     /// Join LAN rooms as `identity` (a signed-in player) from now on.
     pub fn with_identity(mut self, identity: Identity) -> Self {
