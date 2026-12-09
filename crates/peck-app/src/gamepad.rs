@@ -293,7 +293,7 @@ pub const BUTTONS: [Button; 14] = [
     Button::Select,
 ];
 
-#[derive(Clone, serde::Serialize)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
 #[serde(transparent)]
 pub struct Bindings([Button; ACTIONS.len()]);
 

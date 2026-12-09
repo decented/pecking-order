@@ -317,7 +317,15 @@ pub(super) fn advanced_options(
                     u,
                     scale,
                     &mut settings.invert_y,
-                    "Invert vertical aim",
+                    "Invert vertical aim (mouse)",
+                    true,
+                    look,
+                );
+                toggle(
+                    u,
+                    scale,
+                    &mut settings.pad_invert_y,
+                    "Invert vertical aim (controller)",
                     true,
                     look,
                 );

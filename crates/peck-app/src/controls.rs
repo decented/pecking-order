@@ -76,6 +76,84 @@ impl Latches {
     }
 }
 
+/// One controller player's own settings: player 1's are spread over
+/// [`crate::ui::Settings`] ([`crate::ui::Settings::pad_controls`]); each couch
+/// guest's are one of these, in their slot of `guest_controls`. They change
+/// only how this machine reads the pad: the input sent is the same kind.
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
+pub struct PadControls {
+    /// The look stick's vertical aim, inverted.
+    pub invert_y: bool,
+    /// Stick aim sensitivity, 0.2 to 3.
+    pub sensitivity: f32,
+    /// Aim assist: slowdown and follow on a visible rival.
+    pub aim_assist: bool,
+    /// Breakaway steering.
+    pub steering: crate::steering::Scheme,
+    /// How firmly an idle Breakaway view drifts back to the bird's line.
+    pub drift: crate::steering::Drift,
+    /// A bit per entry in [`KEYS`] for the actions set to toggle, not hold
+    /// (only [`TOGGLEABLE`] count).
+    pub toggles: u32,
+    /// Cruise: a tap of Run forward keeps running until Run backward.
+    pub cruise: bool,
+    /// The pad's buttons.
+    pub bindings: crate::gamepad::Bindings,
+}
+
+impl Default for PadControls {
+    fn default() -> Self {
+        Self {
+            invert_y: false,
+            sensitivity: 1.,
+            aim_assist: true,
+            steering: Default::default(),
+            drift: Default::default(),
+            toggles: 0,
+            cruise: false,
+            bindings: Default::default(),
+        }
+    }
+}
+
+impl PadControls {
+    /// The hold-or-toggle choices this player's presses apply.
+    pub fn latches(&self) -> Latches {
+        let toggleable = TOGGLEABLE
+            .iter()
+            .fold(0, |mask, &index| mask | (1 << index));
+        Latches {
+            toggles: self.toggles & toggleable,
+            cruise: self.cruise,
+        }
+    }
+    /// 1 for the standard stick, -1 inverted.
+    pub fn pitch_sign(&self) -> f32 {
+        if self.invert_y { -1. } else { 1. }
+    }
+    /// Turn this player's look stick into aim for one tick of `dt`.
+    pub fn aim(
+        &self,
+        assist: &mut crate::aim_assist::Assist,
+        look: glam::Vec2,
+        (yaw, pitch): (&mut f32, &mut f32),
+        targets: &[crate::aim_assist::Target],
+        dt: f32,
+    ) {
+        assist.step(
+            look,
+            yaw,
+            pitch,
+            targets,
+            self.sensitivity,
+            self.pitch_sign(),
+            self.aim_assist,
+            dt,
+        );
+    }
+}
+
 /// How a sustained action is worked, for the words that teach it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Press {

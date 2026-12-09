@@ -14,6 +14,7 @@ const LOW_HEALTH: i16 = 30;
 mod breakaway_hud;
 mod cake_hud;
 mod gallery_hud;
+mod guest_sheet;
 #[cfg(test)]
 pub(crate) mod hud_audit;
 mod hurt;
@@ -27,6 +28,7 @@ mod progress;
 mod replay_hud;
 mod run_hud;
 mod split_hud;
+pub use guest_sheet::{GuestSheet, paint_guest_sheets};
 pub use notify::{AUDIO_SECONDS, SystemNotices};
 pub use split_hud::{GuestHud, paint_guests, paint_in, paint_split_hint, split_parts};
 mod service;
@@ -555,7 +557,10 @@ pub struct Settings {
     pub brightness: f32,
     pub shake: f32,
     pub accessibility: Accessibility,
+    /// The mouse's vertical aim, inverted.
     pub invert_y: bool,
+    /// Player 1's look stick's vertical aim, inverted: apart from the mouse's.
+    pub pad_invert_y: bool,
     pub output: u8,
     pub map: peck_session::ArenaId,
     pub livery: u64,
@@ -591,6 +596,13 @@ pub struct Settings {
     pub controller_sensitivity: f32,
     pub controller_bindings: crate::gamepad::Bindings,
     pub controller_sticks: crate::gamepad::Sticks,
+    /// Couch players 2 to 4's own controller settings, by slot. A profile
+    /// from before them starts each as a copy of player 1's (see
+    /// [`Settings::migrate`]).
+    pub guest_controls: [crate::controls::PadControls; 3],
+    /// 0 in a profile from before `pad_invert_y` and `guest_controls`.
+    #[serde(default)]
+    pub controls_version: u8,
     #[serde(skip)]
     pub controller_active: bool,
     pub fov: f32,
@@ -682,6 +694,7 @@ impl Default for Settings {
             shake: 0.25,
             accessibility: Accessibility::default(),
             invert_y: false,
+            pad_invert_y: false,
             output: 0,
             map: Default::default(),
             livery: 0,
@@ -710,6 +723,8 @@ impl Default for Settings {
             controller_sensitivity: 1.,
             controller_bindings: Default::default(),
             controller_sticks: Default::default(),
+            guest_controls: Default::default(),
+            controls_version: CONTROLS_VERSION,
             controller_active: false,
             fov: 78.,
             bots: 7,
@@ -737,6 +752,9 @@ impl Default for Settings {
         }
     }
 }
+/// The profile's controller settings layout: 1 split the pad's invert from
+/// the mouse's and gave each couch guest their own.
+const CONTROLS_VERSION: u8 = 1;
 fn frame_cap_unset(cap: &u16) -> bool {
     *cap == 0
 }
@@ -754,6 +772,23 @@ impl Settings {
         if self.cap == 0 {
             self.cap = display_cap(refresh_millihertz);
         }
+    }
+    /// Player 1's controller settings, gathered as a guest's are kept.
+    pub fn pad_controls(&self) -> crate::controls::PadControls {
+        crate::controls::PadControls {
+            invert_y: self.pad_invert_y,
+            sensitivity: self.controller_sensitivity,
+            aim_assist: self.aim_assist,
+            steering: self.steering,
+            drift: self.drift,
+            toggles: self.accessibility.toggles,
+            cruise: self.accessibility.cruise,
+            bindings: self.controller_bindings.clone(),
+        }
+    }
+    /// Couch player `slot + 2`'s controller settings.
+    pub fn guest_pad(&self, slot: usize) -> &crate::controls::PadControls {
+        &self.guest_controls[slot.min(2)]
     }
     /// The local rider name, cleaned, when one is set.
     pub fn local_name(&self) -> Option<String> {
@@ -818,6 +853,15 @@ impl Settings {
             self.best_range_ticks,
             self.best_lap,
         );
+        // Before each couch guest had their own controller settings, all of
+        // them used player 1's, and one invert served mouse and pad: each
+        // starts from what they had.
+        if self.controls_version < CONTROLS_VERSION {
+            self.pad_invert_y = self.invert_y;
+            let p1 = self.pad_controls();
+            self.guest_controls = std::array::from_fn(|_| p1.clone());
+            self.controls_version = CONTROLS_VERSION;
+        }
         // A rider who already has matches behind them is not met with the offer.
         if self.matches > 0 {
             self.training.offered = true;
@@ -9304,6 +9348,74 @@ mod race_hud_tests {
         assert!(!loaded.house_rules(false));
     }
 
+    /// Round 18: P1 and P2 push the look stick the same way; P2 plays
+    /// inverted and P1 doesn't, so their pitch goes opposite ways.
+    #[test]
+    fn p1_and_an_inverted_p2_pitch_opposite_ways_from_the_same_stick() {
+        let mut settings = Settings::default();
+        settings.guest_controls[0].invert_y = true;
+        let stick = glam::vec2(0., 0.8);
+        let pitch_of = |pad: &crate::controls::PadControls| {
+            let (mut yaw, mut pitch) = (0., 0.);
+            let mut assist = crate::aim_assist::Assist::default();
+            for _ in 0..10 {
+                pad.aim(&mut assist, stick, (&mut yaw, &mut pitch), &[], 1. / 60.);
+            }
+            pitch
+        };
+        let p1 = pitch_of(&settings.pad_controls());
+        let p2 = pitch_of(settings.guest_pad(0));
+        assert!(p1.abs() > 0.01, "the stick moved P1's aim: {p1}");
+        assert!((p1 + p2).abs() < 1e-5, "P1 {p1}, P2 {p2}");
+        // P3 was left alone: as P1.
+        assert_eq!(pitch_of(settings.guest_pad(1)), p1);
+        // The mouse's invert is apart from the pad's.
+        settings.invert_y = true;
+        assert_eq!(pitch_of(&settings.pad_controls()), p1);
+        settings.pad_invert_y = true;
+        assert_eq!(pitch_of(&settings.pad_controls()), p2);
+    }
+
+    /// Round 18: an older profile, from before each couch guest had their
+    /// own controller settings, loads with every slot equal to player 1's,
+    /// and the pad's invert as the one invert was. A new profile keeps its
+    /// slots as they are saved.
+    #[test]
+    fn an_old_profile_gives_each_guest_player_1s_controls_and_new_ones_round_trip() {
+        let old = r#"{"invert_y": true, "controller_sensitivity": 1.6, "aim_assist": false,
+            "steering": "LookToSteer", "drift": "Firm",
+            "accessibility": {"toggles": 65536, "cruise": true},
+            "controller_bindings": ["RightTrigger", "RightTrigger2"]}"#;
+        let mut settings: Settings = serde_json::from_str(old).unwrap();
+        assert_eq!(settings.controls_version, 0);
+        settings.migrate();
+        let p1 = settings.pad_controls();
+        assert!(p1.invert_y && !p1.aim_assist && p1.cruise);
+        assert_eq!(p1.sensitivity, 1.6);
+        assert_eq!(p1.steering, crate::steering::Scheme::LookToSteer);
+        assert_eq!(p1.drift, crate::steering::Drift::Firm);
+        assert_eq!(
+            p1.bindings.button(crate::controls::PRIMARY_FIRE),
+            Some(gilrs::Button::RightTrigger)
+        );
+        for slot in 0..3 {
+            assert_eq!(settings.guest_pad(slot), &p1, "slot {slot}");
+        }
+        // Changed on this build, each slot and the pad's invert stay apart.
+        settings.guest_controls[1].invert_y = false;
+        settings.guest_controls[1].toggles = 0;
+        settings.pad_invert_y = false;
+        let mut loaded: Settings =
+            serde_json::from_slice(&serde_json::to_vec(&settings).unwrap()).unwrap();
+        loaded.migrate();
+        assert!(loaded.invert_y && !loaded.pad_invert_y);
+        assert_eq!(loaded.guest_controls, settings.guest_controls);
+        assert!(!loaded.guest_pad(1).invert_y && loaded.guest_pad(0).invert_y);
+        // A fresh profile: every slot as a fresh player 1.
+        let fresh = Settings::default();
+        assert_eq!(fresh.guest_pad(2), &fresh.pad_controls());
+    }
+
     #[test]
     fn a_v57_standard_profile_gains_the_joust_and_a_joust_off_pick_stays() {
         use peck_session::{ROUND_11_VERSION, SPEED_KILLS_VERSION, Twists};
@@ -9710,6 +9822,9 @@ fn capture_menus(
 thread_local! {
     /// Join a match searching this many seconds (`None`: not searching).
     pub(crate) static TEST_SEARCH_SECS: std::cell::Cell<Option<f32>> = const { std::cell::Cell::new(None) };
+    /// A couch guest's controls sheet, drawn over the whole screen in place
+    /// of the page (as in a player's part).
+    pub(crate) static TEST_GUEST_SHEET: std::cell::RefCell<Option<(GuestSheet, crate::controls::PadControls)>> = const { std::cell::RefCell::new(None) };
     /// Home's update chip.
     pub(crate) static TEST_UPDATE: std::cell::RefCell<Option<crate::update::Notice>> = const { std::cell::RefCell::new(None) };
 }
@@ -9734,6 +9849,20 @@ fn paint_page_with(
     blank: &egui::TextureHandle,
     events: Vec<egui::Event>,
 ) -> egui::FullOutput {
+    if let Some((mut sheet, mut mine)) = TEST_GUEST_SHEET.with(|s| s.borrow().clone()) {
+        let p1 = shot.settings.pad_controls();
+        let text_size = shot.settings.accessibility.text_size;
+        return ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(screen),
+                events,
+                ..Default::default()
+            },
+            |ui| {
+                guest_sheet::paint_sheet(ui, screen, 2, text_size, &mut sheet, &mut mine, &p1);
+            },
+        );
+    }
     let (mut replay_path, mut relay_input, mut bunker_input) =
         (String::new(), String::new(), String::new());
     let mut address = TEST_ADDRESS.with(|a| a.borrow().clone());
