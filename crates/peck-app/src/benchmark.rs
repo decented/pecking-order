@@ -14,9 +14,16 @@ pub fn run(
     high_shadows: bool,
     antialias: bool,
     recommended: bool,
+    software: bool,
 ) -> Result<()> {
-    let ins = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
-    let adapter = pollster::block_on(ins.request_adapter(&Default::default()))?;
+    // WGPU_BACKEND (for example dx12 or vulkan) narrows the backends tried.
+    // `software` asks for the CPU fallback adapter (WARP on Windows, llvmpipe
+    // on Linux), as on a CI runner with no GPU.
+    let ins = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle_from_env());
+    let adapter = pollster::block_on(ins.request_adapter(&wgpu::RequestAdapterOptions {
+        force_fallback_adapter: software,
+        ..Default::default()
+    }))?;
     let info = adapter.get_info();
     let (d, q) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
         required_features: wgpu::Features::TIMESTAMP_QUERY,

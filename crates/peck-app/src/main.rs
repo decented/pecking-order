@@ -5756,8 +5756,12 @@ fn photo_path() -> std::path::PathBuf {
 }
 
 fn main() -> Result<()> {
-    // A panic anywhere writes crash-<time>.txt to the data folder.
-    crash::install(data_dir(), true);
+    // A panic anywhere writes crash-<time>.txt to the data folder. The
+    // benchmark runs from a terminal or CI, where a modal dialog would hang.
+    let benchmark = std::env::args_os()
+        .nth(1)
+        .is_some_and(|arg| arg == "--benchmark");
+    crash::install(data_dir(), !benchmark);
     let mut launch = std::env::args_os().skip(1);
     if launch.next().is_some_and(|arg| arg == "--replay") {
         if launch.next().is_none() || launch.next().is_some() {
@@ -5770,7 +5774,7 @@ fn main() -> Result<()> {
         println!(
             "pecking-order [--practice | --target-practice | --gallery | --gorge | --narrows | --daily | --ride | --skirmish | --host | --join [ADDRESS:PORT TOKEN]]\n\
              pecking-order --replay RECORDING.peck\n\
-             pecking-order --benchmark [SECONDS] [--arena coop|red-gorge|thornwatch] [--bots N] [--1080p] [--scale PERCENT] [--recommended] [--high-shadows] [--antialias]\n\
+             pecking-order --benchmark [SECONDS] [--arena coop|red-gorge|thornwatch] [--bots N] [--1080p] [--scale PERCENT] [--recommended] [--high-shadows] [--antialias] [--software]\n\
              pecking-order --asset-check [DIRECTORY]"
         );
         return Ok(());
@@ -5788,6 +5792,7 @@ fn main() -> Result<()> {
         let mut high_shadows = false;
         let mut antialias = false;
         let mut recommended = false;
+        let mut software = false;
         while let Some(option) = options.next() {
             match option.as_str() {
                 "--arena" => map = options.next().ok_or("Missing arena name")?.parse()?,
@@ -5811,6 +5816,7 @@ fn main() -> Result<()> {
                 "--high-shadows" => high_shadows = true,
                 "--antialias" => antialias = true,
                 "--recommended" => recommended = true,
+                "--software" => software = true,
                 "--1080p" => output = (1920, 1080),
                 _ => return Err(format!("Unknown benchmark option {option}. See --help.").into()),
             }
@@ -5829,6 +5835,7 @@ fn main() -> Result<()> {
             high_shadows,
             antialias,
             recommended,
+            software,
         );
     }
     if args.get(1).is_some_and(|s| s == "--asset-check") {
