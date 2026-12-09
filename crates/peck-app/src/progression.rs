@@ -6,8 +6,8 @@
 //! # XP
 //!
 //! XP is paid once when a match or Cup heat completes (skirmish free-for-all,
-//! Team Frag, a Cup heat or a LAN match). Practice, the movement course and the
-//! firing range pay nothing, and neither does leaving a match early.
+//! Team Frag, a Cup heat or a LAN match). Leaving a match early pays nothing.
+//! The courses pay too, on a smaller scale: see [Courses](#courses).
 //!
 //! | Source | XP |
 //! |---|---|
@@ -42,12 +42,31 @@
 //! week (UTC) by [`selection`]. Progress is saved with the profile and resets
 //! when the week changes. Each pays its XP once.
 //!
+//! # Courses
+//!
+//! The Gallop Gallery, the Gorge Run, The Narrows, the Daily gorge, the
+//! firing range and the movement course each pay when a run ends
+//! ([`CourseSummary`], [`Progress::award_course`]):
+//!
+//! | Source | XP |
+//! |---|---|
+//! | Reaching the finish | +60 |
+//! | A clean run (no crash, no prospector hit) | +40 |
+//! | Beating your ghost (or your best time on the range and the lap) | +50 |
+//! | The first Daily gorge clear of the UTC day | +100 |
+//!
+//! Courses pay at most [`COURSE_DAY_CAP`] a UTC day, so arena matches stay
+//! the main source. Course challenges pay their own reward on top.
+//! At most one of the week's three challenges is a course challenge, and
+//! about two weeks in five have one.
+//!
 //! # Older profiles
 //!
 //! A profile saved before this existed is granted `matches * 100 + frags * 25
 //! + wins * 150` XP once, capped at the level-15 threshold.
 use crate::cup::Standing;
-use peck_session::{ArenaId, KillRecord, Medal, ScoreEntry, Weapon};
+use peck_session::gallery::{Level, RunTwist};
+use peck_session::{ArenaId, GalleryView, KillRecord, Medal, ScoreEntry, Weapon};
 use serde::{Deserialize, Serialize};
 
 pub const COMPLETE_XP: u32 = 100;
@@ -68,6 +87,16 @@ pub const MIGRATE_WIN_XP: u64 = 150;
 pub const MIGRATE_LEVEL_CAP: u8 = 15;
 /// The save-format generation. 0 means no XP has been set up yet.
 const VERSION: u8 = 1;
+/// Course runs: reaching the finish, a clean run, beating your ghost or
+/// best, and the first Daily gorge clear of the day.
+pub const COURSE_FINISH_XP: u32 = 60;
+pub const COURSE_CLEAN_XP: u32 = 40;
+pub const COURSE_BEST_XP: u32 = 50;
+pub const DAILY_XP: u32 = 100;
+/// The most the courses pay in one UTC day.
+pub const COURSE_DAY_CAP: u32 = 300;
+/// The challenge pool generation: 2 added the course challenges.
+const POOL_VERSION: u8 = 2;
 
 pub fn medal_xp(medal: Medal) -> u32 {
     match medal {
@@ -162,6 +191,25 @@ pub enum Rule {
     Speed(u16),
     SilverHeat,
     Heats,
+    /// Reach the finish of a course run: any course (the firing range and
+    /// the movement course included), or this one.
+    CourseClears(Option<ArenaId>),
+    /// Clear the Daily gorge: once a day counts.
+    DailyGorge,
+    /// Beat your ghost on a course.
+    BeatGhost,
+    /// Clear the firing range in under this many seconds.
+    RangeUnder(u16),
+}
+impl Rule {
+    /// Advanced by course runs, not matches.
+    #[cfg(test)]
+    pub const fn course(self) -> bool {
+        matches!(
+            self,
+            Self::CourseClears(_) | Self::DailyGorge | Self::BeatGhost | Self::RangeUnder(_)
+        )
+    }
 }
 #[derive(Clone, Copy, Debug)]
 pub struct Challenge {
@@ -178,9 +226,10 @@ const fn challenge(name: &'static str, goal: u32, xp: u32, rule: Rule) -> Challe
         rule,
     }
 }
-/// Its length stays coprime to 3 (and to [`STRIDE`]) so that the weekly
-/// selection visits every challenge.
-pub const POOL: [Challenge; 22] = [
+/// The arena challenges come first, [`ARENA`] of them: that length stays
+/// coprime to 3 (and to [`STRIDE`]) so that the weekly selection visits
+/// every one. The course challenges follow.
+pub const POOL: [Challenge; ARENA + COURSE] = [
     challenge("Earn 3 Long Shots", 3, 150, Rule::Medal(Medal::LongShot)),
     challenge("Win a Team Frag match", 1, 200, Rule::TeamWins),
     challenge("Reach 35 m/s", 1, 150, Rule::Speed(35)),
@@ -258,7 +307,27 @@ pub const POOL: [Challenge; 22] = [
         150,
         Rule::WeaponFrags(Weapon::Seed),
     ),
+    // The course challenges: at most one a week.
+    challenge("Clear 5 course runs", 5, 150, Rule::CourseClears(None)),
+    challenge("Ride the Daily gorge on 3 days", 3, 200, Rule::DailyGorge),
+    challenge("Beat your ghost twice", 2, 150, Rule::BeatGhost),
+    challenge(
+        "Clear The Narrows twice",
+        2,
+        150,
+        Rule::CourseClears(Some(ArenaId::Narrows)),
+    ),
+    challenge(
+        "Clear the firing range in 60 s",
+        1,
+        125,
+        Rule::RangeUnder(60),
+    ),
 ];
+/// The arena challenges, first in [`POOL`].
+pub const ARENA: usize = 22;
+/// The course challenges, last in [`POOL`].
+pub const COURSE: usize = 5;
 /// Pool positions are visited in steps of this, so a week's three
 /// challenges are not neighbours in the list.
 const STRIDE: usize = 5;
@@ -304,10 +373,20 @@ pub fn iso_week(unix_secs: u64) -> Week {
     (year * 100 + week) as Week
 }
 /// The three challenge indices active in `week`. They are distinct, and the
-/// selection steps through the whole pool as weeks pass.
+/// selection steps through the whole pool as weeks pass. Two weeks in five
+/// the third is a course challenge, never more than one, so the arena
+/// still leads.
 pub fn selection(week: Week) -> [usize; ACTIVE] {
     let count = (week / 100) as usize * 53 + (week % 100) as usize;
-    std::array::from_fn(|k| ((count * ACTIVE + k) * STRIDE) % POOL.len())
+    let mut picks = std::array::from_fn(|k| ((count * ACTIVE + k) * STRIDE) % ARENA);
+    if let Some(course) = course_pick(count) {
+        picks[ACTIVE - 1] = ARENA + course;
+    }
+    picks
+}
+/// The course challenge of a week, by its count: two weeks in five, in turn.
+fn course_pick(count: usize) -> Option<usize> {
+    matches!(count % 5, 0 | 2).then(|| (count / 5 * 2 + count % 5 / 2) % COURSE)
 }
 
 /// Whole days, counting today, before the week's challenges change.
@@ -321,11 +400,47 @@ pub fn now() -> u64 {
         .map_or(0, |elapsed| elapsed.as_secs())
 }
 
+/// The rules a match was played under, as the service record files it.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+pub enum PlayMode {
+    /// The standard rules.
+    #[default]
+    SpeedKills,
+    /// Free-for-all with house rules on.
+    HouseRules,
+    TeamFrag,
+    Cake,
+    CupHeat,
+}
+impl PlayMode {
+    pub const ALL: [Self; 5] = [
+        Self::SpeedKills,
+        Self::HouseRules,
+        Self::TeamFrag,
+        Self::Cake,
+        Self::CupHeat,
+    ];
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::SpeedKills => "Speed kills",
+            Self::HouseRules => "House rules",
+            Self::TeamFrag => "Team Frag",
+            Self::Cake => "King of the Cake",
+            Self::CupHeat => "Cup heat",
+        }
+    }
+}
+
 /// What a finished match gives the progression, from the client's own view
-/// of it.
-#[derive(Clone, Debug)]
+/// of it. While the match runs, a [`MatchSummary::live`] one previews the
+/// week's challenges.
+#[derive(Clone, Debug, Default)]
 pub struct MatchSummary {
     pub arena: ArenaId,
+    pub mode: PlayMode,
+    /// Still being ridden: only what the kill log and the speed say so far
+    /// counts (frags, medals, weapons, speed), never a result.
+    pub live: bool,
     pub cup_heat: bool,
     /// Cup heat only: the total after this heat is at or above silver pace.
     pub silver_pace: bool,
@@ -342,6 +457,11 @@ pub struct MatchSummary {
     pub frag_weapons: Vec<Weapon>,
     pub medals: Vec<(Medal, u32)>,
     pub peak_speed: f32,
+    /// Times the rider was fragged, and the most frags in one life.
+    pub deaths: u32,
+    pub best_streak: u32,
+    /// The character of each rider who fragged this one, in order.
+    pub killed_by: Vec<u8>,
 }
 impl MatchSummary {
     /// The result for rider `me`. `scores` is the final standings.
@@ -365,8 +485,29 @@ impl MatchSummary {
             }
             None => (false, standing.won()),
         };
+        let (mut streak, mut best_streak, mut deaths) = (0, 0, 0);
+        let mut killed_by = Vec::new();
+        for r in records.iter().filter(|r| r.is_frag()) {
+            if r.killer == me && r.victim != me {
+                streak += 1;
+                best_streak = best_streak.max(streak);
+            }
+            if r.victim == me {
+                deaths += 1;
+                streak = 0;
+                if r.killer != me {
+                    killed_by.push(r.killer_rider);
+                }
+            }
+        }
         Some(Self {
             arena,
+            mode: if team_match {
+                PlayMode::TeamFrag
+            } else {
+                PlayMode::SpeedKills
+            },
+            live: false,
             cup_heat: false,
             silver_pace: false,
             credited: 0,
@@ -383,12 +524,21 @@ impl MatchSummary {
                 .collect(),
             medals: peck_session::medal_tally(&peck_session::medals(records, me)),
             peak_speed,
+            deaths,
+            best_streak,
+            killed_by,
         })
+    }
+    /// The same, for a match still being ridden.
+    pub fn live(mut self) -> Self {
+        self.live = true;
+        self
     }
     /// Mark this as a Cup heat. `credited` is what [`crate::cup::Cup::finish`]
     /// had already counted for it.
     pub fn heat(mut self, silver_pace: bool, fresh_frags: u32) -> Self {
         self.cup_heat = true;
+        self.mode = PlayMode::CupHeat;
         self.silver_pace = silver_pace;
         self.credited = self.frags.saturating_sub(fresh_frags);
         self
@@ -454,6 +604,113 @@ impl Breakdown {
     }
 }
 
+/// Which course a run was on.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Course {
+    /// The Gallop Gallery, the Gorge Run or The Narrows (the Daily gorge is
+    /// one of the gorges).
+    Run(ArenaId),
+    /// The firing range.
+    Range,
+    /// The movement course's lap.
+    #[default]
+    Lap,
+}
+impl Course {
+    pub fn title(self) -> &'static str {
+        match self {
+            Self::Run(map) => map.title(),
+            Self::Range => "Firing range",
+            Self::Lap => "Movement course",
+        }
+    }
+}
+
+/// What a finished course run gives the progression.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct CourseSummary {
+    pub course: Course,
+    pub level: Level,
+    pub twist: RunTwist,
+    /// Points on a course run; nothing on the range and the lap.
+    pub score: i32,
+    /// The run's time.
+    pub seconds: f32,
+    /// The run reached the finish (the range: every target down).
+    pub finished: bool,
+    /// Reached the finish with no crash and no prospector hit.
+    pub clean: bool,
+    /// Beat your ghost here (the range and the lap: your best time).
+    pub beat_best: bool,
+    /// This was today's Daily gorge.
+    pub daily: bool,
+    /// The run's medal, on a course run that has them.
+    pub medal: Option<peck_session::gallery::Medal>,
+}
+impl CourseSummary {
+    /// A finished course run. `beat_best`: it beat an earlier ghost here;
+    /// `daily`: it was today's Daily gorge.
+    pub fn run(g: &GalleryView, beat_best: bool, daily: bool) -> Self {
+        let finished = g.cleared();
+        Self {
+            course: Course::Run(g.map),
+            level: g.setup.level,
+            twist: g.setup.twist,
+            score: g.score(),
+            seconds: g.elapsed(),
+            finished,
+            clean: finished && g.stats.crashes == 0 && g.stats.innocents == 0,
+            beat_best: finished && beat_best,
+            daily,
+            medal: g.medal(),
+        }
+    }
+    /// The firing range cleared in `ticks`, beating `previous` (0: none yet).
+    pub fn range(ticks: u32, previous: u32) -> Self {
+        Self {
+            course: Course::Range,
+            seconds: ticks as f32 / peck_session::HZ as f32,
+            finished: true,
+            beat_best: previous > 0 && ticks < previous,
+            ..Self::default()
+        }
+    }
+    /// A lap of the movement course in `ticks`, beating `previous` (0: none).
+    pub fn lap(ticks: u32, previous: u32) -> Self {
+        Self {
+            course: Course::Lap,
+            seconds: ticks as f32 / peck_session::HZ as f32,
+            finished: true,
+            beat_best: previous > 0 && ticks < previous,
+            ..Self::default()
+        }
+    }
+}
+
+/// Where a course run's XP came from.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct CourseBreakdown {
+    pub finish: u32,
+    pub clean: u32,
+    pub best: u32,
+    pub daily: u32,
+    /// What the day's cap held back.
+    pub capped: u32,
+    /// The first Daily gorge clear of the day, paid or capped.
+    pub first_daily: bool,
+    /// Whether this beat a ghost or a best time.
+    pub range_or_lap: bool,
+}
+impl CourseBreakdown {
+    /// XP before the day's cap.
+    pub fn earned(&self) -> u32 {
+        self.finish + self.clean + self.best + self.daily
+    }
+    pub fn total(&self) -> u32 {
+        self.earned() - self.capped
+    }
+}
+
 /// Progress made on one challenge by one match.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ChallengeNote {
@@ -470,6 +727,8 @@ pub struct ChallengeNote {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Report {
     pub breakdown: Breakdown,
+    /// A course run's XP, in place of a match's.
+    pub course: Option<CourseBreakdown>,
     pub challenge_xp: u32,
     pub xp_before: u32,
     pub xp_after: u32,
@@ -486,6 +745,50 @@ impl Report {
     }
     pub fn level_after(&self) -> u8 {
         level_of(self.xp_after)
+    }
+    /// The card's lines: what paid, and how much (less than nothing: what
+    /// the day's course cap held back).
+    pub fn items(&self) -> Vec<(String, i64)> {
+        let mut items: Vec<(String, i64)> = Vec::new();
+        let mut push = |label: String, xp: u32| items.push((label, i64::from(xp)));
+        if let Some(c) = &self.course {
+            if c.finish > 0 {
+                push("Run complete".into(), c.finish);
+            }
+            if c.clean > 0 {
+                push("Clean run".into(), c.clean);
+            }
+            if c.best > 0 {
+                let label = if c.range_or_lap {
+                    "Personal best"
+                } else {
+                    "Beat your ghost"
+                };
+                push(label.into(), c.best);
+            }
+            if c.daily > 0 {
+                push("Daily gorge".into(), c.daily);
+            }
+        } else {
+            let b = &self.breakdown;
+            push("Match complete".into(), b.complete);
+            if b.frag_count > 0 {
+                push(format!("Frags ×{}", b.frag_count), b.frags);
+            }
+            if b.medal_count > 0 {
+                push(format!("Medals ×{}", b.medal_count), b.medals);
+            }
+            if b.placing > 0 {
+                push(b.placing_label.to_owned(), b.placing);
+            }
+        }
+        if self.challenge_xp > 0 {
+            push("Challenges".into(), self.challenge_xp);
+        }
+        if let Some(c) = self.course.filter(|c| c.capped > 0) {
+            items.push(("Day's course cap".into(), -i64::from(c.capped)));
+        }
+        items
     }
 }
 
@@ -508,6 +811,15 @@ pub struct Progress {
     pub title: Option<u8>,
     pub week: Week,
     pub slots: [Slot; ACTIVE],
+    /// The challenge pool the slots were saved against: before 2, the third
+    /// slot was never a course challenge.
+    pub pool: u8,
+    /// The UTC day (days since 1970) the course XP below was paid on.
+    pub course_day: u64,
+    pub course_xp: u32,
+    /// The last UTC day the Daily gorge paid its first clear, plus one
+    /// (0: never).
+    pub daily_paid: u64,
 }
 
 /// One active challenge with its progress.
@@ -540,6 +852,22 @@ impl Progress {
         if self.week != week {
             self.week = week;
             self.slots = Default::default();
+        } else if self.pool < POOL_VERSION {
+            // Saved by a build whose third slot was always an arena
+            // challenge: a course challenge there starts afresh.
+            if selection(week)[ACTIVE - 1] >= ARENA {
+                self.slots[ACTIVE - 1] = Slot::default();
+            }
+        }
+        self.pool = POOL_VERSION;
+    }
+    /// Slot `i` as it stands in `week`.
+    fn slot(&self, week: Week, i: usize) -> Slot {
+        let stale = self.pool < POOL_VERSION && i == ACTIVE - 1 && selection(week)[i] >= ARENA;
+        if self.week == week && !stale {
+            self.slots[i]
+        } else {
+            Slot::default()
         }
     }
     /// This week's challenges. A week that has not been entered yet shows no
@@ -549,11 +877,7 @@ impl Progress {
         let picks = selection(week);
         std::array::from_fn(|i| {
             let def = &POOL[picks[i]];
-            let slot = if self.week == week {
-                self.slots[i]
-            } else {
-                Slot::default()
-            };
+            let slot = self.slot(week, i);
             ChallengeView {
                 def,
                 progress: slot.progress.min(def.goal),
@@ -581,12 +905,90 @@ impl Progress {
         self.title = (self.title.map(usize::from) != Some(index)).then_some(index as u8);
     }
 
+    /// The week's challenges as they would stand if the match so far
+    /// (`s`, usually [`MatchSummary::live`]) were awarded now. Nothing is
+    /// changed: [`Progress::award`] stays the only writer.
+    pub fn preview(&self, s: &MatchSummary, now: u64) -> [ChallengeView; ACTIVE] {
+        let mut copy = self.clone();
+        copy.award(s, now);
+        copy.challenges(now)
+    }
+
     /// Pay the XP for a completed match and advance the week's challenges.
     pub fn award(&mut self, s: &MatchSummary, now: u64) -> Report {
         self.version = self.version.max(VERSION);
         self.sync(now);
         let breakdown = Breakdown::for_match(s);
         let xp_before = self.xp;
+        let (notes, challenge_xp) = self.advance(|rule, slot| gain(rule, s, slot));
+        self.xp = self
+            .xp
+            .saturating_add(breakdown.total())
+            .saturating_add(challenge_xp);
+        let new_titles = (titles_open(level_of(xp_before))..titles_open(self.level())).collect();
+        Report {
+            breakdown,
+            course: None,
+            challenge_xp,
+            xp_before,
+            xp_after: self.xp,
+            new_titles,
+            notes,
+        }
+    }
+
+    /// Pay the XP for a finished course run, up to the day's cap, and
+    /// advance the week's course challenge.
+    pub fn award_course(&mut self, c: &CourseSummary, now: u64) -> Report {
+        self.version = self.version.max(VERSION);
+        self.sync(now);
+        let day = now / 86_400;
+        if self.course_day != day {
+            self.course_day = day;
+            self.course_xp = 0;
+        }
+        let mut b = CourseBreakdown {
+            range_or_lap: matches!(c.course, Course::Range | Course::Lap),
+            ..Default::default()
+        };
+        if c.finished {
+            b.finish = COURSE_FINISH_XP;
+            if c.clean {
+                b.clean = COURSE_CLEAN_XP;
+            }
+            if c.beat_best {
+                b.best = COURSE_BEST_XP;
+            }
+            if c.daily && self.daily_paid != day + 1 {
+                self.daily_paid = day + 1;
+                b.daily = DAILY_XP;
+                b.first_daily = true;
+            }
+        }
+        let room = COURSE_DAY_CAP.saturating_sub(self.course_xp);
+        b.capped = b.earned().saturating_sub(room);
+        self.course_xp += b.total();
+        let xp_before = self.xp;
+        let (notes, challenge_xp) = self.advance(|rule, _| course_gain(rule, c, &b));
+        self.xp = self
+            .xp
+            .saturating_add(b.total())
+            .saturating_add(challenge_xp);
+        let new_titles = (titles_open(level_of(xp_before))..titles_open(self.level())).collect();
+        Report {
+            breakdown: Breakdown::default(),
+            course: Some(b),
+            challenge_xp,
+            xp_before,
+            xp_after: self.xp,
+            new_titles,
+            notes,
+        }
+    }
+
+    /// Move each of the week's unpaid challenges by `gain`, and pay those
+    /// completed. Returns the notes and the challenge XP.
+    fn advance(&mut self, gain: impl Fn(Rule, &mut Slot) -> u32) -> (Vec<ChallengeNote>, u32) {
         let picks = selection(self.week);
         let mut notes = Vec::new();
         let mut challenge_xp = 0;
@@ -597,7 +999,7 @@ impl Progress {
                 continue;
             }
             let before = slot.progress.min(def.goal);
-            let gain = gain(def.rule, s, slot);
+            let gain = gain(def.rule, slot);
             slot.progress = before.saturating_add(gain).min(def.goal);
             let moved = slot.progress - before;
             let completed = slot.progress >= def.goal;
@@ -616,19 +1018,44 @@ impl Progress {
                 });
             }
         }
-        self.xp = self
-            .xp
-            .saturating_add(breakdown.total())
-            .saturating_add(challenge_xp);
-        let new_titles = (titles_open(level_of(xp_before))..titles_open(self.level())).collect();
-        Report {
-            breakdown,
-            challenge_xp,
-            xp_before,
-            xp_after: self.xp,
-            new_titles,
-            notes,
+        (notes, challenge_xp)
+    }
+}
+
+/// What moved between two views of the week's challenges, such as before
+/// and after [`Progress::preview`]: a note for each that rose or finished.
+pub fn changes(
+    before: &[ChallengeView; ACTIVE],
+    after: &[ChallengeView; ACTIVE],
+) -> Vec<ChallengeNote> {
+    before
+        .iter()
+        .zip(after)
+        .filter(|(b, a)| b.def.name == a.def.name && !b.done)
+        .filter(|(b, a)| a.progress > b.progress || a.done)
+        .map(|(b, a)| ChallengeNote {
+            name: a.def.name,
+            gained: a.progress.saturating_sub(b.progress),
+            progress: a.progress,
+            goal: a.def.goal,
+            xp: a.def.xp,
+            completed: a.done,
+        })
+        .collect()
+}
+
+/// How far one course run moves a challenge.
+fn course_gain(rule: Rule, c: &CourseSummary, b: &CourseBreakdown) -> u32 {
+    match rule {
+        Rule::CourseClears(only) => {
+            u32::from(c.finished && only.is_none_or(|map| c.course == Course::Run(map)))
         }
+        Rule::DailyGorge => u32::from(b.first_daily),
+        Rule::BeatGhost => u32::from(c.beat_best && matches!(c.course, Course::Run(_))),
+        Rule::RangeUnder(seconds) => {
+            u32::from(c.course == Course::Range && c.finished && c.seconds < f32::from(seconds))
+        }
+        _ => 0,
     }
 }
 
@@ -642,6 +1069,8 @@ fn gain(rule: Rule, s: &MatchSummary, slot: &mut Slot) -> u32 {
             .sum()
     };
     let outside_cup = !s.cup_heat;
+    // A result only counts once the match is over.
+    let result = !s.live;
     match rule {
         Rule::Medal(wanted) => medal(wanted),
         Rule::Frags => s.new_frags(),
@@ -655,16 +1084,17 @@ fn gain(rule: Rule, s: &MatchSummary, slot: &mut Slot) -> u32 {
             }
             slot.weapons.count_ones() - before
         }
-        Rule::Matches => 1,
-        Rule::Wins => u32::from(outside_cup && s.won),
-        Rule::TeamWins => u32::from(outside_cup && s.team_match && s.won),
-        Rule::WinOn(arena) => u32::from(outside_cup && s.won && s.arena == arena),
+        Rule::Matches => u32::from(result),
+        Rule::Wins => u32::from(result && outside_cup && s.won),
+        Rule::TeamWins => u32::from(result && outside_cup && s.team_match && s.won),
+        Rule::WinOn(arena) => u32::from(result && outside_cup && s.won && s.arena == arena),
         Rule::TopThree => {
-            u32::from(outside_cup && !s.team_match && s.place <= 3 && s.place < s.field)
+            u32::from(result && outside_cup && !s.team_match && s.place <= 3 && s.place < s.field)
         }
         Rule::Speed(metres) => u32::from(s.peak_speed >= f32::from(metres)),
-        Rule::SilverHeat => u32::from(s.cup_heat && s.silver_pace),
-        Rule::Heats => u32::from(s.cup_heat),
+        Rule::SilverHeat => u32::from(result && s.cup_heat && s.silver_pace),
+        Rule::Heats => u32::from(result && s.cup_heat),
+        Rule::CourseClears(_) | Rule::DailyGorge | Rule::BeatGhost | Rule::RangeUnder(_) => 0,
     }
 }
 
@@ -679,18 +1109,12 @@ mod tests {
     fn summary(place: u8, field: u8, frags: u32) -> MatchSummary {
         MatchSummary {
             arena: ArenaId::Coop,
-            cup_heat: false,
-            silver_pace: false,
-            credited: 0,
-            team_match: false,
-            tied: false,
             place,
             field,
             won: place == 1,
             frags,
             frag_weapons: vec![Weapon::Laser; frags as usize],
-            medals: Vec::new(),
-            peak_speed: 0.,
+            ..Default::default()
         }
     }
     /// A start time inside a week whose challenges include `index`.
@@ -851,7 +1275,7 @@ mod tests {
         let start = 1_735_516_800; // Monday 2024-12-30, the first day of 2025-W01
         let mut seen = [false; POOL.len()];
         let mut previous = None;
-        for week in 0..200u64 {
+        for week in 0..400u64 {
             let t = start + week * 604_800;
             let picks = selection(iso_week(t));
             // Any moment of the week gives the same three.
@@ -861,7 +1285,7 @@ mod tests {
             assert!(picks[0] != picks[1] && picks[1] != picks[2] && picks[0] != picks[2]);
             assert_ne!(Some(picks), previous, "the next week changes");
             previous = Some(picks);
-            if week < 30 {
+            if week < 60 {
                 picks.iter().for_each(|&i| seen[i] = true);
             }
         }
@@ -869,6 +1293,223 @@ mod tests {
             seen.iter().all(|s| *s),
             "the pool rotates through every challenge"
         );
+    }
+
+    /// Over a year, no week has two course challenges, and at least 30% of
+    /// weeks have one.
+    #[test]
+    fn a_week_has_at_most_one_course_challenge() {
+        assert!(POOL[..ARENA].iter().all(|c| !c.rule.course()));
+        assert!(POOL[ARENA..].iter().all(|c| c.rule.course()));
+        assert!((4..=5).contains(&COURSE));
+        for start in [1_735_516_800u64, 1_798_675_200, 1_700_000_000] {
+            let mut with_one = 0;
+            for week in 0..52u64 {
+                let picks = selection(iso_week(start + week * 604_800));
+                let courses = picks.iter().filter(|&&i| POOL[i].rule.course()).count();
+                assert!(courses <= 1, "week {week}: {picks:?}");
+                with_one += usize::from(courses == 1);
+            }
+            assert!(with_one * 10 >= 52 * 3, "{with_one} of 52 weeks");
+        }
+        // This week (2026-W50) keeps the three arena challenges it had.
+        let w50 = selection(202_650);
+        assert!(w50.iter().all(|&i| i < ARENA), "{w50:?}");
+    }
+
+    fn narrows(clean: bool, beat_best: bool, daily: bool) -> CourseSummary {
+        CourseSummary {
+            course: Course::Run(ArenaId::Narrows),
+            level: Level::Club,
+            twist: RunTwist::None,
+            score: 4200,
+            seconds: 92.,
+            finished: true,
+            clean,
+            beat_best,
+            daily,
+            medal: None,
+        }
+    }
+
+    /// A clean Narrows run at level 2 (Club) that beats the ghost pays 150:
+    /// 60 for the finish, 40 for clean, 50 for the ghost.
+    #[test]
+    fn a_clean_narrows_run_that_beats_the_ghost_pays_150() {
+        // A week with no course challenge, so only the run pays.
+        let now = (0..60u64)
+            .map(|w| 1_700_000_000 + w * 604_800)
+            .find(|&t| selection(iso_week(t)).iter().all(|&i| i < ARENA))
+            .unwrap();
+        let mut p = Progress::default();
+        let report = p.award_course(&narrows(true, true, false), now);
+        assert_eq!(report.gain(), 150);
+        assert_eq!(p.xp, 150);
+        let c = report.course.unwrap();
+        assert_eq!(
+            (c.finish, c.clean, c.best, c.daily, c.capped),
+            (60, 40, 50, 0, 0)
+        );
+        assert_eq!(
+            report.items(),
+            vec![
+                ("Run complete".to_owned(), 60),
+                ("Clean run".to_owned(), 40),
+                ("Beat your ghost".to_owned(), 50),
+            ]
+        );
+        // A run that doesn't reach the finish pays nothing.
+        let mut blocked = narrows(true, true, false);
+        blocked.finished = false;
+        assert_eq!(p.award_course(&blocked, now).gain(), 0);
+        // The range and the lap pay their finish and a new best.
+        let range = CourseSummary::range(1800, 2400);
+        assert!(range.beat_best && range.finished);
+        assert_eq!(p.award_course(&range, now).gain(), 110);
+        assert!(!CourseSummary::lap(3000, 0).beat_best);
+    }
+
+    /// The Daily gorge pays its +100 once per UTC day; the courses pay at
+    /// most 300 a day, and the cap resets the next day.
+    #[test]
+    fn the_daily_pays_once_a_day_and_courses_cap_at_300() {
+        let monday = 1_735_516_800; // 2024-12-30 00:00 UTC
+        let now = (0..60u64)
+            .map(|w| monday + w * 604_800)
+            .find(|&t| selection(iso_week(t)).iter().all(|&i| i < ARENA))
+            .unwrap();
+        let mut p = Progress::default();
+        // Finish only + daily: 160.
+        let first = p.award_course(&narrows(false, false, true), now + 3600);
+        assert_eq!(first.gain(), 160);
+        assert!(first.course.unwrap().first_daily);
+        // The same day again: no daily bonus, 60, then the cap holds at 300.
+        let again = p.award_course(&narrows(false, false, true), now + 7200);
+        assert_eq!(again.course.unwrap().daily, 0);
+        assert_eq!(again.gain(), 60);
+        let third = p.award_course(&narrows(true, true, false), now + 9000);
+        assert_eq!(third.gain(), 80, "150 earned, 80 left under the cap");
+        assert_eq!(third.course.unwrap().capped, 70);
+        assert!(
+            third
+                .items()
+                .contains(&("Day's course cap".to_owned(), -70))
+        );
+        assert_eq!(
+            p.award_course(&narrows(true, true, false), now + 9500)
+                .gain(),
+            0
+        );
+        assert_eq!(p.course_xp, COURSE_DAY_CAP);
+        assert_eq!(p.xp, 300);
+        // The next UTC day: the daily pays again and the cap is fresh.
+        let next = p.award_course(&narrows(false, false, true), now + 86_400 + 60);
+        assert_eq!(next.gain(), 160);
+        // Arena matches are not capped by it.
+        let before = p.xp;
+        p.award(&summary(8, 8, 0), now + 86_400 + 120);
+        assert_eq!(p.xp - before, 100);
+    }
+
+    /// The course challenges move with course runs, never with matches,
+    /// and a match never moves them.
+    #[test]
+    fn course_challenges_follow_course_runs() {
+        let run = |name: &str, c: &CourseSummary| {
+            let index = pool_index(name);
+            let now = week_with(index);
+            let mut p = Progress::default();
+            p.award(&summary(1, 4, 5), now);
+            let slot = slot_of(&p, now, index);
+            assert_eq!(p.slots[slot].progress, 0, "a match moved {name}");
+            p.award_course(c, now);
+            p.slots[slot].progress
+        };
+        assert_eq!(run("Clear 5 course runs", &narrows(false, false, false)), 1);
+        assert_eq!(
+            run("Clear 5 course runs", &CourseSummary::range(4000, 0)),
+            1
+        );
+        assert_eq!(
+            run("Clear The Narrows twice", &narrows(false, false, false)),
+            1
+        );
+        let mut gorge = narrows(false, false, false);
+        gorge.course = Course::Run(ArenaId::GorgeRun);
+        assert_eq!(run("Clear The Narrows twice", &gorge), 0);
+        assert_eq!(
+            run(
+                "Ride the Daily gorge on 3 days",
+                &narrows(false, false, true)
+            ),
+            1
+        );
+        assert_eq!(
+            run(
+                "Ride the Daily gorge on 3 days",
+                &narrows(false, false, false)
+            ),
+            0
+        );
+        assert_eq!(
+            run("Beat your ghost twice", &narrows(false, true, false)),
+            1
+        );
+        assert_eq!(
+            run(
+                "Clear the firing range in 60 s",
+                &CourseSummary::range(3000, 0)
+            ),
+            1
+        );
+        assert_eq!(
+            run(
+                "Clear the firing range in 60 s",
+                &CourseSummary::range(3700, 0)
+            ),
+            0
+        );
+    }
+
+    /// A live match only counts what the kill log and the speed show: never
+    /// a match, a win or a place.
+    #[test]
+    fn a_live_summary_never_counts_a_result() {
+        let matches = pool_index("Complete 6 matches");
+        let now = week_with(matches);
+        let p = Progress::default();
+        let slot = slot_of(&p, now, matches);
+        let live = summary(1, 4, 3).live();
+        assert_eq!(p.preview(&live, now)[slot].progress, 0);
+        assert_eq!(p.preview(&summary(1, 4, 3), now)[slot].progress, 1);
+    }
+
+    /// A profile saved before the course challenges, mid-week, keeps its
+    /// arena slots; a course challenge in the third slot starts afresh.
+    #[test]
+    fn slots_saved_before_the_course_pool_are_kept_or_cleared() {
+        let course_week = (0..60u64)
+            .map(|w| 1_700_000_000 + w * 604_800)
+            .find(|&t| selection(iso_week(t))[ACTIVE - 1] >= ARENA)
+            .unwrap();
+        let week = iso_week(course_week);
+        let old = Progress {
+            version: 1,
+            week,
+            slots: [Slot {
+                progress: 1,
+                weapons: 0,
+                paid: false,
+            }; ACTIVE],
+            ..Default::default()
+        };
+        let views = old.challenges(course_week);
+        assert_eq!((views[0].progress, views[2].progress), (1, 0));
+        let mut synced = old.clone();
+        synced.sync(course_week);
+        assert_eq!(synced.slots[0].progress, 1);
+        assert_eq!(synced.slots[2], Slot::default());
+        assert_eq!(synced.pool, POOL_VERSION);
     }
 
     #[test]

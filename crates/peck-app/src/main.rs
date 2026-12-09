@@ -7,6 +7,8 @@ mod assets;
 mod audio_follow;
 mod basic_training;
 mod benchmark;
+mod career;
+mod challenge_live;
 mod clip_export;
 #[cfg(test)]
 mod combat_capture;
@@ -327,6 +329,8 @@ struct GameApp {
     binding: Option<BindingEdit>,
     binding_note: Option<&'static str>,
     guide_return: Page,
+    /// Where the service record goes back to.
+    record_return: Page,
     /// The opening was started from Settings, so leaving it goes back there.
     opening_from_settings: bool,
     grid_ticks: u16,
@@ -386,6 +390,10 @@ struct GameApp {
     match_peak: f32,
     /// What the finished match did to the rider's XP.
     xp_report: Option<progression::Report>,
+    /// The course run last paid, as (run number, finish tick).
+    course_awarded: Option<(u16, u32)>,
+    /// The week's challenges previewed while riding, and their chips.
+    live_challenges: challenge_live::LiveChallenges,
     xp_shown: Option<Instant>,
     from_cup: bool,
     saved_replays: Vec<viewer::SavedReplay>,
@@ -538,6 +546,7 @@ impl GameApp {
             binding: None,
             binding_note: None,
             guide_return: Page::Home,
+            record_return: Page::Home,
             opening_from_settings: false,
             grid_ticks: 0,
             pending_scene: None,
@@ -584,6 +593,8 @@ impl GameApp {
             cup_rewards: 0,
             match_peak: 0.,
             xp_report: None,
+            course_awarded: None,
+            live_challenges: Default::default(),
             xp_shown: None,
             from_cup: false,
             saved_replays: Vec::new(),
@@ -847,7 +858,7 @@ impl GameApp {
         self.pending_scene.is_none()
             && (matches!(
                 self.page,
-                Page::Home | Page::FieldGuide | Page::Courses | Page::Join
+                Page::Home | Page::FieldGuide | Page::Courses | Page::Join | Page::ServiceRecord
             ) || (self.page == Page::ReplayLibrary && self.replay_scan.is_none())
                 || matches!(&self.link, Some(Link::Playback(viewer)) if viewer.resting())
                 || (matches!(self.link, None | Some(Link::Local(_)))
@@ -1087,6 +1098,11 @@ impl GameApp {
                 self.set_page(Page::FieldGuide);
             }
             Choice::LeaveFieldGuide => self.set_page(self.guide_return),
+            Choice::ServiceRecord => {
+                self.record_return = self.page;
+                self.set_page(Page::ServiceRecord);
+            }
+            Choice::LeaveServiceRecord => self.set_page(self.record_return),
             Choice::Courses => self.set_page(Page::Courses),
             Choice::PickCourse(pick) => {
                 if pick == self.settings.course_pick && self.page == Page::Courses {
@@ -2254,6 +2270,77 @@ impl GameApp {
         self.match_peak = 0.;
         self.xp_report = None;
         self.xp_shown = None;
+        self.live_challenges.reset();
+    }
+    /// While a match is ridden, preview the week's challenges each time the
+    /// kill log grows or the speed crosses a whole metre per second, and move
+    /// the challenge chips on by `dt`. A completion chip plays the UI's
+    /// confirm cue as it shows.
+    fn track_challenges(&mut self, dt: f32) {
+        let riding_match = self.page == Page::Play
+            && !matches!(self.link, Some(Link::Playback(_)) | None)
+            && !matches!(
+                self.mode,
+                Choice::Practice
+                    | Choice::TargetPractice
+                    | Choice::Gallery
+                    | Choice::GorgeRun
+                    | Choice::Narrows
+                    | Choice::BasicTraining
+            );
+        if riding_match {
+            let heat = (self.mode == Choice::Heat).then(|| {
+                let cup = self.settings.cup_at(self.settings.pick());
+                let stage = cup.stage();
+                u32::from(if stage < 3 { cup.credited[stage] } else { 0 })
+            });
+            let peak = self.match_peak.max(self.cup_peak);
+            let live = self.view().and_then(|v| {
+                if v.finished.is_some() {
+                    return None;
+                }
+                let own = v
+                    .latest
+                    .as_ref()
+                    .filter(|s| !s.practice && s.gallery.is_none())?;
+                let scores: Vec<_> = v.scores.values().copied().collect();
+                let records = v.kills.records();
+                let summary =
+                    progression::MatchSummary::new(own.arena.map, own.id, &scores, records, peak)?;
+                let summary = match heat {
+                    Some(credited) => {
+                        let fresh = summary.frags.saturating_sub(credited);
+                        summary.heat(false, fresh)
+                    }
+                    None => summary,
+                };
+                Some((summary.live(), records.len()))
+            });
+            if let Some((summary, records)) = live {
+                self.live_challenges.observe(
+                    &self.settings.progress,
+                    &summary,
+                    records,
+                    progression::now(),
+                );
+            }
+        }
+        if let Some(chip) = self.live_challenges.advance(dt)
+            && chip.completed
+            && riding_match
+            && self.settings.alerts_in_play
+            && let Some(sound) = &self.sound
+        {
+            sound.ui(sound_cues::UiCue::Confirm, self.settings.effects_volume());
+        }
+    }
+    /// Pay a finished course run's XP and file it in the service record. The
+    /// results show the card from now.
+    fn award_course(&mut self, run: &progression::CourseSummary) {
+        let report = self.settings.progress.award_course(run, progression::now());
+        self.settings.career.record_course(run);
+        self.xp_report = Some(report);
+        self.xp_shown = Some(Instant::now());
     }
     fn aim(&self) -> Input {
         Input {
@@ -2314,6 +2401,7 @@ impl GameApp {
             Page::Advanced | Page::Accessibility | Page::Controls => Choice::Settings,
             Page::Settings | Page::Garage => Choice::Back,
             Page::FieldGuide => Choice::LeaveFieldGuide,
+            Page::ServiceRecord => Choice::LeaveServiceRecord,
             Page::Courses => Choice::Home,
             Page::Lap if self.from_cup => Choice::CupCard,
             Page::TargetResults => Choice::LeaveTargetPractice,
@@ -3762,6 +3850,7 @@ impl GameApp {
                                 self.xp_report = Some(
                                     self.settings.progress.award(&summary, progression::now()),
                                 );
+                                self.settings.career.record(&summary);
                             }
                             self.save();
                             if let Some(sound) = &self.sound {
@@ -3859,6 +3948,7 @@ impl GameApp {
             if self.page == Page::Play {
                 self.match_peak = self.match_peak.max(speed);
             }
+            let previous_lap = self.settings.best_lap;
             if lap > 0 && (self.settings.best_lap == 0 || lap < self.settings.best_lap) {
                 self.settings.best_lap = lap;
                 self.settings.best_splits = splits;
@@ -3873,6 +3963,8 @@ impl GameApp {
                 self.save();
             }
             if lap > 0 && self.mode == Choice::Practice && self.page == Page::Play {
+                self.award_course(&progression::CourseSummary::lap(lap, previous_lap));
+                self.save();
                 if let Some(sound) = &self.sound {
                     sound.call(2, self.settings.race_calls_volume());
                 }
@@ -3894,11 +3986,14 @@ impl GameApp {
                     runner.flush()?;
                 }
                 if self.mode == Choice::TargetPractice {
+                    let run =
+                        progression::CourseSummary::range(tick, self.settings.best_range_ticks);
                     if self.settings.best_range_ticks == 0 || tick < self.settings.best_range_ticks
                     {
                         self.settings.best_range_ticks = tick;
-                        self.save();
                     }
+                    self.award_course(&run);
+                    self.save();
                 } else {
                     // A Ride from Home moves the ramp, and the results say
                     // where it goes. Before the match is counted: a first
@@ -3934,6 +4029,9 @@ impl GameApp {
                                 summary.place = place;
                                 summary.tied = tied;
                                 summary.won = win;
+                                summary.mode = progression::PlayMode::Cake;
+                            } else if !summary.team_match && !own.twists.standard() {
+                                summary.mode = progression::PlayMode::HouseRules;
                             }
                             summary
                         })
@@ -3943,6 +4041,7 @@ impl GameApp {
                     {
                         self.xp_report =
                             Some(self.settings.progress.award(&summary, progression::now()));
+                        self.settings.career.record(&summary);
                     }
                     self.save();
                 }
@@ -4125,6 +4224,20 @@ impl GameApp {
                 self.account.daily_publish(day, &best);
             }
         }
+        // A finished course run pays its XP once, after the ghost has seen it.
+        if let Some(g) = frame.as_ref().and_then(|f| f.gallery.as_ref())
+            && let Some(finished) = g.finished
+            && self.course_awarded != Some((g.runs, finished))
+            && g.started.is_some()
+        {
+            self.course_awarded = Some((g.runs, finished));
+            let beat = !g.shared() && self.ghosts.beat_previous;
+            let daily = self.daily == Some(ghost::today());
+            let run = progression::CourseSummary::run(g, beat, daily);
+            self.award_course(&run);
+            self.save();
+        }
+        self.track_challenges(dt);
         // A bell for each hit, a deep one for each rockfall broken.
         if let Some(g) = frame.as_ref().and_then(|f| f.gallery.as_ref()) {
             let now = (g.runs, g.stats.hits, g.stats.smashed);
@@ -4386,7 +4499,11 @@ impl GameApp {
         }
         let menu_backdrop = matches!(
             self.page,
-            Page::FieldGuide | Page::Courses | Page::ReplayLibrary | Page::Join
+            Page::FieldGuide
+                | Page::Courses
+                | Page::ReplayLibrary
+                | Page::Join
+                | Page::ServiceRecord
         ) || (self.page == Page::Home && staged.is_none())
             || (self.link.is_none()
                 && matches!(
@@ -4590,6 +4707,12 @@ impl GameApp {
                     .get_or_insert_with(Instant::now)
                     .elapsed()
                     .as_secs_f32()
+            } else if matches!(self.page, Page::Play | Page::Lap | Page::TargetResults)
+                && self.xp_report.as_ref().is_some_and(|r| r.course.is_some())
+            {
+                // A course run's card fills from the finish.
+                self.xp_shown
+                    .map_or(0., |shown| shown.elapsed().as_secs_f32())
             } else {
                 0.
             }
@@ -4678,6 +4801,10 @@ impl GameApp {
         };
         let audio_age = self.notice_clock.elapsed().as_secs_f32();
         let system = ui::SystemNotices {
+            challenge: self
+                .live_challenges
+                .showing()
+                .filter(|_| self.page == Page::Play),
             crashed: self.crash_notice.is_some(),
             audio: self
                 .audio_notice

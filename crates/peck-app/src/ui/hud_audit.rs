@@ -702,6 +702,97 @@ fn the_in_play_notice_chip_stays_clear_of_the_hud() {
     });
 }
 
+/// Through a first match, a weekly challenge chip stays clear of every HUD
+/// panel and of the invite chip, high on the screen; with in-play notices
+/// off it never shows, and past its three seconds it is gone.
+#[test]
+fn the_challenge_chip_stays_clear_of_the_hud() {
+    let set = |chip: Option<(&str, f32)>| {
+        super::TEST_CHALLENGE.with(|c| *c.borrow_mut() = chip.map(|(t, a)| (t.to_owned(), a)))
+    };
+    let text = "Take Revenge twice  ·  1 / 2";
+    set(Some((text, 1.)));
+    let settings = Settings::default();
+    let mut frames = 0;
+    for account in [AccountView::default(), notified()] {
+        first_match_for(90, 30, &settings, &account, |tick, _, drawn, ctx| {
+            let chip = super::notify::challenge_chip_rect(ctx).expect("the chip shows");
+            for panel in &super::notify::hud_panels(ctx) {
+                assert!(
+                    !chip.intersects(*panel),
+                    "tick {tick}: chip {chip:?} on panel {panel:?}"
+                );
+            }
+            if let Some(invite) = super::notify::chip_rect(ctx) {
+                assert!(!chip.intersects(invite), "tick {tick}: on the invite chip");
+            }
+            assert!(
+                chip.bottom() < 720. * 0.5,
+                "tick {tick}: chip {chip:?} too low"
+            );
+            assert!(drawn.texts.iter().any(|t| t == text), "{:?}", drawn.texts);
+            frames += 1;
+        });
+    }
+    assert!(frames > 0);
+    let mut off = Settings::default();
+    off.alerts_in_play = false;
+    first_match_for(
+        4,
+        60,
+        &off,
+        &AccountView::default(),
+        |tick, _, drawn, ctx| {
+            assert!(
+                super::notify::challenge_chip_rect(ctx).is_none(),
+                "tick {tick}"
+            );
+            assert!(!drawn.texts.iter().any(|t| t == text));
+        },
+    );
+    set(Some((text, crate::challenge_live::CHIP_SECONDS + 0.1)));
+    first_match_for(
+        4,
+        60,
+        &settings,
+        &AccountView::default(),
+        |tick, _, _, ctx| {
+            assert!(
+                super::notify::challenge_chip_rect(ctx).is_none(),
+                "tick {tick}"
+            );
+        },
+    );
+    set(None);
+}
+
+/// A challenge chip over a live first-match HUD: `challenge-chip.png`.
+/// `PECK_CAPTURE_DIR=dir cargo test --release -p pecking-order capture_challenge_chip -- --ignored`
+#[test]
+#[ignore = "requires a GPU and PECK_CAPTURE_DIR"]
+fn capture_challenge_chip() -> Result<(), Box<dyn std::error::Error>> {
+    let dir = std::path::PathBuf::from(std::env::var("PECK_CAPTURE_DIR")?);
+    std::fs::create_dir_all(&dir)?;
+    let settings = Settings::default();
+    let mut frame = None;
+    first_match(20, 1200, &settings, |_, f, _| frame = Some(f.clone()));
+    let frame = frame.ok_or("no frame")?;
+    super::TEST_CHALLENGE.with(|c| {
+        *c.borrow_mut() = Some(("Take Revenge twice  ·  Done  ·  +125 XP".to_owned(), 1.))
+    });
+    TEST_CAMERA.with(|c| c.set(Some(camera(&frame, 1280. / 720.))));
+    let result = capture_menus(&mut [hud_shot(
+        &dir,
+        "challenge-chip.png",
+        Page::Play,
+        Some(&frame),
+        &settings,
+    )]);
+    TEST_CAMERA.with(|c| c.set(None));
+    super::TEST_CHALLENGE.with(|c| *c.borrow_mut() = None);
+    result
+}
+
 /// The notice chip over a live first-match HUD: `notify-in-play.png` (and
 /// earlier moments as `notify-in-play-N.png`).
 /// `PECK_CAPTURE_DIR=dir cargo test --release -p pecking-order capture_notify_in_play -- --ignored`

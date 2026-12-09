@@ -59,6 +59,8 @@ pub struct Ghosts {
     saved: Option<(u16, u32)>,
     /// A new best was just saved, for the results.
     pub beaten: bool,
+    /// ...and it beat an earlier ghost here, not just the first run.
+    pub beat_previous: bool,
     /// A new best saved and not yet taken ([`Ghosts::take_new_best`]).
     fresh: bool,
     /// Another rider's ghost riding in place of yours: (key, name, ghost).
@@ -82,6 +84,7 @@ impl Ghosts {
             self.saved = None;
             self.beaten = false;
             self.fresh = false;
+            self.beat_previous = false;
         }
         let start = g.started?;
         let run = (g.runs, start);
@@ -89,6 +92,7 @@ impl Ghosts {
             self.run = Some(run);
             self.taking.clear();
             self.beaten = false;
+            self.beat_previous = false;
         }
         let now = g.finished.unwrap_or(g.tick).saturating_sub(start) as usize;
         if g.finished.is_none() && self.taking.len() < LONGEST {
@@ -110,6 +114,7 @@ impl Ghosts {
                     frames: std::mem::take(&mut self.taking),
                 };
                 save(&path(dir, key), &ghost);
+                self.beat_previous = self.best.is_some();
                 self.best = Some(ghost);
                 self.beaten = true;
                 self.fresh = true;

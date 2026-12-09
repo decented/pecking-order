@@ -112,21 +112,7 @@ pub(super) fn xp_card(
     let after = report.level_after();
     let x = left + 16.;
     let wide = CARD_WIDTH - 32.;
-    let b = &report.breakdown;
-
-    let mut items: Vec<(String, u32)> = vec![("Match complete".into(), b.complete)];
-    if b.frag_count > 0 {
-        items.push((format!("Frags ×{}", b.frag_count), b.frags));
-    }
-    if b.medal_count > 0 {
-        items.push((format!("Medals ×{}", b.medal_count), b.medals));
-    }
-    if b.placing > 0 {
-        items.push((b.placing_label.to_owned(), b.placing));
-    }
-    if report.challenge_xp > 0 {
-        items.push(("Challenges".into(), report.challenge_xp));
-    }
+    let items = report.items();
     let rows = items.len().div_ceil(2) as f32;
 
     let mut callouts = Vec::new();
@@ -253,7 +239,12 @@ pub(super) fn xp_card(
         let y = top + 100. + (i / 2) as f32 * ROW;
         let cx = x + column * 150.;
         p.text(cx, y, 13., label, PAPER, false);
-        right(p, cx + 134., y, 13., &format!("+{value}"), MINT, false);
+        let (text, ink) = if *value < 0 {
+            (format!("−{}", -value), ORANGE)
+        } else {
+            (format!("+{value}"), MINT)
+        };
+        right(p, cx + 134., y, 13., &text, ink, false);
     }
 
     let mut y = top + listing;
@@ -305,7 +296,11 @@ pub(super) fn xp_card(
         progress.title_name().unwrap_or("No title yet")
     );
     for (label, value) in &items {
-        spoken.push_str(&format!(" {label}, plus {value}."));
+        if *value < 0 {
+            spoken.push_str(&format!(" {label}, {} XP held back.", -value));
+        } else {
+            spoken.push_str(&format!(" {label}, plus {value}."));
+        }
     }
     if after > before {
         spoken.push_str(&format!(" Level up, level {after}."));
@@ -330,8 +325,14 @@ pub(super) fn xp_card(
     top + height
 }
 
-/// Level, title and this week's challenges, on the main menu.
-pub(super) fn challenges_panel(p: &Panel<'_>, screen: Rect, settings: &Settings, now: u64) {
+/// Level, title and this week's challenges, on the main menu, with the way
+/// to the service record at its foot. Returns whether that was chosen.
+pub(super) fn challenges_panel(
+    p: &mut Panel<'_>,
+    screen: Rect,
+    settings: &Settings,
+    now: u64,
+) -> bool {
     let progress = &settings.progress;
     let width = 304.;
     let left = screen.width() / p.scale - width - 18.;
@@ -339,7 +340,7 @@ pub(super) fn challenges_panel(p: &Panel<'_>, screen: Rect, settings: &Settings,
     let level = progress.level();
     let (_, into, span) = level_progress(progress.xp);
     let views = progress.challenges(now);
-    let height = 100. + views.len() as f32 * 46.;
+    let height = 100. + views.len() as f32 * 46. + 36.;
     let panel = p.rect(left, top, width, height);
     p.ui.painter()
         .rect_filled(panel, 3., Color32::from_rgba_unmultiplied(23, 34, 39, 232));
@@ -445,6 +446,92 @@ pub(super) fn challenges_panel(p: &Panel<'_>, screen: Rect, settings: &Settings,
             ),
         );
     }
+    // The way to the whole career.
+    let foot = p.rect(x, top + height - 34., width - 28., 26.);
+    let mut row = p.ui.new_child(egui::UiBuilder::new().max_rect(foot));
+    widgets::row_button(
+        &mut row,
+        p.scale,
+        None,
+        "Service record",
+        "Service record: your career and medal case",
+        (true, false),
+    )
+    .clicked()
+}
+
+/// Rows the Pause page's "This week" block takes, and its height.
+pub(super) const WEEK_ROW: f32 = 31.;
+pub(super) const WEEK_HEIGHT: f32 = 38. + 3. * WEEK_ROW + 4.;
+
+/// Pause: the week's three challenges, compact, with their progress bars.
+/// `width` wide at (`left`, `top`).
+pub(super) fn this_week(
+    p: &Panel<'_>,
+    left: f32,
+    top: f32,
+    width: f32,
+    settings: &Settings,
+    now: u64,
+) {
+    let views = settings.progress.challenges(now);
+    let panel = p.rect(left, top, width, WEEK_HEIGHT);
+    p.ui.painter()
+        .rect_filled(panel, 2., Color32::from_rgba_unmultiplied(20, 30, 35, 240));
+    let x = left + 16.;
+    p.text(x, top + 9., 21., "THIS WEEK", MINT, true);
+    right(
+        p,
+        left + width - 16.,
+        top + 13.,
+        13.,
+        &format!("{} d left", xp::days_left(now)),
+        PAPER,
+        false,
+    );
+    let mut spoken = format!("This week's challenges, {} days left.", xp::days_left(now));
+    for (i, view) in views.iter().enumerate() {
+        let y = top + 38. + i as f32 * WEEK_ROW;
+        let ink = if view.done { MINT } else { PAPER };
+        let count = if view.done {
+            "DONE".to_owned()
+        } else {
+            format!("{} / {}", view.progress, view.def.goal)
+        };
+        let font = FontId::proportional(14. * p.scale);
+        let galley = fitted(
+            p.ui.painter(),
+            view.def.name,
+            &font,
+            ink,
+            (width - 32. - 70.) * p.scale,
+        );
+        p.ui.painter().galley(p.xy(x, y), galley, ink);
+        right(
+            p,
+            left + width - 16.,
+            y,
+            13.,
+            &count,
+            if view.done { MINT } else { ORANGE },
+            false,
+        );
+        bar(
+            p,
+            p.rect(x, y + 20., width - 32., 5.),
+            view.progress as f32 / view.def.goal as f32,
+            Color32::from_gray(84),
+            ink,
+        );
+        spoken.push_str(&format!(
+            " {}, {} of {}{}.",
+            view.def.name,
+            view.progress,
+            view.def.goal,
+            if view.done { ", complete" } else { "" }
+        ));
+    }
+    p.accessible_label(panel, egui::Id::new("this week"), &spoken);
 }
 
 /// The garage's Progress tab: the level bar, the ten titles and the one worn.

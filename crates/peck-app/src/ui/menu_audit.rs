@@ -105,6 +105,9 @@ fn draw(page: &mut Fixture, (w, h): (f32, f32)) -> Drawn {
     if let Some(tab) = page.tab {
         ctx.data_mut(|data| data.insert_temp(options::tab_id(), tab));
     }
+    if let Some(tab) = page.service_tab {
+        ctx.data_mut(|data| data.insert_temp(service::tab_id(), tab));
+    }
     let blank = ctx.load_texture(
         "blank",
         egui::ColorImage::new([1, 1], vec![INK]),
@@ -144,6 +147,7 @@ struct Fixture {
     name: String,
     shot: MenuCapture<'static>,
     tab: Option<options::Tab>,
+    service_tab: Option<service::Tab>,
 }
 
 fn fixture(name: &str, page: Page, account: AccountView) -> Fixture {
@@ -151,6 +155,7 @@ fn fixture(name: &str, page: Page, account: AccountView) -> Fixture {
         name: name.to_owned(),
         shot: shot(page, account),
         tab: None,
+        service_tab: None,
     }
 }
 
@@ -229,6 +234,7 @@ fn pages() -> Vec<Fixture> {
                 crate::ui::daily_board::tests::board_on(),
             ),
             tab: None,
+            service_tab: None,
         },
         fixture("garage", Page::Garage, AccountView::default()),
         fixture("replays", Page::ReplayLibrary, AccountView::default()),
@@ -284,6 +290,38 @@ fn pages() -> Vec<Fixture> {
     pause.shot.frame = Some(live);
     pause.shot.scores = live_scores;
     out.push(pause);
+    // Pause carries the week's challenges, part done.
+    let mut pause_week = fixture("pause-this-week", Page::Pause, AccountView::default());
+    pause_week.shot.frame = Some(live);
+    pause_week.shot.scores = live_scores;
+    pause_week.shot.now = 1_765_324_800; // 2025-12-10
+    pause_week.shot.settings.progress = week_progress(pause_week.shot.now);
+    out.push(pause_week);
+    // The service record, each tab, with a career behind it.
+    for (name, tab) in [
+        ("service-record", service::Tab::Record),
+        ("service-record-arenas", service::Tab::Arenas),
+        ("service-record-weapons", service::Tab::Weapons),
+        ("service-record-courses", service::Tab::Courses),
+    ] {
+        let mut f = fixture(name, Page::ServiceRecord, AccountView::default());
+        f.shot.settings.career = crate::career::sample();
+        f.shot.settings.progress.xp = crate::progression::xp_for_level(17);
+        f.service_tab = Some(tab);
+        out.push(f);
+    }
+    out.push(fixture(
+        "service-record-empty",
+        Page::ServiceRecord,
+        AccountView::default(),
+    ));
+    // A course run's XP card on the range and lap results.
+    for (name, page) in [("range-xp", Page::TargetResults), ("lap-xp", Page::Lap)] {
+        let mut f = fixture(name, page, AccountView::default());
+        f.shot.frame = Some(live);
+        f.shot.award = Some(course_report());
+        out.push(f);
+    }
     let mut results = fixture("results", Page::Results, signed());
     results.shot.frame = Some(finished);
     results.shot.scores = done_scores;
@@ -291,6 +329,46 @@ fn pages() -> Vec<Fixture> {
     results.shot.lan_role = Some(LanRole::Host);
     out.push(results);
     out
+}
+
+/// Progress part way through `now`'s week, one challenge done.
+pub(super) fn week_progress(now: u64) -> crate::progression::Progress {
+    use crate::progression::{POOL, iso_week, selection};
+    let mut progress = crate::progression::Progress {
+        version: 1,
+        xp: 8_400,
+        week: iso_week(now),
+        pool: 2,
+        ..Default::default()
+    };
+    for (i, &pick) in selection(iso_week(now)).iter().enumerate() {
+        let goal = POOL[pick].goal;
+        progress.slots[i].progress = [goal, goal / 2, 0][i];
+        progress.slots[i].paid = i == 0;
+    }
+    progress
+}
+
+/// A clean course run that beat its ghost, as the XP card shows it.
+pub(super) fn course_report() -> crate::progression::Report {
+    use crate::progression::{Course, CourseSummary, Progress};
+    let mut progress = Progress {
+        xp: 8_400,
+        ..Default::default()
+    };
+    progress.award_course(
+        &CourseSummary {
+            course: Course::Run(peck_session::ArenaId::Narrows),
+            score: 4200,
+            seconds: 92.,
+            finished: true,
+            clean: true,
+            beat_best: true,
+            daily: true,
+            ..Default::default()
+        },
+        1_765_324_800,
+    )
 }
 
 /// What is wrong with one drawn page, one line each.
@@ -464,4 +542,108 @@ fn the_graphics_tab_says_there_is_more_below() {
         drawn.texts.iter().any(|t| t.text == "More"),
         "no scroll hint on Graphics"
     );
+}
+
+/// Round 16's progress pages: the course results' XP card after a Gorge
+/// Run, Pause's "This week", the service record and the range's XP card.
+/// `PECK_CAPTURE_DIR=dir cargo test --release -p pecking-order capture_round16_progress -- --ignored`
+#[test]
+#[ignore = "requires a GPU and PECK_CAPTURE_DIR"]
+fn capture_round16_progress() -> Result<(), Box<dyn std::error::Error>> {
+    use peck_session::gallery::{BoulderState, layout};
+    let dir = std::path::PathBuf::from(std::env::var("PECK_CAPTURE_DIR")?);
+    std::fs::create_dir_all(&dir)?;
+    let (live, live_scores, ..) = matches();
+    let now = 1_765_324_800;
+    // A clean Gorge Run, finished: every rockfall broken, most targets hit.
+    let l = layout(peck_session::ArenaId::GorgeRun);
+    let mut gorge = live.clone();
+    let mut g = peck_session::GalleryView {
+        map: peck_session::ArenaId::GorgeRun,
+        tick: 5_200,
+        along: l.length,
+        best: l.length,
+        started: Some(400),
+        finished: Some(5_000),
+        boulders: vec![BoulderState::Smashed { at: 0, charge: 255 }; l.boulders.len()],
+        ..Default::default()
+    };
+    g.stats.hits = 21;
+    g.stats.missed = 3;
+    g.stats.smashed = l.boulders.len() as u8;
+    g.stats.bumps = 2;
+    g.stats.ticks = 4_600;
+    g.stats.speed_sum = 4_600. * 24.;
+    g.stats.fast_ticks = 3_400;
+    gorge.gallery = Some(g);
+    let gorge: &'static _ = Box::leak(Box::new(gorge));
+    let mut shots = Vec::new();
+    for (name, w, h) in [
+        ("course-results-xp.png", 1280u32, 720u32),
+        ("course-results-xp-small.png", 660, 440),
+    ] {
+        let mut s = shot(Page::Play, AccountView::default());
+        s.frame = Some(gorge);
+        s.award = Some(course_report());
+        s.xp_seconds = 10.;
+        s.settings.progress.xp = 8_400 + s.award.as_ref().unwrap().gain();
+        shots.push((dir.join(name), w, h, s));
+    }
+    for (name, w, h) in [
+        ("pause-challenges.png", 1280u32, 720u32),
+        ("pause-challenges-small.png", 660, 440),
+    ] {
+        let mut s = shot(Page::Pause, AccountView::default());
+        s.frame = Some(live);
+        s.scores = live_scores;
+        s.now = now;
+        s.settings.progress = week_progress(now);
+        shots.push((dir.join(name), w, h, s));
+    }
+    for (name, w, h) in [
+        ("service-record.png", 1280u32, 720u32),
+        ("service-record-1080.png", 1080, 648),
+        ("service-record-small.png", 660, 440),
+    ] {
+        let mut s = shot(Page::ServiceRecord, AccountView::default());
+        s.settings.career = crate::career::sample();
+        s.settings.progress.xp = crate::progression::xp_for_level(17);
+        shots.push((dir.join(name), w, h, s));
+    }
+    for (name, page) in [
+        ("range-xp.png", Page::TargetResults),
+        ("lap-xp.png", Page::Lap),
+    ] {
+        let mut s = shot(page, AccountView::default());
+        s.frame = Some(live);
+        s.award = Some(course_report());
+        s.xp_seconds = 10.;
+        shots.push((dir.join(name), 1280, 720, s));
+    }
+    for (name, page) in [
+        ("home-service-record.png", Page::Home),
+        ("cup-service-record.png", Page::Cup),
+    ] {
+        let mut s = shot(page, AccountView::default());
+        s.now = now;
+        s.settings.progress = week_progress(now);
+        s.settings.matches = 39;
+        s.settings.wins = 14;
+        s.settings.frags = 157;
+        shots.push((dir.join(name), 1280, 720, s));
+    }
+    capture_menus(&mut shots)?;
+    for (name, tab) in [
+        ("service-record-arenas.png", service::Tab::Arenas),
+        ("service-record-weapons.png", service::Tab::Weapons),
+        ("service-record-courses.png", service::Tab::Courses),
+    ] {
+        let mut s = shot(Page::ServiceRecord, AccountView::default());
+        s.settings.career = crate::career::sample();
+        service::TEST_TAB.with(|t| t.set(Some(tab)));
+        let result = capture_menus(&mut [(dir.join(name), 1280, 720, s)]);
+        service::TEST_TAB.with(|t| t.set(None));
+        result?;
+    }
+    Ok(())
 }

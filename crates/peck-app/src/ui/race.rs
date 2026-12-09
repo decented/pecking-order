@@ -228,7 +228,9 @@ pub(super) fn race_program(
             }
         }
     }
-    progress::challenges_panel(p, screen, m.settings, m.now);
+    if progress::challenges_panel(p, screen, m.settings, m.now) {
+        selected = Some(Choice::ServiceRecord);
+    }
     if p.fullscreen_button(screen, m.settings) {
         selected = Some(Choice::Fullscreen);
     }

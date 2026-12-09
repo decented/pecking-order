@@ -507,8 +507,37 @@ fn medal_colour(medal: Medal) -> Color32 {
 pub(super) fn results(p: &Panel<'_>, screen: Rect, scale: f32, g: &GalleryView, m: &Menu<'_>) {
     let w = screen.width() / scale;
     let width = 680.;
-    let x = (w * 0.5 - width * 0.5).max(10.);
-    let y = 112.;
+    // The run's XP card rides beside the results when there is room, and
+    // below them, the results lifted, when there is not.
+    let award = m.award.filter(|r| r.course.is_some());
+    let gap = 12.;
+    let beside = w >= width + gap + progress::CARD_WIDTH + 12.;
+    let (x, y) = match award {
+        Some(_) if beside => (
+            ((w - width - gap - progress::CARD_WIDTH) * 0.5).max(6.),
+            112.,
+        ),
+        Some(_) => ((w * 0.5 - width * 0.5).max(10.), 24.),
+        None => ((w * 0.5 - width * 0.5).max(10.), 112.),
+    };
+    if let Some(report) = award {
+        let h = screen.height() / scale;
+        let (left, top) = if beside {
+            (x + width + gap, y)
+        } else {
+            ((w - progress::CARD_WIDTH) * 0.5, y + 470. + 8.)
+        };
+        progress::xp_card(
+            p,
+            left,
+            top,
+            h - 10. - top,
+            report,
+            &m.settings.progress,
+            m.xp_seconds,
+            m.settings.accessibility.reduce_motion,
+        );
+    }
     let painter = p.ui.painter();
     let l = g.layout();
     painter.rect_filled(p.rect(x, y, width, 470.), 4., CARD);
