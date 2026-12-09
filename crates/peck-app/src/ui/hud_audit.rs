@@ -31,7 +31,7 @@ fn collect(shape: &egui::Shape, out: &mut Vec<String>) {
 }
 
 /// The camera the desktop would use: the rider's eyes, looking where they aim.
-fn camera(s: &Snapshot, aspect: f32) -> TestCamera {
+pub(super) fn camera(s: &Snapshot, aspect: f32) -> TestCamera {
     let aim = peck_session::Input {
         yaw: s.own.yaw,
         pitch: s.own.pitch,
@@ -1335,7 +1335,10 @@ fn guest_faults(texts: &[Inked], part: Rect) -> Vec<String> {
         }
         for b in &texts[i + 1..] {
             let both = a.ink.intersect(b.ink);
-            if both.is_positive() && both.area() > 1. {
+            if both.is_positive()
+                && both.area() > 1.
+                && !shadow_pair(&a.text, &b.text, a.ink, b.ink)
+            {
                 out.push(format!("\"{}\" overlaps \"{}\"", a.text, b.text));
             }
         }
@@ -1493,4 +1496,311 @@ fn a_couch_guest_rides_with_the_speed_kills_hud() {
                 .is_some()
         );
     }
+}
+
+/// A standard match's frame from the first seat, `age` ticks after it
+/// fragged (or with `unseat`, threw) its first rival at `speed` m/s with
+/// the egg launcher: the frame, the standings and the feed.
+fn frag_frame(speed: f32, age: u32, unseat: bool) -> (Snapshot, Vec<ScoreEntry>, Vec<KillRecord>) {
+    let (mut s, scores) = guest_frame(speed);
+    let tick = s.tick;
+    let victim = s.others[0];
+    let record = KillRecord {
+        seq: 1,
+        tick,
+        killer: s.id,
+        victim: victim.id,
+        killer_rider: peck_session::Appearance::unpack(s.own.livery).rider as u8,
+        victim_rider: peck_session::Appearance::unpack(victim.livery).rider as u8,
+        weapon: Weapon::Egg,
+        flags: if unseat {
+            peck_session::kill_flags::UNSEAT
+        } else {
+            0
+        },
+        speed: (speed * 10.) as u16,
+        distance: 180,
+    };
+    if unseat {
+        s.last_unseat = tick;
+    } else {
+        s.last_frag = peck_session::FragAward { tick, points: 1 };
+    }
+    s.own.confirmed_hit = tick;
+    s.tick = tick + age;
+    (s, scores, vec![record])
+}
+
+/// One painted text: what, where its ink lands, and in what font.
+struct Lettered {
+    text: String,
+    ink: Rect,
+    font: FontId,
+}
+
+fn lettered(drawn: &Drawn) -> Vec<Lettered> {
+    fn walk(shape: &egui::Shape, out: &mut Vec<Lettered>) {
+        match shape {
+            egui::Shape::Text(t) if !t.galley.text().trim().is_empty() => {
+                let ink = t.galley.mesh_bounds.translate(t.pos.to_vec2());
+                if let Some(section) = t.galley.job.sections.first()
+                    && ink.is_positive()
+                {
+                    out.push(Lettered {
+                        text: t.galley.text().to_owned(),
+                        ink,
+                        font: section.format.font_id.clone(),
+                    });
+                }
+            }
+            egui::Shape::Vec(v) => v.iter().for_each(|s| walk(s, out)),
+            _ => {}
+        }
+    }
+    let mut out = Vec::new();
+    for clipped in &drawn.shapes {
+        walk(&clipped.shape, &mut out);
+    }
+    out
+}
+
+fn display(font: &FontId) -> bool {
+    font.family == FontFamily::Name("Display".into())
+}
+
+/// A drop shadow: the same text, a few points off.
+fn shadow_pair(a: &str, b: &str, a_ink: Rect, b_ink: Rect) -> bool {
+    a == b && (a_ink.min - b_ink.min).length() <= 4.5
+}
+
+/// Texts in `of` that overlap any other text, drop shadows aside.
+fn overlaps_of(texts: &[Lettered], of: &[&str]) -> Vec<String> {
+    let mut out = Vec::new();
+    for (i, a) in texts.iter().enumerate() {
+        for b in &texts[i + 1..] {
+            if !(of.contains(&a.text.as_str()) || of.contains(&b.text.as_str()))
+                || shadow_pair(&a.text, &b.text, a.ink, b.ink)
+            {
+                continue;
+            }
+            let both = a.ink.intersect(b.ink);
+            if both.is_positive() && both.area() > 1. {
+                out.push(format!("\"{}\" overlaps \"{}\"", a.text, b.text));
+            }
+        }
+    }
+    out
+}
+
+/// Round 19: an ordinary frag reads as the main scoring event. At a trot,
+/// five ticks on, a display-font FRAG at least 30 pt × scale, larger than
+/// the pickup notice showing at the same moment, the victim and weapon on
+/// the banner under it, and none of it on other HUD text; at a gallop one
+/// word, GALLOP KILL, and no separate FRAG; an unseat keeps its small mint
+/// UNSEATED. At every text size, with and without Larger match HUD.
+#[test]
+fn an_ordinary_frag_gets_a_display_word_bigger_than_the_pickup_note() {
+    const PICKUP: &str = "Egg Launcher  +1 ammo";
+    TEST_PICKUP.with(|p| p.set(Some(PICKUP)));
+    let trot = peck_session::SpeedBand::TROT + 1.;
+    for large_hud in [false, true] {
+        for text_size in [
+            TextSize::Standard,
+            TextSize::Large,
+            TextSize::Largest,
+            TextSize::Huge,
+        ] {
+            let mut settings = Settings::default();
+            settings.accessibility.large_hud = large_hud;
+            settings.accessibility.text_size = text_size;
+            let at = format!("{text_size:?}, large HUD {large_hud}");
+            let (s, scores, kills) = frag_frame(trot, 5, false);
+            let drawn = draw_with(&s, &scores, &kills, &settings, Default::default());
+            let scale = TEST_LAST_SCALE.with(std::cell::Cell::get);
+            let texts = lettered(&drawn);
+            let word = texts
+                .iter()
+                .find(|t| t.text == super::banner_word() && display(&t.font))
+                .unwrap_or_else(|| panic!("{at}: no FRAG word: {:?}", drawn.texts));
+            assert!(
+                word.font.size >= 30. * scale,
+                "{at}: FRAG at {} pt, scale {scale}",
+                word.font.size
+            );
+            let pickup = texts
+                .iter()
+                .find(|t| t.text == PICKUP)
+                .unwrap_or_else(|| panic!("{at}: no pickup notice: {:?}", drawn.texts));
+            assert!(
+                pickup.font.size < word.font.size && pickup.ink.height() < word.ink.height(),
+                "{at}: pickup {} pt against FRAG {} pt",
+                pickup.font.size,
+                word.font.size
+            );
+            let banner = texts
+                .iter()
+                .find(|t| t.text.ends_with("  ·  Egg Launcher"))
+                .unwrap_or_else(|| panic!("{at}: no victim banner: {:?}", drawn.texts));
+            assert!(
+                banner.ink.top() > word.ink.bottom(),
+                "{at}: banner under the word"
+            );
+            assert!(
+                !banner.text.starts_with(super::banner_word()),
+                "{at}: {}",
+                banner.text
+            );
+            let ours = [super::banner_word(), banner.text.as_str()];
+            assert_eq!(overlaps_of(&texts, &ours), Vec::<String>::new(), "{at}");
+
+            // At a gallop: one word.
+            let (s, scores, kills) = frag_frame(peck_session::SpeedBand::GALLOP + 1., 5, false);
+            let drawn = draw_with(&s, &scores, &kills, &settings, Default::default());
+            let texts = lettered(&drawn);
+            assert!(
+                texts
+                    .iter()
+                    .any(|t| t.text == "GALLOP KILL" && display(&t.font)),
+                "{at}: {:?}",
+                drawn.texts
+            );
+            assert!(
+                !texts.iter().any(|t| t.text == super::banner_word()),
+                "{at}: a separate FRAG at a gallop: {:?}",
+                drawn.texts
+            );
+            assert_eq!(
+                overlaps_of(&texts, &["GALLOP KILL"]),
+                Vec::<String>::new(),
+                "{at}"
+            );
+
+            // An unseat: UNSEATED, small, in the body font, and no word.
+            let (s, scores, kills) = frag_frame(trot, 5, true);
+            let drawn = draw_with(&s, &scores, &kills, &settings, Default::default());
+            let texts = lettered(&drawn);
+            let unseated = texts
+                .iter()
+                .find(|t| t.text == "UNSEATED")
+                .unwrap_or_else(|| panic!("{at}: {:?}", drawn.texts));
+            assert!(
+                !display(&unseated.font) && unseated.font.size < 30. * scale,
+                "{at}"
+            );
+            assert!(
+                !texts.iter().any(|t| t.text == super::banner_word()),
+                "{at}"
+            );
+            assert_eq!(
+                overlaps_of(&texts, &["UNSEATED"]),
+                Vec::<String>::new(),
+                "{at}"
+            );
+        }
+    }
+    TEST_PICKUP.with(|p| p.set(None));
+}
+
+/// Reduce combat flashes and Reduce motion keep the word from popping: it
+/// shows at its resting size from the first tick.
+#[test]
+fn a_calm_hud_shows_the_frag_word_without_the_pop() {
+    let trot = peck_session::SpeedBand::TROT + 1.;
+    let size = |settings: &Settings| {
+        let (s, scores, kills) = frag_frame(trot, 1, false);
+        let drawn = draw_with(&s, &scores, &kills, settings, Default::default());
+        let scale = TEST_LAST_SCALE.with(std::cell::Cell::get);
+        let word = lettered(&drawn)
+            .into_iter()
+            .find(|t| t.text == super::banner_word() && display(&t.font))
+            .expect("the word");
+        word.font.size / scale
+    };
+    let lively = size(&Settings::default());
+    assert!(lively > super::play_hud::FRAG_WORD + 1., "{lively}");
+    let calm: [fn(&mut Settings); 2] = [
+        |s| s.accessibility.reduce_flashes = true,
+        |s| s.accessibility.reduce_motion = true,
+    ];
+    for calm in calm {
+        let mut settings = Settings::default();
+        calm(&mut settings);
+        let still = size(&settings);
+        assert!((still - super::play_hud::FRAG_WORD).abs() < 0.01, "{still}");
+    }
+}
+
+/// A couch guest's part gets the same frag word, X and victim line, scaled
+/// to the part, and its UNSEATED; every text stays in the part and clear
+/// of the others.
+#[test]
+fn a_couch_guest_sees_its_own_frag_word() {
+    let trot = peck_session::SpeedBand::TROT + 1.;
+    for size in [(540., 324.), (640., 360.)] {
+        let ctx = audit_context();
+        for (speed, unseat, word) in [
+            (trot, false, super::banner_word()),
+            (peck_session::SpeedBand::GALLOP + 1., false, "GALLOP KILL"),
+            (trot, true, "UNSEATED"),
+        ] {
+            let (s, scores, kills) = frag_frame(speed, 5, unseat);
+            let hud = GuestHud {
+                number: 2,
+                frame: Some(s),
+                scores,
+                kills,
+                ..Default::default()
+            };
+            let (texts, part) = draw_guest(&ctx, size, &hud);
+            let said: Vec<&str> = texts.iter().map(|t| t.text.as_str()).collect();
+            assert!(said.contains(&word), "{size:?}: {said:?}");
+            if word != super::banner_word() {
+                assert!(!said.contains(&super::banner_word()), "{size:?}: {said:?}");
+            }
+            if !unseat {
+                assert!(
+                    said.iter().any(|t| t.ends_with("  ·  Egg Launcher")),
+                    "{size:?}: {said:?}"
+                );
+            }
+            assert_eq!(guest_faults(&texts, part), Vec::<String>::new(), "{size:?}");
+        }
+    }
+}
+
+/// Round 19: a frag at a trot, a gallop and an unseat, five ticks on, at
+/// Standard and Larger match HUD, with a pickup notice showing:
+/// `frag-banner-{trot,gallop,unseat}-{standard,large}.png`.
+/// `PECK_CAPTURE_DIR=dir cargo test --release -p pecking-order capture_frag_banner -- --ignored`
+#[test]
+#[ignore = "requires a GPU and PECK_CAPTURE_DIR"]
+fn capture_frag_banner() -> Result<(), Box<dyn std::error::Error>> {
+    let dir = std::path::PathBuf::from(std::env::var("PECK_CAPTURE_DIR")?);
+    std::fs::create_dir_all(&dir)?;
+    TEST_PICKUP.with(|p| p.set(Some("Egg Launcher  +1 ammo")));
+    let trot = peck_session::SpeedBand::TROT + 1.;
+    let mut result = Ok(());
+    for (hud, large_hud) in [("standard", false), ("large", true)] {
+        let mut settings = Settings::default();
+        settings.accessibility.large_hud = large_hud;
+        for (kind, speed, unseat) in [
+            ("trot", trot, false),
+            ("gallop", peck_session::SpeedBand::GALLOP + 1., false),
+            ("unseat", trot, true),
+        ] {
+            let (frame, scores, kills) = frag_frame(speed, 5, unseat);
+            let name = format!("frag-banner-{kind}-{hud}.png");
+            let mut shot = hud_shot(&dir, &name, Page::Play, Some(&frame), &settings);
+            shot.3.scores = &scores;
+            shot.3.kills = &kills;
+            TEST_CAMERA.with(|c| c.set(Some(camera(&frame, 1280. / 720.))));
+            result = capture_menus(&mut [shot]);
+            TEST_CAMERA.with(|c| c.set(None));
+            if result.is_err() {
+                break;
+            }
+        }
+    }
+    TEST_PICKUP.with(|p| p.set(None));
+    result
 }

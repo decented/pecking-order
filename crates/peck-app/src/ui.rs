@@ -2555,7 +2555,7 @@ fn paint_page_body(ui: &mut Ui, m: Menu<'_>) -> Option<Choice> {
         }
     }
     if m.training.offer && training::shows_offer(m.page) {
-        return training::offer(&mut p, screen);
+        return training::offer(&mut p, screen, &m);
     }
     if m.page == Page::Cup {
         return cup_card(&mut p, screen, base, m);
@@ -2690,7 +2690,7 @@ fn paint_page_body(ui: &mut Ui, m: Menu<'_>) -> Option<Choice> {
                         ("Settings", Choice::Settings),
                         (
                             if m.training.active {
-                                "Leave training"
+                                training::leave_label(m.training)
                             } else if gallery {
                                 "Leave course"
                             } else if m.target_practice {
@@ -9936,6 +9936,8 @@ thread_local! {
         Vec<crate::viewer::SavedReplay>,
         Option<crate::replay_files::Unreadable>,
     )> = const { std::cell::RefCell::new((Vec::new(), None)) };
+    /// The pickup notice ("Egg Launcher  +1 ammo"), for a test of the riding HUD.
+    static TEST_PICKUP: std::cell::Cell<Option<&'static str>> = const { std::cell::Cell::new(None) };
     /// A death recap tally for a capture of the riding HUD.
     static TEST_TALLY: std::cell::RefCell<Option<hurt::Tally>> = const { std::cell::RefCell::new(None) };
     /// The room's seats and the guest's link, for a test of the riding HUD.
@@ -10264,7 +10266,7 @@ fn paint_page_with(
                     pad_connected: TEST_PAD.with(std::cell::Cell::get).0,
                     pad_binding: TEST_PAD.with(std::cell::Cell::get).1,
                     pad_note: TEST_PAD.with(std::cell::Cell::get).2,
-                    pickup_label: None,
+                    pickup_label: TEST_PICKUP.with(std::cell::Cell::get),
                     invite: TEST_INVITE.with(|i| {
                         i.borrow()
                             .clone()

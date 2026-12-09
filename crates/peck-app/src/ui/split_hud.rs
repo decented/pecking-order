@@ -1,7 +1,10 @@
 //! Split-screen: where each local player's view goes, and the compact HUD
 //! drawn over an extra player's view.
 
-use super::play_hud::{death_recap, joust_warning, lower_the_beak, speed_gauge, wall_wedge_notice};
+use super::play_hud::{
+    FragStyle, death_recap, frag_moment, joust_warning, lower_the_beak, speed_gauge,
+    wall_wedge_notice,
+};
 use super::*;
 use egui::Vec2;
 
@@ -27,6 +30,8 @@ pub struct GuestHud {
     pub camera_yaw: i16,
     /// Reduce combat flashes: the joust warning holds steady.
     pub calm: bool,
+    /// Reduce motion: the frag word fades in place, with no pop.
+    pub still: bool,
 }
 
 /// The parts of the window for `players` local players, as x, y, width and
@@ -468,6 +473,33 @@ fn guest_panels(p: &Panel<'_>, rect: Rect, hud: &GuestHud) {
             &project,
             s.tick,
             hud.calm,
+        );
+    }
+    // A hit lands: the main HUD's X, at the part's scale.
+    if s.own.confirmed_hit > 0 && s.tick.saturating_sub(s.own.confirmed_hit) < 13 {
+        let t = s.tick.saturating_sub(s.own.confirmed_hit) as f32 / 13.;
+        for d in [vec2(1., 1.), vec2(-1., 1.), vec2(-1., -1.), vec2(1., -1.)] {
+            let line = [
+                centre + d * (5. + 2. * t) * scale,
+                centre + d * (9. + 2. * t) * scale,
+            ];
+            painter.line_segment(line, Stroke::new(3. * scale, INK.gamma_multiply(1. - t)));
+            painter.line_segment(line, Stroke::new(1.6 * scale, PAPER.gamma_multiply(1. - t)));
+        }
+    }
+    // A frag: the word, the X and the victim; an unseat: UNSEATED.
+    if s.gallery.is_none() {
+        frag_moment(
+            p,
+            rect,
+            s,
+            (&hud.kills, &hud.scores),
+            (centre, centre),
+            FragStyle {
+                target_practice: false,
+                calm: hud.calm || hud.still,
+                guest: true,
+            },
         );
     }
     // Bottom left: the speed gauge, with health beside it.

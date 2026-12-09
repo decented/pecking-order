@@ -10,6 +10,10 @@ pub(super) fn play_hud(p: Panel<'_>, screen: Rect, scale: f32, m: Menu<'_>) -> O
     choice
 }
 
+/// How high over the Rookie's feet its training marker points: above the
+/// rider's head on the bird.
+const ROOKIE_MARKER_HEIGHT: f32 = 3.;
+
 fn riding_hud(p: Panel<'_>, screen: Rect, scale: f32, m: Menu<'_>) -> Option<Choice> {
     let panel = |p: &Panel, x, y, w, h| {
         let rect = p.rect(x, y, w, h);
@@ -822,11 +826,26 @@ fn riding_hud(p: Panel<'_>, screen: Rect, scale: f32, m: Menu<'_>) -> Option<Cho
             markers[1] = Some((guide.point, PICKUP_MARKER_HEIGHT, "SEED POUCH"));
         }
     }
-    if let Some(pad) = m.training.objective.and_then(|o| o.marker)
+    if let Some(objective) = m.training.objective
+        && let Some(at) = objective.marker
         && !m.scoreboard
         && markers[1].is_none()
     {
-        markers[1] = Some((pad, PICKUP_MARKER_HEIGHT, "WEAPON PAD"));
+        let label = objective.marker_label();
+        if label == "ROOKIE" {
+            // The Rookie needs no plate while it is on screen and in the
+            // sight's cone: the rider is already looking at it.
+            let head = at + glam::Vec3::Y * ROOKIE_MARKER_HEIGHT;
+            let sighted = project(head).is_some_and(|point| {
+                screen.contains(point)
+                    && point.distance(screen.center()) < screen.width().min(screen.height()) * 0.28
+            });
+            if !sighted {
+                markers[1] = Some((at, ROOKIE_MARKER_HEIGHT, label));
+            }
+        } else {
+            markers[1] = Some((at, PICKUP_MARKER_HEIGHT, label));
+        }
     }
     if s.practice && !m.target_practice && s.gallery.is_none() {
         let elapsed = if s.trial.start == 0 {
@@ -1222,17 +1241,20 @@ fn riding_hud(p: Panel<'_>, screen: Rect, scale: f32, m: Menu<'_>) -> Option<Cho
         p.text(w - 145., h - 70., 14., "SHIELD", MINT, true);
         meter(w - 145., h - 40., 110., 3., shield, MINT);
     }
+    // Below the sight, every panel drawn so far (the heading strip too):
+    // a marker behind the rider sits low, and a plate on a panel is blanked.
+    let lower: Vec<Rect> = [slots, remount, equipment]
+        .into_iter()
+        .chain(
+            notify::hud_panels(p.ui.ctx())
+                .into_iter()
+                .filter(|panel| panel.top() > screen.center().y),
+        )
+        .collect();
     for marker in markers.into_iter().flatten() {
         // Markers steer round the panels and the training card.
         HudLoad::world_label(p.ui.painter(), true, || {
-            world_marker(
-                &p,
-                screen,
-                &m,
-                marker,
-                upper_panel.union(card),
-                &[slots, remount, equipment],
-            )
+            world_marker(&p, screen, &m, marker, upper_panel.union(card), &lower)
         });
     }
     let hit_centre = if s.confirmed_peck {
@@ -1326,85 +1348,18 @@ fn riding_hud(p: Panel<'_>, screen: Rect, scale: f32, m: Menu<'_>) -> Option<Cho
                 .line_segment(line, Stroke::new(2. * scale, PAPER.gamma_multiply(1. - t)));
         }
     }
-    let frag_tick = s.last_frag.tick;
-    let frag = frag_tick >= s.last_unseat;
-    let tick = frag_tick.max(s.last_unseat);
-    let duration = if frag { 75 } else { 54 };
-    if (!s.practice || m.target_practice)
-        && tick > 0
-        && let Some(age) = s.tick.checked_sub(tick)
-        && age < duration
-    {
-        let ink = if frag {
-            Color32::from_rgb(255, 211, 134)
-        } else {
-            MINT
-        };
-        if frag && age < 18 {
-            let at = if s.own.confirmed_hit <= frag_tick {
-                hit_centre
-            } else {
-                centre
-            };
-            for d in [vec2(1., 1.), vec2(-1., 1.), vec2(-1., -1.), vec2(1., -1.)] {
-                p.ui.painter()
-                    .line_segment([at + d * 6., at + d * 12.], Stroke::new(2.2_f32, ink));
-            }
-        }
-        let (label, medals) = if m.target_practice && frag {
-            ("TARGET DOWN".into(), Vec::new())
-        } else if frag {
-            frag_banner_text(
-                m.kills,
-                &awards,
-                s.id,
-                frag_tick,
-                s.last_frag.points,
-                m.roster,
-            )
-        } else {
-            ("UNSEATED".into(), Vec::new())
-        };
-        banner_box(
-            &p,
-            screen.center() + vec2(0., 35. * p.scale),
-            label,
-            ink,
-            &medals,
-            frag && !m.target_practice,
-        );
-        // Speed kills: a kill at a gallop or faster gets a big word above
-        // the banner, popping in and fading out.
-        if frag
-            && !m.target_practice
-            && let Some(word) = frag_speed(m.kills, s.id, frag_tick).and_then(speed_word)
-        {
-            let pop = 1. + 0.35 * (1. - age as f32 / 10.).max(0.);
-            let fade = (1. - (age as f32 - 50.).max(0.) / 25.).clamp(0., 1.);
-            let shade = if word == "REDLINE" {
-                band_shade(peck_session::SpeedBand::Redline)
-            } else {
-                band_shade(peck_session::SpeedBand::Gallop)
-            };
-            let text = format!("{word} KILL");
-            let font = FontId::new(40. * pop * p.scale, FontFamily::Name("Display".into()));
-            let at = screen.center() + vec2(0., -2. * p.scale);
-            p.ui.painter().text(
-                at + vec2(2., 2.) * p.scale,
-                Align2::CENTER_BOTTOM,
-                &text,
-                font.clone(),
-                INK.gamma_multiply(0.8 * fade),
-            );
-            p.ui.painter().text(
-                at,
-                Align2::CENTER_BOTTOM,
-                &text,
-                font,
-                shade.gamma_multiply(fade),
-            );
-        }
-    }
+    frag_moment(
+        &p,
+        screen,
+        s,
+        (m.kills, m.roster),
+        (centre, hit_centre),
+        FragStyle {
+            target_practice: m.target_practice,
+            calm: m.settings.accessibility.reduce_flashes || m.settings.accessibility.reduce_motion,
+            guest: false,
+        },
+    );
     if let Some(info) = &m.debug {
         let height = if info.contains('\n') { 41. } else { 26. };
         panel(&p, w - 444., 18., 424., height);
@@ -1887,4 +1842,190 @@ pub(super) fn joust_warning(
             painter.line_segment([corner, corner + vec2(0., arm * dy)], stroke);
         }
     }
+}
+
+/// The gold of a frag: its hit marker, its word and its banner.
+pub(super) const FRAG_GOLD: Color32 = Color32::from_rgb(255, 211, 134);
+
+/// How [`frag_moment`] draws for one view.
+#[derive(Clone, Copy)]
+pub(super) struct FragStyle {
+    /// The range's targets: a plain TARGET DOWN, no word.
+    pub target_practice: bool,
+    /// Reduce combat flashes or Reduce motion: the word fades but never pops.
+    pub calm: bool,
+    /// A couch guest's part: the word a size down, the victim's line above
+    /// it (the plates under the guest's sight stay clear), no medals, and
+    /// nothing spoken.
+    pub guest: bool,
+}
+
+/// The base size, in points before scaling, of the word over a frag.
+pub(super) const FRAG_WORD: f32 = 40.;
+/// The same for a couch guest's part.
+pub(super) const GUEST_FRAG_WORD: f32 = 30.;
+
+/// The moments after this rider scores or throws someone, round the sight:
+/// every frag gets a large X on the hit and a display-font word that pops
+/// in and fades, FRAG (or GALLOP KILL, REDLINE KILL at speed: one word,
+/// never both), with the victim and weapon on a banner by it. An unseat
+/// keeps its small mint UNSEATED banner, so a throw and a kill differ at a
+/// glance. Presentation only.
+pub(super) fn frag_moment(
+    p: &Panel<'_>,
+    screen: Rect,
+    s: &Snapshot,
+    (kills, roster): (&[KillRecord], &[ScoreEntry]),
+    (centre, hit_centre): (Pos2, Pos2),
+    style: FragStyle,
+) {
+    let scale = p.scale;
+    let frag_tick = s.last_frag.tick;
+    let frag = frag_tick >= s.last_unseat;
+    let tick = frag_tick.max(s.last_unseat);
+    let duration = if frag { 75 } else { 54 };
+    let Some(age) = s.tick.checked_sub(tick) else {
+        return;
+    };
+    if (s.practice && !style.target_practice) || tick == 0 || age >= duration {
+        return;
+    }
+    let painter = p.ui.painter();
+    if frag && age < 30 {
+        // A large X on the hit, held for half a second.
+        let at = if s.own.confirmed_hit <= frag_tick {
+            hit_centre
+        } else {
+            centre
+        };
+        let fade = (1. - (age as f32 - 20.).max(0.) / 10.).clamp(0., 1.);
+        let (inner, outer) = if style.guest { (9., 17.) } else { (12., 22.) };
+        for d in [vec2(1., 1.), vec2(-1., 1.), vec2(-1., -1.), vec2(1., -1.)] {
+            let line = [at + d * inner * scale, at + d * outer * scale];
+            painter.line_segment(
+                line,
+                Stroke::new(5. * scale, INK.gamma_multiply(0.8 * fade)),
+            );
+            painter.line_segment(
+                line,
+                Stroke::new(3. * scale, FRAG_GOLD.gamma_multiply(fade)),
+            );
+        }
+    }
+    // Everything stacks upward from just above the X: the plates under the
+    // sight (the laser's ring word, BEAK DOWN, the guest's cues) stay clear.
+    let base_y = screen.center().y - 26. * scale;
+    let px = |size: f32, floor: f32| (size * scale).max(floor);
+    let chip = |text: String, ink: Color32, bottom: f32, fill: Color32| {
+        let galley = painter.layout_no_wrap(text, fonts::proportional(px(14., 11.5)), ink);
+        let size = vec2(galley.size().x + px(22., 16.), px(22., 18.)).max(vec2(87., 22.) * scale);
+        let rect = Rect::from_min_size(
+            pos2(screen.center().x - size.x * 0.5, bottom - size.y),
+            size,
+        );
+        let rect = rect.translate(screen.shrink(4. * scale).clamp(rect.center()) - rect.center());
+        painter.rect_filled(rect, 2., fill);
+        painter.galley(rect.center() - galley.size() * 0.5, galley, ink);
+        rect
+    };
+    if !frag || style.target_practice {
+        // UNSEATED (and the range's TARGET DOWN) keep the small chip.
+        let (label, ink) = if frag {
+            ("TARGET DOWN", FRAG_GOLD)
+        } else {
+            ("UNSEATED", MINT)
+        };
+        let rect = chip(label.to_owned(), ink, base_y, INK);
+        if !style.guest && frag {
+            p.announce(rect, egui::Id::new("frag banner"), label);
+        }
+        return;
+    }
+    let awards = peck_session::medals(kills, s.id);
+    let (label, medals) =
+        frag_banner_text(kills, &awards, s.id, frag_tick, s.last_frag.points, roster);
+    let medals = if style.guest { Vec::new() } else { medals };
+    // The banner's first part is the scoring word; it moves up into the
+    // big word, unless a speed word takes its place.
+    let (head, rest) = label.split_once("  ·  ").unwrap_or((label.as_str(), ""));
+    let speed = frag_speed(kills, s.id, frag_tick).and_then(speed_word);
+    let (word, shade) = match speed {
+        Some(word) => (
+            format!("{word} KILL"),
+            band_shade(if word == "REDLINE" {
+                peck_session::SpeedBand::Redline
+            } else {
+                peck_session::SpeedBand::Gallop
+            }),
+        ),
+        None => (head.to_owned(), FRAG_GOLD),
+    };
+    let line = if speed.is_some() && head != banner_word() {
+        // FRAG ×2 at a gallop: the count stays on the banner.
+        format!("{head}  ·  {rest}")
+    } else {
+        rest.to_owned()
+    };
+    let pop = if style.calm {
+        1.
+    } else {
+        1. + 0.35 * (1. - age as f32 / 10.).max(0.)
+    };
+    let fade = (1. - (age as f32 - 50.).max(0.) / 25.).clamp(0., 1.);
+    // Bottom up: the medal strip, the victim's banner, then the word.
+    let mut top = base_y;
+    let mut bounds = Rect::NOTHING;
+    if !medals.is_empty() {
+        let galley = painter.layout_no_wrap(
+            medals.join("  ·  "),
+            fonts::new(px(13., 11.), FontFamily::Name("Display".into())),
+            INK,
+        );
+        let size = galley.size() + vec2(px(14., 10.), px(5., 4.));
+        let strip = Rect::from_min_size(pos2(screen.center().x - size.x * 0.5, top - size.y), size);
+        painter.rect_filled(strip, 2., MINT.gamma_multiply(fade));
+        painter.galley(strip.center() - galley.size() * 0.5, galley, INK);
+        bounds = bounds.union(strip);
+        top = strip.top() - px(4., 3.);
+    }
+    if !line.is_empty() {
+        let rect = chip(
+            line.clone(),
+            FRAG_GOLD.gamma_multiply(fade),
+            top,
+            INK.gamma_multiply(fade),
+        );
+        bounds = bounds.union(rect);
+        top = rect.top() - 4. * scale;
+    }
+    let base = if style.guest {
+        GUEST_FRAG_WORD
+    } else {
+        FRAG_WORD
+    };
+    let font = FontId::new(base * pop * scale, FontFamily::Name("Display".into()));
+    let at = pos2(screen.center().x, top);
+    painter.text(
+        at + vec2(2., 2.) * scale,
+        Align2::CENTER_BOTTOM,
+        &word,
+        font.clone(),
+        INK.gamma_multiply(0.8 * fade),
+    );
+    let drawn = painter.text(
+        at,
+        Align2::CENTER_BOTTOM,
+        &word,
+        font,
+        shade.gamma_multiply(fade),
+    );
+    if style.guest {
+        return;
+    }
+    let spoken = std::iter::once(word)
+        .chain((!line.is_empty()).then(|| line.replace('·', ",")))
+        .chain(medals)
+        .collect::<Vec<_>>()
+        .join(". ");
+    p.announce(bounds.union(drawn), egui::Id::new("frag banner"), &spoken);
 }

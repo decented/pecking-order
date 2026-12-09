@@ -555,6 +555,21 @@ fn pages() -> Vec<Fixture> {
     pause_pad.shot.settings.controller_active = true;
     pause_pad.shot.settings.accessibility.toggles = pause_toggles_mask();
     out.push(pause_pad);
+    // Round 19: Basic training begun from Ride's offer, paused: "Leave
+    // training · Ride"; and the offer itself over Home.
+    let mut pause_training = fixture("pause-training-ride", Page::Pause, AccountView::default());
+    pause_training.shot.frame = Some(live);
+    pause_training.shot.scores = live_scores;
+    pause_training.shot.training = super::training::View {
+        active: true,
+        after: Some(Choice::Bots),
+        ride: true,
+        ..Default::default()
+    };
+    out.push(pause_training);
+    let mut offer = fixture("training-offer-home", Page::Home, AccountView::default());
+    offer.shot.training.offer = true;
+    out.push(offer);
     // Pause carries the week's challenges, part done.
     let mut pause_week = fixture("pause-this-week", Page::Pause, AccountView::default());
     pause_week.shot.frame = Some(live);

@@ -148,8 +148,7 @@ fn chip_id() -> egui::Id {
 pub(super) fn chip_rect(ctx: &egui::Context) -> Option<Rect> {
     ctx.data(|d| d.get_temp::<Option<Rect>>(chip_id()).flatten())
 }
-/// The HUD panels drawn this frame.
-#[cfg(test)]
+/// The HUD panels drawn this frame so far.
 pub(super) fn hud_panels(ctx: &egui::Context) -> Vec<Rect> {
     ctx.data(|d| d.get_temp::<HudPlates>(HudLoad::plates()))
         .map(|p| p.panels)
