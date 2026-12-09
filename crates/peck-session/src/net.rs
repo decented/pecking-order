@@ -13,11 +13,13 @@ use std::{
 mod held;
 mod keep_net;
 pub mod public_rooms;
+mod reconnect;
 mod relay_tests;
 mod room_rules;
 mod seats;
 pub use held::{REMOVED, SEAT_HOLD, SeatChange, SeatEvent};
 pub use keep_net::{NoRelay, Probe, Probed, Seen, pass_days, utc_day};
+pub use reconnect::{REDIAL_EVERY, Reconnecting};
 pub use relay_tests::{
     KindResult, KindVerdict, TEST_FILE, TEST_FRESH, load_relay_tests, parse_relay_tests,
     relays_for, save_relay_tests, skip_refusing, skip_refusing_in,
@@ -959,7 +961,8 @@ impl Host {
         self.share_seats();
         self.pending.retain(|&p, t| {
             if t.elapsed() > Duration::from_secs(5) {
-                self.handle.disconnect_with_reason(p, "Join timed out");
+                self.handle
+                    .disconnect_with_reason(p, reconnect::JOIN_TIMED_OUT);
                 false
             } else {
                 true
@@ -1224,6 +1227,12 @@ pub struct Client {
     pub link_lost: bool,
     advanced: u32,
     retry_ticks: u8,
+    /// How to dial the room again (see [`Client::with_reconnect`]).
+    redial: Option<reconnect::Redial>,
+    /// Dial again on its own when the link drops while seated.
+    reconnect: bool,
+    /// The reconnect under way.
+    back: Option<reconnect::Reconnect>,
 }
 impl Client {
     pub fn dial(path: &Path, addr: SocketAddr, token: &str) -> Self {
@@ -1236,12 +1245,17 @@ impl Client {
         token: &str,
         identity: Option<&Identity>,
     ) -> Self {
-        Self::from_handle(net::join_addr(
-            &config(path, 16, false),
-            identity.unwrap_or(&net::Identity::ephemeral()),
-            addr,
-            token,
-        ))
+        Self::redialled(reconnect::Redial {
+            cfg: config(path, 16, false),
+            identity: identity.cloned().unwrap_or_else(net::Identity::ephemeral),
+            way: reconnect::Way::Addr(addr, token.to_owned()),
+        })
+    }
+    /// Dial as `redial` says, remembering it for a reconnect.
+    fn redialled(redial: reconnect::Redial) -> Self {
+        let mut client = Self::from_handle(redial.dial());
+        client.set_redial(redial);
+        client
     }
     /// Join an internet room by its code, through the relays.
     pub fn code(path: &Path, code: &str) -> Self {
@@ -1249,11 +1263,11 @@ impl Client {
     }
     /// [`Client::code`] as `identity` (a signed-in player), else a throwaway key.
     pub fn code_as(path: &Path, code: &str, identity: Option<&Identity>) -> Self {
-        let mut client = Self::from_handle(net::join(
-            &online_config(path, 16, false),
-            identity.unwrap_or(&net::Identity::ephemeral()),
-            code,
-        ));
+        let mut client = Self::redialled(reconnect::Redial {
+            cfg: online_config(path, 16, false),
+            identity: identity.cloned().unwrap_or_else(net::Identity::ephemeral),
+            way: reconnect::Way::Code(code.to_owned()),
+        });
         client.status = "Looking for the room on the relays…".into();
         client
     }
@@ -1267,12 +1281,14 @@ impl Client {
         secret: &[u8; 32],
         identity: &Identity,
     ) -> Self {
-        let mut client = Self::from_handle(net::join_invite(
-            &online_config(path, 16, false),
-            identity,
-            secret,
-            host_key,
-        ));
+        let mut client = Self::redialled(reconnect::Redial {
+            cfg: online_config(path, 16, false),
+            identity: identity.clone(),
+            way: reconnect::Way::Invite {
+                host_key,
+                secret: *secret,
+            },
+        });
         client.status = "Looking for the Keep on the relays…".into();
         client
     }
@@ -1296,6 +1312,9 @@ impl Client {
             link_lost: false,
             advanced: 0,
             retry_ticks: 0,
+            redial: None,
+            reconnect: false,
+            back: None,
         }
     }
     pub fn with_character(mut self, character: u8) -> Self {
@@ -1303,8 +1322,27 @@ impl Client {
         self
     }
     pub fn poll(&mut self) -> Result<()> {
+        self.redial_if_due()?;
+        self.poll_link()?;
+        if self.back.is_some() {
+            self.finish_reconnect();
+            // Dial again at once if this attempt already ended.
+            self.redial_if_due()?;
+        }
+        Ok(())
+    }
+    /// The view the link's news goes to: the match's, or while reconnecting
+    /// the new link's, once seated. `None` before a seat.
+    fn live_view(&mut self) -> Option<&mut ClientView> {
+        match &mut self.back {
+            Some(back) => back.fresh.as_mut(),
+            None => self.id.is_some().then_some(&mut self.view),
+        }
+    }
+    fn poll_link(&mut self) -> Result<()> {
         while let Some(e) = self.handle.poll() {
             match e {
+                ClientEvent::Progress { .. } if self.back.is_some() => {}
                 ClientEvent::Progress { stage } => {
                     self.status = match stage {
                         net::JoinStage::Preparing => "Preparing the connection…",
@@ -1324,20 +1362,34 @@ impl Client {
                         return Err("That room isn't the Keep.".into());
                     }
                     self.host = Some(PeerPersona::new(&host_pubkey, attestation, inbox_relays));
-                    self.status = "Waiting for a seat…".into();
+                    match &mut self.back {
+                        Some(back) => back.connected = true,
+                        None => self.status = "Waiting for a seat…".into(),
+                    }
+                    // The hello, and only the hello, as for any join.
                     self.handle.send_reliable(hello(self.character).into());
                 }
                 ClientEvent::Reliable(b) => {
-                    if let Some((VERSION, id)) = decode::<(u8, u64)>(&b, 32)
+                    let seat = decode::<(u8, u64)>(&b, 32).filter(|&(v, _)| v == VERSION);
+                    if let Some((_, id)) = seat
                         && self.id.is_none()
                     {
                         self.id = Some(id);
                         self.view.expect_rider(id);
                         self.status.clear();
+                    } else if let Some((_, id)) = seat
+                        && let Some(back) = self.back.as_mut().filter(|b| b.fresh.is_none())
+                    {
+                        // Seated again (the same seat, if the host still held
+                        // it): the new link tells the match afresh.
+                        let mut fresh = ClientView::default();
+                        fresh.expect_rider(id);
+                        back.fresh = Some(fresh);
+                        self.id = Some(id);
                     } else if let Some(frame) = b.strip_prefix(FINAL_FRAME) {
-                        if self.id.is_some() {
-                            self.view.receive(frame);
-                            if self.view.latest.is_some() {
+                        if let Some(view) = self.live_view() {
+                            view.receive(frame);
+                            if view.latest.is_some() && self.back.is_none() {
                                 self.lobby = None;
                             }
                         }
@@ -1368,6 +1420,15 @@ impl Client {
                         }
                     } else if let Some(grid) = b.strip_prefix(GRID_STATUS) {
                         let Some(id) = self.id else { continue };
+                        if let Some(back) = &mut self.back {
+                            if back.fresh.is_some() {
+                                // Seated again in the room's lobby.
+                                back.lobby = true;
+                                self.lobby = decode::<LobbyStatus>(grid, 4096)
+                                    .filter(|lobby| lobby.riders.len() <= usize::from(lobby.seats));
+                            }
+                            continue;
+                        }
                         if self.view.finished.is_some() {
                             // The host reopened the room: back to the lobby.
                             self.view = ClientView::default();
@@ -1386,19 +1447,23 @@ impl Client {
                         {
                             self.keep_passes.push((key, secret));
                         }
-                    } else {
+                    } else if self.back.is_none() {
                         self.view.standings(&b);
+                    } else if let Some(view) = self.live_view() {
+                        view.standings(&b);
                     }
                 }
                 ClientEvent::Lossy(b) => {
-                    if self.id.is_some() {
-                        self.view.receive_wire(&b);
-                        if self.view.latest.is_some() {
+                    let back = self.back.is_some();
+                    if let Some(view) = self.live_view() {
+                        view.receive_wire(&b);
+                        if view.latest.is_some() && !back {
                             self.lobby = None;
                         }
                     }
                 }
                 ClientEvent::Disconnected { reason } => {
+                    let again = reconnect::worth_redialling(&reason);
                     self.link_lost = matches!(
                         reason,
                         net::DisconnectReason::TimedOut
@@ -1416,9 +1481,26 @@ impl Client {
                         }
                         net::DisconnectReason::Error(text) => format!("Connection lost. {text}"),
                     };
+                    if let Some(back) = &mut self.back {
+                        if again {
+                            // This attempt ended: the next one is due.
+                            back.failed = true;
+                            break;
+                        }
+                        self.back = None;
+                    } else if self.link_lost && self.start_reconnect(message.clone()) {
+                        break;
+                    }
                     return Err(message.into());
                 }
                 ClientEvent::Failed { reason, .. } => {
+                    if let Some(back) = &mut self.back {
+                        if reconnect::worth_another(&reason) {
+                            back.failed = true;
+                            break;
+                        }
+                        self.back = None;
+                    }
                     return Err(match reason {
                         net::FailReason::NotAdmitted => {
                             "Invite declined. Ask the host for a fresh copy.".into()
@@ -1455,7 +1537,9 @@ impl Client {
                 }
             }
         }
-        if let Some(s) = self.handle.link_stats() {
+        if self.back.is_none()
+            && let Some(s) = self.handle.link_stats()
+        {
             self.view.rtt_ms = s.rtt_us as f32 / 1000.;
             self.view.lost = s.lost_packets;
             self.view.queue = s.lossy_send_queue_bytes;
@@ -1473,7 +1557,11 @@ impl Client {
     /// has shown it takes it: an older host would close the connection.
     /// `false` when it was not sent.
     pub fn send_added_you(&mut self, to: [u8; 32], statement: &str) -> bool {
-        if self.id.is_none() || !self.host_shares_riders || statement.len() > MAX_ADDED_YOU {
+        if self.id.is_none()
+            || self.back.is_some()
+            || !self.host_shares_riders
+            || statement.len() > MAX_ADDED_YOU
+        {
             return false;
         }
         let mut message = ADDED_YOU.to_vec();
@@ -1488,6 +1576,10 @@ impl Client {
         true
     }
     pub fn step(&mut self, input: Input) {
+        // Reconnecting: nothing goes to the room but the hello.
+        if self.back.is_some() {
+            return;
+        }
         if self.id.is_some() && self.view.latest.is_some() && self.view.finished.is_none() {
             if self.view.waiting_for_input_ack() {
                 if self.retry_ticks == 0
@@ -1564,7 +1656,7 @@ impl Browse {
         self.rooms
             .iter()
             .find(|r| r.addr == addr && r.player_count < r.max_players)
-            .map(|room| Client::from_handle(net::join_lan(&self.cfg, &self.id, room)))
+            .map(|room| self.dial(room))
     }
     /// Command-line quick join uses the first room that still has a free seat.
     pub fn poll(&mut self) -> Option<Client> {
@@ -1576,12 +1668,15 @@ impl Browse {
         self.rooms
             .iter()
             .find(|r| r.player_count < r.max_players)
-            .map(|room| {
-                (
-                    room.addr,
-                    Client::from_handle(net::join_lan(&self.cfg, &self.id, room)),
-                )
-            })
+            .map(|room| (room.addr, self.dial(room)))
+    }
+    /// Join `room` as this search's key (a LAN join dials its address).
+    fn dial(&self, room: &LanRoom) -> Client {
+        Client::redialled(reconnect::Redial {
+            cfg: self.cfg.clone(),
+            identity: self.id.clone(),
+            way: reconnect::Way::Addr(room.addr, room.token.clone()),
+        })
     }
 }
 

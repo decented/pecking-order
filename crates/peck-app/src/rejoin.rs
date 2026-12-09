@@ -1,11 +1,14 @@
 //! Back into a room after the link dropped, and the host's news of seats.
 //!
 //! A host holds a dropped rider's seat for [`peck_session::SEAT_HOLD`],
-//! keyed by the runtime key the rider joined with. So a guest remembers how
-//! it reached the room and the key it used, and for [`REJOIN_FOR`] after an
-//! unexpected disconnect the Join page offers "Rejoin": the same door, the
-//! same key, and the seat (score and all) if the host still holds it. Only
-//! the hello every join sends goes to the host, so this works with any host.
+//! keyed by the runtime key the rider joined with. A guest's client dials
+//! the room again on its own while the seat is held, with the Play page
+//! showing "Reconnecting…" (see `peck_session::Reconnecting`). So a guest
+//! also remembers how it reached the room and the key it used: one who
+//! leaves that reconnect gets "Rejoin" on the Join page until [`REJOIN_FOR`]
+//! after the drop, the same door, the same key, and the seat (score and all)
+//! if the host still holds it. Only the hello every join sends goes to the
+//! host, so this works with any host.
 //!
 //! The key is kept in memory only, and never written down or logged.
 
@@ -15,8 +18,11 @@ use std::{
     time::{Duration, Instant},
 };
 
-/// How long the Join page offers Rejoin after the link dropped.
-pub const REJOIN_FOR: Duration = Duration::from_secs(60);
+/// How long the Join page offers Rejoin after the link dropped: as long as
+/// the host holds the seat, and never longer (a Rejoin after the hold would
+/// be a new rider, with no score).
+pub const REJOIN_FOR: Duration = peck_session::SEAT_HOLD;
+const _: () = assert!(REJOIN_FOR.as_secs() <= peck_session::SEAT_HOLD.as_secs());
 
 /// How a guest reached a room.
 #[derive(Clone)]
@@ -44,10 +50,11 @@ pub struct Rejoin {
     pub until: Instant,
 }
 impl Rejoin {
-    pub fn new(room: LastRoom, now: Instant) -> Self {
+    /// Rejoin `room`, whose link dropped at `dropped`.
+    pub fn new(room: LastRoom, dropped: Instant) -> Self {
         Self {
             room,
-            until: now + REJOIN_FOR,
+            until: dropped + REJOIN_FOR,
         }
     }
     /// Whole seconds left to rejoin, rounded up; `None` once it has run out.
@@ -73,12 +80,45 @@ pub fn seat_notice(name: &str, change: SeatChange, hold: Duration) -> String {
 /// How long a notice about the room stays up.
 pub const NEWS_FOR: Duration = Duration::from_secs(6);
 
+/// What a host is told when its own window's link to its room ends for
+/// good: the room closed with it. Never "join again": nobody hosts it now.
+pub fn host_lost(error: &str) -> String {
+    let why = error
+        .replace(" You can join again.", "")
+        .replace("You can join again.", "");
+    format!(
+        "Your room closed: this window lost its link to it. {}",
+        why.trim()
+    )
+    .trim_end()
+    .to_owned()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
-    fn rejoin_runs_for_a_minute_counting_down_in_whole_seconds() {
+    fn rejoin_lasts_no_longer_than_the_seat_is_held() {
+        assert!(REJOIN_FOR <= peck_session::SEAT_HOLD);
+    }
+
+    #[test]
+    fn a_host_is_never_told_to_join_again() {
+        for error in [
+            "The connection timed out. You can join again.",
+            "Couldn't get back into the room in time. The connection timed out. You can join again.",
+            "Connection lost. reset",
+            "The host closed the room.",
+        ] {
+            let text = host_lost(error);
+            assert!(!text.to_lowercase().contains("join again"), "{text}");
+            assert!(text.starts_with("Your room closed"), "{text}");
+        }
+    }
+
+    #[test]
+    fn rejoin_runs_while_the_seat_is_held_counting_down_in_whole_seconds() {
         let start = Instant::now();
         let offer = Rejoin::new(
             LastRoom {
@@ -87,12 +127,12 @@ mod tests {
             },
             start,
         );
-        assert_eq!(offer.seconds_left(start), Some(60));
+        assert_eq!(offer.seconds_left(start), Some(45));
         assert_eq!(
             offer.seconds_left(start + Duration::from_millis(500)),
-            Some(60)
+            Some(45)
         );
-        assert_eq!(offer.seconds_left(start + Duration::from_secs(59)), Some(1));
+        assert_eq!(offer.seconds_left(start + Duration::from_secs(44)), Some(1));
         assert_eq!(offer.seconds_left(start + REJOIN_FOR), None);
         assert_eq!(offer.seconds_left(start + Duration::from_secs(90)), None);
     }

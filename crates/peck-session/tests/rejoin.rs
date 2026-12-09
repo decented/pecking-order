@@ -360,3 +360,118 @@ impl Room {
         Client::dial_as(&self.dir, self.local, &self.token, Some(id))
     }
 }
+
+/// Round 20: the guest's link is cut for 8 s, past the link's timeout. The
+/// guest never gives up the match: it keeps its last frame, dials the same
+/// room again as the same key on its own, and is back in its seat with its
+/// score, with nobody pressing anything. Only the hello goes to the host on
+/// the new link (this host closes a link that sends anything else).
+#[test]
+fn a_guest_whose_link_drops_dials_back_into_its_seat_on_its_own() -> Result<()> {
+    let mut room = Room::open("auto")?;
+    let me = Identity::ephemeral();
+    let mut a = Some(room.cuttable(&me).with_reconnect());
+    let mut b = Some(room.direct());
+    wait("both seated", 20, || {
+        room.turn(&mut [(&mut a, RIDE), (&mut b, Input::default())])?;
+        Ok(
+            a.as_ref().is_some_and(|c| c.id.is_some())
+                && b.as_ref().is_some_and(|c| c.id.is_some()),
+        )
+    })?;
+    let id = a.as_ref().unwrap().id.unwrap();
+    let other = b.as_ref().unwrap().id.unwrap();
+    wait("the guest scores", 40, || {
+        room.turn(&mut [(&mut a, RIDE), (&mut b, Input::default())])?;
+        Ok(room.score(id).is_some_and(|s| s >= 2))
+    })?;
+    room.host.take_seat_events();
+    let before = room.score(id).unwrap();
+    // "On Play throughout": the guest never errs out of the match and
+    // always has a frame to draw.
+    let on_play = |a: &Option<Client>| {
+        let c = a.as_ref().expect("the guest stays in the match");
+        assert_eq!(c.id, Some(id), "the same seat number throughout");
+        assert!(c.view.latest.is_some(), "a frame to draw throughout");
+        assert!(c.view.finished.is_none());
+    };
+    room.shaper.set_offline(true);
+    let cut = Instant::now();
+    let mut reconnecting = false;
+    while cut.elapsed() < Duration::from_secs(8) {
+        room.turn(&mut [(&mut a, Input::default()), (&mut b, Input::default())])?;
+        on_play(&a);
+        reconnecting |= a.as_ref().unwrap().reconnecting().is_some();
+    }
+    assert!(reconnecting, "the guest saw its link go within the 8 s");
+    let r = a.as_ref().unwrap().reconnecting().unwrap();
+    assert_eq!(
+        r.until - r.dropped,
+        SEAT_HOLD,
+        "tries while the seat is held"
+    );
+    assert!(
+        room.host.held_seats().iter().any(|&(held, _)| held == id),
+        "the host holds the seat"
+    );
+    room.shaper.set_offline(false);
+    wait("back in the seat on its own", 20, || {
+        room.turn(&mut [(&mut a, Input::default()), (&mut b, Input::default())])?;
+        on_play(&a);
+        Ok(a.as_ref().unwrap().reconnecting().is_none())
+    })?;
+    assert!(room.host.held_seats().is_empty());
+    assert_eq!(room.host.riders(), 2, "both connected again");
+    let events = room.host.take_seat_events();
+    assert!(
+        events
+            .iter()
+            .any(|e| e.id == id && e.change == SeatChange::Back)
+    );
+    assert!(
+        !events.iter().any(|e| e.id == other),
+        "the other guest saw nothing"
+    );
+    let after = room.score(id).unwrap();
+    assert!(after >= before, "score kept: {before} then {after}");
+    // The guest's own view shows its score again, and its inputs ride and
+    // are acknowledged on the new link (back the way it came).
+    let from = room.host.runner.game.rider(id).unwrap().pos;
+    let back = Input {
+        yaw: room
+            .host
+            .runner
+            .game
+            .rider(id)
+            .unwrap()
+            .yaw
+            .wrapping_add(i16::MIN),
+        ..RIDE
+    };
+    wait("riding again", 30, || {
+        room.turn(&mut [(&mut a, back), (&mut b, Input::default())])?;
+        on_play(&a);
+        let c = a.as_ref().unwrap();
+        let acked = c.view.latest.as_ref().is_some_and(|s| s.own.ack > 0);
+        let shown = c.view.scores.get(&id).map(|s| s.frags);
+        let moved = room.host.runner.game.rider(id).unwrap().pos.distance(from);
+        Ok(acked && shown.is_some_and(|s| s >= before) && moved > 3.)
+    })?;
+    drop((a, b));
+    assert!(room.close()? > 0);
+    Ok(())
+}
+
+/// A reconnect counts down the seat hold from the drop, in whole seconds,
+/// trying at least every 2 s.
+#[test]
+fn a_reconnect_counts_down_the_hold() {
+    let start = Instant::now();
+    let r = Reconnecting {
+        dropped: start,
+        until: start + SEAT_HOLD,
+    };
+    assert_eq!(r.seconds_left(start), SEAT_HOLD.as_secs());
+    assert_eq!(r.seconds_left(start + SEAT_HOLD), 0);
+    assert!(REDIAL_EVERY <= Duration::from_secs(2));
+}

@@ -41,6 +41,8 @@ egui-winit = { version = "0.34", default-features = false, features = ["x11", "w
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_UI_WindowsAndMessaging"] }
 [dev-dependencies]
+# A link that can be cut, for the room's own window stalling.
+fray-netlab.workspace = true
 # A real Nostr relay on 127.0.0.1 for the round-trip tests (daily board, relay test).
 nostr-relay-builder.workspace = true
 tokio = { version = "1", features = ["rt-multi-thread"] }

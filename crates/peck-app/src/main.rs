@@ -1578,7 +1578,8 @@ impl GameApp {
                     };
                 let client = client
                     .ok_or("That room is full or has left the network")?
-                    .with_character(self.character());
+                    .with_character(self.character())
+                    .with_reconnect();
                 self.last_room = last;
                 if !matches!(self.link, Some(Link::Search(_))) {
                     self.played_recorded = false;
@@ -1616,6 +1617,32 @@ impl GameApp {
                 let door = rejoin::Door::Dial(addr, token.to_owned());
                 let me = self.play_identity();
                 self.join_room(door, me, opt);
+            }
+            Choice::StopReconnecting => {
+                // Leave the reconnect: the Join page offers Rejoin while the
+                // host still holds the seat.
+                let dropped = match &self.link {
+                    Some(Link::Lan {
+                        host: None,
+                        client: Some(c),
+                    }) => c
+                        .reconnecting()
+                        .map(|r| (r.dropped, c.lan_token().map(str::to_owned))),
+                    _ => None,
+                };
+                if let (Some((dropped, token)), Some(mut room)) = (dropped, self.last_room.clone())
+                {
+                    // A LAN room's token as the beacon last told it.
+                    if let (rejoin::Door::Dial(_, old), Some(token)) = (&mut room.door, token) {
+                        *old = token;
+                    }
+                    self.rejoin = Some(rejoin::Rejoin::new(room, dropped));
+                }
+                self.link = None;
+                self.mode = Choice::Browse;
+                self.set_page(Page::Join);
+                self.link = self.browse().ok().map(Link::Search);
+                self.status.clear();
             }
             Choice::Rejoin => {
                 let now = Instant::now();
@@ -3311,7 +3338,8 @@ impl GameApp {
             // A Keep is joined by its own search ([`Self::join_keep`]).
             rejoin::Door::Keep(..) => return,
         }
-        .with_character(self.character());
+        .with_character(self.character())
+        .with_reconnect();
         self.played_recorded = false;
         self.social.new_room();
         self.last_room = Some(rejoin::LastRoom {
@@ -3382,7 +3410,12 @@ impl GameApp {
         match search.next(account::unix_now()) {
             Some(attempt) => {
                 let me = self.account.identity_for_keep();
-                *client = Some(search.client(attempt, &data_dir(), &me).with_character(character));
+                *client = Some(
+                    search
+                        .client(attempt, &data_dir(), &me)
+                        .with_character(character)
+                        .with_reconnect(),
+                );
                 Ok(())
             }
             None => {
@@ -3936,7 +3969,7 @@ impl GameApp {
                                 door: rejoin::Door::Dial(r.addr, r.token.clone()),
                                 identity: Some(b.identity().clone()),
                             });
-                    join = Some(client.with_character(self.character()));
+                    join = Some(client.with_character(self.character()).with_reconnect());
                 }
             } else {
                 b.refresh();
@@ -3970,12 +4003,15 @@ impl GameApp {
                                 address.token
                             );
                         }
-                        *client = Some(
-                            Client::dial(&data_dir(), address.socket, &address.token)
-                                .with_character(character),
-                        );
+                        *client = h
+                            .window_client(&data_dir())
+                            .map(|c| c.with_character(character));
                         self.lan_door =
                             Some(guest::Door::Dial(address.socket, address.token.clone()));
+                    }
+                    // The token changes between matches: a redial uses today's.
+                    if let Some(c) = client {
+                        c.set_lan_token(&address.token);
                     }
                 }
             }
@@ -4009,10 +4045,16 @@ impl GameApp {
                             return Err(keeps::failure_text(&error.to_string()).into());
                         }
                     } else if c.view.finished.is_none() {
-                        // The link dropped mid-match: the host holds the seat
-                        // a while for the same key, so offer to go back.
-                        if host.is_none()
-                            && c.link_lost
+                        // A client dials back on its own while the seat is
+                        // held (see `peck_session::Reconnecting`): this is the
+                        // end of the link. A guest that didn't reconnect is
+                        // offered a Rejoin while the host holds the seat.
+                        if host.is_some() {
+                            // This window's link to its own room: it closes
+                            // with the window. Never "join again" to a host.
+                            return Err(rejoin::host_lost(&error.to_string()).into());
+                        }
+                        if c.link_lost
                             && c.id.is_some()
                             && let Some(room) = self.last_room.clone()
                         {
@@ -4037,7 +4079,20 @@ impl GameApp {
                         sound.call(0, self.settings.race_calls_volume());
                     }
                 }
-                self.status = c.status.clone();
+                self.status = match c.reconnecting() {
+                    Some(r) if host.is_some() => format!(
+                        "Reconnecting to your room… {} s",
+                        r.seconds_left(Instant::now())
+                    ),
+                    Some(r) => format!("Reconnecting… {} s", r.seconds_left(Instant::now())),
+                    None => c.status.clone(),
+                };
+                // Back from a reconnect into the room's lobby: the match
+                // ended and the room opened again meanwhile.
+                back_to_lobby |= self.page == Page::Play
+                    && c.reconnecting().is_none()
+                    && c.view.latest.is_none()
+                    && c.lobby.is_some();
                 if host.is_none() && c.id.is_some() {
                     // Seated again: no Rejoin to offer.
                     self.rejoin = None;
@@ -4974,6 +5029,17 @@ impl GameApp {
             .rejoin
             .as_ref()
             .and_then(|r| r.seconds_left(Instant::now()));
+        let reconnect = match &self.link {
+            Some(Link::Lan {
+                host,
+                client: Some(c),
+            }) => c.reconnecting().map(|r| ui::reconnect::Reconnect {
+                hosting: host.is_some(),
+                held: c.host_holds_seats(),
+                seconds: r.seconds_left(Instant::now()),
+            }),
+            _ => None,
+        };
         let couch_live = self.couch_live();
         let Some(d) = &mut self.display else { return };
         // The Graphics tab's Monitor row: asked for only while it can show.
@@ -5466,6 +5532,7 @@ impl GameApp {
                     held: &held,
                     room_news: room_news.as_deref(),
                     rejoin: rejoin_left,
+                    reconnect,
                 },
             );
             if split {
@@ -6511,6 +6578,8 @@ fn show_startup_error(error: &str) {
 
 #[cfg(test)]
 mod couch_tests;
+#[cfg(test)]
+mod reconnect_tests;
 
 #[cfg(test)]
 mod binding_edit_tests {

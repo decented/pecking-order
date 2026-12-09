@@ -4,7 +4,7 @@ use super::*;
 
 /// One data folder for these tests, which run side by side in one process
 /// and so share `PECK_DATA_DIR`.
-fn scratch() -> std::path::PathBuf {
+pub(crate) fn scratch() -> std::path::PathBuf {
     static DIR: std::sync::OnceLock<std::path::PathBuf> = std::sync::OnceLock::new();
     DIR.get_or_init(|| {
         let dir = std::env::temp_dir().join(format!("peck-couch-app-{}", std::process::id()));

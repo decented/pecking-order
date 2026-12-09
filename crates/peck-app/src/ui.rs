@@ -65,6 +65,7 @@ pub use friends::{
 pub mod relays;
 pub use relays::RelaysView;
 mod public_rooms;
+pub mod reconnect;
 pub use public_rooms::{PublicRow, PublicView};
 mod roster;
 pub use roster::{LinkQuality, LossWindow, SeatPings};
@@ -225,6 +226,8 @@ pub enum Choice {
     Room(std::net::SocketAddr),
     /// Back into the room whose link dropped, as the same rider.
     Rejoin,
+    /// Stop dialling the room again (the reconnect card's Leave).
+    StopReconnecting,
     /// Hosting: remove this rider from the room.
     RemoveRider(u64),
     /// Hosting: remove this rider and turn them away for the room's life.
@@ -2101,6 +2104,8 @@ pub struct Menu<'a> {
     pub room_news: Option<&'a str>,
     /// After the link to a room dropped: seconds left to Rejoin it.
     pub rejoin: Option<u64>,
+    /// The link to the room dropped mid-match and is being dialled again.
+    pub reconnect: Option<reconnect::Reconnect>,
 }
 impl Menu<'_> {
     /// Rows that carry each rider's team: the live standings, or the replay roster.
@@ -2631,6 +2636,11 @@ fn paint_page_body(ui: &mut Ui, m: Menu<'_>) -> Option<Choice> {
             return Some(Choice::Home);
         }
         return None;
+    }
+    if m.page == Page::Play
+        && let Some(r) = m.reconnect
+    {
+        return reconnect::overlay(&mut p, screen, r);
     }
     if m.page == Page::Play && m.grid_ticks > 0 {
         if let Some(frame) = m.frame {
@@ -3418,14 +3428,14 @@ fn paint_page_body(ui: &mut Ui, m: Menu<'_>) -> Option<Choice> {
                     if let Some(c) = friends::friends_rooms(&mut p, screen, base, m.account) {
                         return Some(c);
                     }
-                    // The link to a room dropped: back to the same seat, for a minute.
+                    // The link to a room dropped: back to the same seat while it is held.
                     let list_top = if let Some(left) = m.rejoin {
                         let line = format!("Link to the room lost · Rejoin within {left} s");
                         p.announce(
                             p.rect(40., base + 151., bw, 20.),
                             egui::Id::new("rejoin offer"),
                             // Said once, not every second of the countdown.
-                            "The link to the room was lost. Rejoin within a minute to keep your seat.",
+                            "The link to the room was lost. Rejoin while the host holds your seat.",
                         );
                         p.text(40., base + 151., 16., &line, ORANGE, false);
                         if p.primary_button(40., base + 176., bw, "Rejoin") {
@@ -10581,6 +10591,7 @@ fn paint_page_with(
                     held: &held,
                     room_news: room_news.as_deref(),
                     rejoin,
+                    reconnect: reconnect::TEST_RECONNECT.with(std::cell::Cell::get),
                 },
             );
             split_hud::test_couch_note(ui, shot.settings.accessibility.large_hud);
