@@ -2234,6 +2234,17 @@ mod fonts {
     }
 }
 
+/// `draw` with the menu text size held at Largest at most: for the few
+/// fixed layouts whose rows cannot hold Huge (the standings boards' 22-high
+/// rows under their title).
+fn held_at_largest<T>(draw: impl FnOnce() -> T) -> T {
+    let page = fonts::factor();
+    fonts::set(page.min(TextSize::Largest.factor()));
+    let out = draw();
+    fonts::set(page);
+    out
+}
+
 /// A wrapped paragraph in `font` (a [`fonts`] font, at the menu text size).
 /// A larger size gives back its growth until the paragraph takes no more
 /// lines than at the standard size, and stands no more than half a line
@@ -2637,7 +2648,13 @@ fn paint_page_body(ui: &mut Ui, m: Menu<'_>) -> Option<Choice> {
                             ),
                             _ => "Room open  ·  Waiting for a rival".into(),
                         };
-                        p.text(40., base + 147., 18., &message, MINT, false);
+                        p.text_in(
+                            (40., base + 147., side_room(h, 40., base + 147.)),
+                            18.,
+                            &message,
+                            MINT,
+                            false,
+                        );
                         if m.focus_pause {
                             p.text(40., base + 165., 15., "Window lost focus", PAPER, false);
                         }
@@ -2884,15 +2901,19 @@ fn paint_page_body(ui: &mut Ui, m: Menu<'_>) -> Option<Choice> {
                         let edge = |y: f32| width + 53. - 78. * (y / h) - 12.;
                         flow_keys(&p, (40., controls_top + 29.), &keys, &edge, h - 12.);
                     }
+                    // Combat basics' card (or the course's controls card)
+                    // stands 272 high, or taller at a larger text size.
+                    let mut basics_top = h - 272.;
                     if !practice && !m.target_practice {
-                        combat_basics(&p, screen, m.settings, m.frame.map(|s| s.twists));
+                        let top = combat_basics(&p, screen, m.settings, m.frame.map(|s| s.twists));
+                        basics_top = basics_top.min(top);
                     }
                     // The week's challenges, above Combat basics. A host's
                     // room card has that side.
                     if m.lan_role != Some(LanRole::Host) {
                         let canvas = screen.width() / scale;
                         let w = (canvas - 520.).min(424.);
-                        let top = h - 272. - 10. - progress::WEEK_HEIGHT;
+                        let top = basics_top - 10. - progress::WEEK_HEIGHT;
                         progress::this_week(&p, canvas - w - 20., top, w, m.settings, m.now);
                     }
                     if m.lan_role == Some(LanRole::Host) {
@@ -2978,7 +2999,13 @@ fn paint_page_body(ui: &mut Ui, m: Menu<'_>) -> Option<Choice> {
                     } else {
                         MINT
                     };
-                    p.text(40., base + 143., 16., hint, tint, false);
+                    p.text_in(
+                        (40., base + 143., side_room(h, 40., base + 143.)),
+                        16.,
+                        hint,
+                        tint,
+                        false,
+                    );
                     p.announce(
                         p.rect(40., base + 143., 346., 22.),
                         egui::Id::new("binding instructions"),
@@ -3185,7 +3212,7 @@ fn paint_page_body(ui: &mut Ui, m: Menu<'_>) -> Option<Choice> {
                             &ON_INK,
                         );
                     }
-                    rider_name_field(&mut p, base + 367., m.settings, m.account);
+                    rider_name_field(&mut p, (base + 367., h), m.settings, m.account);
                     if p.button(40., base + 426., 166., "Game options", false) {
                         return Some(Choice::Advanced);
                     }
@@ -3316,9 +3343,8 @@ fn paint_page_body(ui: &mut Ui, m: Menu<'_>) -> Option<Choice> {
                         }
                     }
                     p.text(40., base + 304., 19., "ROOM CODE OR INVITE", PAPER, true);
-                    p.text(
-                        40.,
-                        base + 341.,
+                    p.text_in(
+                        (40., base + 341., side_room(h, 40., base + 341.)),
                         15.,
                         "Type a room code, or paste a pass link or LAN invite.",
                         PAPER,
@@ -3871,17 +3897,19 @@ fn paint_page_body(ui: &mut Ui, m: Menu<'_>) -> Option<Choice> {
                     );
                     if let Some(s) = m.frame {
                         let left = screen.width() / scale - 339. + board_off;
-                        let bottom = standings_board(
-                            &p,
-                            left,
-                            base + 128.,
-                            8,
-                            m.scores,
-                            m.kills,
-                            s.id,
-                            "HEAT STANDINGS",
-                            false,
-                        );
+                        let bottom = held_at_largest(|| {
+                            standings_board(
+                                &p,
+                                left,
+                                base + 128.,
+                                8,
+                                m.scores,
+                                m.kills,
+                                s.id,
+                                "HEAT STANDINGS",
+                                false,
+                            )
+                        });
                         if let Some(report) = m.award {
                             progress::xp_card(
                                 &p,
@@ -4010,22 +4038,30 @@ fn paint_page_body(ui: &mut Ui, m: Menu<'_>) -> Option<Choice> {
                         } else {
                             0.
                         };
-                        let bottom = cake_hud::standings(
-                            &p,
-                            left,
-                            base + 128.,
-                            (((h - base
-                                - 269.
-                                - award_room
-                                - if finishes_line(m.kills).is_some() { 22. } else { 0. })
-                                / 22.) as usize)
-                                .max(2),
-                            m.scores,
-                            m.kills,
-                            s,
-                            "FINAL STANDINGS",
-                            false,
-                        );
+                        let capacity = (((h
+                            - base
+                            - 269.
+                            - award_room
+                            - if finishes_line(m.kills).is_some() {
+                                22.
+                            } else {
+                                0.
+                            })
+                            / 22.) as usize)
+                            .max(2);
+                        let bottom = held_at_largest(|| {
+                            cake_hud::standings(
+                                &p,
+                                left,
+                                base + 128.,
+                                capacity,
+                                m.scores,
+                                m.kills,
+                                s,
+                                "FINAL STANDINGS",
+                                false,
+                            )
+                        });
                         let bottom = match_line(&p, left, bottom + 6., m.scores, m.kills, s.id);
                         right_top = bottom + 10.;
                         if let Some(report) = m.award {
@@ -4565,23 +4601,35 @@ fn key_lines(
 /// larger would run past the space they have.
 const KEY_SIZES: [f32; 6] = [16., 15., 14., 13., 12., 11.];
 
-/// The largest [`KEY_SIZES`] whose [`key_lines`] end by `bottom` (else the
-/// smallest), laid out.
+/// The largest [`KEY_SIZES`] whose [`key_lines`] end by `bottom`, laid
+/// out, with the menu text factor they take: where even the smallest runs
+/// past at the menu text size, a larger text size gives back its growth
+/// (else the smallest at the standard size).
 fn fit_keys(
     p: &Panel<'_>,
     at: (f32, f32),
     keys: &[String],
     edge: &dyn Fn(f32) -> f32,
     bottom: f32,
-) -> (f32, Vec<(f32, String)>, f32, f32) {
+) -> (f32, Vec<(f32, String)>, f32, f32, f32) {
+    let page = fonts::factor();
+    let mut factor = page;
     let mut out = None;
-    for size in KEY_SIZES {
-        let (lines, pitch, end) = key_lines(p, at, size, keys, edge);
-        out = Some((size, lines, pitch, end));
-        if end <= bottom {
+    'fit: loop {
+        fonts::set(factor);
+        for size in KEY_SIZES {
+            let (lines, pitch, end) = key_lines(p, at, size, keys, edge);
+            out = Some((size, lines, pitch, end, factor));
+            if end <= bottom {
+                break 'fit;
+            }
+        }
+        if factor <= 1. {
             break;
         }
+        factor = (factor - 0.05).max(1.);
     }
+    fonts::set(page);
     out.expect("a key size")
 }
 
@@ -4593,11 +4641,14 @@ fn flow_keys(
     edge: &dyn Fn(f32) -> f32,
     bottom: f32,
 ) {
-    let (size, lines, pitch, _) = fit_keys(p, at, keys, edge, bottom);
+    let (size, lines, pitch, _, factor) = fit_keys(p, at, keys, edge, bottom);
+    let page = fonts::factor();
+    fonts::set(factor);
     for (y, text) in &lines {
         // One entry alone that is still too long gives back its growth.
         p.text_in((at.0, *y, edge(y + pitch) - at.0), size, text, PAPER, false);
     }
+    fonts::set(page);
 }
 
 /// A course's rider controls, in Combat basics' card at the bottom right.
@@ -4609,7 +4660,7 @@ fn rider_controls_card(p: &Panel<'_>, screen: Rect, keys: &[String]) {
     let edge = |_: f32| x + w - 16.;
     // Laid out once to learn its height (no taller than Combat basics'
     // 272), then drawn ending at the bottom.
-    let (_, _, _, lines) = fit_keys(p, (x + 16., 0.), keys, &edge, 272. - 49.);
+    let (_, _, _, lines, _) = fit_keys(p, (x + 16., 0.), keys, &edge, 272. - 49.);
     let h = 43. + lines + 6.;
     let y = bottom - h;
     p.ui.painter().rect_filled(
@@ -4621,14 +4672,30 @@ fn rider_controls_card(p: &Panel<'_>, screen: Rect, keys: &[String]) {
     flow_keys(p, (x + 16., y + 43.), keys, &edge, y + h);
 }
 
+/// Panel units from `x` to the menus' slanted side panel's right edge, less
+/// a margin, along a line of text set at `y` on a page `h` units high: the
+/// room that line has on the panel.
+fn side_room(h: f32, x: f32, y: f32) -> f32 {
+    // The edge runs from 523 at the top to 445 at the foot; a line's foot
+    // is up to 30 below where it is set.
+    523. - 78. * ((y + 30.) / h).min(1.) - x - 12.
+}
+
 /// The rider name of a player who isn't signed in: theirs to edit, kept in
-/// settings, shown on this machine only.
-fn rider_name_field(p: &mut Panel<'_>, y: f32, settings: &mut Settings, account: &AccountView) {
+/// settings, shown on this machine only. `h` is the page's height.
+fn rider_name_field(
+    p: &mut Panel<'_>,
+    (y, h): (f32, f32),
+    settings: &mut Settings,
+    account: &AccountView,
+) {
     p.text(40., y, 15., "Rider name", MINT, false);
     if account.name.is_some() {
-        p.text(
-            125.,
-            y + 1.,
+        // After the label as the text size sets it, to the panel's edge.
+        let label = p.line_galley(40., 15., "Rider name", MINT, false, None);
+        let x = (40. + label.size().x / p.scale + 8.).max(125.);
+        p.text_in(
+            (x, y + 1., side_room(h, x, y)),
             13.,
             "· your My Signet name shows while signed in",
             PAPER,
@@ -4926,9 +4993,8 @@ fn controller_reference(
     p.ui.painter()
         .rect_filled(p.rect(x, y, width, 452.), 3., INK);
     p.text(x + 17., y + 11., 24., "GAMEPAD", MINT, true);
-    p.text(
-        x + 17.,
-        y + 46.,
+    p.text_in(
+        (x + 17., y + 46., width - 30.),
         15.,
         if connected {
             "Controller connected"
@@ -4939,9 +5005,8 @@ fn controller_reference(
         false,
     );
     let (steer, aim) = settings.controller_sticks.names();
-    p.text(
-        x + 17.,
-        y + 71.,
+    p.text_in(
+        (x + 17., y + 71., width - 30.),
         15.,
         &format!("{steer} steers · {aim} aims"),
         PAPER,
@@ -5039,11 +5104,20 @@ fn controller_reference(
                         (dim(PAPER), dim(MINT))
                     };
                     let mid = rect.center().y;
-                    let name_galley = painter.layout_no_wrap(
-                        name.to_owned(),
-                        fonts::proportional(15. * scale),
-                        name_ink,
-                    );
+                    // The action's name keeps short of its button's column:
+                    // a larger text size gives back its growth first.
+                    let room = rect.width() * 0.58 - 11. * scale;
+                    let mut font = fonts::proportional(15. * scale);
+                    while font.size > 15. * scale
+                        && painter
+                            .layout_no_wrap(name.to_owned(), font.clone(), name_ink)
+                            .size()
+                            .x
+                            > room
+                    {
+                        font.size = (font.size - 0.5 * scale).max(15. * scale);
+                    }
+                    let name_galley = fitted(&painter, name, &font, name_ink, room);
                     painter.galley(
                         pos2(rect.left() + 7. * scale, mid - name_galley.size().y * 0.5),
                         name_galley,
@@ -5741,8 +5815,9 @@ fn standings_board(
     p.text(left + 18., top + 35., 12., "POS", PAPER, false);
     p.text(left + 58., top + 35., 12., "RIDER", PAPER, false);
     let (scored, suffered) = score_columns();
-    p.text(left + 200., top + 35., 12., scored, PAPER, false);
-    p.text(left + 250., top + 35., 12., suffered, PAPER, false);
+    // Each heading keeps to its column, short of the ping's.
+    p.text_in((left + 200., top + 35., 46.), 12., scored, PAPER, false);
+    p.text_in((left + 250., top + 35., 50.), 12., suffered, PAPER, false);
     for line in 0..rows {
         let index = if line + 1 == rows {
             own.filter(|index| *index >= rows).unwrap_or(line)
@@ -5897,8 +5972,9 @@ fn team_standings(
     p.text(left + 18., top + 70., 12., "POS", PAPER, false);
     p.text(left + 58., top + 70., 12., "RIDER", PAPER, false);
     let (scored, suffered) = score_columns();
-    p.text(left + 200., top + 70., 12., scored, PAPER, false);
-    p.text(left + 250., top + 70., 12., suffered, PAPER, false);
+    // Each heading keeps to its column, short of the ping's.
+    p.text_in((left + 200., top + 70., 46.), 12., scored, PAPER, false);
+    p.text_in((left + 250., top + 70., 50.), 12., suffered, PAPER, false);
     for (line, (team, row)) in lines.iter().enumerate() {
         let y = top + 86. + line as f32 * 22.;
         let Some((position, entry)) = row else {
@@ -6438,12 +6514,13 @@ fn combat_tips_for(settings: &Settings, twists: peck_session::Twists) -> [Combat
     ]
 }
 
+/// Combat basics' card at the bottom right; returns its top.
 fn combat_basics(
     p: &Panel<'_>,
     screen: Rect,
     settings: &Settings,
     playing: Option<peck_session::Twists>,
-) {
+) -> f32 {
     let canvas_width = screen.width() / p.scale;
     let w = (canvas_width - 520.).min(424.);
     let painter = p.ui.painter();
@@ -6457,10 +6534,20 @@ fn combat_basics(
             (w - 32.) * p.scale,
         )
     });
+    // A tip's paragraph sits under its title as the text size sets it.
+    let title_room = tips
+        .iter()
+        .map(|tip| {
+            p.line_galley(0., 20., tip.title, PAPER, true, None)
+                .size()
+                .y
+                / p.scale
+        })
+        .fold(25f32, |room, title| room.max(title + 1.));
     // Each tip takes 68, or what a larger menu text size needs.
     let rows = paragraphs
         .each_ref()
-        .map(|para| (25. + para.size().y / p.scale + 2.).max(68.));
+        .map(|para| (title_room + para.size().y / p.scale + 2.).max(68.));
     let h = 48. + rows.iter().sum::<f32>();
     let x = canvas_width - w - 20.;
     let y = screen.height() / p.scale - h - 20.;
@@ -6484,9 +6571,10 @@ fn combat_basics(
             fonts::proportional(16. * p.scale),
             MINT,
         );
-        painter.galley(p.xy(x + 16., top + 25.), paragraph, PAPER);
+        painter.galley(p.xy(x + 16., top + title_room), paragraph, PAPER);
         top += row;
     }
+    y
 }
 
 /// Show visible rival chevrons and identify the first actor on the primary sightline.

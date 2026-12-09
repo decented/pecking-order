@@ -599,15 +599,19 @@ pub(super) fn garage_tab(p: &mut Panel<'_>, base: f32, settings: &mut Settings) 
         ),
     );
     p.text(28., base + 270., 18., "Titles", INK, true);
-    right(
-        p,
-        425.,
-        base + 274.,
+    // The hint keeps right of the heading: a larger text size gives back
+    // its growth to fit.
+    let heading = p.line_galley(28., 18., "Titles", INK, true, None).size().x / p.scale;
+    let hint = p.line_galley(
+        0.,
         12.,
         "Select a title to wear it. Select it again for the highest.",
         INK,
         false,
+        Some((425. - 28. - heading - 10.) * p.scale),
     );
+    p.ui.painter()
+        .galley(p.xy(425., base + 274.) - vec2(hint.size().x, 0.), hint, INK);
     let open = titles_open(level);
     let worn = progress.worn_title();
     let chosen = progress.title.map(usize::from);

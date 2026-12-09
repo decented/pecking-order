@@ -1424,3 +1424,60 @@ fn capture_round18_split() -> Result<(), Box<dyn std::error::Error>> {
     }
     Ok(())
 }
+
+/// Round 18: the pages Huge text pressed hardest once text had to stay on
+/// its panel, at Huge: whole windows at 1280x720 and 660x440, and the pages
+/// behind Pause in the bottom half (1280x360) and a quarter (640x360) of
+/// 1280x720.
+/// `PECK_CAPTURE_DIR=dir cargo test --release -p pecking-order capture_round18_huge_text -- --ignored`
+#[test]
+#[ignore = "requires a GPU and PECK_CAPTURE_DIR"]
+fn capture_round18_huge_text() -> Result<(), Box<dyn std::error::Error>> {
+    let dir = std::path::PathBuf::from(std::env::var("PECK_CAPTURE_DIR")?);
+    std::fs::create_dir_all(&dir)?;
+    let whole = [(1280., 720.), (660., 440.)].map(|size| (size, size));
+    for name in [
+        "skirmish",
+        "host",
+        "cup",
+        "garage",
+        "join",
+        "results",
+        "controls",
+        "settings-signed-in",
+        "pause-lan-host",
+        "pause-toggles",
+    ] {
+        let parts = if from_pause(name) {
+            vec![PARTS[0], PARTS[2]]
+        } else {
+            Vec::new()
+        };
+        for (part, window) in whole.into_iter().chain(parts) {
+            let mut page = pages()
+                .into_iter()
+                .find(|p| p.name == name)
+                .expect("a fixture");
+            page.shot.settings.accessibility.text_size = TextSize::Huge;
+            live_room(name);
+            TEST_PAD.with(|pad| pad.set(page.pad));
+            let in_part = part != window;
+            if in_part {
+                TEST_SPLIT_PART
+                    .with(|p| p.set(Some([0., 0., part.0 / window.0, part.1 / window.1])));
+            }
+            let file = dir.join(format!(
+                "huge-{name}-{}{}x{}.png",
+                if in_part { "part-" } else { "" },
+                part.0,
+                part.1
+            ));
+            let result = capture_menus(&mut [(file, window.0 as u32, window.1 as u32, page.shot)]);
+            TEST_SPLIT_PART.with(|p| p.set(None));
+            TEST_PAD.with(|pad| pad.set(Default::default()));
+            live_room("");
+            result?;
+        }
+    }
+    Ok(())
+}

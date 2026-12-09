@@ -53,9 +53,8 @@ pub(super) fn cup_card(p: &mut Panel<'_>, screen: Rect, base: f32, m: Menu<'_>) 
     }
     let cup = m.settings.cup_at(id);
     let stage = cup.stage();
-    p.text(
-        28.,
-        base + 56.,
+    p.text_in(
+        (28., base + 56., 375.),
         14.,
         &format!("CUP {} OF 3   /   SOLO THREE-ARENA SERIES", id + 1),
         INK,
@@ -80,7 +79,7 @@ pub(super) fn cup_card(p: &mut Panel<'_>, screen: Rect, base: f32, m: Menu<'_>) 
         INK,
         true,
     );
-    p.text(28., base + 149., 15., &def.bars_line(), INK, false);
+    p.text_in((28., base + 149., 375.), 15., &def.bars_line(), INK, false);
     for (i, arena) in def.arenas.into_iter().enumerate() {
         let y = base + 176. + i as f32 * 70.;
         let selected = unlocked && i == stage;
@@ -129,7 +128,7 @@ pub(super) fn cup_card(p: &mut Panel<'_>, screen: Rect, base: f32, m: Menu<'_>) 
         );
     }
     // The three colourways this cup can award.
-    p.text(28., base + 392., 13., "REWARDS", INK, true);
+    p.text_in((28., base + 392., 375.), 13., "REWARDS", INK, true);
     for tier in 0..3 {
         let index = id * 3 + tier;
         let reward = &crate::cup::REWARDS[index];
@@ -184,10 +183,16 @@ pub(super) fn cup_card(p: &mut Panel<'_>, screen: Rect, base: f32, m: Menu<'_>) 
     }
     if !unlocked {
         let need = crate::cup::def(id - 1);
-        p.text(28., base + 426., 17., "LOCKED", ORANGE, true);
+        p.text_in((28., base + 426., 375.), 17., "LOCKED", ORANGE, true);
         let first = format!("Earn bronze ({} frags) in the {}", need.bars[0], need.name);
-        p.text(28., base + 447., 15., &first, INK, false);
-        p.text(28., base + 464., 15., "to open this Cup.", INK, false);
+        p.text_in((28., base + 447., 375.), 15., &first, INK, false);
+        p.text_in(
+            (28., base + 464., 375.),
+            15.,
+            "to open this Cup.",
+            INK,
+            false,
+        );
         let requirement = format!("{first} to open this Cup.");
         p.announce(
             p.rect(28., base + 426., 357., 56.),
@@ -209,7 +214,13 @@ pub(super) fn cup_card(p: &mut Panel<'_>, screen: Rect, base: f32, m: Menu<'_>) 
                 .iter()
                 .position(|&a| a == cup.next_map(def))
                 .unwrap_or(0);
-            p.text(28., base + 424., 17., crate::cup::LINES[arena], INK, true);
+            p.text_in(
+                (28., base + 424., 375.),
+                17.,
+                crate::cup::LINES[arena],
+                INK,
+                true,
+            );
         }
         let summary = match cup.best {
             Some(best) => format!("Cup total  {}     /     Personal best  {best}", cup.total()),
@@ -218,7 +229,7 @@ pub(super) fn cup_card(p: &mut Panel<'_>, screen: Rect, base: f32, m: Menu<'_>) 
             }
             _ => "Progress saves after each heat.".into(),
         };
-        p.text(28., base + 458., 16., &summary, INK, false);
+        p.text_in((28., base + 458., 375.), 16., &summary, INK, false);
         let total = frag_count(cup.total());
         let progress = match (stage, cup.best) {
             (3, Some(best)) => format!(

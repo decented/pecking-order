@@ -598,7 +598,13 @@ pub(super) fn garage_menu(
     if screen.width() / p.scale > 910. {
         let plaque = p.rect(795., base + 578., 125., 38.);
         p.ui.painter().rect_filled(plaque, 2., INK);
-        p.text(804., base + 586., 14., "Drag to rotate", PAPER, false);
+        p.text_in(
+            (804., base + 586., 107.),
+            14.,
+            "Drag to rotate",
+            PAPER,
+            false,
+        );
     }
     p.ui.data_mut(|data| data.insert_temp(state_id, shelf));
     p.button(28., base + 578., 397., "Save and return", true)

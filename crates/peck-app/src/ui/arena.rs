@@ -125,9 +125,13 @@ pub(super) fn arena_menu(
         false,
     );
     p.text(25., base + 48., 48., "CHOOSE ARENA", INK, true);
-    p.text(
-        28.,
-        base + 109.,
+    // The two hint lines between the heading and the cards, and the
+    // cards' 70-high title and subtitle, hold Largest text at most; the
+    // rest of the page takes Huge.
+    let page_factor = fonts::factor();
+    fonts::set(page_factor.min(TextSize::Largest.factor()));
+    p.text_in(
+        (28., base + 109., 351.),
         15.,
         if hosting {
             "Up / Down to choose   ·   Enter to host"
@@ -230,12 +234,12 @@ pub(super) fn arena_menu(
             false,
         );
     }
+    fonts::set(page_factor);
     if rules_open {
         house_rules_panel(p, base, hosting, m.settings);
     } else {
-        p.text(
-            28.,
-            base + 402.,
+        p.text_in(
+            (28., base + 402., 351.),
             16.,
             crate::cup::LINES[selected],
             INK,
