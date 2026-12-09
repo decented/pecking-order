@@ -126,6 +126,12 @@ pub enum Choice {
     Replay,
     ReplayLibrary,
     WatchRecording(usize),
+    /// Keep (star) a saved replay, or stop keeping it.
+    KeepRecording(usize),
+    /// Delete a saved replay (confirmed on the row).
+    DeleteRecording(usize),
+    /// Remove the recordings that don't open (confirmed).
+    RemoveUnreadable,
     OpenRecording,
     ReplayToggle,
     ReplayNext,
@@ -1686,6 +1692,8 @@ pub struct Menu<'a> {
     pub replay_from_library: bool,
     pub saved_replays: &'a [crate::viewer::SavedReplay],
     pub replay_scan: bool,
+    /// Recordings in the library's folder that don't open.
+    pub replay_unreadable: Option<&'a crate::replay_files::Unreadable>,
     pub replay_available: bool,
     pub replay: Option<crate::viewer::Controls>,
     pub scoreboard: bool,
@@ -9126,6 +9134,13 @@ thread_local! {
     static TEST_SCOREBOARD: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// The gauge's CRUISE tag: Run forward latched.
     pub(crate) static TEST_CRUISE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// The replay library's list and its unreadable files, for a test.
+    pub(crate) static TEST_REPLAYS: std::cell::RefCell<(
+        Vec<crate::viewer::SavedReplay>,
+        Option<crate::replay_files::Unreadable>,
+    )> = const { std::cell::RefCell::new((Vec::new(), None)) };
+    /// A death recap tally for a capture of the riding HUD.
+    static TEST_TALLY: std::cell::RefCell<Option<hurt::Tally>> = const { std::cell::RefCell::new(None) };
     /// The room's seats and the guest's link, for a test of the riding HUD.
     static TEST_ROOM: std::cell::RefCell<(SeatPings, Option<LinkQuality>)> =
         std::cell::RefCell::new(Default::default());
@@ -9196,6 +9211,9 @@ fn capture_menus(
         // The lobby's house rules, open in a hosted room's lobby.
         let lobby_rules = path.to_string_lossy().contains("lobby-host-rules");
         ctx.data_mut(|data| data.insert_temp(egui::Id::new("lobby house rules open"), lobby_rules));
+        if let Some(tally) = TEST_TALLY.with(|t| t.borrow().clone()) {
+            ctx.data_mut(|data| data.insert_temp(hurt::tally_id(), tally));
+        }
         for (name, tab) in [
             ("-audio", options::Tab::Audio),
             ("-gameplay", options::Tab::Gameplay),
@@ -9359,6 +9377,7 @@ fn paint_page_with(
     let challenge = TEST_CHALLENGE.with(|c| c.borrow().clone());
     let (removable, held, room_news, rejoin) = TEST_HOSTING.with(|r| r.borrow().clone());
     let room_rules = TEST_ROOM_RULES.with(std::cell::Cell::get);
+    let replays = TEST_REPLAYS.with(|r| r.take());
     let mut choice = None;
     let output = ctx.run_ui(
         egui::RawInput {
@@ -9430,8 +9449,9 @@ fn paint_page_with(
                     now: shot.now,
                     focus_pause: false,
                     replay_from_library: false,
-                    saved_replays: &[],
+                    saved_replays: &replays.0,
                     replay_scan: false,
+                    replay_unreadable: replays.1.as_ref(),
                     replay_available: shot.replay_available,
                     replay: None,
                     scoreboard: TEST_SCOREBOARD.with(std::cell::Cell::get),
@@ -9462,6 +9482,7 @@ fn paint_page_with(
         },
     );
     TEST_ADDRESS.with(|a| *a.borrow_mut() = address);
+    TEST_REPLAYS.with(|r| *r.borrow_mut() = replays);
     TEST_CHOICE.with(|c| c.set(choice));
     output
 }

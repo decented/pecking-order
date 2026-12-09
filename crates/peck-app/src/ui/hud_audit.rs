@@ -54,6 +54,9 @@ thread_local! {
     /// desktop's do, so HUD state held between frames (such as how long a
     /// gadget's prompt has shown) carries over.
     static MATCH_CTX: std::cell::RefCell<Option<egui::Context>> = const { std::cell::RefCell::new(None) };
+    /// The window the audit draws in: the desktop's default unless a test
+    /// sets another.
+    static AUDIT_SCREEN: std::cell::Cell<(f32, f32)> = const { std::cell::Cell::new((1280., 720.)) };
 }
 
 fn audit_context() -> egui::Context {
@@ -127,7 +130,8 @@ fn draw_page_ctx(
         egui::ColorImage::new([1, 1], vec![INK]),
         Default::default(),
     );
-    let screen = Rect::from_min_size(Pos2::ZERO, vec2(1280., 720.));
+    let (w, h) = AUDIT_SCREEN.with(std::cell::Cell::get);
+    let screen = Rect::from_min_size(Pos2::ZERO, vec2(w, h));
     let mut shot = MenuCapture {
         next_ride: None,
         replay_available: true,
@@ -146,7 +150,7 @@ fn draw_page_ctx(
         now: 0,
         training,
     };
-    TEST_CAMERA.with(|c| c.set(Some(camera(frame, 1280. / 720.))));
+    TEST_CAMERA.with(|c| c.set(Some(camera(frame, w / h))));
     paint_page(&ctx, screen, &mut shot, &blank);
     let out = paint_page(&ctx, screen, &mut shot, &blank);
     TEST_CAMERA.with(|c| c.set(None));
@@ -889,6 +893,162 @@ fn capture_notify_in_play() -> Result<(), Box<dyn std::error::Error>> {
         TEST_CAMERA.with(|c| c.set(Some(camera(frame, 1280. / 720.))));
         let result = capture_menus(&mut [shot]);
         TEST_CAMERA.with(|c| c.set(None));
+        result?;
+    }
+    Ok(())
+}
+
+/// The first death in the audit's standard match: who went down and when,
+/// with the rules to replay the match up to it from the same seed.
+fn first_death() -> (Rules, u64, u32) {
+    let settings = Settings::default();
+    let (bots, difficulty) = settings.ride_field();
+    let rules = Rules {
+        map: ArenaId::Coop,
+        bots: bots + 1,
+        difficulty,
+        seats: 16,
+        twists: Twists::STANDARD,
+        ..Rules::default()
+    };
+    let mut game = Game::new(rules, 11);
+    for tick in 1..=300 * peck_session::HZ {
+        game.tick(Time::at_tick(u64::from(tick), peck_session::HZ).unwrap())
+            .unwrap();
+        if let Some(death) = game
+            .kill_records()
+            .find(|r| r.tick == tick && r.is_frag() && r.killer != r.victim)
+        {
+            return (rules, death.victim, tick);
+        }
+    }
+    panic!("nobody went down in five minutes");
+}
+
+/// The standings and kill records a death frame was drawn with.
+type DeathField = (Vec<ScoreEntry>, Vec<KillRecord>);
+
+/// The death recap's frames at `size`: the last 4 s of a life (for the
+/// recap's tally), then the first frames down. Returns the last frame
+/// down's drawing, its context, the frame and its [`DeathField`].
+fn death_frames(size: (f32, f32)) -> (Drawn, egui::Context, Snapshot, DeathField) {
+    let (rules, victim, death) = first_death();
+    let mut game = Game::new(rules, 11);
+    let mut log = peck_session::KillLog::default();
+    let settings = Settings::default();
+    MATCH_CTX.with(|c| *c.borrow_mut() = None);
+    let ctx = audit_context();
+    MATCH_CTX.with(|c| *c.borrow_mut() = Some(ctx.clone()));
+    AUDIT_SCREEN.with(|s| s.set(size));
+    let mut last = None;
+    for tick in 1..=death + 2 {
+        game.tick(Time::at_tick(u64::from(tick), peck_session::HZ).unwrap())
+            .unwrap();
+        log.merge(game.kill_records().copied());
+        if tick + 4 * peck_session::HZ < death || (tick < death && tick % 2 == 1) {
+            continue;
+        }
+        let Some(frame) = game.snapshot(victim) else {
+            continue;
+        };
+        let scores: Vec<_> = game.scores().collect();
+        let drawn = draw_for(
+            &frame,
+            &scores,
+            log.records(),
+            &settings,
+            Default::default(),
+            AccountView::default(),
+        )
+        .0;
+        if frame.own.dead > 0 {
+            last = Some((drawn, frame, (scores, log.records().to_vec())));
+        }
+    }
+    AUDIT_SCREEN.with(|s| s.set((1280., 720.)));
+    MATCH_CTX.with(|c| *c.borrow_mut() = None);
+    let (drawn, frame, field) = last.expect("the rider went down");
+    (drawn, ctx, frame, field)
+}
+
+/// Round 16: while down, the recap card says who, with what, how fast and
+/// from how far; your speed; the last 3 s of damage; and a tip. At
+/// 1280×720 and 660×440 it stays on screen, clear of every other panel, and
+/// no world label paints over it.
+#[test]
+fn the_death_recap_fits_the_hud_at_two_sizes() {
+    const TIPS: [&str; 6] = ["trot", "redline", "faster", "crossfire", "cover", "Outride"];
+    for size in [(1280., 720.), (660., 440.)] {
+        let (drawn, ctx, frame, _) = death_frames(size);
+        let texts = &drawn.texts;
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(size.0, size.1));
+        assert!(
+            texts
+                .iter()
+                .any(|t| t.contains(" m/s  ·  ") && t.ends_with(" m")),
+            "{size:?}: the killer's speed and range: {texts:?}"
+        );
+        assert!(
+            texts
+                .iter()
+                .any(|t| t.starts_with("You: ") && t.contains("m/s")),
+            "{size:?}: your speed: {texts:?}"
+        );
+        assert!(
+            texts.iter().any(|t| t == "Damage in the last 3 s"),
+            "{size:?}: the damage rows: {texts:?}"
+        );
+        assert!(
+            texts
+                .iter()
+                .any(|t| t.ends_with('.') && TIPS.iter().any(|w| t.contains(w))),
+            "{size:?}: a tip: {texts:?}"
+        );
+        assert_eq!(drawn.load.overlaps, 0, "{size:?}: {:?}", drawn.load);
+        let panels = super::notify::hud_panels(&ctx);
+        assert!(panels.len() >= 2, "{size:?}: {panels:?}");
+        for (i, a) in panels.iter().enumerate() {
+            assert!(
+                screen.expand(0.5).contains_rect(*a),
+                "{size:?}: panel {a:?} off screen"
+            );
+            for b in &panels[i + 1..] {
+                let both = a.intersect(*b);
+                assert!(
+                    !(both.is_positive() && both.area() > 1.),
+                    "{size:?} tick {}: panels {a:?} and {b:?} overlap",
+                    frame.tick
+                );
+            }
+        }
+    }
+}
+
+/// The death recap in a standard match: `death-recap.png` (1280×720) and
+/// `death-recap-small.png` (660×440).
+/// `PECK_CAPTURE_DIR=dir cargo test --release -p pecking-order capture_death_recap -- --ignored`
+#[test]
+#[ignore = "requires a GPU and PECK_CAPTURE_DIR"]
+fn capture_death_recap() -> Result<(), Box<dyn std::error::Error>> {
+    let dir = std::path::PathBuf::from(std::env::var("PECK_CAPTURE_DIR")?);
+    std::fs::create_dir_all(&dir)?;
+    let settings = Settings::default();
+    for (name, size) in [
+        ("death-recap.png", (1280u32, 720u32)),
+        ("death-recap-small.png", (660, 440)),
+    ] {
+        let (_, ctx, frame, (scores, kills)) = death_frames((size.0 as f32, size.1 as f32));
+        let mut shot = hud_shot(&dir, name, Page::Play, Some(&frame), &settings);
+        shot.3.scores = &scores;
+        shot.3.kills = &kills;
+        (shot.1, shot.2) = size;
+        // The capture paints in its own context: carry the tally over.
+        let tally = ctx.data(|d| d.get_temp::<super::hurt::Tally>(super::hurt::tally_id()));
+        TEST_TALLY.with(|t| *t.borrow_mut() = tally);
+        TEST_CAMERA.with(|c| c.set(Some(camera(&frame, size.0 as f32 / size.1 as f32))));
+        let result = capture_menus(&mut [shot]);
+        TEST_CAMERA.with(|c| c.set(None));
+        TEST_TALLY.with(|t| *t.borrow_mut() = None);
         result?;
     }
     Ok(())

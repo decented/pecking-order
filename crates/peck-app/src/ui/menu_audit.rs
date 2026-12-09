@@ -126,9 +126,13 @@ fn draw(page: &mut Fixture, (w, h): (f32, f32)) -> Drawn {
         Default::default(),
     );
     let screen = Rect::from_min_size(Pos2::ZERO, vec2(w, h));
+    if page.library {
+        TEST_REPLAYS.with(|r| *r.borrow_mut() = super::replay_library::tests::library());
+    }
     paint_page(&ctx, screen, &mut page.shot, &blank);
     let out = paint_page(&ctx, screen, &mut page.shot, &blank);
     TEST_ROOM_RULES.with(|r| r.set(None));
+    TEST_REPLAYS.with(|r| *r.borrow_mut() = Default::default());
     let mut texts = Vec::new();
     for clipped in &out.shapes {
         flatten(clipped.clip_rect, &clipped.shape, &mut texts);
@@ -161,6 +165,8 @@ struct Fixture {
     shot: MenuCapture<'static>,
     tab: Option<options::Tab>,
     service_tab: Option<service::Tab>,
+    /// The replay library with recordings in it.
+    library: bool,
 }
 
 fn fixture(name: &str, page: Page, account: AccountView) -> Fixture {
@@ -169,6 +175,7 @@ fn fixture(name: &str, page: Page, account: AccountView) -> Fixture {
         shot: shot(page, account),
         tab: None,
         service_tab: None,
+        library: false,
     }
 }
 
@@ -248,9 +255,18 @@ fn pages() -> Vec<Fixture> {
             ),
             tab: None,
             service_tab: None,
+            library: false,
         },
         fixture("garage", Page::Garage, AccountView::default()),
         fixture("replays", Page::ReplayLibrary, AccountView::default()),
+        Fixture {
+            library: true,
+            ..fixture(
+                "replays-library",
+                Page::ReplayLibrary,
+                AccountView::default(),
+            )
+        },
         fixture("cup", Page::Cup, AccountView::default()),
         fixture("settings", Page::Settings, AccountView::default()),
         fixture("settings-signed-in", Page::Settings, view()),

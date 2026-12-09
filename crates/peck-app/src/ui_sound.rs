@@ -17,13 +17,14 @@ pub fn choice_cue(choice: Choice) -> Option<UiCue> {
         Back | Home | Resume | LeaveFieldGuide | LeaveServiceRecord | LeaveTraining
         | LeaveTargetPractice | CancelSceneLoad | CancelBinding | CancelBindingSwap
         | CancelSignIn | CancelPairing | SkipFinale | TrainingSkip | SkipTrainingStep | Quit
-        | RemoveRider(_) | BlockRider(_) => UiCue::Back,
+        | RemoveRider(_) | BlockRider(_) | DeleteRecording(_) | RemoveUnreadable => UiCue::Back,
         // Flipping an option or a transport control.
         Fullscreen | ReplayToggle | ReplaySpeed | ReplayCamera | ReplayPhoto | RideCamera
         | SteeringScheme | DriftBack | CourseLevel | CourseTwist | CoursePair
         | SetCourseLevel(_) | SetCourseTwist(_) | SetSteering(_) | SetDrift(_) | PickCourse(_)
         | RelayTab(_) | RelayMove(..) | GiveReturnPasses(_) | InvitePicker | ListPublicly(_)
-        | DailyBoard(_) => UiCue::Toggle,
+        | DailyBoard(_)
+        | KeepRecording(_) => UiCue::Toggle,
         // Stepping through a replay.
         ReplayNext | ReplayRewind | ReplaySeek(_) | ReplayFight(_) => UiCue::Slider,
         ReplayFrame(_) | ReplayScrub { .. } | ReconnectAudio => return None,

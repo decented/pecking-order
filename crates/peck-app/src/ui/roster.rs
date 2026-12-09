@@ -335,10 +335,13 @@ mod tests {
         let tab = draw(&frame, Page::Play);
         TEST_SCOREBOARD.with(|s| s.set(false));
         TEST_ROOM.with(|r| *r.borrow_mut() = Default::default());
-        let sams = |texts: &[String]| texts.iter().filter(|t| t.contains("Sam")).count();
+        // A standings row: the name and character alone (the death card
+        // and its recap carry more after them).
+        let row = format!("Sam Jones · {character}");
+        let rows = |texts: &[String]| texts.iter().filter(|t| **t == row).count();
         assert!(tab.iter().any(|t| t == "MATCH STANDINGS"), "{tab:?}");
         assert!(
-            sams(&tab) > sams(&riding),
+            rows(&tab) > rows(&riding),
             "the Tab board names Sam: {tab:?}"
         );
         assert!(tab.iter().any(|t| t == "PING") && tab.iter().any(|t| t == "48"));

@@ -14,12 +14,16 @@ pub struct SavedReplay {
     pub path: PathBuf,
     pub arena: peck_session::ArenaId,
     pub kind: ReplayKind,
+    /// The rules' name ("Speed kills"), for a match.
+    pub mode: Option<String>,
     pub duration: Option<u32>,
     pub interrupted: bool,
-    modified: SystemTime,
+    /// The card beside it, once written or worked out.
+    pub meta: Option<crate::replay_files::ReplayMeta>,
+    pub modified: SystemTime,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug, serde::Serialize, serde::Deserialize)]
 pub enum ReplayKind {
     Practice,
     TargetPractice,
@@ -54,9 +58,77 @@ impl SavedReplay {
             seconds => format!("{} d ago", seconds / 86400),
         }
     }
+    pub fn starred(&self) -> bool {
+        self.meta.as_ref().is_some_and(|m| m.starred)
+    }
+    /// The row's second line: "LAN match · Speed kills · 2nd of 4 · 6 frags".
+    pub fn summary(&self) -> String {
+        let mut parts = vec![self.kind.label().to_owned()];
+        if let Some(mode) = &self.mode {
+            parts.push(mode.clone());
+        }
+        let result = self
+            .meta
+            .as_ref()
+            .map(crate::replay_files::ReplayMeta::result_line)
+            .unwrap_or_default();
+        if !result.is_empty() {
+            parts.push(result);
+        }
+        parts.join("  ·  ")
+    }
+    /// A card for this recording from what the list knows, for a Keep on a
+    /// recording that has none yet.
+    pub fn fallback_meta(&self) -> crate::replay_files::ReplayMeta {
+        crate::replay_files::ReplayMeta {
+            kind: Some(self.kind),
+            mode: self.mode.clone(),
+            arena: Some(self.arena.title().to_owned()),
+            date: self
+                .modified
+                .duration_since(UNIX_EPOCH)
+                .map_or(0, |d| d.as_secs()),
+            derived: true,
+            ..Default::default()
+        }
+    }
 }
 
-pub fn scan_saved_replays(folder: &Path, mut publish: impl FnMut(SavedReplay) -> bool) {
+/// What a library scan finds, in order: each readable recording, then the
+/// unreadable ones, then cards worked out for older recordings.
+pub enum ScanItem {
+    Replay(SavedReplay),
+    Unreadable(crate::replay_files::Unreadable),
+    /// Every recording is listed; cards may follow.
+    Listed,
+    Meta(PathBuf, crate::replay_files::ReplayMeta),
+}
+
+/// A recording's kind from its first tick, for one with no card. A room
+/// with two people in it at the start is a LAN match; with one, bots mean
+/// a solo match. (A LAN host alone with bots looks like a solo match here:
+/// the card written as it was played says which.)
+pub fn kind_at_start(game: &peck_session::Game) -> ReplayKind {
+    let bots = usize::from(game.bot_count());
+    let people = game.scores().count().saturating_sub(bots);
+    if game.is_target_practice() {
+        ReplayKind::TargetPractice
+    } else if game.is_practice() {
+        ReplayKind::Practice
+    } else if people >= 2 || bots == 0 {
+        ReplayKind::Lan
+    } else {
+        ReplayKind::Solo
+    }
+}
+
+/// The rules' name for a match ("Speed kills"); none for a course.
+pub fn mode_name(game: &peck_session::Game) -> Option<String> {
+    (!game.is_practice() && !game.is_target_practice())
+        .then(|| peck_session::public_rooms::mode_label(&game.rules()).to_owned())
+}
+
+pub fn scan_saved_replays(folder: &Path, mut publish: impl FnMut(ScanItem) -> bool) {
     let mut files: Vec<_> = std::fs::read_dir(folder)
         .into_iter()
         .flatten()
@@ -66,30 +138,37 @@ pub fn scan_saved_replays(folder: &Path, mut publish: impl FnMut(SavedReplay) ->
             if path.extension().is_none_or(|ext| ext != "peck") {
                 return None;
             }
-            let modified = entry
-                .metadata()
-                .and_then(|meta| meta.modified())
+            let metadata = entry.metadata().ok();
+            let modified = metadata
+                .as_ref()
+                .and_then(|meta| meta.modified().ok())
                 .unwrap_or(UNIX_EPOCH);
-            Some((modified, path))
+            let bytes = metadata.map_or(0, |meta| meta.len());
+            Some((modified, path, bytes))
         })
         .collect();
     files.sort_unstable_by(|a, b| b.cmp(a));
-    for (modified, path) in files {
+    let mut unreadable = crate::replay_files::Unreadable::default();
+    let mut uncarded = Vec::new();
+    for (modified, path, bytes) in files {
         let Ok(mut track) = Playback::open(&path) else {
+            unreadable.paths.push(path);
+            unreadable.bytes += bytes;
             continue;
         };
         if !track.advance().unwrap_or(false) {
+            unreadable.paths.push(path);
+            unreadable.bytes += bytes;
             continue;
         }
-        let kind = if track.game.is_target_practice() {
-            ReplayKind::TargetPractice
-        } else if track.game.is_practice() {
-            ReplayKind::Practice
-        } else if track.game.bot_count() != 0 {
-            ReplayKind::Solo
-        } else {
-            ReplayKind::Lan
-        };
+        let meta = crate::replay_files::read_meta(&path);
+        if meta.is_none() {
+            uncarded.push(path.clone());
+        }
+        let kind = meta
+            .as_ref()
+            .and_then(|meta| meta.kind)
+            .unwrap_or_else(|| kind_at_start(&track.game));
         let extent = track.mark().and_then(|mark| {
             let mut scan = RecordingLength::open(&path, &mark)?;
             loop {
@@ -99,15 +178,39 @@ pub fn scan_saved_replays(folder: &Path, mut publish: impl FnMut(SavedReplay) ->
                 }
             }
         });
-        if !publish(SavedReplay {
+        if !publish(ScanItem::Replay(SavedReplay {
             path,
             arena: track.game.arena(),
             kind,
+            mode: mode_name(&track.game),
             duration: extent.as_ref().ok().map(|extent| extent.ticks),
             interrupted: extent.is_err() || extent.is_ok_and(|extent| extent.interrupted),
+            meta,
             modified,
-        }) {
-            break;
+        })) {
+            return;
+        }
+    }
+    if !unreadable.paths.is_empty() && !publish(ScanItem::Unreadable(unreadable)) {
+        return;
+    }
+    if !publish(ScanItem::Listed) {
+        return;
+    }
+    // Older recordings: work out each one's card once, newest first, and
+    // keep it beside the recording for next time.
+    let alive = std::cell::Cell::new(true);
+    for path in uncarded {
+        let Some(meta) = crate::replay_files::derive_meta(&path, || alive.get()) else {
+            continue;
+        };
+        // Written only if none appeared meanwhile (a Keep, say).
+        if crate::replay_files::read_meta(&path).is_none() {
+            let _ = crate::replay_files::write_meta(&path, &meta);
+        }
+        if !publish(ScanItem::Meta(path, meta)) {
+            alive.set(false);
+            return;
         }
     }
 }
@@ -758,10 +861,16 @@ mod tests {
         }
         fs::write(folder.join("broken.peck"), b"not a recording")?;
         let mut list = Vec::new();
-        scan_saved_replays(&folder, |entry| {
-            list.push(entry);
+        let mut unreadable = 0;
+        scan_saved_replays(&folder, |item| {
+            match item {
+                ScanItem::Replay(entry) => list.push(entry),
+                ScanItem::Unreadable(u) => unreadable = u.paths.len(),
+                ScanItem::Listed | ScanItem::Meta(..) => {}
+            }
             true
         });
+        assert_eq!(unreadable, 1, "broken.peck");
         assert_eq!(list.len(), 3);
         assert_eq!(list[0].path.file_name().unwrap(), "aaa-newer.peck");
         assert_eq!(list[0].arena, peck_session::ArenaId::Thornwatch);

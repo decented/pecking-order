@@ -45,6 +45,7 @@ mod relays;
 mod rider_cues;
 mod rival_marker;
 mod rotation;
+mod replay_files;
 mod rumble;
 mod scene;
 mod social;
@@ -292,6 +293,62 @@ impl Link {
             _ => None,
         }
     }
+    /// The recording this link is making, with the card it starts with: a
+    /// hosted room's is a LAN match whatever its bots.
+    fn start_card(&self) -> Option<(PathBuf, replay_files::ReplayMeta)> {
+        let (path, error) = self.recording()?;
+        if error.is_some() {
+            return None;
+        }
+        let meta = match self {
+            Self::Local(local) => local_card(&local.runner.game),
+            Self::Lan {
+                host: Some(host), ..
+            } => replay_files::ReplayMeta {
+                kind: Some(viewer::ReplayKind::Lan),
+                mode: Some(peck_session::public_rooms::mode_label(&host.rules).to_owned()),
+                arena: Some(host.rules.map.title().to_owned()),
+                date: replay_files::unix_now(),
+                ..Default::default()
+            },
+            _ => return None,
+        };
+        Some((path.to_owned(), meta))
+    }
+}
+
+/// The card a recording on this machine starts with.
+fn local_card(game: &peck_session::Game) -> replay_files::ReplayMeta {
+    use viewer::ReplayKind;
+    replay_files::ReplayMeta {
+        kind: Some(if game.is_target_practice() {
+            ReplayKind::TargetPractice
+        } else if game.is_practice() {
+            ReplayKind::Practice
+        } else {
+            ReplayKind::Solo
+        }),
+        mode: viewer::mode_name(game),
+        arena: Some(game.arena().title().to_owned()),
+        date: replay_files::unix_now(),
+        ..Default::default()
+    }
+}
+
+/// Note how a match went on its recording's card.
+fn save_result(
+    card: Option<(PathBuf, replay_files::ReplayMeta)>,
+    summary: &progression::MatchSummary,
+) {
+    let Some((path, fallback)) = card else {
+        return;
+    };
+    let result = replay_files::ReplayResult::from_summary(summary, false);
+    if let Err(error) =
+        replay_files::update_meta(&path, || fallback, |meta| meta.result = Some(result))
+    {
+        crate::diag!("replays: couldn’t note the result: {error}");
+    }
 }
 struct GameApp {
     display: Option<gpu::Display>,
@@ -398,7 +455,14 @@ struct GameApp {
     xp_shown: Option<Instant>,
     from_cup: bool,
     saved_replays: Vec<viewer::SavedReplay>,
-    replay_scan: Option<std::sync::mpsc::Receiver<viewer::SavedReplay>>,
+    replay_scan: Option<std::sync::mpsc::Receiver<viewer::ScanItem>>,
+    /// Recordings in the library's folder that don't open.
+    replay_unreadable: Option<replay_files::Unreadable>,
+    /// The scan has listed every recording; it may still be working out
+    /// older recordings' cards.
+    replay_listed: bool,
+    /// The recording whose replay card has been written.
+    noted_recording: Option<PathBuf>,
     /// A clip being written on a worker thread.
     clip_saving: Option<std::sync::mpsc::Receiver<std::result::Result<PathBuf, String>>>,
     replay_path: String,
@@ -600,6 +664,9 @@ impl GameApp {
             from_cup: false,
             saved_replays: Vec::new(),
             replay_scan: None,
+            replay_unreadable: None,
+            replay_listed: false,
+            noted_recording: None,
             clip_saving: None,
             replay_path: String::new(),
             pending_recording,
@@ -1525,8 +1592,10 @@ impl GameApp {
                 self.set_page(Page::Replay);
             }
             Choice::ReplayLibrary => {
+                // Back from a replay the list stands; otherwise (or on
+                // Refresh) a fresh scan replaces any still running.
                 if !(self.page == Page::Replay && self.replay_from_library)
-                    && self.replay_scan.is_none()
+                    && (self.replay_scan.is_none() || self.replay_listed)
                 {
                     let (send, receive) = std::sync::mpsc::sync_channel(16);
                     let folder = data_dir().join("records");
@@ -1536,12 +1605,48 @@ impl GameApp {
                             viewer::scan_saved_replays(&folder, |entry| send.send(entry).is_ok());
                         })?;
                     self.replay_scan = Some(receive);
+                    self.replay_listed = false;
                     self.saved_replays.clear();
+                    self.replay_unreadable = None;
                 }
                 self.link = None;
                 self.from_cup = false;
                 self.replay_from_library = false;
                 self.set_page(Page::ReplayLibrary);
+            }
+            Choice::KeepRecording(index) => {
+                let entry = self
+                    .saved_replays
+                    .get_mut(index)
+                    .ok_or("Recording is unavailable")?;
+                let fallback = entry.fallback_meta();
+                let meta = replay_files::update_meta(
+                    &entry.path,
+                    || fallback,
+                    |meta| meta.starred = !meta.starred,
+                )
+                .map_err(|error| format!("Couldn’t keep this replay. {error}"))?;
+                entry.meta = Some(meta);
+            }
+            Choice::DeleteRecording(index) => {
+                let entry = self
+                    .saved_replays
+                    .get(index)
+                    .ok_or("Recording is unavailable")?;
+                replay_files::delete_recording(&entry.path)
+                    .map_err(|error| format!("Couldn’t delete this replay. {error}"))?;
+                self.saved_replays.remove(index);
+                self.status = "Replay deleted.".into();
+            }
+            Choice::RemoveUnreadable => {
+                if let Some(unreadable) = self.replay_unreadable.take() {
+                    let removed =
+                        replay_files::remove_unreadable(&data_dir().join("records"), &unreadable);
+                    self.status = match removed {
+                        1 => "Removed 1 recording that wouldn’t open.".into(),
+                        n => format!("Removed {n} recordings that wouldn’t open."),
+                    };
+                }
             }
             Choice::WatchRecording(_) | Choice::OpenRecording => {
                 let external = self.pending_recording.take();
@@ -3485,6 +3590,25 @@ impl GameApp {
             }
         }
     }
+    /// Write the card for a recording as it starts (once per recording; a
+    /// rematch starts a new one).
+    fn note_recording(&mut self) {
+        let Some((path, None)) = self.link.as_ref().and_then(Link::recording) else {
+            return;
+        };
+        if self.noted_recording.as_deref() == Some(path) {
+            return;
+        }
+        let path = path.to_owned();
+        if let Some((recording, meta)) = self.link.as_ref().and_then(Link::start_card)
+            && recording.is_file()
+            && replay_files::read_meta(&recording).is_none()
+            && let Err(error) = replay_files::write_meta(&recording, &meta)
+        {
+            crate::diag!("replays: couldn’t write a replay card: {error}");
+        }
+        self.noted_recording = Some(path);
+    }
     fn advance(&mut self, dt: f32) -> Result<()> {
         // Split-screen players belong to a LAN room or a course on this
         // machine: leaving it lets them go.
@@ -3505,7 +3629,18 @@ impl GameApp {
             use std::sync::mpsc::TryRecvError;
             for _ in 0..16 {
                 match scan.try_recv() {
-                    Ok(entry) => self.saved_replays.push(entry),
+                    Ok(viewer::ScanItem::Replay(entry)) => self.saved_replays.push(entry),
+                    Ok(viewer::ScanItem::Unreadable(found)) => {
+                        self.replay_unreadable = Some(found);
+                    }
+                    Ok(viewer::ScanItem::Listed) => self.replay_listed = true,
+                    Ok(viewer::ScanItem::Meta(path, meta)) => {
+                        if let Some(entry) = self.saved_replays.iter_mut().find(|e| e.path == path)
+                        {
+                            entry.kind = meta.kind.unwrap_or(entry.kind);
+                            entry.meta = Some(meta);
+                        }
+                    }
                     Err(TryRecvError::Disconnected) => {
                         self.replay_scan = None;
                         break;
@@ -3514,6 +3649,7 @@ impl GameApp {
                 }
             }
         }
+        self.note_recording();
         let mut join = None;
         if let Some(Link::Search(b)) = &mut self.link {
             if self.mode == Choice::QuickJoin {
@@ -3910,6 +4046,11 @@ impl GameApp {
                                 self.match_peak.max(self.cup_peak),
                             ) {
                                 let summary = summary.heat(silver, u32::from(fresh));
+                                let card =
+                                    o.runner.recording_error().is_none().then(|| {
+                                        (o.runner.path.clone(), local_card(&o.runner.game))
+                                    });
+                                save_result(card, &summary);
                                 self.xp_report = Some(
                                     self.settings.progress.award(&summary, progression::now()),
                                 );
@@ -4099,6 +4240,9 @@ impl GameApp {
                             summary
                         })
                     });
+                    if let Some(summary) = &summary {
+                        save_result(self.link.as_ref().and_then(Link::start_card), summary);
+                    }
                     if self.mode != Choice::Practice
                         && let Some(summary) = summary
                     {
@@ -4957,7 +5101,8 @@ impl GameApp {
                     focus_pause: self.focus_pause,
                     replay_from_library: self.replay_from_library,
                     saved_replays: &self.saved_replays,
-                    replay_scan: self.replay_scan.is_some(),
+                    replay_scan: self.replay_scan.is_some() && !self.replay_listed,
+                    replay_unreadable: self.replay_unreadable.as_ref(),
                     replay_path: &mut self.replay_path,
                     can_drop_recordings: d.window.window_handle().is_ok_and(|handle| {
                         matches!(
@@ -5821,6 +5966,19 @@ fn run_desktop() -> Result<()> {
         events.set_control_flow(ControlFlow::Poll);
         let mut app = GameApp::new();
         app.accessibility_events = Some(events.create_proxy());
+        // Keep the replay library within its limits: the oldest unkept
+        // replays go first, never the movement course's best lap.
+        let best_lap = app.settings.best_lap_recording.clone();
+        let records = data_dir().join("records");
+        let _ = std::thread::Builder::new()
+            .name("replay-trim".into())
+            .spawn(move || {
+                let keep: Vec<&str> = best_lap.iter().map(String::as_str).collect();
+                let removed = replay_files::trim(&records, &keep);
+                if removed > 0 {
+                    crate::diag!("replays: trimmed {removed} old replays");
+                }
+            });
         // The panic hook has written the report and shown the dialog; what
         // the settings pages changed is saved before the game closes.
         let run =
@@ -6394,5 +6552,80 @@ mod respawn_view_tests {
         );
         frame.arena.objects.last_mut().unwrap().xyz = pack(frame.own.pos);
         assert_eq!(respawn_yaw(&frame), 0.);
+    }
+}
+
+#[cfg(test)]
+mod replay_card_tests {
+    use super::*;
+    use peck_session::{Action, Runner};
+
+    /// Round 16: a room hosted with two bots and no guest yet looks like a
+    /// solo match from its first tick; its card, written as it starts,
+    /// says it is a LAN match, and the library labels it so.
+    #[test]
+    fn a_lan_host_with_two_bots_is_labelled_a_lan_match() -> Result<()> {
+        let dir = std::env::temp_dir().join(format!("peck-lan-card-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let rules = Rules {
+            bots: 2,
+            ..Default::default()
+        };
+        let host = DesktopHost::open(&dir, rules, 42, false)?;
+        let hosted = host.recording_path.clone();
+        let link = Link::Lan {
+            host: Some(Box::new(host)),
+            client: None,
+        };
+        let (path, card) = link.start_card().expect("a hosted room records");
+        drop(link);
+        assert_eq!(path, hosted);
+        assert_eq!(card.kind, Some(viewer::ReplayKind::Lan));
+        // The same match as the library meets it: the host alone with bots.
+        let mut runner = Runner::new(&dir, rules, 42)?;
+        runner.events.push(Action::Join(1));
+        for _ in 0..30 {
+            runner.step()?;
+        }
+        runner.flush()?;
+        let recording = runner.path.clone();
+        drop(runner);
+        let read = |recording: &std::path::Path| {
+            let mut kind = None;
+            viewer::scan_saved_replays(&dir.join("records"), |item| {
+                if let viewer::ScanItem::Replay(entry) = item
+                    && entry.path == recording
+                {
+                    kind = Some((entry.kind, entry.summary()));
+                }
+                true
+            });
+            kind.expect("listed")
+        };
+        let mut track = peck_session::Playback::open(&recording)?;
+        track.advance()?;
+        assert_eq!(viewer::kind_at_start(&track.game), viewer::ReplayKind::Solo);
+        replay_files::write_meta(&recording, &card)?;
+        let (kind, summary) = read(&recording);
+        assert_eq!(kind, viewer::ReplayKind::Lan);
+        assert!(summary.starts_with("LAN match"), "{summary}");
+        std::fs::remove_dir_all(&dir)?;
+        Ok(())
+    }
+
+    /// A solo skirmish's card says solo, with its rules' name.
+    #[test]
+    fn a_skirmish_card_says_solo_and_names_the_rules() {
+        let game = peck_session::Game::new(
+            Rules {
+                bots: 3,
+                twists: peck_session::Twists::STANDARD,
+                ..Default::default()
+            },
+            3,
+        );
+        let card = local_card(&game);
+        assert_eq!(card.kind, Some(viewer::ReplayKind::Solo));
+        assert_eq!(card.mode.as_deref(), Some("Speed kills"));
     }
 }

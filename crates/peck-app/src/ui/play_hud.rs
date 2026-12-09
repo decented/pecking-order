@@ -24,6 +24,7 @@ fn riding_hud(p: Panel<'_>, screen: Rect, scale: f32, m: Menu<'_>) -> Option<Cho
         let (w, h) = (screen.width() / scale, screen.height() / scale);
         roster::connection_glyph(&p, w - 290., h - 24., link);
     }
+    let tally = hurt::tally(p.ui.ctx(), &s.own, s.tick);
     if s.own.dead > 0 {
         let w = screen.width() / scale;
         let x = w * 0.5 - 150.;
@@ -81,6 +82,14 @@ fn riding_hud(p: Panel<'_>, screen: Rect, scale: f32, m: Menu<'_>) -> Option<Cho
         if let Some(note) = respawn_note {
             p.text(x + 12., y + 67., 15., note, MINT, false);
         }
+        let panel_h = if recall { 98. } else { 78. };
+        // How you went down, and what to try next: not once the match is
+        // over, nor over the standings.
+        let card = if finish.is_none() && !s.practice && !m.scoreboard {
+            death_recap(&p, (x, y + panel_h + 6.), s, &m, &tally)
+        } else {
+            Rect::NOTHING
+        };
         // Show who got you: a marker through walls with their health and range.
         if finish.is_none()
             && !m.scoreboard
@@ -97,7 +106,7 @@ fn riding_hud(p: Panel<'_>, screen: Rect, scale: f32, m: Menu<'_>) -> Option<Cho
                 screen,
                 &m,
                 (peck_session::unpack(rival.xyz), 2.4, &label),
-                p.rect(x, y, 300., if recall { 98. } else { 78. }),
+                p.rect(x, y, 300., panel_h).union(card),
                 &[],
             );
         }
@@ -1560,6 +1569,83 @@ fn riding_hud(p: Panel<'_>, screen: Rect, scale: f32, m: Menu<'_>) -> Option<Cho
 /// shoot, so say how to get out. Holding back (`back_key`) reverses the bird.
 fn wall_wedge_notice(wedged: bool, back_key: &str) -> Option<String> {
     wedged.then(|| format!("{back_key} · Back off the wall"))
+}
+
+/// The death recap card under the "eliminated by" panel, its top left at
+/// `(x, y)`: the killer, their weapon, speed and range; your speed; the
+/// damage of the last 3 s by who dealt it; and one tip. Returns its rect.
+fn death_recap(
+    p: &Panel<'_>,
+    (x, y): (f32, f32),
+    s: &Snapshot,
+    m: &Menu<'_>,
+    tally: &hurt::Tally,
+) -> Rect {
+    const W: f32 = 300.;
+    let down = tally.down_at.unwrap_or(s.tick);
+    // The feed's record of this death: the latest naming you, from about
+    // when you went down.
+    let record = m
+        .kills
+        .iter()
+        .rev()
+        .find(|r| r.victim == s.id && r.tick <= s.tick && r.tick + 30 >= down);
+    let council = &crate::garage::COUNCIL;
+    let killer_character = record
+        .map(|r| r.killer_rider)
+        .or(s.own.attacker_rider)
+        .map(usize::from)
+        .filter(|&c| c < council.len());
+    let killer = match (record, killer_character) {
+        (Some(r), Some(c)) => race_name(m.roster, r.killer, c).into_owned(),
+        (None, Some(c)) => council[c].name.to_string(),
+        _ => "The arena".to_owned(),
+    };
+    let name = |attacker: Option<u8>| match attacker.map(usize::from) {
+        Some(c) if Some(c) == killer_character => killer.clone(),
+        Some(c) if c < council.len() => council[c].name.to_string(),
+        _ => "Splash or fall".to_owned(),
+    };
+    let sources = tally.sources();
+    let recap = hurt::recap(
+        &killer,
+        record,
+        s.own.hit_by,
+        tally.speed,
+        s.breakaway.is_some(),
+        &sources,
+        name,
+    );
+    let rows = recap.sources.len() as f32;
+    let h = 8. + 20. + 20. + if rows > 0. { 17. + 17. * rows } else { 0. } + 4. + 18. + 8.;
+    let rect = p.rect(x, y, W, h);
+    HudLoad::panel(p.ui.ctx(), rect);
+    p.ui.painter()
+        .rect_filled(rect, 2., Color32::from_rgba_unmultiplied(20, 30, 35, 224));
+    let inner = W - 24.;
+    let mut at = y + 8.;
+    p.fit_text(x + 12., at, 15., (&recap.how, ""), ORANGE, false, inner);
+    at += 20.;
+    p.fit_text(x + 12., at, 15., (&recap.you, ""), PAPER, false, inner);
+    at += 20.;
+    if !recap.sources.is_empty() {
+        p.text(x + 12., at, 13., "Damage in the last 3 s", MINT, false);
+        at += 17.;
+        for row in &recap.sources {
+            p.fit_text(x + 12., at, 14., (row, ""), PAPER, false, inner);
+            at += 17.;
+        }
+    }
+    at += 4.;
+    p.fit_text(x + 12., at, 14., (recap.tip, ""), MINT, false, inner);
+    let mut said = format!("{}. {}.", recap.how, recap.you);
+    for row in &recap.sources {
+        said.push_str(&format!(" {row}."));
+    }
+    said.push(' ');
+    said.push_str(recap.tip);
+    p.accessible_label(rect, egui::Id::new("death recap"), &said);
+    rect
 }
 
 #[cfg(test)]
