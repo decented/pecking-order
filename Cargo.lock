@@ -3518,6 +3518,7 @@ dependencies = [
  "flate2",
  "fray-keep",
  "fray-net",
+ "fray-netlab",
  "futures-util",
  "gif",
  "gilrs",

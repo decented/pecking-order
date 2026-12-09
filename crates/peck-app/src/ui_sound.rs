@@ -18,7 +18,7 @@ pub fn choice_cue(choice: Choice) -> Option<UiCue> {
         | LeaveTargetPractice | CancelSceneLoad | CancelBinding | CancelPadBinding
         | CancelBindingSwap | CancelSignIn | CancelPairing | SkipFinale | TrainingSkip
         | SkipTrainingStep | Quit | RemoveRider(_) | BlockRider(_) | DeleteRecording(_)
-        | RemoveUnreadable => UiCue::Back,
+        | RemoveUnreadable | StopReconnecting => UiCue::Back,
         // Flipping an option or a transport control.
         Fullscreen | ReplayToggle | ReplaySpeed | ReplayCamera | ReplayPhoto | RideCamera
         | SteeringScheme | DriftBack | CourseLevel | CourseTwist | CoursePair

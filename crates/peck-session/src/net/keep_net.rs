@@ -108,7 +108,11 @@ impl Client {
         identity: &Identity,
     ) -> Self {
         let token = pass_token(secret, day).unwrap_or_default();
-        let mut client = Self::from_handle(net::join_addr(&config(path, 16, false), identity, addr, &token));
+        let mut client = Self::redialled(super::reconnect::Redial {
+            cfg: config(path, 16, false),
+            identity: identity.clone(),
+            way: super::reconnect::Way::Addr(addr, token),
+        });
         client.pin = Some(host_key);
         client.status = "Looking for the Keep on this network…".into();
         client

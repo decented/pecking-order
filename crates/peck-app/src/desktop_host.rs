@@ -24,6 +24,8 @@ pub struct Online {
 }
 
 enum Update {
+    /// The room's address and LAN token: when it opens, and again whenever
+    /// the token changes (it does between matches).
     Ready(Address),
     Online(Online),
     /// A rematch opened a new recording.
@@ -100,6 +102,10 @@ pub struct DesktopHost {
     pub rules: Rules,
     /// Why the room last kept its rules, until it next takes new ones.
     pub rules_refused: Option<String>,
+    /// The key this window's own client joins with, the same each time:
+    /// after a stall it dials back into the seat the room holds for it.
+    /// Never logged.
+    own_key: fray_net::Identity,
 }
 
 impl DesktopHost {
@@ -181,7 +187,28 @@ impl DesktopHost {
             asked: rules,
             rules,
             rules_refused: None,
+            own_key: fray_net::Identity::ephemeral(),
         })
+    }
+
+    /// This window's own client, once the room has its address: it joins
+    /// over loopback as this room's own key and, should the window stall
+    /// past the link's timeout, dials back into its held seat on its own
+    /// (see `peck_session::Reconnecting`). The room keeps running meanwhile.
+    pub fn window_client(&self, directory: &Path) -> Option<peck_session::Client> {
+        let address = self.address.as_ref()?;
+        Some(self.own_client(directory, address.socket, &address.token))
+    }
+    /// This room's own client, dialling `socket` (the room's own address,
+    /// or in a test a link that can be cut).
+    fn own_client(
+        &self,
+        directory: &Path,
+        socket: SocketAddr,
+        token: &str,
+    ) -> peck_session::Client {
+        peck_session::Client::dial_as(directory, socket, token, Some(&self.own_key))
+            .with_reconnect()
     }
 
     /// What the lobby offers to copy: an internet room's code once it is
@@ -332,7 +359,7 @@ fn drive(
     let mut passes_at = Instant::now();
     let period = Duration::from_secs_f64(1.0 / f64::from(HZ));
     let mut next = Instant::now();
-    let mut announced = false;
+    let mut announced: Option<String> = None;
     let mut online = Online::default();
     let mut relays_checked = Instant::now();
     let mut recording_failed = host.runner.recording_error().is_some();
@@ -398,8 +425,11 @@ fn drive(
                     held_seats.clone_from(&now_held);
                     let _ = updates.send(Update::Held(now_held));
                 }
-                if !announced && let Some(address) = host.handle.local_addr() {
-                    announced = true;
+                let token = host.handle.lan_token();
+                if announced.as_ref() != Some(&token)
+                    && let Some(address) = host.handle.local_addr()
+                {
+                    announced = Some(token);
                     let _ = updates.send(Update::Ready(Address {
                         socket: (Ipv4Addr::LOCALHOST, address.port()).into(),
                         token: host.handle.lan_token(),
@@ -755,6 +785,160 @@ mod tests {
         assert!(replay(&record)? >= after);
         drop(riders);
         std::fs::remove_dir_all(directory)?;
+        Ok(())
+    }
+
+    /// Round 20: the host's whole process stalls ~8 s (a laptop lid, a swap
+    /// storm). Its window's link to its own room times out. The room keeps
+    /// running, the other guest keeps its seat, and the window's client dials
+    /// back into the seat the room held for it, frags and all.
+    ///
+    /// The window client is not polled for 8 s, past the 6 s link timeout.
+    /// Its link runs on the network threads, which a real stall stops too:
+    /// here a shaper cuts it for those 8 s instead.
+    #[test]
+    fn the_room_survives_its_own_window_stalling_past_the_link_timeout() -> Result<()> {
+        use fray_netlab::shaper::{DirProfile, Profile, Shaper};
+        use peck_session::{Input, SeatChange, Twists};
+        let directory =
+            std::env::temp_dir().join(format!("peck-host-stall-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&directory);
+        // Furthest run scores the metres ridden: riding forward scores frags.
+        let rules = Rules {
+            bots: 0,
+            seats: 4,
+            twists: Twists(Twists::NOBODY_DIES | Twists::FURTHEST_RUN),
+            ..Rules::default()
+        };
+        let mut host = DesktopHost::open(&directory, rules, 9, false)?;
+        until(|| {
+            host.poll()?;
+            Ok(host.address.is_some())
+        })?;
+        let (socket, token) = {
+            let a = host.address.as_ref().unwrap();
+            (a.socket, a.token.clone())
+        };
+        let shaper = Shaper::spawn(socket, Profile::both(DirProfile::CLEAN), 5)?;
+        let mut window = host.own_client(&directory, shaper.front_addr(), &token);
+        let mut guest = Client::dial(&directory, socket, &token);
+        // Riding a wide circle: never pinned on a wall, always scoring.
+        let mut heading: i16 = 0;
+        // One pass of the window's frame: the room, then each client.
+        let mut seat_news = Vec::new();
+        let mut pass = |host: &mut DesktopHost,
+                        window: Option<&mut Client>,
+                        guest: &mut Client|
+         -> Result<()> {
+            host.poll()?;
+            seat_news.append(&mut host.seat_events);
+            if let Some(w) = window {
+                w.poll()?;
+                if let Some(id) = w.id {
+                    host.set_own_seat(id);
+                }
+                heading = heading.wrapping_add(40);
+                w.step(Input {
+                    forward: 1,
+                    yaw: heading,
+                    ..Input::default()
+                });
+            }
+            guest.poll()?;
+            guest.step(Input::default());
+            Ok(())
+        };
+        until(|| {
+            pass(&mut host, Some(&mut window), &mut guest)?;
+            Ok([&window, &guest].iter().all(|c| {
+                c.lobby
+                    .as_ref()
+                    .is_some_and(|lobby| lobby.riders.len() == 2)
+            }))
+        })?;
+        host.start_grid();
+        let own = window.id.expect("seated");
+        let other = guest.id.expect("seated");
+        let frags = |c: &Client, id| c.view.scores.get(&id).map_or(0, |s| s.frags);
+        let deadline = Instant::now() + Duration::from_secs(60);
+        while frags(&window, own) < 2 {
+            assert!(
+                Instant::now() < deadline,
+                "the host's rider never scored: {:?} {:?}",
+                window.view.scores,
+                window.view.latest.as_ref().map(|s| (s.tick, s.own.pos))
+            );
+            pass(&mut host, Some(&mut window), &mut guest)?;
+            thread::sleep(Duration::from_millis(15));
+        }
+        let before = frags(&window, own);
+        // The stall: 8 s with the window's link cut and its client unpolled.
+        shaper.set_offline(true);
+        let stall = Instant::now() + Duration::from_secs(8);
+        let guest_tick = guest.view.latest.as_ref().map_or(0, |s| s.tick);
+        while Instant::now() < stall {
+            pass(&mut host, None, &mut guest)?;
+            thread::sleep(Duration::from_millis(15));
+        }
+        assert!(
+            host.held.contains(&own),
+            "the room holds its own window's seat: {:?}",
+            host.held
+        );
+        assert!(
+            guest.view.latest.as_ref().map_or(0, |s| s.tick) > guest_tick + 300,
+            "the match ran on for the other guest"
+        );
+        shaper.set_offline(false);
+        // The window wakes: its client sees the link gone and dials back,
+        // with no press from anyone.
+        let mut reconnected = false;
+        let deadline = Instant::now() + Duration::from_secs(20);
+        loop {
+            pass(&mut host, Some(&mut window), &mut guest)?;
+            reconnected |= window.reconnecting().is_some();
+            if reconnected && window.reconnecting().is_none() {
+                break;
+            }
+            assert!(Instant::now() < deadline, "the window never got back in");
+            thread::sleep(Duration::from_millis(15));
+        }
+        assert_eq!(window.id, Some(own), "the same seat");
+        assert_eq!(guest.id, Some(other), "the other guest kept its seat");
+        // The frags come back with the standings, and the match goes on.
+        let back_at = window.view.latest.as_ref().map_or(0, |s| s.tick);
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while !window.view.scores.contains_key(&own)
+            || window.view.latest.as_ref().map_or(0, |s| s.tick) < back_at + 60
+        {
+            assert!(Instant::now() < deadline, "no match after the reconnect");
+            pass(&mut host, Some(&mut window), &mut guest)?;
+            thread::sleep(Duration::from_millis(15));
+        }
+        assert!(
+            frags(&window, own) >= before,
+            "frags: {before} before the stall, {} after",
+            frags(&window, own)
+        );
+        assert!(
+            seat_news
+                .iter()
+                .any(|e| e.id == own && e.change == SeatChange::Dropped)
+        );
+        assert!(
+            seat_news
+                .iter()
+                .any(|e| e.id == own && e.change == SeatChange::Back)
+        );
+        assert!(
+            !seat_news
+                .iter()
+                .any(|e| e.id == other && e.change != SeatChange::Joined),
+            "nothing happened to the other guest's seat: {seat_news:?}"
+        );
+        drop((window, guest, shaper));
+        drop(host);
+        let _ = std::fs::remove_dir_all(directory);
         Ok(())
     }
 

@@ -1176,7 +1176,9 @@ mod tests {
         hosting(&[], &[], None, None);
         assert!(texts.iter().any(|t| t == "Rejoin"), "{texts:?}");
         assert!(
-            texts.iter().any(|t| t.contains("Rejoin within a minute")),
+            texts
+                .iter()
+                .any(|t| t.contains("while the host holds your seat")),
             "{texts:?}"
         );
         let texts = page_texts(
