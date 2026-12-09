@@ -95,7 +95,7 @@ pub(super) fn daily_board_card(p: &mut Panel<'_>, bounds: [f32; 4], m: &Menu) ->
             if response.clicked() {
                 selected = Some(Choice::RideDailyAgainst(i as u8));
             }
-            response.hovered() || response.has_focus()
+            lit(&response)
         } else {
             false
         };

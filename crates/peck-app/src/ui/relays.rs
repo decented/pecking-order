@@ -93,7 +93,7 @@ fn icon_button(u: &mut Ui, icon: Icon, name: &str, enabled: bool, scale: f32) ->
         egui::Sense::hover()
     };
     let (rect, resp) = u.allocate_exact_size(vec2(28., 26.) * scale, sense);
-    let hot = enabled && (resp.hovered() || resp.has_focus());
+    let hot = enabled && lit(&resp);
     let painter = u.painter();
     painter.rect_filled(
         rect,

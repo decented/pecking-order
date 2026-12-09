@@ -21,6 +21,8 @@ mod hurt;
 #[cfg(test)]
 mod menu_audit;
 mod notify;
+#[cfg(test)]
+mod one_highlight_tests;
 mod options;
 pub mod pad_keyboard;
 pub(crate) mod play_hud;
@@ -1289,7 +1291,49 @@ fn note_hover(response: &egui::Response) {
         response
             .ctx
             .data_mut(|data| data.insert_temp(egui::Id::new(HOVERED), response.id));
+        pointer_takes_focus(response);
     }
+}
+
+/// The pointer moving onto a control gives it focus, so the control under
+/// the pointer and the one Enter or A fires are the same. Only actual
+/// movement does: a mouse resting on the menu never takes focus back from
+/// the keys or the pad, nor from a text field being typed in.
+fn pointer_takes_focus(response: &egui::Response) {
+    let ctx = &response.ctx;
+    if !response.hovered()
+        || !response.enabled()
+        || !response.sense.is_focusable()
+        || ctx.memory(|m| m.has_focus(response.id))
+        || ctx.input(|i| i.pointer.delta() == egui::Vec2::ZERO)
+        || ctx.text_edit_focused()
+    {
+        return;
+    }
+    ctx.memory_mut(|m| m.request_focus(response.id));
+    // Controls drawn earlier this frame lit the old focus: draw again.
+    ctx.request_repaint();
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Every control painted lit, for the one-highlight tests.
+    pub(crate) static LIT: std::cell::RefCell<Vec<egui::Id>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// Whether a control wears the menus' pointer-and-focus highlight. It is
+/// the focused control: the pointer moving onto one focuses it (see
+/// [`pointer_takes_focus`]), so only one control is ever lit and Enter
+/// fires the one that shows.
+fn lit(response: &egui::Response) -> bool {
+    pointer_takes_focus(response);
+    let lit = response.ctx.memory(|m| m.has_focus(response.id));
+    #[cfg(test)]
+    if lit {
+        LIT.with(|l| l.borrow_mut().push(response.id));
+    }
+    lit
 }
 
 pub struct Panel<'a> {
@@ -1527,7 +1571,8 @@ impl Panel<'_> {
         let resp = self.ui.interact(r, id, egui::Sense::click());
         accessible_button(&resp, label);
         note_hover(&resp);
-        let color = if resp.hovered() || resp.has_focus() {
+        let lit = lit(&resp);
+        let color = if lit {
             MINT
         } else if hot {
             ORANGE
@@ -1535,12 +1580,8 @@ impl Panel<'_> {
             Color32::from_rgb(49, 64, 69)
         };
         self.ui.painter().rect_filled(r, 2., color);
-        let label_ink = if hot || resp.hovered() || resp.has_focus() {
-            INK
-        } else {
-            PAPER
-        };
-        let arrow_ink = if hot || resp.hovered() { INK } else { PAPER };
+        let ink = if hot || lit { INK } else { PAPER };
+        let (label_ink, arrow_ink) = (ink, ink);
         // Buttons of one width in one column share a label size: the
         // largest that fits every label there, as last frame measured.
         let column = (
@@ -3041,9 +3082,7 @@ fn paint_page_body(ui: &mut Ui, m: Menu<'_>) -> Option<Choice> {
                             );
                             accessible_button(&response, &label);
                         }
-                        let focus = selected
-                            || (m.binding.is_none()
-                                && (response.has_focus() || response.hovered()));
+                        let focus = selected || (m.binding.is_none() && lit(&response));
                         if focus {
                             p.ui.painter().rect_filled(rect, 2., MINT);
                         } else if i % 2 == 0 {
@@ -5087,10 +5126,7 @@ fn controller_reference(
                                 .accesskit_node_builder(response.id, |node| node.set_disabled());
                         }
                     }
-                    let focus = selected
-                        || (connected
-                            && listening.is_none()
-                            && (response.has_focus() || response.hovered()));
+                    let focus = selected || (connected && listening.is_none() && lit(&response));
                     let painter = ui.painter();
                     if focus {
                         painter.rect_filled(rect, 2., MINT);
@@ -5501,7 +5537,7 @@ fn chip_response(
     let rect = p.rect(x, y, w, h);
     let response = p.ui.interact(rect, id, egui::Sense::click());
     note_hover(&response);
-    let on = response.hovered() || response.has_focus() || active;
+    let on = lit(&response) || active;
     p.ui.painter().rect_filled(
         rect,
         2.,

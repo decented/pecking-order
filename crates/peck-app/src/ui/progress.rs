@@ -640,7 +640,7 @@ pub(super) fn garage_tab(p: &mut Panel<'_>, base: f32, settings: &mut Settings) 
                 format!("Wear title {name}")
             };
             accessible_button(&response, &label);
-            let lit = response.hovered() || response.has_focus();
+            let lit = lit(&response);
             fill = if on {
                 INK
             } else if lit {

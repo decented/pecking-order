@@ -206,7 +206,7 @@ fn replay_row(
     let key = egui::Id::new(("saved replay", &entry.path));
     let response = ui.interact(watch, key.with("watch"), egui::Sense::click());
     note_hover(&response);
-    let selected = response.hovered() || response.has_focus();
+    let selected = lit(&response);
     let foreground = if selected { PAPER } else { INK };
     let fill = if selected {
         INK
