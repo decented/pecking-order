@@ -77,6 +77,9 @@ struct Drawn {
     /// Where pictures (textured meshes: portraits, art) are drawn, as
     /// shown inside their clip.
     pictures: Vec<Rect>,
+    /// The divider rules (level line segments), as their stroke covers
+    /// them inside their clip, that no letter may touch.
+    rules: Vec<Rect>,
 }
 
 fn flatten(clip: Rect, order: usize, shape: &egui::Shape, out: &mut Vec<Text>) {
@@ -153,6 +156,27 @@ fn pictures(clip: Rect, shape: &egui::Shape, out: &mut Vec<Rect>) {
             }
         }
         egui::Shape::Vec(v) => v.iter().for_each(|s| pictures(clip, s, out)),
+        _ => {}
+    }
+}
+
+/// Where the level line segments in `shape` (a page's divider rules) cover,
+/// stroke width and all, inside `clip`.
+fn rules(clip: Rect, shape: &egui::Shape, out: &mut Vec<Rect>) {
+    match shape {
+        egui::Shape::LineSegment {
+            points: [a, b],
+            stroke,
+        } if (a.y - b.y).abs() < 0.5 && (a.x - b.x).abs() >= 20. && stroke.width > 0. => {
+            let half = stroke.width / 2.;
+            let r = Rect::from_two_pos(*a, *b)
+                .expand2(vec2(0., half))
+                .intersect(clip);
+            if r.is_positive() {
+                out.push(r);
+            }
+        }
+        egui::Shape::Vec(v) => v.iter().for_each(|s| rules(clip, s, out)),
         _ => {}
     }
 }
@@ -318,11 +342,13 @@ fn draw(page: &mut Fixture, (w, h): (f32, f32)) -> Drawn {
     let mut texts = Vec::new();
     let mut solid = Vec::new();
     let mut art = Vec::new();
+    let mut lines = Vec::new();
     // The shapes come in paint order, layer by layer.
     for (order, clipped) in out.shapes.iter().enumerate() {
         flatten(clipped.clip_rect, order, &clipped.shape, &mut texts);
         panels(order, &clipped.shape, &mut solid);
         pictures(clipped.clip_rect, &clipped.shape, &mut art);
+        rules(clipped.clip_rect, &clipped.shape, &mut lines);
     }
     let painter = ctx.layer_painter(egui::LayerId::background());
     for t in &mut texts {
@@ -358,6 +384,14 @@ fn draw(page: &mut Fixture, (w, h): (f32, f32)) -> Drawn {
         controls,
         labels,
         pictures: art,
+        // Held to the Garage's pages for now: the Field guide's underlined
+        // headings and Pause's training card still sit on their rules at
+        // the larger text sizes.
+        rules: if page.name.starts_with("garage") {
+            lines
+        } else {
+            Vec::new()
+        },
     }
 }
 
@@ -1345,6 +1379,19 @@ fn faults(drawn: &Drawn, screen: Rect) -> Vec<String> {
         if clipped && !t.clip.contains_rect(t.ink) {
             continue;
         }
+        // A divider rule keeps a pixel clear of every letter (as shown,
+        // inside the text's clip).
+        if let Some(rule) = drawn.rules.iter().find(|r| {
+            t.glyphs
+                .iter()
+                .map(|g| g.intersect(t.clip))
+                .any(|g| g.is_positive() && g.intersects(r.expand2(vec2(0., 1.))))
+        }) {
+            out.push(format!(
+                "\"{}\" touches a rule: {:?} and {rule:?}",
+                t.text, t.ink
+            ));
+        }
         // On a panel, it stays on it: the panels under its first letter,
         // one of which holds the whole of it.
         let start = pos2(t.ink.left() + 1., t.ink.center().y);
@@ -1582,6 +1629,7 @@ fn the_audit_catches_text_running_into_text() {
         controls: Vec::new(),
         labels: Vec::new(),
         pictures: Vec::new(),
+        rules: Vec::new(),
     };
     let screen = Rect::from_min_size(Pos2::ZERO, vec2(400., 400.));
     let collide = |d: &Drawn| faults(d, screen).iter().any(|f| f.contains("runs into"));
@@ -1659,6 +1707,7 @@ fn the_audit_catches_a_label_off_the_middle_of_its_button() {
         }],
         labels: Vec::new(),
         pictures: Vec::new(),
+        rules: Vec::new(),
     };
     let faults = |texts| label_faults(&drawn(texts));
     // Centred: the glyph box from 15.5 to 45.5 in a button from 10 to 51.
@@ -1783,6 +1832,7 @@ fn the_audit_catches_text_running_off_its_panel() {
         controls: Vec::new(),
         labels: Vec::new(),
         pictures: Vec::new(),
+        rules: Vec::new(),
     };
     let screen = Rect::from_min_size(Pos2::ZERO, vec2(400., 400.));
     let inside = drawn(Rect::from_min_size(pos2(10., 10.), vec2(80., 16.)));
@@ -2603,6 +2653,30 @@ fn capture_round20_merged() -> Result<(), Box<dyn std::error::Error>> {
             live_room("");
             result?;
         }
+    }
+    Ok(())
+}
+
+/// The Garage's council riders at every text size, 1280x720: with the
+/// rider pack built in, its credit line stands clear of the rule under
+/// Prev and Next.
+/// `PECK_RIDER_PACK=pack PECK_CAPTURE_DIR=dir cargo test --release -p pecking-order capture_garage_credit -- --ignored`
+#[test]
+#[ignore = "requires a GPU and PECK_CAPTURE_DIR"]
+fn capture_garage_credit() -> Result<(), Box<dyn std::error::Error>> {
+    let dir = std::path::PathBuf::from(std::env::var("PECK_CAPTURE_DIR")?);
+    std::fs::create_dir_all(&dir)?;
+    for text in TextSize::ALL {
+        let mut page = pages()
+            .into_iter()
+            .find(|p| p.name == "garage")
+            .expect("a fixture");
+        page.shot.settings.accessibility.text_size = text;
+        let file = dir.join(format!("garage-credit-{text:?}.png"));
+        TEST_GARAGE_SHELF.with(|s| *s.borrow_mut() = Some(GarageShelf::default()));
+        let result = capture_menus(&mut [(file, 1280, 720, page.shot)]);
+        TEST_GARAGE_SHELF.with(|s| *s.borrow_mut() = None);
+        result?;
     }
     Ok(())
 }

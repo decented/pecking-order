@@ -253,7 +253,17 @@ pub(super) fn garage_menu(
             shelf.page = (shelf.page + 1) % pages;
         }
         if let Some(credit) = option_env!("PECK_COUNCIL_CREDIT") {
-            p.text_in((28., base + 475., 397.), 12., credit, INK, false);
+            // In the 16-unit row between Prev/Next and the rule under
+            // them, centred by its glyph box: a larger text size gives back
+            // its growth to fit the width and the row, so it never touches
+            // the rule.
+            p.text_level(
+                (28., base + 480., Some(397.), Some(16.)),
+                12.,
+                credit,
+                INK,
+                false,
+            );
         }
     } else if shelf.kit {
         for (j, (label, choices, selected)) in [
