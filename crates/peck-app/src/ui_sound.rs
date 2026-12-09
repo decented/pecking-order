@@ -12,7 +12,7 @@ pub fn choice_cue(choice: Choice) -> Option<UiCue> {
         // Starting a match, a heat, a course or a training run.
         Heat | RetryHeat | Ride | Bots | Practice | BasicTraining | TrainingBegin
         | TargetPractice | Gallery | GorgeRun | Narrows | RideCourse | DailyGorge | RetryCourse
-        | StartGrid | Rematch => UiCue::Start,
+        | RideDailyAgainst(_) | StartGrid | Rematch => UiCue::Start,
         // Leaving or cancelling.
         Back | Home | Resume | LeaveFieldGuide | LeaveTraining | LeaveTargetPractice
         | CancelSceneLoad | CancelBinding | CancelBindingSwap | CancelSignIn | CancelPairing
@@ -23,9 +23,8 @@ pub fn choice_cue(choice: Choice) -> Option<UiCue> {
         Fullscreen | ReplayToggle | ReplaySpeed | ReplayCamera | ReplayPhoto | RideCamera
         | SteeringScheme | DriftBack | CourseLevel | CourseTwist | CoursePair
         | SetCourseLevel(_) | SetCourseTwist(_) | SetSteering(_) | SetDrift(_) | PickCourse(_)
-        | RelayTab(_) | RelayMove(..) | GiveReturnPasses(_) | InvitePicker | ListPublicly(_) => {
-            UiCue::Toggle
-        }
+        | RelayTab(_) | RelayMove(..) | GiveReturnPasses(_) | InvitePicker | ListPublicly(_)
+        | DailyBoard(_) => UiCue::Toggle,
         // Stepping through a replay.
         ReplayNext | ReplayRewind | ReplaySeek(_) | ReplayFight(_) => UiCue::Slider,
         ReplayFrame(_) | ReplayScrub { .. } | ReconnectAudio => return None,

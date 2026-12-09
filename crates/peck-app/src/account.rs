@@ -130,6 +130,8 @@ pub struct Account {
     /// "Added you" news not yet seen on the Friends page, as (persona hex,
     /// name), newest last.
     pub added_you: Vec<(String, String)>,
+    /// The daily gorge's friends board, for one signed-in persona.
+    daily: crate::daily_board::Board,
 }
 
 enum FriendTask {
@@ -305,6 +307,7 @@ impl Account {
             played: crate::played::PlayedWith::open(data_dir, None),
             added_me: crate::added_me::AddedMe::open(data_dir, None),
             added_you: Vec::new(),
+            daily: Default::default(),
         };
         a.publish_inbox_relays();
         if a.signed_in() {
@@ -1074,6 +1077,122 @@ impl Account {
             .unwrap_or_default()
     }
 
+    // ── The daily gorge's friends board (see `daily_board`) ──
+
+    fn board(&mut self) -> &mut crate::daily_board::Board {
+        let owner = self.signet.persona().map(|k| k.to_hex());
+        if !self.daily.is_open_for(&self.data_dir, owner.as_deref()) {
+            self.daily = crate::daily_board::Board::open(&self.data_dir, owner.as_deref());
+        }
+        &mut self.daily
+    }
+
+    /// Where the board sends and reads: this player's relays, as My Signet
+    /// uses them (the in-memory network in tests).
+    fn board_net(&self) -> crate::daily_board::Net {
+        let connector: Arc<dyn decented_signet::relay::Connector> = match &self.fake_net {
+            Some(net) => Arc::new(net.clone()),
+            None => Arc::new(decented_signet::relay::WsConnector),
+        };
+        crate::daily_board::Net {
+            connector,
+            relays: self.signet.config().relays.clone(),
+            timeout: self.signet.config().fetch_timeout,
+        }
+    }
+
+    /// Turn the friends board on or off for the signed-in persona. On needs
+    /// a live sign-in and sends today's best if there is one; off takes
+    /// back what this install sent.
+    pub fn set_daily_board(&mut self, on: bool) {
+        if on && !self.attested() {
+            self.notice = Some("Sign in with My Signet to share daily times with friends.".into());
+            return;
+        }
+        let net = self.board_net();
+        let keys = self.identity.keys().clone();
+        let now = unix_now();
+        self.board().set_on(on, &keys, &net, now);
+        if on {
+            let day = crate::ghost::today();
+            if let Some(best) = crate::ghost::load_daily(&self.data_dir, day) {
+                self.daily_publish(day, &best);
+            }
+        }
+    }
+
+    /// A new best on `day`'s daily gorge: shared with friends when the
+    /// board is on, else only noted for the card.
+    pub fn daily_publish(&mut self, day: u64, best: &crate::ghost::Ghost) {
+        let net = self.board_net();
+        let keys = self.identity.keys().clone();
+        // Without a live attestation there is nothing to sign with.
+        if self.attested() {
+            self.board().publish(day, best, &keys, &net, unix_now());
+        }
+    }
+
+    /// The Daily gorge card is showing `day`.
+    pub fn daily_look(&mut self, day: u64) {
+        if !self.attested() {
+            return;
+        }
+        let net = self.board_net();
+        let dir = self.data_dir.clone();
+        self.board().look(day, &dir, &net);
+    }
+
+    /// Look again at the next [`Account::daily_look`].
+    #[cfg(test)]
+    pub fn daily_look_again(&mut self) {
+        self.board().look_again();
+    }
+
+    /// What the Daily gorge card shows for `day`.
+    pub fn daily_board_view(&mut self, day: u64) -> crate::daily_board::View {
+        let available = self.attested();
+        let personas: Vec<PublicKey> = self
+            .board()
+            .entries(day)
+            .iter()
+            .take(crate::daily_board::SHOWN)
+            .map(|e| e.persona)
+            .collect();
+        let names: HashMap<PublicKey, String> = personas
+            .into_iter()
+            .map(|p| {
+                let name = clean(&self.name_of(&p));
+                (p, name)
+            })
+            .collect();
+        self.board().view(day, available, |p| {
+            names.get(p).cloned().unwrap_or_default()
+        })
+    }
+
+    /// "Ride against": the ghost of the friend in that row of the card,
+    /// with their name.
+    pub fn daily_ghost(&mut self, day: u64, row: usize) -> Option<(String, crate::ghost::Ghost)> {
+        if !self.attested() {
+            return None;
+        }
+        let (persona, ghost) = self.board().ghost(day, row)?;
+        Some((clean(&self.name_of(&persona)), ghost))
+    }
+
+    fn poll_daily(&mut self) {
+        let owner = self.signet.persona().map(|k| k.to_hex());
+        if !self.daily.is_open_for(&self.data_dir, owner.as_deref()) {
+            return;
+        }
+        self.played_list();
+        let net = self.board_net();
+        let me = self.signet.persona();
+        let (signet, played, keys) = (&self.signet, &self.played, self.identity.keys());
+        self.daily
+            .poll(unix_now(), || daily_known(signet, played, me), keys, &net);
+    }
+
     // ── Invites ──
 
     /// The played-with entry an invite to `contact` would go to: the crate
@@ -1126,6 +1245,7 @@ impl Account {
         self.poll_sign_in();
         self.poll_pairing();
         self.poll_friends();
+        self.poll_daily();
         self.reopen_if_idle();
         if let Some(t) = &self.profile_task
             && t.poll().is_some()
@@ -1212,6 +1332,56 @@ fn fake_config(dir: &Path) -> SignetConfig {
     // The fake network has only its own relay.
     cfg.signin_relays = Vec::new();
     cfg
+}
+
+/// The riders whose daily times count, with the runtime keys and
+/// attestations this player holds for them: friends in the book, and My
+/// Signet contacts met in a room. Blocked contacts and yourself never.
+fn daily_known(
+    signet: &Signet,
+    played: &crate::played::PlayedWith,
+    me: Option<PublicKey>,
+) -> Vec<crate::daily_board::Known> {
+    let book = signet.contact_book();
+    let blocked = |p: &PublicKey| {
+        book.as_ref().is_some_and(|b| {
+            b.all()
+                .iter()
+                .any(|c| c.blocked && c.identities.contains(p))
+        })
+    };
+    let contact = |p: &PublicKey| {
+        book.as_ref().is_some_and(|b| {
+            b.all()
+                .iter()
+                .any(|c| !c.blocked && c.identities.contains(p))
+        })
+    };
+    let mut known = Vec::new();
+    let mut add = |persona: &str, runtime: &str, attestation: &str, friend: bool| {
+        let (Ok(persona), Ok(runtime)) =
+            (PublicKey::from_hex(persona), PublicKey::from_hex(runtime))
+        else {
+            return;
+        };
+        if Some(persona) == me || blocked(&persona) || !(friend || contact(&persona)) {
+            return;
+        }
+        known.push(crate::daily_board::Known {
+            runtime,
+            persona,
+            attestation: attestation.to_owned(),
+        });
+    };
+    if let Some(friends) = signet.played_with() {
+        for e in friends.list() {
+            add(&e.persona, &e.runtime, &e.attestation, true);
+        }
+    }
+    for r in played.riders() {
+        add(&r.persona, &r.runtime, &r.attestation, false);
+    }
+    known
 }
 
 /// A peer's attestation, checked for the key its handshake proved.

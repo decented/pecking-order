@@ -223,6 +223,13 @@ fn pages() -> Vec<Fixture> {
         fixture("host", Page::HostSelect, AccountView::default()),
         fixture("field-guide", Page::FieldGuide, AccountView::default()),
         fixture("courses", Page::Courses, AccountView::default()),
+        Fixture {
+            name: "courses-daily-board".into(),
+            shot: crate::ui::daily_board::tests::daily_shot(
+                crate::ui::daily_board::tests::board_on(),
+            ),
+            tab: None,
+        },
         fixture("garage", Page::Garage, AccountView::default()),
         fixture("replays", Page::ReplayLibrary, AccountView::default()),
         fixture("cup", Page::Cup, AccountView::default()),

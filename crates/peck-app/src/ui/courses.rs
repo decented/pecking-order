@@ -337,6 +337,14 @@ pub(super) fn courses_menu(p: &mut Panel<'_>, screen: Rect, base: f32, m: &Menu)
             false,
         );
     }
+    // The daily gorge's friends board, in what is left of the card.
+    if picked == Course::Daily {
+        let at = y + 92.;
+        let bounds = [left + 18., at, card_w - 36., top + 412. - at - 10.];
+        if let Some(choice) = super::daily_board::daily_board_card(p, bounds, m) {
+            selected = Some(choice);
+        }
+    }
     // What you've won here.
     let best: Option<Vec<String>> = match picked.map() {
         Some(map) => Some(

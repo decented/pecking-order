@@ -16,6 +16,9 @@ tokio-tungstenite = { version = "0.26.2", features = ["rustls-tls-webpki-roots"]
 rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
 futures-util = { version = "0.3", default-features = false, features = ["sink", "std"] }
 sha2 = "0.10"
+# The daily friends board: a ghost packed small for a relay event.
+flate2 = "1"
+base64 = "0.22"
 gltf = { version = "1.4", default-features = false, features = ["utils","names"] }
 glam.workspace = true
 wgpu = "29"
