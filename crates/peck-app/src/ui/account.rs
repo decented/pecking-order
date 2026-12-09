@@ -60,6 +60,8 @@ pub struct AccountView {
     /// Seconds since the newest invite, request or "added you" arrived:
     /// the in-play chip shows for the first six.
     pub notice_age: f32,
+    /// The daily gorge's friends board.
+    pub daily: crate::daily_board::View,
 }
 
 impl Default for AccountView {
@@ -85,6 +87,7 @@ impl Default for AccountView {
             social: Default::default(),
             added_you: Vec::new(),
             notice_age: 0.,
+            daily: Default::default(),
         }
     }
 }

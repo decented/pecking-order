@@ -14,6 +14,7 @@ mod composite;
 mod controls;
 mod crash;
 mod cup;
+mod daily_board;
 mod desktop_host;
 mod equipment;
 mod finale;
@@ -1098,6 +1099,16 @@ impl GameApp {
                 let course = ui::courses::Course::from_pick(self.settings.course_pick);
                 return self.choose(course.choice());
             }
+            Choice::DailyBoard(on) => self.account.set_daily_board(on),
+            Choice::RideDailyAgainst(row) => {
+                let day = ghost::today();
+                let Some((name, rival)) = self.account.daily_ghost(day, usize::from(row)) else {
+                    self.status = "That ghost isn't here any more.".into();
+                    return Ok(());
+                };
+                self.choose(Choice::DailyGorge)?;
+                self.ghosts.set_rival(ghost::daily_key(day), name, rival);
+            }
             Choice::SetCourseLevel(k) | Choice::SetCourseTwist(k) => {
                 use peck_session::gallery::{Level, RunTwist};
                 let setup = &mut self.settings.course_setup;
@@ -1257,6 +1268,8 @@ impl GameApp {
             Choice::DailyGorge => {
                 let day = ghost::today();
                 self.daily = Some(day);
+                // Your own ghost, unless Ride against puts a friend's in.
+                self.ghosts.clear_rival();
                 let (map, _) = ghost::daily(day);
                 return self.choose(if map == peck_session::ArenaId::Narrows {
                     Choice::Narrows
@@ -3486,6 +3499,13 @@ impl GameApp {
             self.set_page(Page::Waiting);
         }
         self.account.poll();
+        // The Daily gorge card is open: friends' times now and then.
+        if self.page == Page::Courses
+            && ui::courses::Course::from_pick(self.settings.course_pick)
+                == ui::courses::Course::Daily
+        {
+            self.account.daily_look(ghost::today());
+        }
         self.check_roster();
         self.seat_news(seat_news);
         self.exchange_added_you();
@@ -4096,6 +4116,14 @@ impl GameApp {
             self.ghost_line.behind = self.ghosts.observe(f, &key, &data_dir());
             self.ghost_line.best = self.ghosts.best_score();
             self.ghost_line.beaten = self.ghosts.beaten;
+            self.ghost_line.rival = self.ghosts.rival_name().map(str::to_owned);
+            // A new daily best goes to the friends board (when it is on).
+            let fresh = self.ghosts.take_new_best();
+            if let Some(day) = self.daily
+                && let Some(best) = fresh
+            {
+                self.account.daily_publish(day, &best);
+            }
         }
         // A bell for each hit, a deep one for each rockfall broken.
         if let Some(g) = frame.as_ref().and_then(|f| f.gallery.as_ref()) {
@@ -4693,7 +4721,7 @@ impl GameApp {
                     companion,
                     circuit_crop: self.circuit_map.crop(),
                     prior_course_best: self.prior_course_best,
-                    ghost: self.ghost_line,
+                    ghost: self.ghost_line.clone(),
                     missed_gate,
                     next_ride: self.next_ride.as_deref(),
                     spring_cue,
@@ -5579,6 +5607,7 @@ fn account_view(
         social: Default::default(),
         added_you: a.added_you.iter().map(|(_, name)| name.clone()).collect(),
         notice_age: f32::INFINITY,
+        daily: a.daily_board_view(ghost::today()),
     }
 }
 

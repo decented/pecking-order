@@ -166,7 +166,7 @@ pub(super) fn status(p: &Panel<'_>, g: &GalleryView, s: &Snapshot, m: &Menu<'_>)
     if g.shared() {
         standings(p, g);
     } else if let Some(behind) = m.ghost.behind.filter(|_| g.finished.is_none()) {
-        ghost_line(p, behind, m.ghost.best);
+        ghost_line(p, behind, m.ghost.best, m.ghost.rival.as_deref());
     }
     if g.finished.is_none() && !rockfall_banner(p, g, s, m) {
         course_banner(p, g, s);
@@ -186,7 +186,7 @@ fn daily_title(g: &GalleryView, m: &Menu<'_>) -> String {
 }
 
 /// How you're doing against the ghost of your best run here.
-fn ghost_line(p: &Panel<'_>, behind: f32, best: Option<i32>) {
+fn ghost_line(p: &Panel<'_>, behind: f32, best: Option<i32>, rival: Option<&str>) {
     let painter = p.ui.painter();
     painter.rect_filled(p.rect(20., 125., 360., 30.), 2., BACKING);
     let (gap, colour) = if behind <= 0. {
@@ -194,7 +194,12 @@ fn ghost_line(p: &Panel<'_>, behind: f32, best: Option<i32>) {
     } else {
         (format!("{behind:.1} s BEHIND"), ORANGE)
     };
-    p.text(32., 131., 16., &format!("GHOST  {gap}"), colour, true);
+    // A friend's ghost on the daily gorge goes by their name.
+    let who = rival.map_or("GHOST".to_owned(), |name| {
+        let name: String = name.chars().take(12).collect();
+        name.to_uppercase()
+    });
+    p.text(32., 131., 16., &format!("{who}  {gap}"), colour, true);
     if let Some(best) = best {
         p.text(230., 133., 13., &format!("its score {best}"), PAPER, false);
     }
@@ -710,6 +715,8 @@ pub(super) fn results(p: &Panel<'_>, screen: Rect, scale: f32, g: &GalleryView, 
     if !g.shared() {
         if m.ghost.beaten {
             notes.push(("New ghost: it rides with you next time".to_owned(), MINT));
+        } else if let (Some(best), Some(name)) = (m.ghost.best, m.ghost.rival.as_deref()) {
+            notes.push((format!("{name}'s ghost: {best} points"), PAPER));
         } else if let Some(best) = m.ghost.best {
             notes.push((format!("Ghost to beat: {best} points"), PAPER));
         }

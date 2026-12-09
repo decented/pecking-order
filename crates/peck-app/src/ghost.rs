@@ -1,10 +1,14 @@
 //! Ghost riders: your best clean run on a course, ridden beside you, and
 //! the daily gorge, a course, level and twist picked by the date.
 //!
-//! The ghost lives only on this machine. Each tick of a run keeps the
+//! Your own ghost lives on this machine. Each tick of a run keeps the
 //! rider as other riders are sent ([`Remote`]); the best-scoring clean run
 //! at a course, level and twist is saved beside the settings, and the next
 //! run there draws it as one more rider who can't be hit.
+//!
+//! On the daily gorge a friend's ghost can ride in its place ("Ride against
+//! Sam"): see [`Ghosts::set_rival`] and `daily_board`, which shares a
+//! signed-in rider's daily best with friends when they turn that on.
 
 use std::path::{Path, PathBuf};
 
@@ -27,6 +31,23 @@ pub struct Ghost {
     frames: Vec<(f32, Remote)>,
 }
 
+impl Ghost {
+    /// A ghost from its ticks (a friend's, unpacked from the daily board).
+    pub fn from_frames(score: i32, ticks: u32, mut frames: Vec<(f32, Remote)>) -> Ghost {
+        frames.truncate(LONGEST + 1);
+        Ghost {
+            score,
+            ticks,
+            frames,
+        }
+    }
+
+    /// Each tick: how far down the course, and the rider.
+    pub fn frames(&self) -> &[(f32, Remote)] {
+        &self.frames
+    }
+}
+
 /// The ghost for this course, and the run being kept.
 #[derive(Default)]
 pub struct Ghosts {
@@ -38,6 +59,10 @@ pub struct Ghosts {
     saved: Option<(u16, u32)>,
     /// A new best was just saved, for the results.
     pub beaten: bool,
+    /// A new best saved and not yet taken ([`Ghosts::take_new_best`]).
+    fresh: bool,
+    /// Another rider's ghost riding in place of yours: (key, name, ghost).
+    rival: Option<(String, String, Ghost)>,
 }
 
 impl Ghosts {
@@ -56,6 +81,7 @@ impl Ghosts {
             self.run = None;
             self.saved = None;
             self.beaten = false;
+            self.fresh = false;
         }
         let start = g.started?;
         let run = (g.runs, start);
@@ -86,9 +112,13 @@ impl Ghosts {
                 save(&path(dir, key), &ghost);
                 self.best = Some(ghost);
                 self.beaten = true;
+                self.fresh = true;
             }
         }
-        let best = self.best.as_ref()?;
+        let best = match &self.rival {
+            Some((k, _, rival)) if k == key => rival,
+            _ => self.best.as_ref()?,
+        };
         // The ghost rides on until its own finish, then waits there.
         let at = now.min(best.frames.len().saturating_sub(1));
         if g.finished.is_none()
@@ -110,9 +140,43 @@ impl Ghosts {
         Some((now as f32 - then as f32) / HZ as f32)
     }
 
-    /// The ghost's score at this course, if there is one.
+    /// The ghost's score at this course, if there is one: the rival's
+    /// when one rides here.
     pub fn best_score(&self) -> Option<i32> {
-        self.best.as_ref().map(|b| b.score)
+        match self.rival_here() {
+            Some((_, _, g)) => Some(g.score),
+            None => self.best.as_ref().map(|b| b.score),
+        }
+    }
+
+    /// Ride against `name`'s ghost at `key` (a day's [`daily_key`]) instead
+    /// of your own. Your own best is still kept and saved as before.
+    pub fn set_rival(&mut self, key: String, name: String, ghost: Ghost) {
+        self.rival = Some((key, name, ghost));
+    }
+
+    /// Back to your own ghost.
+    pub fn clear_rival(&mut self) {
+        self.rival = None;
+    }
+
+    fn rival_here(&self) -> Option<&(String, String, Ghost)> {
+        self.rival
+            .as_ref()
+            .filter(|(k, _, _)| self.key.as_deref() == Some(k.as_str()))
+    }
+
+    /// Whose ghost rides here, when it isn't yours.
+    pub fn rival_name(&self) -> Option<&str> {
+        self.rival_here().map(|(_, name, _)| name.as_str())
+    }
+
+    /// The new best this run just saved, once.
+    pub fn take_new_best(&mut self) -> Option<Ghost> {
+        if !std::mem::take(&mut self.fresh) {
+            return None;
+        }
+        self.best.clone()
     }
 }
 
@@ -145,9 +209,19 @@ fn save(path: &Path, ghost: &Ghost) {
 /// The key a ghost is kept under: the course, level and twist, or the day.
 pub fn key(g: &GalleryView, daily: Option<u64>) -> String {
     match daily {
-        Some(day) => format!("daily/{day}"),
+        Some(day) => daily_key(day),
         None => format!("{:?}/{:?}/{:?}", g.map, g.setup.level, g.setup.twist),
     }
+}
+
+/// The key the daily gorge's ghost is kept under on `day`.
+pub fn daily_key(day: u64) -> String {
+    format!("daily/{day}")
+}
+
+/// Your best run on the daily gorge of `day`, if you have one.
+pub fn load_daily(dir: &Path, day: u64) -> Option<Ghost> {
+    load(&path(dir, &daily_key(day)))
 }
 
 /// Today, as days since 1970 (UTC).
@@ -178,6 +252,21 @@ pub fn daily(day: u64) -> (ArenaId, Setup) {
 
 /// The day as the HUD shows it, such as "6 Dec".
 pub fn day_label(day: u64) -> String {
+    let (_, m, d) = civil(day);
+    const MONTHS: [&str; 12] = [
+        "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+    ];
+    format!("{d} {}", MONTHS[(m - 1) as usize])
+}
+
+/// The day as `2026-12-06` (UTC).
+pub fn day_date(day: u64) -> String {
+    let (y, m, d) = civil(day);
+    format!("{y:04}-{m:02}-{d:02}")
+}
+
+/// (year, month, day) from days since 1970.
+fn civil(day: u64) -> (i64, i64, i64) {
     // Civil date from days since 1970 (Howard Hinnant's algorithm).
     let z = day as i64 + 719_468;
     let era = z.div_euclid(146_097);
@@ -187,10 +276,8 @@ pub fn day_label(day: u64) -> String {
     let mp = (5 * doy + 2) / 153;
     let d = doy - (153 * mp + 2) / 5 + 1;
     let m = if mp < 10 { mp + 3 } else { mp - 9 };
-    const MONTHS: [&str; 12] = [
-        "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
-    ];
-    format!("{d} {}", MONTHS[(m - 1) as usize])
+    let y = yoe + era * 400 + i64::from(m <= 2);
+    (y, m, d)
 }
 
 #[cfg(test)]
@@ -217,5 +304,8 @@ mod tests {
         assert_eq!(day_label(0), "1 Jan");
         // 2026-12-06.
         assert_eq!(day_label(20_793), "6 Dec");
+        assert_eq!(day_date(20_793), "2026-12-06");
+        assert_eq!(day_date(0), "1970-01-01");
+        assert_eq!(day_date(11_016), "2000-02-29");
     }
 }

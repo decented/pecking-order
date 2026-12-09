@@ -45,6 +45,7 @@ mod cup;
 use cup::cup_card;
 pub mod courses;
 use courses::courses_menu;
+pub mod daily_board;
 mod garage;
 use garage::garage_menu;
 pub mod account;
@@ -156,6 +157,10 @@ pub enum Choice {
     SetDrift(u8),
     /// Ride the course chosen on the Courses page.
     RideCourse,
+    /// Turn the daily gorge's friends board on or off.
+    DailyBoard(bool),
+    /// Ride today's daily gorge against the ghost in that row of the board.
+    RideDailyAgainst(u8),
     ReconnectAudio,
     /// The crash notice: show the folder with the crash report.
     OpenCrashFolder,
@@ -4377,7 +4382,7 @@ fn hud_glossary(
 }
 
 /// The ghost of your best run on this course, for the HUD.
-#[derive(Clone, Copy, Default)]
+#[derive(Clone, Default)]
 pub struct GhostLine {
     /// Seconds behind the ghost; less than nothing is ahead of it.
     pub behind: Option<f32>,
@@ -4387,6 +4392,8 @@ pub struct GhostLine {
     pub beaten: bool,
     /// The daily gorge's day, when riding it.
     pub daily: Option<u64>,
+    /// Whose ghost it is, when a friend's rides instead of yours.
+    pub rival: Option<String>,
 }
 
 #[derive(Clone, Default)]
