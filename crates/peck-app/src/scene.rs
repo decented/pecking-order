@@ -1240,6 +1240,18 @@ pub struct ViewState {
     mount_blend: MountBlend,
 }
 
+impl ViewState {
+    /// This camera's view-projection, as last prepared: for a couch guest's
+    /// HUD to place marks on its own view.
+    pub fn matrix(&self) -> Mat4 {
+        self.matrix
+    }
+    /// Where this camera last looked from.
+    pub fn viewpoint(&self) -> Viewpoint {
+        self.viewpoint
+    }
+}
+
 /// Anisotropic filtering for the repeating arena textures by graphics tier:
 /// High 16, Medium 8, Low 4, Ultra low 1. A custom mix follows its texture
 /// detail.

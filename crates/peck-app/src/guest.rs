@@ -54,6 +54,9 @@ pub struct Guest {
     rumble: rumble::Watch,
     /// This player's camera state in the shared scene.
     pub view: scene::ViewState,
+    /// Run forward held (or latched) on the last riding tick.
+    held_forward: bool,
+    wall_wedge: crate::wall_wedge::WallWedge,
 }
 
 impl Guest {
@@ -101,7 +104,16 @@ impl Guest {
             assist: Default::default(),
             rumble: Default::default(),
             view: Default::default(),
+            held_forward: false,
+            wall_wedge: Default::default(),
         })
+    }
+
+    /// Watch this player's `frame` (none off the Play page) for a rider
+    /// pinned against a wall; `live` is false on the grid. True while the
+    /// HUD should say how to back off.
+    pub fn wall_wedged(&mut self, frame: Option<&Snapshot>, live: bool) -> bool {
+        self.wall_wedge.observe(frame, live && self.held_forward)
     }
 
     /// Run forward latched, for this player's CRUISE tag.
@@ -232,6 +244,7 @@ impl Guest {
 
     /// Run one simulation tick: turn the look stick into aim and send input.
     pub fn tick(&mut self, settings: &crate::ui::Settings, riding: bool, dt: f32) {
+        self.held_forward = false;
         let c = match &mut self.link {
             Link::Joined(c) => &mut c.view,
             Link::Local { view, .. } => view,
@@ -304,6 +317,7 @@ impl Guest {
             &mut self.pitch,
             input,
         );
+        self.held_forward = riding && input.forward > 0;
         match &mut self.link {
             Link::Joined(client) => client.step(input),
             Link::Local { view, outbox, .. } => outbox.push(view.packet(input)),

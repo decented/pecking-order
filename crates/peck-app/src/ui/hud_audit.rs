@@ -1022,6 +1022,11 @@ fn capture_notify_in_play() -> Result<(), Box<dyn std::error::Error>> {
 /// The first death in the audit's standard match: who went down and when,
 /// with the rules to replay the match up to it from the same seed.
 fn first_death() -> (Rules, u64, u32) {
+    first_death_by(|_| true)
+}
+
+/// [`first_death`] by the first frag that `how` picks.
+fn first_death_by(how: impl Fn(&KillRecord) -> bool) -> (Rules, u64, u32) {
     let settings = Settings::default();
     let (bots, difficulty) = settings.ride_field();
     let rules = Rules {
@@ -1038,7 +1043,7 @@ fn first_death() -> (Rules, u64, u32) {
             .unwrap();
         if let Some(death) = game
             .kill_records()
-            .find(|r| r.tick == tick && r.is_frag() && r.killer != r.victim)
+            .find(|r| r.tick == tick && r.is_frag() && r.killer != r.victim && how(r))
         {
             return (rules, death.victim, tick);
         }
@@ -1164,7 +1169,7 @@ fn capture_death_recap() -> Result<(), Box<dyn std::error::Error>> {
         shot.3.kills = &kills;
         (shot.1, shot.2) = size;
         // The capture paints in its own context: carry the tally over.
-        let tally = ctx.data(|d| d.get_temp::<super::hurt::Tally>(super::hurt::tally_id()));
+        let tally = ctx.data(|d| d.get_temp::<super::hurt::Tally>(super::hurt::tally_id(0)));
         TEST_TALLY.with(|t| *t.borrow_mut() = tally);
         TEST_CAMERA.with(|c| c.set(Some(camera(&frame, size.0 as f32 / size.1 as f32))));
         let result = capture_menus(&mut [shot]);
@@ -1173,4 +1178,216 @@ fn capture_death_recap() -> Result<(), Box<dyn std::error::Error>> {
         result?;
     }
     Ok(())
+}
+
+/// One painted text and where its ink lands.
+struct Inked {
+    text: String,
+    ink: Rect,
+}
+
+fn inked(shape: &egui::Shape, out: &mut Vec<Inked>) {
+    match shape {
+        egui::Shape::Text(t) if !t.galley.text().trim().is_empty() => {
+            let ink = t.galley.mesh_bounds.translate(t.pos.to_vec2());
+            if ink.is_positive() {
+                out.push(Inked {
+                    text: t.galley.text().to_owned(),
+                    ink,
+                });
+            }
+        }
+        egui::Shape::Vec(v) => v.iter().for_each(|s| inked(s, out)),
+        _ => {}
+    }
+}
+
+/// A couch guest's HUD for `hud`, drawn in the lower of two stacked parts
+/// `size` big, at the scale the split view gives it: the texts and the part.
+fn draw_guest(ctx: &egui::Context, size: (f32, f32), hud: &GuestHud) -> (Vec<Inked>, Rect) {
+    let part = Rect::from_min_size(pos2(0., size.1), vec2(size.0, size.1));
+    let screen = Rect::from_min_size(Pos2::ZERO, vec2(size.0, size.1 * 2.));
+    let scale = interface_scale(part.size(), false) * 1.4;
+    let out = ctx.run_ui(
+        egui::RawInput {
+            screen_rect: Some(screen),
+            ..Default::default()
+        },
+        |ui| super::split_hud::guest_hud(ui, part, hud, scale),
+    );
+    let mut texts = Vec::new();
+    for clipped in &out.shapes {
+        inked(&clipped.shape, &mut texts);
+    }
+    (texts, part)
+}
+
+/// Every text lies inside the part, none on another, and the frame speaks
+/// one speed vocabulary.
+fn guest_faults(texts: &[Inked], part: Rect) -> Vec<String> {
+    let mut out = Vec::new();
+    for (i, a) in texts.iter().enumerate() {
+        if !part.expand(0.75).contains_rect(a.ink) {
+            out.push(format!("\"{}\" runs out of the part: {:?}", a.text, a.ink));
+        }
+        for b in &texts[i + 1..] {
+            let both = a.ink.intersect(b.ink);
+            if both.is_positive() && both.area() > 1. {
+                out.push(format!("\"{}\" overlaps \"{}\"", a.text, b.text));
+            }
+        }
+    }
+    let all: Vec<&str> = texts.iter().flat_map(|t| words(&t.text)).collect();
+    let bands = SPEED_WORDS.iter().any(|w| all.contains(w));
+    if bands && TIER_WORDS.iter().any(|w| all.contains(w)) {
+        out.push(format!("speed bands and laser tiers together: {all:?}"));
+    }
+    out
+}
+
+/// A standard match's frame from the first seat, riding at `speed` m/s
+/// straight down +Z, its rivals stood well behind.
+fn guest_frame(speed: f32) -> (Snapshot, Vec<ScoreEntry>) {
+    let mut game = Game::new(
+        Rules {
+            map: ArenaId::Coop,
+            bots: 3,
+            twists: Twists::STANDARD,
+            ..Rules::default()
+        },
+        4,
+    );
+    for tick in 1..=30 {
+        game.tick(Time::at_tick(tick, peck_session::HZ).unwrap())
+            .unwrap();
+    }
+    let mut s = game.snapshot(1001).unwrap();
+    s.own.yaw = 0;
+    s.own.pitch = 0;
+    s.own.vel = glam::Vec3::Z * speed;
+    s.own.grounded = true;
+    if let Some(b) = s.breakaway.as_mut() {
+        b.beam = speed >= peck_session::BEAM_SPEED;
+    }
+    for (i, o) in s.others.iter_mut().enumerate() {
+        o.xyz = peck_session::pack(s.own.pos - glam::Vec3::Z * (60. + 5. * i as f32));
+        o.speed = 0;
+    }
+    (s, game.scores().collect())
+}
+
+/// Round 18: a couch guest rides with the speed-kills HUD. In 540×324 and
+/// 640×360 parts: a rival at 25 m/s lined up with the beak down reads
+/// "JOUST"; the guest at 22 m/s reads GALLOP and DMG; pinned to a wall, how
+/// to back off; killed by a laser, the guest's own recap says who, how fast
+/// and from how far. Every text lies inside the part and clear of the others.
+#[test]
+fn a_couch_guest_rides_with_the_speed_kills_hud() {
+    let (rules, victim, death) = first_death_by(|r| r.weapon == Weapon::Laser);
+    for size in [(540., 324.), (640., 360.)] {
+        let ctx = audit_context();
+        // A rival 12 m ahead at 25 m/s, coming at the guest, beak down.
+        let (mut s, scores) = guest_frame(10.);
+        let rival = &mut s.others[0];
+        rival.xyz = peck_session::pack(s.own.pos + glam::Vec3::Z * 12.);
+        rival.yaw = i16::MIN;
+        rival.heading = i16::MIN;
+        rival.speed = 25 * 7;
+        rival.mounted = true;
+        rival.hp = 100;
+        rival.motion = peck_session::RideMotion::new(false, true, false).with_couch();
+        s.couched = true;
+        let hud = GuestHud {
+            number: 2,
+            frame: Some(s),
+            scores: scores.clone(),
+            ..Default::default()
+        };
+        let (texts, part) = draw_guest(&ctx, size, &hud);
+        let said: Vec<&str> = texts.iter().map(|t| t.text.as_str()).collect();
+        assert!(
+            said.iter().any(|t| t.contains("JOUST")),
+            "{size:?}: {said:?}"
+        );
+        assert!(said.contains(&"BEAK DOWN"), "{size:?}: {said:?}");
+        assert_eq!(guest_faults(&texts, part), Vec::<String>::new(), "{size:?}");
+        // At a gallop: the band and the damage a hit lands.
+        let (s, scores) = guest_frame(22.);
+        let hud = GuestHud {
+            number: 2,
+            frame: Some(s),
+            scores,
+            cruise: true,
+            ..Default::default()
+        };
+        let (texts, part) = draw_guest(&ctx, size, &hud);
+        let said: Vec<&str> = texts.iter().map(|t| t.text.as_str()).collect();
+        assert!(said.contains(&"GALLOP"), "{size:?}: {said:?}");
+        assert!(said.iter().any(|t| t.contains("DMG")), "{size:?}: {said:?}");
+        assert!(said.contains(&"CRUISE"), "{size:?}: {said:?}");
+        assert_eq!(guest_faults(&texts, part), Vec::<String>::new(), "{size:?}");
+        // Pinned against a wall: how to back off.
+        let (s, _) = guest_frame(0.);
+        let hud = GuestHud {
+            number: 3,
+            frame: Some(s),
+            wall_wedged: true,
+            ..Default::default()
+        };
+        let (texts, part) = draw_guest(&ctx, size, &hud);
+        let said: Vec<&str> = texts.iter().map(|t| t.text.as_str()).collect();
+        assert!(
+            said.contains(&"Stick back · Back off the wall"),
+            "{size:?}: {said:?}"
+        );
+        assert_eq!(guest_faults(&texts, part), Vec::<String>::new(), "{size:?}");
+        // Down to a laser: the last 4 s of the life, then the recap.
+        let mut game = Game::new(rules, 11);
+        let mut log = peck_session::KillLog::default();
+        let mut last = None;
+        for tick in 1..=death + 2 {
+            game.tick(Time::at_tick(u64::from(tick), peck_session::HZ).unwrap())
+                .unwrap();
+            log.merge(game.kill_records().copied());
+            if tick + 4 * peck_session::HZ < death || (tick < death && tick % 2 == 1) {
+                continue;
+            }
+            let Some(frame) = game.snapshot(victim) else {
+                continue;
+            };
+            let down = frame.own.dead > 0;
+            let hud = GuestHud {
+                number: 2,
+                frame: Some(frame),
+                scores: game.scores().collect(),
+                kills: log.records().to_vec(),
+                ..Default::default()
+            };
+            let drawn = draw_guest(&ctx, size, &hud);
+            if down {
+                last = Some(drawn);
+            }
+        }
+        let (texts, part) = last.expect("the guest went down");
+        let said: Vec<&str> = texts.iter().map(|t| t.text.as_str()).collect();
+        assert!(
+            said.iter()
+                .any(|t| t.contains("LASER at ") && t.contains(" m/s  ·  ") && t.ends_with(" m")),
+            "{size:?}: the recap's how line: {said:?}"
+        );
+        assert!(
+            said.iter().any(|t| t.starts_with("You: ")),
+            "{size:?}: {said:?}"
+        );
+        assert_eq!(guest_faults(&texts, part), Vec::<String>::new(), "{size:?}");
+        // The guest's tally is their own, not the main player's.
+        assert!(
+            ctx.data(|d| d.get_temp::<super::hurt::Tally>(super::hurt::tally_id(0)))
+                .is_none()
+        );
+        assert!(
+            ctx.data(|d| d.get_temp::<super::hurt::Tally>(super::hurt::tally_id(1)))
+                .is_some()
+        );
+    }
 }

@@ -203,9 +203,15 @@ fn draw_edge_flash(painter: &egui::Painter, screen: Rect, scale: f32, strength: 
     painter.add(egui::Shape::mesh(mesh));
 }
 
-/// The ledger kept in egui's memory between frames.
-pub(super) fn ledger(ctx: &egui::Context, own: &peck_session::Rider, tick: u32) -> Ledger {
-    let id = egui::Id::new("incoming hit ledger");
+/// The ledger kept in egui's memory between frames, one per local player
+/// (0 the main player, 1 to 3 the couch guests).
+pub(super) fn ledger(
+    ctx: &egui::Context,
+    own: &peck_session::Rider,
+    tick: u32,
+    player: usize,
+) -> Ledger {
+    let id = egui::Id::new(("incoming hit ledger", player));
     ctx.data_mut(|d| {
         let ledger = d.get_temp_mut_or_default::<Ledger>(id);
         ledger.observe(own, tick);
@@ -223,6 +229,9 @@ pub(super) struct Blow {
     /// The attacker's character, as `Rider::attacker_rider`: none for a
     /// rider's own splash or the arena.
     pub attacker: Option<u8>,
+    /// Which rider of that character, as [`attacker_id`] found them: two
+    /// riders may share a character.
+    pub attacker_id: Option<u64>,
     pub weapon: Weapon,
     pub damage: u16,
 }
@@ -231,6 +240,7 @@ pub(super) struct Blow {
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(super) struct Source {
     pub attacker: Option<u8>,
+    pub attacker_id: Option<u64>,
     /// The weapon of their latest hit.
     pub weapon: Weapon,
     pub damage: u16,
@@ -252,7 +262,14 @@ pub(super) struct Tally {
 }
 
 impl Tally {
+    /// [`Tally::observe_from`] with the attacker known only by character.
+    #[cfg(test)]
     pub fn observe(&mut self, own: &peck_session::Rider, tick: u32) {
+        self.observe_from(own, tick, None);
+    }
+    /// Watch one frame; `attacker_id` is the rider behind `own`'s latest
+    /// hit when it can be told (see [`attacker_id`]).
+    pub fn observe_from(&mut self, own: &peck_session::Rider, tick: u32, attacker_id: Option<u64>) {
         if tick < self.last_tick || own.spawn_tick != self.spawn_tick {
             self.blows.clear();
             self.down_at = None;
@@ -265,6 +282,7 @@ impl Tally {
             self.blows.push(Blow {
                 tick,
                 attacker: own.attacker_rider,
+                attacker_id: own.attacker_rider.and(attacker_id),
                 weapon: own.hit_by,
                 damage: lost.min(i16::from(u8::MAX) * 4) as u16,
             });
@@ -290,13 +308,17 @@ impl Tally {
             .iter()
             .filter(|b| end.saturating_sub(b.tick) < RECAP_TICKS && b.tick <= end)
         {
-            match out.iter_mut().find(|s| s.attacker == b.attacker) {
+            match out
+                .iter_mut()
+                .find(|s| s.attacker == b.attacker && s.attacker_id == b.attacker_id)
+            {
                 Some(s) => {
                     s.damage = s.damage.saturating_add(b.damage);
                     s.weapon = b.weapon;
                 }
                 None => out.push(Source {
                     attacker: b.attacker,
+                    attacker_id: b.attacker_id,
                     weapon: b.weapon,
                     damage: b.damage,
                 }),
@@ -307,16 +329,41 @@ impl Tally {
     }
 }
 
-pub(super) fn tally_id() -> egui::Id {
-    egui::Id::new("death recap tally")
+/// Where local player `player`'s tally is kept: 0 the main player, 1 to 3
+/// the couch guests.
+pub(super) fn tally_id(player: usize) -> egui::Id {
+    egui::Id::new(("death recap tally", player))
 }
 
-/// The tally kept in egui's memory between frames.
-pub(super) fn tally(ctx: &egui::Context, own: &peck_session::Rider, tick: u32) -> Tally {
-    let id = tally_id();
+/// Which rider dealt `s`'s latest hit. The rules name only the attacker's
+/// character, so of the riders on that character the one nearest the line
+/// the hit came in on (`hurt_bearing`): two riders may share a character.
+pub(super) fn attacker_id(s: &Snapshot) -> Option<u64> {
+    let character = s.own.attacker_rider?;
+    let bearing = f32::from(s.own.hurt_bearing) / 10430.378;
+    let way = glam::Vec3::new(bearing.sin(), 0., bearing.cos());
+    let line = |o: &peck_session::Remote| {
+        (o.position() - s.own.pos)
+            .with_y(0.)
+            .normalize_or_zero()
+            .dot(way)
+    };
+    s.others
+        .iter()
+        .filter(|o| {
+            o.id != s.id && peck_session::Appearance::unpack(o.livery).rider as u8 == character
+        })
+        .max_by(|a, b| line(a).total_cmp(&line(b)))
+        .map(|o| o.id)
+}
+
+/// Local player `player`'s tally, kept in egui's memory between frames.
+pub(super) fn tally(ctx: &egui::Context, s: &Snapshot, player: usize) -> Tally {
+    let id = tally_id(player);
+    let attacker = attacker_id(s);
     ctx.data_mut(|d| {
         let tally = d.get_temp_mut_or_default::<Tally>(id);
-        tally.observe(own, tick);
+        tally.observe_from(&s.own, s.tick, attacker);
         tally.clone()
     })
 }
@@ -344,7 +391,7 @@ pub(super) fn recap(
     own_speed: f32,
     run_to_fire: bool,
     sources: &[Source],
-    name: impl Fn(Option<u8>) -> String,
+    name: impl Fn(&Source) -> String,
 ) -> Recap {
     use peck_session::SpeedBand;
     let how = match record {
@@ -370,14 +417,7 @@ pub(super) fn recap(
     let sources: Vec<String> = sources
         .iter()
         .take(3)
-        .map(|s| {
-            format!(
-                "{}  ·  {}  ·  {}",
-                name(s.attacker),
-                s.weapon.label(),
-                s.damage
-            )
-        })
+        .map(|s| format!("{}  ·  {}  ·  {}", name(s), s.weapon.label(), s.damage))
         .collect();
     let killer_speed = record.map_or(0., KillRecord::killer_speed);
     let tip = if run_to_fire && walking {
@@ -421,6 +461,7 @@ mod recap_tests {
         };
         let sources = [Source {
             attacker: Some(3),
+            attacker_id: Some(7),
             weapon: Weapon::Laser,
             damage: 100,
         }];
@@ -502,6 +543,58 @@ mod recap_tests {
         r.hp = 100;
         tally.observe(&r, 520);
         assert!(tally.sources().is_empty() && tally.down_at.is_none());
+    }
+
+    /// Round 18: two riders on one character (mirror bots) are two rows,
+    /// each told apart by the side their hits came from.
+    #[test]
+    fn two_riders_sharing_a_character_keep_their_own_damage() {
+        let mut s = peck_session::Exhibition::new().frame().unwrap();
+        let me = s.id;
+        s.others.retain(|o| o.id != me);
+        assert!(s.others.len() >= 2, "the exhibition has rivals");
+        s.own.spawn_tick = 10;
+        s.own.hp = 100;
+        s.own.pos = glam::Vec3::ZERO;
+        let mut twin = peck_session::Appearance::unpack(s.others[0].livery);
+        twin.rider = 9;
+        let (east, west) = (s.others[0].id, s.others[1].id);
+        assert_ne!(east, west);
+        for (i, x) in [(0, 30.), (1, -30.)] {
+            s.others[i].livery = twin.pack();
+            s.others[i].xyz = peck_session::pack(glam::Vec3::new(x, 0., 0.));
+        }
+        let mut tally = Tally::default();
+        tally.observe_from(&s.own, 50, attacker_id(&s));
+        // East hits for 60, then west for 25 just before the end.
+        for (tick, bearing, hp) in [(60, 16_384_i16, 70), (70, 16_384, 40), (80, -16_384, 15)] {
+            s.own.hp = hp;
+            s.own.attacker_rider = Some(9);
+            s.own.hit_by = Weapon::Laser;
+            s.own.hurt_bearing = bearing;
+            tally.observe_from(&s.own, tick, attacker_id(&s));
+        }
+        let sources = tally.sources();
+        assert_eq!(sources.len(), 2, "{sources:?}");
+        assert_eq!(
+            (sources[0].attacker_id, sources[0].damage),
+            (Some(east), 60)
+        );
+        assert_eq!(
+            (sources[1].attacker_id, sources[1].damage),
+            (Some(west), 25)
+        );
+        // Named by rider, the two rows stay apart.
+        let recap = recap("Kid #1", None, Weapon::Laser, 20., true, &sources, |s| {
+            format!("#{}", s.attacker_id.unwrap())
+        });
+        assert_eq!(
+            recap.sources,
+            [
+                format!("#{east}  ·  LASER  ·  60"),
+                format!("#{west}  ·  LASER  ·  25")
+            ]
+        );
     }
 
     fn rider() -> peck_session::Rider {

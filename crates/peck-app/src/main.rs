@@ -5053,19 +5053,37 @@ impl GameApp {
         raw.events.append(&mut self.pad_navigation);
         ui::pad_keyboard::feed(&d.ctx, self.pad_keys.drain(..));
         let guest_huds: Vec<ui::GuestHud> = if split {
+            let settings = &self.settings;
+            let (page, grid_ticks) = (self.page, self.grid_ticks);
+            let pad_key = |i: usize, or| settings.controller_bindings.label(i).unwrap_or(or);
             self.guests
-                .iter()
+                .iter_mut()
                 .zip(guest_frames)
                 .enumerate()
                 .map(|(i, (g, frame))| ui::GuestHud {
                     number: i + 2,
+                    wall_wedged: g.wall_wedged(
+                        frame.as_ref().filter(|_| page == Page::Play),
+                        grid_ticks == 0,
+                    ),
                     frame,
-                    use_key: self.settings.controller_bindings.label(6).unwrap_or("Use"),
+                    use_key: pad_key(6, "Use"),
+                    peck_verb: settings.verb(
+                        controls::PECK,
+                        pad_key(controls::PECK, "Peck"),
+                    ),
                     cruise: g.cruising(),
                     scores: g
-                        .client()
-                        .map(|c| c.view.scores.values().copied().collect())
+                        .view()
+                        .map(|v| v.scores.values().copied().collect())
                         .unwrap_or_default(),
+                    kills: g
+                        .view()
+                        .map(|v| v.kills.records().to_vec())
+                        .unwrap_or_default(),
+                    matrix: g.view.matrix(),
+                    camera_yaw: g.view.viewpoint().yaw,
+                    calm: settings.accessibility.reduce_flashes,
                 })
                 .collect()
         } else {
