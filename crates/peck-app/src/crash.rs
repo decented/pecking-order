@@ -245,7 +245,13 @@ pub fn take_gpu_fault() -> Option<String> {
 /// The game is closing normally.
 pub fn mark_clean_exit(dir: &Path) {
     let _ = std::fs::create_dir_all(dir);
-    let _ = std::fs::write(dir.join(CLEAN_EXIT), b"");
+    // The time as its contents: Windows keeps an empty file's modified time
+    // when it is rewritten empty, so an empty marker would never move past
+    // a crash report and the crash notice would come back every session.
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |t| t.as_nanos());
+    let _ = std::fs::write(dir.join(CLEAN_EXIT), now.to_string());
 }
 
 /// The newest crash report, if it is newer than the last clean exit: the
