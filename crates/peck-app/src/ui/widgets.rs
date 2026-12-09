@@ -65,8 +65,23 @@ pub(super) fn button_face(
     scale: f32,
     k: f32,
     label: &str,
-    (label_ink, arrow_ink): (Color32, Color32),
+    inks: (Color32, Color32),
 ) -> (Rect, Rect) {
+    let (text, arrow, _) = column_button_face(painter, rect, scale, (k, None), label, inks);
+    (text, arrow)
+}
+
+/// [`button_face`] for a button in a column, its label no larger than
+/// `cap` (the size the column's longest label needs). Also returns the
+/// size this label alone would take, for the column's next frame.
+pub(super) fn column_button_face(
+    painter: &egui::Painter,
+    rect: Rect,
+    scale: f32,
+    (k, cap): (f32, Option<f32>),
+    label: &str,
+    (label_ink, arrow_ink): (Color32, Color32),
+) -> (Rect, Rect, f32) {
     let arrow_font = FontId::proportional(16. * k * scale);
     let arrow = painter.layout_no_wrap(">".to_owned(), arrow_font, arrow_ink);
     let arrow_at = pos2(rect.right() - 26. * scale, rect.top() + 9. * k * scale);
@@ -79,6 +94,11 @@ pub(super) fn button_face(
     let mut galley = painter.layout_no_wrap(label.to_owned(), display(size), label_ink);
     while galley.size().x > room && size > full * 0.8 {
         size -= 0.5 * k;
+        galley = painter.layout_no_wrap(label.to_owned(), display(size), label_ink);
+    }
+    let own = size;
+    if let Some(cap) = cap.filter(|&cap| cap < size && cap >= full * 0.8) {
+        size = cap;
         galley = painter.layout_no_wrap(label.to_owned(), display(size), label_ink);
     }
     if galley.size().x > room {
@@ -94,7 +114,7 @@ pub(super) fn button_face(
             .borrow_mut()
             .push((label.to_owned(), label_rect, arrow_rect))
     });
-    (label_rect, arrow_rect)
+    (label_rect, arrow_rect, own)
 }
 
 fn display(size: f32) -> FontId {
@@ -189,7 +209,7 @@ pub(super) fn slider<N: egui::emath::Numeric>(
         );
     }
     painter.text(
-        pos2(rect.right(), row_top + 14. * scale),
+        pos2(rect.right() - 3. * scale, row_top + 14. * scale),
         Align2::RIGHT_CENTER,
         &text,
         display(if show_name { 21. } else { 18. } * scale),
@@ -469,6 +489,58 @@ pub(super) fn button(ui: &mut Ui, scale: f32, label: &str, enabled: bool) -> boo
     ui.painter().rect_filled(rect, 2. * scale, bg);
     button_face(ui.painter(), rect, scale, k, label, (ink, ink));
     enabled && response.clicked()
+}
+
+/// A small button for a list row (Invite, Join, Remove): the menus' slate
+/// with its label in the display face, `w` wide (or the row's width when
+/// `w` is `None`) and 26 high, mint under the pointer or pad focus, orange
+/// when `hot`. `said` is what a screen reader announces.
+pub(super) fn row_button(
+    ui: &mut Ui,
+    scale: f32,
+    w: Option<f32>,
+    label: &str,
+    said: &str,
+    (enabled, hot): (bool, bool),
+) -> egui::Response {
+    let width = w.map_or(ui.available_width(), |w| w * scale);
+    let sense = if enabled {
+        egui::Sense::click()
+    } else {
+        egui::Sense::hover()
+    };
+    let (rect, response) = ui.allocate_exact_size(vec2(width, 26. * scale), sense);
+    accessible_button(&response, said);
+    if !enabled {
+        response
+            .ctx
+            .accesskit_node_builder(response.id, |node| node.set_disabled());
+    }
+    note_hover(&response);
+    let lit = enabled && (response.hovered() || response.has_focus());
+    let (bg, ink) = if lit {
+        (MINT, INK)
+    } else if !enabled {
+        (SLATE.gamma_multiply(0.6), PAPER.gamma_multiply(0.45))
+    } else if hot {
+        (ORANGE, INK)
+    } else {
+        (SLATE, PAPER)
+    };
+    let painter = ui.painter();
+    painter.rect_filled(rect, 2. * scale, bg);
+    let room = rect.width() - 14. * scale;
+    let mut size = 17.;
+    let mut galley = painter.layout_no_wrap(label.to_owned(), display(size * scale), ink);
+    while galley.size().x > room && size > 13. {
+        size -= 0.5;
+        galley = painter.layout_no_wrap(label.to_owned(), display(size * scale), ink);
+    }
+    if galley.size().x > room {
+        galley = fitted(painter, label, &display(size * scale), ink, room);
+    }
+    painter.galley(rect.center() - galley.size() * 0.5, galley, ink);
+    response
 }
 
 /// A section heading in the display face.

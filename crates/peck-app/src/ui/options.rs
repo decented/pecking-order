@@ -51,7 +51,7 @@ pub(super) fn advanced_options(
 
     // A label column wide enough for "Feathers / sparks".
     let column = 128.;
-    egui::ScrollArea::vertical()
+    let scrolled = egui::ScrollArea::vertical()
         .id_salt(tab)
         .max_height(rect.height() - 47. * scale)
         .show(&mut body, |u| match tab {
@@ -335,6 +335,7 @@ pub(super) fn advanced_options(
                 }
             }
         });
+    scroll_hints(p.ui, scale, &scrolled);
     p.ui.data_mut(|data| data.insert_temp(id, tab));
     if loading && tab == Tab::Graphics {
         p.ui.put(
@@ -344,6 +345,61 @@ pub(super) fn advanced_options(
         .on_hover_text("Loading arena textures");
     }
     reconnect
+}
+
+/// How far a scroll area's fade reaches into it, in panel units.
+const FADE: f32 = 34.;
+
+/// Over a scroll area with more above or below: a fade into the panel's ink
+/// at that edge, so no row is simply cut through, and under the area a
+/// "More" chevron that says there is more to scroll to.
+pub(super) fn scroll_hints<R>(ui: &Ui, scale: f32, out: &egui::scroll_area::ScrollAreaOutput<R>) {
+    let view = out.inner_rect;
+    let hidden_below = out.content_size.y - out.state.offset.y - view.height();
+    let hidden_above = out.state.offset.y;
+    let painter = ui.painter().with_clip_rect(view);
+    // The slanted panel's ink, as it reads behind the options.
+    let ink = Color32::from_rgb(20, 30, 35);
+    let fade = |edge: f32, toward: f32| {
+        let steps = 12;
+        let depth = FADE * scale;
+        for i in 0..steps {
+            let t0 = i as f32 / steps as f32;
+            let t1 = (i + 1) as f32 / steps as f32;
+            let (a, b) = (edge + toward * depth * t0, edge + toward * depth * t1);
+            let band = Rect::from_x_y_ranges(view.x_range(), a.min(b)..=a.max(b));
+            // Opaque at the edge, clear at the fade's inner end.
+            let alpha = ((1. - t0) * 255.) as u8;
+            painter.rect_filled(
+                band,
+                0.,
+                Color32::from_rgba_unmultiplied(ink.r(), ink.g(), ink.b(), alpha),
+            );
+        }
+    };
+    if hidden_above > 1. {
+        fade(view.top(), 1.);
+    }
+    if hidden_below > 1. {
+        fade(view.bottom(), -1.);
+        // Under the list, clear of its rows.
+        let painter = ui.painter();
+        let centre = pos2(view.center().x - 20. * scale, view.bottom() + 11. * scale);
+        let pen = Stroke::new(2. * scale, MINT);
+        for (a, b) in [
+            (vec2(-7., -4.), vec2(0., 3.)),
+            (vec2(0., 3.), vec2(7., -4.)),
+        ] {
+            painter.line_segment([centre + a * scale, centre + b * scale], pen);
+        }
+        painter.text(
+            centre + vec2(12., 0.) * scale,
+            Align2::LEFT_CENTER,
+            "More",
+            FontId::proportional(12. * scale),
+            MINT,
+        );
+    }
 }
 
 /// Frames a second, as a limit or a target.

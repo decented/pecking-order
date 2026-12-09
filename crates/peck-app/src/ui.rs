@@ -17,8 +17,11 @@ mod gallery_hud;
 #[cfg(test)]
 pub(crate) mod hud_audit;
 mod hurt;
+#[cfg(test)]
+mod menu_audit;
 mod notify;
 mod options;
+pub mod pad_keyboard;
 pub(crate) mod play_hud;
 mod progress;
 mod replay_hud;
@@ -1011,6 +1014,26 @@ impl Panel<'_> {
             color,
         );
     }
+    /// [`Panel::text`] with its glyphs centred on `mid` (panel units), for a
+    /// row too short to leave the face's line spacing around it.
+    fn text_mid(&self, x: f32, mid: f32, size: f32, text: &str, color: Color32, display: bool) {
+        let family = if display {
+            FontFamily::Name("Display".into())
+        } else {
+            FontFamily::Proportional
+        };
+        let painter = self.ui.painter();
+        let galley = painter.layout_no_wrap(
+            text.to_owned(),
+            FontId::new(size * self.scale, family),
+            color,
+        );
+        let at = pos2(
+            self.xy(x, 0.).x,
+            self.xy(0., mid).y - galley.mesh_bounds.center().y,
+        );
+        painter.galley(at, galley, color);
+    }
     /// [`Panel::text`] shortened with an ellipsis to fit `width`, then
     /// `suffix` in full (such as "  (you)").
     #[allow(clippy::too_many_arguments)]
@@ -1150,14 +1173,32 @@ impl Panel<'_> {
             PAPER
         };
         let arrow_ink = if hot || resp.hovered() { INK } else { PAPER };
-        widgets::button_face(
+        // Buttons of one width in one column share a label size: the
+        // largest that fits every label there, as last frame measured.
+        let column = (
+            r.left().round() as i32,
+            r.width().round() as i32,
+            r.height().round() as i32,
+        );
+        let cap = self.ui.data(|data| {
+            data.get_temp::<ButtonColumns>(button_columns(false))
+                .and_then(|columns| columns.get(&column).copied())
+        });
+        let (_, _, own) = widgets::column_button_face(
             self.ui.painter(),
             r,
             self.scale,
-            k,
+            (k, cap),
             label,
             (label_ink, arrow_ink),
         );
+        self.ui.data_mut(|data| {
+            let size = data
+                .get_temp_mut_or_default::<ButtonColumns>(button_columns(true))
+                .entry(column)
+                .or_insert(own);
+            *size = size.min(own);
+        });
         resp
     }
     fn primary_button(&mut self, x: f32, y: f32, w: f32, label: &str) -> bool {
@@ -1165,6 +1206,26 @@ impl Panel<'_> {
         let confirm = unfocused_confirm(self.ui);
         self.button(x, y, w, label, true) || confirm
     }
+}
+
+/// Each button column's label size: (left, width, height) in pixels to the
+/// largest size every label in it fits at.
+type ButtonColumns = std::collections::HashMap<(i32, i32, i32), f32>;
+
+/// Where the columns are kept: this frame's, being measured (`next`), or
+/// last frame's, in use.
+fn button_columns(next: bool) -> egui::Id {
+    egui::Id::new(("menu button columns", next))
+}
+
+/// Start a frame's button columns from the last frame's measurements.
+fn turn_button_columns(ctx: &egui::Context) {
+    ctx.data_mut(|data| {
+        let measured = data
+            .remove_temp::<ButtonColumns>(button_columns(true))
+            .unwrap_or_default();
+        data.insert_temp(button_columns(false), measured);
+    });
 }
 
 fn accessible_button(response: &egui::Response, label: &str) {
@@ -1696,7 +1757,11 @@ pub fn paint(ui: &mut Ui, m: Menu<'_>) -> Option<Choice> {
     roster::set(&own_names(&m), m.seat_pings);
     // The riding HUD reports its panels afresh each frame it draws.
     HudLoad::reset(ui.ctx());
+    pad_keyboard::begin(ui.ctx(), m.settings.controller_active);
+    turn_button_columns(ui.ctx());
+    let ctx = ui.ctx().clone();
     let choice = paint_page_body(ui, m);
+    pad_keyboard::end(&ctx);
     let notice = if photo {
         None
     } else {
@@ -2348,18 +2413,18 @@ fn paint_page_body(ui: &mut Ui, m: Menu<'_>) -> Option<Choice> {
                             p.ui.painter()
                                 .rect_filled(rect, 0., Color32::from_rgb(42, 54, 58));
                         }
-                        p.text(
+                        p.text_mid(
                             47.,
-                            y + 1.,
+                            y + 10.5,
                             16.,
                             action,
                             if focus { INK } else { PAPER },
                             false,
                         );
-                        p.text(
+                        p.text_mid(
                             236.,
-                            y,
-                            18.,
+                            y + 10.5,
+                            17.,
                             if selected {
                                 "Listening…"
                             } else {
@@ -2580,11 +2645,15 @@ fn paint_page_body(ui: &mut Ui, m: Menu<'_>) -> Option<Choice> {
                                         room.code,
                                         if full { "    Full" } else { "" }
                                     );
-                                    let control = egui::Button::new(
-                                        egui::RichText::new(label).size(17. * scale),
-                                    )
-                                    .min_size(vec2(342., 34.) * scale);
-                                    if u.add_enabled(!full, control).clicked() {
+                                    let control = widgets::row_button(
+                                        u,
+                                        scale,
+                                        Some(342.),
+                                        &label,
+                                        &label,
+                                        (!full, false),
+                                    );
+                                    if control.clicked() {
                                         chosen = Some(Choice::Room(room.addr));
                                     }
                                 }
@@ -2609,6 +2678,12 @@ fn paint_page_body(ui: &mut Ui, m: Menu<'_>) -> Option<Choice> {
                             .hint_text("KMT RWX, or address and token"),
                     );
                     let left = invite.lost_focus();
+                    let done = pad_keyboard::attach(
+                        &mut p,
+                        &invite,
+                        m.address,
+                        pad_keyboard::Field::code("ROOM CODE OR INVITE"),
+                    );
                     accessible_name(invite, "Room code or invite");
                     let typed_code = peck_session::room_code(m.address).is_some();
                     let join = if typed_code {
@@ -2618,8 +2693,7 @@ fn paint_page_body(ui: &mut Ui, m: Menu<'_>) -> Option<Choice> {
                     } else {
                         "Join with invite"
                     };
-                    let entered = left
-                        && p.ui.input(|i| i.key_pressed(egui::Key::Enter))
+                    let entered = (done || left && p.ui.input(|i| i.key_pressed(egui::Key::Enter)))
                         && !m.address.trim().is_empty();
                     if p.button(40., base + 431., bw, join, true) || entered {
                         return Some(Choice::Address);
@@ -3524,6 +3598,12 @@ fn rider_name_field(p: &mut Panel<'_>, y: f32, settings: &mut Settings, account:
             .margin(vec2(9., 5.) * p.scale)
             .hint_text("Name your rider"),
     );
+    pad_keyboard::attach(
+        p,
+        &field,
+        &mut settings.rider_name,
+        pad_keyboard::Field::name("RIDER NAME", RIDER_NAME_LIMIT),
+    );
     accessible_name(field, "Rider name");
 }
 
@@ -3694,7 +3774,7 @@ fn controller_reference(
         MINT,
         true,
     );
-    let bounds = p.rect(x + 16., y + 153., width - 32., 198.);
+    let bounds = p.rect(x + 16., y + 153., width - 32., 190.);
     let scale = p.scale;
     let bindings = &mut settings.controller_bindings;
     p.ui.scope_builder(egui::UiBuilder::new().max_rect(bounds), |ui| {
@@ -3739,13 +3819,19 @@ fn controller_reference(
                     });
             });
     });
-    p.text(x + 17., y + 365., 16., "Stick aim sensitivity", MINT, true);
-    let sensitivity = p.ui.put(
-        p.rect(x + 16., y + 387., width - 32., 24.),
-        egui::Slider::new(&mut settings.controller_sensitivity, 0.2..=3.0).fixed_decimals(2),
+    p.text(x + 17., y + 352., 16., "Stick aim sensitivity", MINT, true);
+    widgets::slider_at(
+        p,
+        [x + 16., y + 374., width - 32.],
+        "Stick aim sensitivity",
+        false,
+        &mut settings.controller_sensitivity,
+        0.2..=3.0,
+        0.05,
+        |v| format!("{v:.2}×"),
+        &widgets::ON_INK,
     );
-    accessible_name(sensitivity, "Stick aim sensitivity");
-    if p.button(x + 16., y + 412., 160., "Default buttons", false) {
+    if p.button(x + 16., y + 408., 160., "Default buttons", false) {
         *bindings = Default::default();
     }
     let assist = if settings.aim_assist {
@@ -3753,7 +3839,7 @@ fn controller_reference(
     } else {
         "Aim assist off"
     };
-    if p.button(x + 184., y + 412., width - 200., assist, false) {
+    if p.button(x + 184., y + 408., width - 200., assist, false) {
         settings.aim_assist = !settings.aim_assist;
     }
 }
@@ -4088,14 +4174,28 @@ fn chip_response(
             Color32::from_rgb(221, 209, 182)
         },
     );
-    p.text(
-        x + 9.,
-        y + 4.,
-        19.,
-        label,
-        if active { PAPER } else { INK },
-        true,
-    );
+    // The label sits in the middle of the chip, a size down if it would
+    // otherwise run past an edge.
+    let ink = if active { PAPER } else { INK };
+    let painter = p.ui.painter();
+    let font = |size: f32| FontId::new(size * p.scale, FontFamily::Name("Display".into()));
+    let mut size = 19.;
+    let mut galley = painter.layout_no_wrap(label.to_owned(), font(size), ink);
+    let fits = |g: &egui::Galley| {
+        g.size().x <= (w - 14.) * p.scale && g.mesh_bounds.height() <= (h - 4.) * p.scale
+    };
+    while !fits(&galley) && size > 12. {
+        size -= 0.5;
+        galley = painter.layout_no_wrap(label.to_owned(), font(size), ink);
+    }
+    let left = if w <= h {
+        rect.center().x - galley.size().x * 0.5
+    } else {
+        p.xy(x + 9., y).x
+    };
+    // Centre the ink, not the line box: the display face sits high in it.
+    let ink_middle = galley.mesh_bounds.center().y;
+    painter.galley(pos2(left, rect.center().y - ink_middle), galley, ink);
     response
 }
 
@@ -4980,7 +5080,10 @@ fn combat_tips_for(settings: &Settings, twists: peck_session::Twists) -> [Combat
             CombatTip {
                 title: "Crates and the EMP",
                 control: use_key.map_or_else(|| "Bind Use in Controls".into(), str::to_owned),
-                detail: "Gadgets drop far from the fight; Use fires one. Crowd slowly and the EMP comes: ride out.".into(),
+                detail: format!(
+                    "Gadgets drop far from the fight. Pick one up, then press {} to fire it. Crowd slowly and the EMP comes: ride out.",
+                    use_key.map_or_else(|| "Use".to_owned(), |key| format!("{key} (Use)"))
+                ),
             },
         ];
     }
@@ -8303,6 +8406,13 @@ thread_local! {
         std::cell::RefCell::new(Default::default());
     /// This player's seat in the lobby, for a test of the Waiting page.
     static TEST_LOBBY_RIDER: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
+    /// What's typed in the Join page's code field (and the other pages'
+    /// paste fields), kept between a test's frames.
+    static TEST_ADDRESS: std::cell::RefCell<String> = const { std::cell::RefCell::new(String::new()) };
+    /// The choice the last test frame made.
+    static TEST_CHOICE: std::cell::Cell<Option<Choice>> = const { std::cell::Cell::new(None) };
+    /// Captures open the pad keyboard on the page's first text field.
+    static TEST_PAD_KEYBOARD: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 /// Render pages offscreen at each size and save them as PNG files.
@@ -8359,6 +8469,32 @@ fn capture_menus(
                     },
                 )
             });
+        }
+        if TEST_PAD_KEYBOARD.with(std::cell::Cell::get) {
+            // As a pad player sees it: D-pad Down to the first text field.
+            pad_keyboard::close(&ctx);
+            let tab: Vec<egui::Event> = [true, false]
+                .map(|pressed| egui::Event::Key {
+                    key: egui::Key::Tab,
+                    physical_key: None,
+                    pressed,
+                    repeat: false,
+                    modifiers: Default::default(),
+                })
+                .to_vec();
+            let mut outputs = vec![paint_page(&ctx, screen, shot, &blank)];
+            for _ in 0..40 {
+                if pad_keyboard::is_open(&ctx) {
+                    break;
+                }
+                outputs.push(paint_page_with(&ctx, screen, shot, &blank, tab.clone()));
+            }
+            // The font atlas went up in these frames.
+            for output in &outputs {
+                for (id, image) in &output.textures_delta.set {
+                    renderer.update_texture(&device, &queue, *id, image);
+                }
+            }
         }
         let mut run = |ctx: &egui::Context| paint_page(ctx, screen, shot, &blank);
         // The second pass lays out with the measurements of the first.
@@ -8467,18 +8603,20 @@ fn paint_page_with(
     blank: &egui::TextureHandle,
     events: Vec<egui::Event>,
 ) -> egui::FullOutput {
-    let (mut replay_path, mut address, mut relay_input, mut bunker_input) =
-        (String::new(), String::new(), String::new(), String::new());
+    let (mut replay_path, mut relay_input, mut bunker_input) =
+        (String::new(), String::new(), String::new());
+    let mut address = TEST_ADDRESS.with(|a| a.borrow().clone());
     let camera = TEST_CAMERA.with(std::cell::Cell::get);
     let (seat_pings, link_quality) = TEST_ROOM.with(|r| r.borrow().clone());
-    ctx.run_ui(
+    let mut choice = None;
+    let output = ctx.run_ui(
         egui::RawInput {
             screen_rect: Some(screen),
             events,
             ..Default::default()
         },
         |ui| {
-            paint(
+            choice = paint(
                 ui,
                 Menu {
                     prior_course_best: CourseBest::default(),
@@ -8559,7 +8697,10 @@ fn paint_page_with(
                 },
             );
         },
-    )
+    );
+    TEST_ADDRESS.with(|a| *a.borrow_mut() = address);
+    TEST_CHOICE.with(|c| c.set(choice));
+    output
 }
 
 /// A seeded bot match to its finish, with the standings sorted as the desktop sorts them.

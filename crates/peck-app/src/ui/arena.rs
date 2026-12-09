@@ -233,7 +233,12 @@ pub(super) fn arena_menu(
     }
     // The LAN host shares this page. Its rooms offer free-for-all and Team
     // Frag with an optional bot fill; King of the Cake stays local.
-    let (button_y, back_y) = (base + 550., base + 600.);
+    // The host's room choice takes a row more than the skirmish's setup.
+    let (button_y, back_y) = if hosting {
+        (base + 568., base + 618.)
+    } else {
+        (base + 550., base + 600.)
+    };
     if m.page == Page::SkirmishSelect {
         combat_basics(p, screen, m.settings, None);
         rules_line(p, base + 426., false, m.settings);
@@ -277,38 +282,40 @@ pub(super) fn arena_menu(
             |v| bots_label(v, "No bots"),
             &widgets::ON_PAPER,
         );
-        p.text(28., base + 497., 16., "Bot skill", INK, true);
+        p.text(28., base + 503., 16., "Bot skill", INK, true);
         for (i, label) in ["Rookie", "Club", "Pro"].into_iter().enumerate() {
             if chip(
                 p,
-                [116. + i as f32 * 84., base + 490., 79., 28.],
+                [116. + i as f32 * 84., base + 498., 79., 28.],
                 label,
                 m.settings.difficulty == i as u8,
             ) {
                 m.settings.difficulty = i as u8;
             }
         }
+        // The room's reach, then how many people it seats beside the bots.
         let people = 16 - m.settings.lan_bots.min(14);
-        for (i, (online, label)) in [(false, "LAN only"), (true, "Internet room")]
-            .into_iter()
-            .enumerate()
+        let chips_y = room_chip_y();
+        for (i, (online, label, width)) in
+            [(false, "LAN only", 100.), (true, "Internet room", 128.)]
+                .into_iter()
+                .enumerate()
         {
             if chip(
                 p,
-                [28. + i as f32 * 126., base + 521., 120., 26.],
+                [28. + i as f32 * 106., base + chips_y, width, 28.],
                 label,
                 m.settings.lan_online == online,
             ) {
                 m.settings.lan_online = online;
             }
         }
-        p.text(
-            286.,
-            base + 528.,
-            12.,
-            &format!("{people} people"),
-            INK,
-            false,
+        let seats = format!("Up to {people} riders");
+        p.text(268., base + chips_y + 6., 14., &seats, INK, false);
+        p.accessible_label(
+            p.rect(268., base + chips_y, 96., 28.),
+            egui::Id::new("host seats"),
+            &seats,
         );
     }
     let action = if hosting && m.settings.lan_online {
@@ -599,4 +606,19 @@ fn twist_switch(p: &mut Panel<'_>, bounds: [f32; 4], settings: &mut Settings) {
                 .with(Twists::BREAKAWAY, true)
         };
     }
+}
+
+/// Where the host page's LAN / Internet chips sit, below the page's base.
+#[cfg(not(test))]
+fn room_chip_y() -> f32 {
+    532.
+}
+#[cfg(test)]
+fn room_chip_y() -> f32 {
+    TEST_ROOM_CHIP_Y.with(std::cell::Cell::get).unwrap_or(532.)
+}
+#[cfg(test)]
+thread_local! {
+    /// A test's own place for the room chips, to break the layout on purpose.
+    pub(super) static TEST_ROOM_CHIP_Y: std::cell::Cell<Option<f32>> = const { std::cell::Cell::new(None) };
 }

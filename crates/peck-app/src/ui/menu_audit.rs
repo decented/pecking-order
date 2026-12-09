@@ -1,0 +1,460 @@
+//! A fit audit of the menu pages as drawn: every page, with representative
+//! data, at 1280×720, 1080×648 and 660×440. On each, every piece of text
+//! lies inside the control it labels and on screen, no two controls
+//! overlap, and the buttons of one column share one label size.
+use super::*;
+use crate::ui::account::tests::{lobby, shot, social, social_open, view};
+use egui::accesskit::Role;
+
+/// The sizes every page is drawn at: the desktop's default, a smaller
+/// window, and the smallest supported.
+const SIZES: [(f32, f32); 3] = [(1280., 720.), (1080., 648.), (660., 440.)];
+
+/// One piece of text as painted.
+#[derive(Debug)]
+struct Text {
+    text: String,
+    size: f32,
+    /// Where its glyphs are.
+    ink: Rect,
+    /// What it was clipped to.
+    clip: Rect,
+}
+
+/// One control as laid out.
+#[derive(Debug)]
+struct Control {
+    role: Role,
+    label: String,
+    /// Where it takes the pointer, after its scroll area's clip.
+    rect: Rect,
+    /// The whole of it, scrolled out of view or not.
+    full: Rect,
+}
+
+struct Drawn {
+    texts: Vec<Text>,
+    controls: Vec<Control>,
+}
+
+fn flatten(clip: Rect, shape: &egui::Shape, out: &mut Vec<Text>) {
+    match shape {
+        egui::Shape::Text(t) if t.angle == 0. && !t.galley.text().trim().is_empty() => {
+            let size = t
+                .galley
+                .job
+                .sections
+                .iter()
+                .map(|s| s.format.font_id.size)
+                .fold(0., f32::max);
+            let ink = t.galley.mesh_bounds.translate(t.pos.to_vec2());
+            if ink.is_positive() {
+                out.push(Text {
+                    text: t.galley.text().to_owned(),
+                    size,
+                    ink,
+                    clip,
+                });
+            }
+        }
+        egui::Shape::Vec(v) => v.iter().for_each(|s| flatten(clip, s, out)),
+        _ => {}
+    }
+}
+
+/// The game's fonts, so text measures as the desktop draws it.
+fn context() -> egui::Context {
+    let ctx = egui::Context::default();
+    let mut fonts = egui::FontDefinitions::default();
+    fonts.font_data.insert(
+        "barlow".into(),
+        std::sync::Arc::new(egui::FontData::from_static(include_bytes!(
+            "../../../../assets/fonts/BarlowCondensed-ExtraBoldItalic.ttf"
+        ))),
+    );
+    fonts
+        .families
+        .insert(FontFamily::Name("Display".into()), vec!["barlow".into()]);
+    ctx.set_fonts(fonts);
+    ctx.enable_accesskit();
+    ctx
+}
+
+/// The roles a person presses, drags or types into.
+fn interactive(role: Role) -> bool {
+    matches!(
+        role,
+        Role::Button
+            | Role::CheckBox
+            | Role::RadioButton
+            | Role::Slider
+            | Role::SpinButton
+            | Role::TextInput
+            | Role::PasswordInput
+            | Role::MultilineTextInput
+            | Role::Link
+            | Role::ComboBox
+            | Role::Tab
+            | Role::Switch
+    )
+}
+
+/// Draw one page (twice: the second with the first's measurements).
+fn draw(page: &mut Fixture, (w, h): (f32, f32)) -> Drawn {
+    let ctx = context();
+    if let Some(tab) = page.tab {
+        ctx.data_mut(|data| data.insert_temp(options::tab_id(), tab));
+    }
+    let blank = ctx.load_texture(
+        "blank",
+        egui::ColorImage::new([1, 1], vec![INK]),
+        Default::default(),
+    );
+    let screen = Rect::from_min_size(Pos2::ZERO, vec2(w, h));
+    paint_page(&ctx, screen, &mut page.shot, &blank);
+    let out = paint_page(&ctx, screen, &mut page.shot, &blank);
+    let mut texts = Vec::new();
+    for clipped in &out.shapes {
+        flatten(clipped.clip_rect, &clipped.shape, &mut texts);
+    }
+    let update = out.platform_output.accesskit_update.expect("accesskit");
+    let nodes: std::collections::HashMap<_, _> = update.nodes.into_iter().collect();
+    let controls = ctx.viewport(|v| {
+        v.prev_pass
+            .widgets
+            .layers()
+            .flat_map(|(_, rects)| rects.iter())
+            .filter(|w| w.interact_rect.is_positive() && w.interact_rect.area() >= 1.)
+            .filter_map(|w| {
+                let node = nodes.get(&w.id.accesskit_id())?;
+                interactive(node.role()).then(|| Control {
+                    role: node.role(),
+                    label: node.label().unwrap_or_default().to_owned(),
+                    rect: w.interact_rect,
+                    full: w.rect,
+                })
+            })
+            .collect()
+    });
+    Drawn { texts, controls }
+}
+
+/// A page to audit, with what it shows.
+struct Fixture {
+    name: String,
+    shot: MenuCapture<'static>,
+    tab: Option<options::Tab>,
+}
+
+fn fixture(name: &str, page: Page, account: AccountView) -> Fixture {
+    Fixture {
+        name: name.to_owned(),
+        shot: shot(page, account),
+        tab: None,
+    }
+}
+
+/// A live Breakaway match three seconds in, for Pause, and a finished one,
+/// for Results.
+fn matches() -> (
+    &'static Snapshot,
+    &'static [ScoreEntry],
+    &'static Snapshot,
+    &'static [ScoreEntry],
+    &'static [KillRecord],
+) {
+    use peck_session::{Game, Rules, authority::*};
+    let mut game = Game::new(
+        Rules {
+            bots: 4,
+            seats: 8,
+            twists: peck_session::Twists::STANDARD,
+            ..Rules::default()
+        },
+        5,
+    );
+    for tick in 1..=3 * peck_session::HZ {
+        game.tick(Time::at_tick(u64::from(tick), peck_session::HZ).unwrap())
+            .unwrap();
+    }
+    let mut scores: Vec<_> = game.scores().collect();
+    scores.sort_by_key(|row| (std::cmp::Reverse(row.frags), row.id));
+    let live = Box::leak(Box::new(game.snapshot(scores[0].id).unwrap()));
+    let live_scores = Box::leak(scores.into_boxed_slice());
+    let (done, done_scores, log) = finished_match(
+        Rules {
+            bots: 3,
+            seats: 4,
+            ..Default::default()
+        },
+        7,
+    )
+    .unwrap();
+    let finished = Box::leak(Box::new(done.snapshot(1001).unwrap()));
+    let done_scores = Box::leak(done_scores.into_boxed_slice());
+    let kills = Box::leak(log.records().to_vec().into_boxed_slice());
+    (live, live_scores, finished, done_scores, kills)
+}
+
+/// Every menu page, with representative data.
+fn pages() -> Vec<Fixture> {
+    let signed = || AccountView {
+        social: social(),
+        ..view()
+    };
+    let open = || AccountView {
+        social: social_open(),
+        ..view()
+    };
+    let mut out = vec![
+        fixture("home", Page::Home, AccountView::default()),
+        fixture(
+            "home-invite",
+            Page::Home,
+            AccountView {
+                invites: vec![InviteRow {
+                    from: "Sam".into(),
+                    code: "KMTRWX".into(),
+                }],
+                ..view()
+            },
+        ),
+        fixture("skirmish", Page::SkirmishSelect, AccountView::default()),
+        fixture("host", Page::HostSelect, AccountView::default()),
+        fixture("field-guide", Page::FieldGuide, AccountView::default()),
+        fixture("courses", Page::Courses, AccountView::default()),
+        fixture("garage", Page::Garage, AccountView::default()),
+        fixture("replays", Page::ReplayLibrary, AccountView::default()),
+        fixture("cup", Page::Cup, AccountView::default()),
+        fixture("settings", Page::Settings, AccountView::default()),
+        fixture("settings-signed-in", Page::Settings, view()),
+        fixture("accessibility", Page::Accessibility, AccountView::default()),
+        fixture("controls", Page::Controls, AccountView::default()),
+        fixture("join", Page::Join, AccountView::default()),
+        fixture("join-friends-rooms", Page::Join, open()),
+        fixture("account-signed-out", Page::Account, AccountView::default()),
+        fixture("account-signed-in", Page::Account, view()),
+        fixture("contacts", Page::Contacts, view()),
+        fixture("relays", Page::Relays, AccountView::default()),
+        fixture("friends", Page::Friends, signed()),
+        fixture("friends-hosting", Page::Friends, open()),
+        fixture(
+            "friend-link",
+            Page::FriendLink,
+            AccountView {
+                social: crate::ui::SocialView {
+                    link_opened: Some("Alex Rider".into()),
+                    ..social()
+                },
+                ..view()
+            },
+        ),
+        fixture("played-with", Page::PlayedWith, signed()),
+        fixture("my-keeps", Page::Keeps, signed()),
+        fixture("my-keeps-open", Page::Keeps, open()),
+        fixture("passes", Page::Passes, signed()),
+    ];
+    for (name, tab) in [
+        ("game-options", options::Tab::Graphics),
+        ("game-options-audio", options::Tab::Audio),
+        ("game-options-gameplay", options::Tab::Gameplay),
+        ("game-options-house", options::Tab::HouseRules),
+    ] {
+        let mut f = fixture(name, Page::Advanced, AccountView::default());
+        f.tab = Some(tab);
+        out.push(f);
+    }
+    let mut host_online = fixture("host-internet", Page::HostSelect, AccountView::default());
+    host_online.shot.settings.lan_online = true;
+    host_online.shot.settings.lan_bots = 3;
+    out.push(host_online);
+    let lobby: &'static _ = Box::leak(Box::new(lobby()));
+    let mut waiting = fixture("lobby", Page::Waiting, signed());
+    waiting.shot.lobby = Some((lobby, "KMTRWX"));
+    out.push(waiting);
+    let (live, live_scores, finished, done_scores, kills) = matches();
+    let mut pause = fixture("pause", Page::Pause, AccountView::default());
+    pause.shot.frame = Some(live);
+    pause.shot.scores = live_scores;
+    out.push(pause);
+    let mut results = fixture("results", Page::Results, signed());
+    results.shot.frame = Some(finished);
+    results.shot.scores = done_scores;
+    results.shot.kills = kills;
+    results.shot.lan_role = Some(LanRole::Host);
+    out.push(results);
+    out
+}
+
+/// What is wrong with one drawn page, one line each.
+fn faults(drawn: &Drawn, screen: Rect) -> Vec<String> {
+    let mut out = Vec::new();
+    // Half a pixel of give for rounding at the scaled sizes.
+    let slack = 0.75;
+    for t in &drawn.texts {
+        let clipped = !t.clip.contains_rect(screen.shrink(1.));
+        // Text in a scroll area is cut by its clip on purpose; the rest
+        // must be on screen.
+        if !clipped && !screen.expand(slack).contains_rect(t.ink) {
+            out.push(format!("\"{}\" runs off the screen: {:?}", t.text, t.ink));
+        }
+        if clipped && !t.clip.contains_rect(t.ink) {
+            continue;
+        }
+        // The control it labels: the smallest one its middle is in (where
+        // the control shows, not where its scroll area hides it).
+        let owner = drawn
+            .controls
+            .iter()
+            .filter(|c| c.rect.contains(t.ink.center()))
+            .min_by(|a, b| a.full.area().total_cmp(&b.full.area()));
+        if let Some(c) = owner
+            && !c.full.expand(slack).contains_rect(t.ink)
+        {
+            out.push(format!(
+                "\"{}\" runs out of its {:?} \"{}\": {:?} in {:?}",
+                t.text, c.role, c.label, t.ink, c.full
+            ));
+        }
+    }
+    for (i, a) in drawn.controls.iter().enumerate() {
+        for b in &drawn.controls[i + 1..] {
+            let both = a.rect.intersect(b.rect);
+            if both.is_positive() && both.area() > 1. {
+                out.push(format!(
+                    "{:?} \"{}\" overlaps {:?} \"{}\": {:?} and {:?}",
+                    a.role, a.label, b.role, b.label, a.rect, b.rect
+                ));
+            }
+        }
+    }
+    // A column: two or more buttons with the same left edge and width.
+    let buttons: Vec<&Control> = drawn
+        .controls
+        .iter()
+        .filter(|c| c.role == Role::Button && c.rect == c.full)
+        .collect();
+    let mut seen = vec![false; buttons.len()];
+    for i in 0..buttons.len() {
+        if seen[i] {
+            continue;
+        }
+        let same = |b: &Control| {
+            (b.rect.left() - buttons[i].rect.left()).abs() < 0.5
+                && (b.rect.width() - buttons[i].rect.width()).abs() < 0.5
+                && (b.rect.height() - buttons[i].rect.height()).abs() < 0.5
+        };
+        let column: Vec<usize> = (i..buttons.len()).filter(|&j| same(buttons[j])).collect();
+        let mut sizes: Vec<(f32, &str)> = Vec::new();
+        for &j in &column {
+            seen[j] = true;
+            // A button's label is the largest text in it (a count badge
+            // is smaller).
+            if let Some(label) = drawn
+                .texts
+                .iter()
+                .filter(|t| buttons[j].rect.contains(t.ink.center()))
+                .max_by(|a, b| a.size.total_cmp(&b.size))
+            {
+                sizes.push((label.size, &label.text));
+            }
+        }
+        if sizes.len() >= 2 {
+            let (lo, hi) = sizes.iter().fold((f32::MAX, 0f32), |(lo, hi), (s, _)| {
+                (lo.min(*s), hi.max(*s))
+            });
+            if hi - lo > 0.1 {
+                out.push(format!("a column's labels differ in size: {sizes:?}"));
+            }
+        }
+    }
+    out
+}
+
+/// Every fault on every page at every size.
+fn audit(pages: &mut [Fixture]) -> Vec<String> {
+    let mut out = Vec::new();
+    for page in pages.iter_mut() {
+        for size in SIZES {
+            let screen = Rect::from_min_size(Pos2::ZERO, vec2(size.0, size.1));
+            let drawn = draw(page, size);
+            assert!(
+                !drawn.controls.is_empty(),
+                "{} at {size:?} drew no controls",
+                page.name
+            );
+            for fault in faults(&drawn, screen) {
+                out.push(format!("{} at {}x{}: {fault}", page.name, size.0, size.1));
+            }
+        }
+    }
+    out
+}
+
+#[test]
+fn every_menu_page_fits_at_every_size() {
+    let faults = audit(&mut pages());
+    assert!(
+        faults.is_empty(),
+        "{} faults:\n{}",
+        faults.len(),
+        faults.join("\n")
+    );
+}
+
+#[test]
+fn the_audit_catches_a_chip_pushed_into_the_host_button() {
+    let mut host = vec![fixture("host", Page::HostSelect, AccountView::default())];
+    assert!(audit(&mut host).is_empty());
+    arena::TEST_ROOM_CHIP_Y.with(|y| y.set(Some(550.)));
+    let faults = audit(&mut host);
+    arena::TEST_ROOM_CHIP_Y.with(|y| y.set(None));
+    assert!(
+        faults
+            .iter()
+            .any(|f| f.contains("LAN only") && f.contains("overlaps")),
+        "{faults:?}"
+    );
+}
+
+#[test]
+fn the_host_page_labels_its_seat_count() {
+    let mut host = fixture("host", Page::HostSelect, AccountView::default());
+    let drawn = draw(&mut host, (1280., 720.));
+    assert!(
+        drawn.texts.iter().any(|t| t.text == "Up to 16 riders"),
+        "{:?}",
+        drawn.texts.iter().map(|t| &t.text).collect::<Vec<_>>()
+    );
+    assert!(!drawn.texts.iter().any(|t| t.text.ends_with(" people")));
+}
+
+#[test]
+fn home_labels_share_a_measured_size_per_column() {
+    for size in SIZES {
+        let mut home = fixture("home", Page::Home, AccountView::default());
+        let drawn = draw(&mut home, size);
+        let size_of = |label: &str| {
+            drawn
+                .texts
+                .iter()
+                .find(|t| t.text == label)
+                .unwrap_or_else(|| panic!("no {label}"))
+                .size
+        };
+        assert_eq!(size_of("Basic training"), size_of("Replays"));
+        assert_eq!(size_of("Join a match"), size_of("Field guide"));
+        assert_eq!(size_of("Arena skirmish"), size_of("Settings"));
+    }
+}
+
+#[test]
+fn the_graphics_tab_says_there_is_more_below() {
+    let mut options = fixture("game-options", Page::Advanced, AccountView::default());
+    options.tab = Some(options::Tab::Graphics);
+    let drawn = draw(&mut options, (1280., 720.));
+    assert!(
+        drawn.texts.iter().any(|t| t.text == "More"),
+        "no scroll hint on Graphics"
+    );
+}
