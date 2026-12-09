@@ -5,6 +5,7 @@
 Unicode true
 SetCompressor /SOLID lzma
 !include "MUI2.nsh"
+!include "FileFunc.nsh"
 
 !define APP "Pecking Order"
 !define UNINSTALL_KEY "Software\Microsoft\Windows\CurrentVersion\Uninstall\PeckingOrder"
@@ -27,6 +28,7 @@ VIAddVersionKey "LegalCopyright" "MIT game source; 600B council characters under
 !define MUI_FINISHPAGE_RUN "$INSTDIR\pecking-order.exe"
 !define MUI_FINISHPAGE_RUN_TEXT "Start ${APP}"
 !insertmacro MUI_PAGE_WELCOME
+!define MUI_PAGE_CUSTOMFUNCTION_LEAVE CheckGameClosed
 !insertmacro MUI_PAGE_DIRECTORY
 !insertmacro MUI_PAGE_COMPONENTS
 !insertmacro MUI_PAGE_INSTFILES
@@ -34,6 +36,36 @@ VIAddVersionKey "LegalCopyright" "MIT game source; 600B council characters under
 !insertmacro MUI_UNPAGE_CONFIRM
 !insertmacro MUI_UNPAGE_INSTFILES
 !insertmacro MUI_LANGUAGE "English"
+
+; Windows refuses to replace or delete a running program, so an update or uninstall over an open
+; game would stop at "Error opening file for writing". Before touching files, test whether the
+; installed pecking-order.exe can be opened for writing: it cannot while the game is running.
+; Retry tests again; Cancel quits (from .onInit) or stays on the directory page.
+!macro CHECK_GAME_CLOSED UN
+Function ${UN}CheckGameClosed
+    retry:
+    IfFileExists "$INSTDIR\pecking-order.exe" 0 closed
+    ClearErrors
+    FileOpen $0 "$INSTDIR\pecking-order.exe" a
+    IfErrors running
+    FileClose $0
+    Goto closed
+    running:
+    MessageBox MB_RETRYCANCEL|MB_ICONEXCLAMATION "${APP} is running. Close it to continue, then choose Retry." /SD IDCANCEL IDRETRY retry
+    Abort
+    closed:
+FunctionEnd
+!macroend
+!insertmacro CHECK_GAME_CLOSED ""
+!insertmacro CHECK_GAME_CLOSED "un."
+
+Function .onInit
+    Call CheckGameClosed
+FunctionEnd
+
+Function un.onInit
+    Call un.CheckGameClosed
+FunctionEnd
 
 Section "${APP}" SecGame
     SectionIn RO
@@ -51,6 +83,8 @@ Section "${APP}" SecGame
     WriteRegStr HKCU "${UNINSTALL_KEY}" "InstallLocation" "$INSTDIR"
     WriteRegStr HKCU "${UNINSTALL_KEY}" "UninstallString" '"$INSTDIR\Uninstall.exe"'
     WriteRegStr HKCU "${UNINSTALL_KEY}" "URLInfoAbout" "https://github.com/decented/pecking-order"
+    ${GetSize} "$INSTDIR" "/S=0K" $0 $1 $2
+    WriteRegDWORD HKCU "${UNINSTALL_KEY}" "EstimatedSize" $0
     WriteRegDWORD HKCU "${UNINSTALL_KEY}" "NoModify" 1
     WriteRegDWORD HKCU "${UNINSTALL_KEY}" "NoRepair" 1
     ; pecking-order:// links (My Signet's sign-in callback) open the game.
