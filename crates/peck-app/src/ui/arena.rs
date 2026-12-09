@@ -137,6 +137,17 @@ pub(super) fn arena_menu(
         INK,
         false,
     );
+    if !hosting {
+        // Couch play needs no room: a spare pad joins this machine's match.
+        p.text(
+            28.,
+            base + 127.,
+            13.,
+            "Press Y on a second pad to ride along",
+            INK,
+            false,
+        );
+    }
     let rules_open_id = egui::Id::new(("house rules open", hosting));
     let rules_open =
         p.ui.data(|data| data.get_temp::<bool>(rules_open_id).unwrap_or(false));

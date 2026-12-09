@@ -108,3 +108,69 @@ fn only_getting_back_on_where_you_fell_counts_as_a_remount() {
     frame.own.pos -= Vec3::Z * 80.;
     assert!(!seen.remounted(&frame));
 }
+
+/// Round 18: a spare pad's rider joins an offline arena skirmish the way
+/// courses seat one (no room, no sockets): the match starts over with them
+/// in a bot's place, both riders get frames and scores, and the recording
+/// replays and verifies.
+#[test]
+fn a_couch_rider_plays_an_offline_skirmish_and_the_recording_verifies() -> Result<()> {
+    let dir = scratch();
+    let mut app = GameApp::new();
+    app.settings.training.offered = true;
+    app.settings.bots = 3;
+    app.set_page(Page::SkirmishSelect);
+    assert!(
+        app.couch_open(),
+        "Y on a spare pad seats a rider on the Skirmish page"
+    );
+    app.choose_quietly(Choice::Bots)?;
+    for _ in 0..10 {
+        app.advance(DT)?;
+    }
+    assert!(app.couch_open(), "and during the match");
+    // What Y on a spare pad does mid-match: seat rider 2 and start over.
+    app.guests.push(guest::Guest::join(
+        &dir,
+        None,
+        &guest::Door::Local(2),
+        app.settings.livery,
+        2,
+    )?);
+    app.seat_couch()?;
+    assert!(app.page == Page::Play && app.mode == Choice::Bots);
+    let Some(Link::Local(o)) = &app.link else {
+        panic!("an offline match");
+    };
+    assert_eq!(o.locals, [2]);
+    assert_eq!(o.runner.game.rules().bots, 2, "rider 2 takes a bot's place");
+    let path = o.runner.path.clone();
+    // The grid, then a few seconds of riding.
+    for _ in 0..(usize::from(GRID_TICKS) + 6 * 60) {
+        app.advance(DT)?;
+    }
+    let Some(Link::Local(o)) = &mut app.link else {
+        panic!("still the offline match");
+    };
+    assert!(o.runner.game.rider(2).is_some(), "rider 2 is in the game");
+    let ids: Vec<u64> = o.runner.game.scores().map(|s| s.id).collect();
+    assert!(ids.contains(&1) && ids.contains(&2), "both score: {ids:?}");
+    o.runner.flush()?;
+    let frame = app.guests[0].frame().expect("rider 2 has frames");
+    assert_eq!(frame.id, 2);
+    let view = app.guests[0].view().unwrap();
+    assert!(view.scores.contains_key(&1) && view.scores.contains_key(&2));
+    let ticks = peck_session::replay(&path)?;
+    assert!(ticks > 6 * 60, "the recording verifies: {ticks} ticks");
+    // Leaving for Home keeps rider 2 seated for the next match.
+    app.choose_quietly(Choice::Home)?;
+    app.advance(DT)?;
+    assert_eq!(app.guests.len(), 1);
+    app.choose_quietly(Choice::Ride)?;
+    let Some(Link::Local(o)) = &app.link else {
+        panic!("a Ride match");
+    };
+    assert_eq!(o.locals, [2], "rider 2 comes along to Ride");
+    app.link = None;
+    Ok(())
+}
