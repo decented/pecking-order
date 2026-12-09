@@ -1,0 +1,817 @@
+//! The menus' own controls: sliders that say what their value means, toggles,
+//! chip rows and buttons in the slate-and-orange look of [`Panel`] buttons,
+//! for pages that lay out in a flow (Game options) as well as by position.
+use super::*;
+use std::ops::RangeInclusive;
+
+/// The menu buttons' slate.
+pub(super) const SLATE: Color32 = Color32::from_rgb(49, 64, 69);
+/// The paper-coloured setup pages' unselected chip.
+const SAND: Color32 = Color32::from_rgb(221, 209, 182);
+/// The clear space between a button's label and its arrow.
+const ARROW_GAP: f32 = 10.;
+
+/// The colours a control takes on the page behind it.
+pub(super) struct Look {
+    label: Color32,
+    value: Color32,
+    track: Color32,
+    knob: Color32,
+    chip: Color32,
+    chip_text: Color32,
+    active: Color32,
+    active_text: Color32,
+    hot: Color32,
+}
+/// On the dark slanted panel.
+pub(super) const ON_INK: Look = Look {
+    label: MINT,
+    value: PAPER,
+    track: SLATE,
+    knob: PAPER,
+    chip: SLATE,
+    chip_text: PAPER,
+    active: ORANGE,
+    active_text: INK,
+    hot: MINT,
+};
+/// On the paper setup pages (Arena skirmish, Host a match).
+pub(super) const ON_PAPER: Look = Look {
+    label: INK,
+    value: INK,
+    track: SAND,
+    knob: INK,
+    chip: SAND,
+    chip_text: INK,
+    active: INK,
+    active_text: PAPER,
+    hot: Color32::WHITE,
+};
+
+#[cfg(test)]
+thread_local! {
+    /// Every menu button's label and arrow, as painted, for the layout tests.
+    pub(super) static BUTTON_FACES: std::cell::RefCell<Vec<(String, Rect, Rect)>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// Paint a menu button's label and its ">" arrow in `rect`. A label too long
+/// for the room before the arrow shrinks a little, then shortens with an
+/// ellipsis, so the two never touch. `k` scales the face with the height.
+/// Returns the label's and the arrow's rects.
+pub(super) fn button_face(
+    painter: &egui::Painter,
+    rect: Rect,
+    scale: f32,
+    k: f32,
+    label: &str,
+    (label_ink, arrow_ink): (Color32, Color32),
+) -> (Rect, Rect) {
+    let arrow_font = FontId::proportional(16. * k * scale);
+    let arrow = painter.layout_no_wrap(">".to_owned(), arrow_font, arrow_ink);
+    let arrow_at = pos2(rect.right() - 26. * scale, rect.top() + 9. * k * scale);
+    let arrow_rect = Rect::from_min_size(arrow_at, arrow.size());
+    let left = rect.left() + 13. * scale;
+    let room = (arrow_rect.left() - ARROW_GAP * scale - left).max(scale);
+    let display = |size: f32| FontId::new(size * scale, FontFamily::Name("Display".into()));
+    let full = 24. * k;
+    let mut size = full;
+    let mut galley = painter.layout_no_wrap(label.to_owned(), display(size), label_ink);
+    while galley.size().x > room && size > full * 0.8 {
+        size -= 0.5 * k;
+        galley = painter.layout_no_wrap(label.to_owned(), display(size), label_ink);
+    }
+    if galley.size().x > room {
+        galley = fitted(painter, label, &display(size), label_ink, room);
+    }
+    let at = pos2(left, rect.top() + (4. * k + (full - size) * 0.5) * scale);
+    let label_rect = Rect::from_min_size(at, galley.size());
+    painter.galley(at, galley, label_ink);
+    painter.galley(arrow_at, arrow, arrow_ink);
+    #[cfg(test)]
+    BUTTON_FACES.with(|faces| {
+        faces
+            .borrow_mut()
+            .push((label.to_owned(), label_rect, arrow_rect))
+    });
+    (label_rect, arrow_rect)
+}
+
+fn display(size: f32) -> FontId {
+    FontId::new(size, FontFamily::Name("Display".into()))
+}
+
+/// A slider in the game's look: the setting's name above (unless
+/// `show_name` is off and the page labels it), a track with an orange fill,
+/// and the value as a person reads it ("78°", "45%", "7 bots"), never a raw
+/// number. Left and Right step it while it has focus.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn slider<N: egui::emath::Numeric>(
+    ui: &mut Ui,
+    scale: f32,
+    name: &str,
+    show_name: bool,
+    value: &mut N,
+    range: RangeInclusive<N>,
+    step: f64,
+    format: impl Fn(f64) -> String,
+    look: &Look,
+) -> egui::Response {
+    let row = 28. * scale;
+    let height = if show_name { row + 20. * scale } else { row };
+    let (rect, mut response) = ui.allocate_exact_size(
+        vec2(ui.available_width(), height),
+        egui::Sense::click_and_drag(),
+    );
+    note_hover(&response);
+    let (lo, hi) = (range.start().to_f64(), range.end().to_f64());
+    let old = value.to_f64();
+    let mut v = old;
+    let value_width = 62. * scale;
+    let row_top = rect.bottom() - row;
+    let track = Rect::from_min_max(
+        pos2(rect.left() + 6. * scale, row_top + 11. * scale),
+        pos2(
+            rect.right() - value_width - 6. * scale,
+            row_top + 17. * scale,
+        ),
+    );
+    if response.is_pointer_button_down_on()
+        && let Some(pos) = response.interact_pointer_pos()
+    {
+        let t = ((pos.x - track.left()) / track.width().max(1.)).clamp(0., 1.);
+        v = lo + f64::from(t) * (hi - lo);
+    }
+    let mut steps = 0i32;
+    if response.has_focus() {
+        ui.memory_mut(|m| {
+            m.set_focus_lock_filter(
+                response.id,
+                egui::EventFilter {
+                    horizontal_arrows: true,
+                    ..Default::default()
+                },
+            )
+        });
+        ui.input(|input| {
+            steps += input.num_presses(egui::Key::ArrowRight) as i32;
+            steps -= input.num_presses(egui::Key::ArrowLeft) as i32;
+        });
+    }
+    ui.input(|input| {
+        use egui::accesskit::Action;
+        steps += input.num_accesskit_action_requests(response.id, Action::Increment) as i32;
+        steps -= input.num_accesskit_action_requests(response.id, Action::Decrement) as i32;
+    });
+    if steps != 0 {
+        v = old + f64::from(steps) * step;
+    }
+    if v != old {
+        v = (lo + ((v - lo) / step).round() * step).clamp(lo, hi);
+        if N::INTEGRAL {
+            v = v.round();
+        }
+        if v != old {
+            *value = N::from_f64(v);
+            response.mark_changed();
+        }
+    }
+    let text = format(v);
+    let hot = response.hovered() || response.has_focus() || response.dragged();
+    let painter = ui.painter();
+    if show_name {
+        painter.text(
+            rect.left_top(),
+            Align2::LEFT_TOP,
+            name,
+            FontId::proportional(15. * scale),
+            look.label,
+        );
+    }
+    painter.text(
+        pos2(rect.right(), row_top + 14. * scale),
+        Align2::RIGHT_CENTER,
+        &text,
+        display(if show_name { 21. } else { 18. } * scale),
+        look.value,
+    );
+    painter.rect_filled(track, 3. * scale, look.track);
+    let t = if hi > lo {
+        ((v - lo) / (hi - lo)).clamp(0., 1.) as f32
+    } else {
+        0.
+    };
+    let x = track.left() + t * track.width();
+    painter.rect_filled(
+        Rect::from_min_max(track.left_top(), pos2(x, track.bottom())),
+        3. * scale,
+        ORANGE,
+    );
+    let knob = Rect::from_center_size(pos2(x, track.center().y), vec2(11., 24.) * scale);
+    painter.rect_filled(knob, 2. * scale, if hot { look.hot } else { look.knob });
+    if response.has_focus() {
+        painter.rect_stroke(
+            Rect::from_min_max(
+                pos2(rect.left() - 4. * scale, row_top),
+                pos2(rect.right() + 4. * scale, rect.bottom()),
+            ),
+            3. * scale,
+            Stroke::new(2. * scale, MINT),
+            egui::StrokeKind::Inside,
+        );
+    }
+    response.widget_info(|| egui::WidgetInfo::slider(true, v, name));
+    response.ctx.accesskit_node_builder(response.id, |node| {
+        use egui::accesskit::Action;
+        node.set_label(name);
+        node.set_value(text.as_str());
+        node.set_min_numeric_value(lo);
+        node.set_max_numeric_value(hi);
+        node.set_numeric_value_step(step);
+        if v < hi {
+            node.add_action(Action::Increment);
+        }
+        if v > lo {
+            node.add_action(Action::Decrement);
+        }
+    });
+    response
+}
+
+/// A slider placed at panel coordinates.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn slider_at<N: egui::emath::Numeric>(
+    p: &mut Panel<'_>,
+    [x, y, w]: [f32; 3],
+    name: &str,
+    show_name: bool,
+    value: &mut N,
+    range: RangeInclusive<N>,
+    step: f64,
+    format: impl Fn(f64) -> String,
+    look: &Look,
+) -> egui::Response {
+    let scale = p.scale;
+    let rect = p.rect(x, y, w, if show_name { 48. } else { 28. });
+    p.ui.scope_builder(egui::UiBuilder::new().max_rect(rect), |ui| {
+        slider(ui, scale, name, show_name, value, range, step, format, look)
+    })
+    .inner
+}
+
+/// "45%", or `zero` at the bottom of the range.
+pub(super) fn percent(zero: &'static str) -> impl Fn(f64) -> String {
+    move |v| {
+        if v <= 0.0005 {
+            zero.to_owned()
+        } else {
+            format!("{:.0}%", v * 100.)
+        }
+    }
+}
+
+/// A check box in the game's look, its label wrapping beside the box.
+pub(super) fn toggle(
+    ui: &mut Ui,
+    scale: f32,
+    on: &mut bool,
+    label: &str,
+    enabled: bool,
+    look: &Look,
+) -> egui::Response {
+    let width = ui.available_width();
+    let ink = if enabled {
+        look.value
+    } else {
+        look.value.gamma_multiply(0.45)
+    };
+    let galley = ui.painter().layout(
+        label.to_owned(),
+        FontId::proportional(16. * scale),
+        ink,
+        width - 34. * scale,
+    );
+    let height = (galley.size().y + 6. * scale).max(28. * scale);
+    let sense = if enabled {
+        egui::Sense::click()
+    } else {
+        egui::Sense::hover()
+    };
+    let (rect, mut response) = ui.allocate_exact_size(vec2(width, height), sense);
+    note_hover(&response);
+    if enabled && response.clicked() {
+        *on = !*on;
+        response.mark_changed();
+    }
+    let hot = enabled && (response.hovered() || response.has_focus());
+    let painter = ui.painter();
+    let check = Rect::from_min_size(
+        rect.left_top() + vec2(0., 3. * scale),
+        vec2(22., 22.) * scale,
+    );
+    let fill = if *on { ORANGE } else { look.track };
+    painter.rect_filled(
+        check,
+        2. * scale,
+        if enabled {
+            fill
+        } else {
+            fill.gamma_multiply(0.45)
+        },
+    );
+    if hot {
+        painter.rect_stroke(
+            check,
+            2. * scale,
+            Stroke::new(2. * scale, look.hot),
+            egui::StrokeKind::Outside,
+        );
+    }
+    if *on {
+        let c = check.center();
+        painter.line(
+            vec![
+                c + vec2(-6., 0.) * scale,
+                c + vec2(-2., 5.) * scale,
+                c + vec2(6., -5.) * scale,
+            ],
+            Stroke::new(3. * scale, INK),
+        );
+    }
+    painter.galley(rect.left_top() + vec2(32., 3.) * scale, galley, ink);
+    response.widget_info(|| {
+        egui::WidgetInfo::selected(egui::WidgetType::Checkbox, enabled, *on, label)
+    });
+    response
+}
+
+/// A row of chips, one of them chosen, after an optional `label` in a
+/// left column `label_width` wide. `a11y` names each chip for a screen
+/// reader. Returns whether the choice changed.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn choices<T: PartialEq + Copy>(
+    ui: &mut Ui,
+    scale: f32,
+    label: Option<(&str, f32)>,
+    current: &mut T,
+    options: &[(T, &str)],
+    a11y: impl Fn(&str) -> String,
+    look: &Look,
+) -> bool {
+    let (rect, _) = ui.allocate_exact_size(
+        vec2(ui.available_width(), 30. * scale),
+        egui::Sense::hover(),
+    );
+    let mut left = rect.left();
+    if let Some((text, width)) = label {
+        ui.painter().text(
+            pos2(left, rect.center().y),
+            Align2::LEFT_CENTER,
+            text,
+            FontId::proportional(15. * scale),
+            look.label,
+        );
+        left += width * scale;
+    }
+    let (gap, pad) = (6. * scale, 18. * scale);
+    let room = rect.right() - left;
+    let widths = |size: f32| -> Vec<f32> {
+        options
+            .iter()
+            .map(|(_, text)| {
+                ui.painter()
+                    .layout_no_wrap((*text).to_owned(), display(size * scale), INK)
+                    .size()
+                    .x
+                    + pad
+            })
+            .collect()
+    };
+    let mut size = 20.;
+    let total = |w: &[f32]| w.iter().sum::<f32>() + gap * (w.len() as f32 - 1.);
+    while size > 13. && total(&widths(size)) > room {
+        size -= 0.5;
+    }
+    let widths = widths(size);
+    let mut changed = false;
+    let mut x = left;
+    for ((value, text), width) in options.iter().zip(widths) {
+        let chip = Rect::from_min_size(pos2(x, rect.top()), vec2(width, rect.height()));
+        let id = ui.id().with(("chip", a11y(text)));
+        let response = ui.interact(chip, id, egui::Sense::click());
+        note_hover(&response);
+        if response.clicked() && *current != *value {
+            *current = *value;
+            changed = true;
+        }
+        let active = *current == *value;
+        let hot = response.hovered() || response.has_focus();
+        let (bg, ink) = if active {
+            (look.active, look.active_text)
+        } else if hot {
+            (look.hot, INK)
+        } else {
+            (look.chip, look.chip_text)
+        };
+        ui.painter().rect_filled(chip, 2. * scale, bg);
+        if active && hot {
+            ui.painter().rect_stroke(
+                chip,
+                2. * scale,
+                Stroke::new(2. * scale, look.hot),
+                egui::StrokeKind::Inside,
+            );
+        }
+        ui.painter().text(
+            chip.center(),
+            Align2::CENTER_CENTER,
+            *text,
+            display(size * scale),
+            ink,
+        );
+        accessible_radio(response, &a11y(text), active);
+        x += width + gap;
+    }
+    changed
+}
+
+/// A menu button in a flow: the [`Panel`] button's face, 32 high and as
+/// wide as its label needs.
+pub(super) fn button(ui: &mut Ui, scale: f32, label: &str, enabled: bool) -> bool {
+    let k = 32. / 41.;
+    let text = ui
+        .painter()
+        .layout_no_wrap(label.to_owned(), display(24. * k * scale), PAPER)
+        .size()
+        .x;
+    let width = (text + (13. + 26. + ARROW_GAP + 10.) * scale).min(ui.available_width());
+    let sense = if enabled {
+        egui::Sense::click()
+    } else {
+        egui::Sense::hover()
+    };
+    let (rect, response) = ui.allocate_exact_size(vec2(width, 32. * scale), sense);
+    accessible_button(&response, label);
+    if !enabled {
+        response
+            .ctx
+            .accesskit_node_builder(response.id, |node| node.set_disabled());
+    }
+    note_hover(&response);
+    let hot = enabled && (response.hovered() || response.has_focus());
+    let (bg, ink) = if hot {
+        (MINT, INK)
+    } else if enabled {
+        (SLATE, PAPER)
+    } else {
+        (SLATE.gamma_multiply(0.6), PAPER.gamma_multiply(0.45))
+    };
+    ui.painter().rect_filled(rect, 2. * scale, bg);
+    button_face(ui.painter(), rect, scale, k, label, (ink, ink));
+    enabled && response.clicked()
+}
+
+/// A section heading in the display face.
+pub(super) fn heading(ui: &mut Ui, scale: f32, text: &str) {
+    let galley = ui
+        .painter()
+        .layout_no_wrap(text.to_owned(), display(21. * scale), MINT);
+    let (rect, response) = ui.allocate_exact_size(galley.size(), egui::Sense::hover());
+    response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Label, true, text));
+    ui.painter().galley(rect.min, galley, MINT);
+}
+
+/// A wrapped line of plain text.
+pub(super) fn paragraph(ui: &mut Ui, scale: f32, text: &str, color: Color32) {
+    let galley = ui.painter().layout(
+        text.to_owned(),
+        FontId::proportional(15. * scale),
+        color,
+        ui.available_width(),
+    );
+    let (rect, response) = ui.allocate_exact_size(galley.size(), egui::Sense::hover());
+    response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Label, true, text));
+    ui.painter().galley(rect.min, galley, color);
+}
+
+/// A thin rule between groups.
+pub(super) fn rule(ui: &mut Ui, scale: f32) {
+    let (rect, _) =
+        ui.allocate_exact_size(vec2(ui.available_width(), 7. * scale), egui::Sense::hover());
+    ui.painter().rect_filled(
+        Rect::from_min_size(rect.left_center(), vec2(rect.width(), 1. * scale)),
+        0.,
+        SLATE,
+    );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ui::account::tests::shot;
+    use crate::ui::options::Tab;
+
+    /// A context with the game's own display face, so text measures as drawn.
+    fn context() -> egui::Context {
+        let ctx = egui::Context::default();
+        let mut fonts = egui::FontDefinitions::default();
+        fonts.font_data.insert(
+            "barlow".into(),
+            std::sync::Arc::new(egui::FontData::from_static(include_bytes!(
+                "../../../../assets/fonts/BarlowCondensed-ExtraBoldItalic.ttf"
+            ))),
+        );
+        fonts
+            .families
+            .insert(FontFamily::Name("Display".into()), vec!["barlow".into()]);
+        ctx.set_fonts(fonts);
+        ctx.enable_accesskit();
+        ctx
+    }
+
+    /// Paint a page twice (the second with the first's measurements) and
+    /// return every label and value assistive tech can read.
+    fn page_texts(
+        ctx: &egui::Context,
+        shot: &mut MenuCapture<'_>,
+        tab: Option<Tab>,
+    ) -> Vec<String> {
+        if let Some(tab) = tab {
+            ctx.data_mut(|data| data.insert_temp(crate::ui::options::tab_id(), tab));
+        }
+        let blank = ctx.load_texture(
+            "blank",
+            egui::ColorImage::new([1, 1], vec![INK]),
+            Default::default(),
+        );
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(1280., 720.));
+        paint_page(ctx, screen, shot, &blank);
+        BUTTON_FACES.with(|faces| faces.borrow_mut().clear());
+        let out = paint_page(ctx, screen, shot, &blank);
+        out.platform_output
+            .accesskit_update
+            .unwrap()
+            .nodes
+            .iter()
+            .flat_map(|(_, n)| [n.label(), n.value()])
+            .flatten()
+            .map(str::to_owned)
+            .collect()
+    }
+
+    /// A number with a decimal point and nothing to say what it is: "0.000", "1.00".
+    fn raw_float(text: &str) -> bool {
+        let t = text.trim();
+        t.contains('.') && t.parse::<f64>().is_ok()
+    }
+
+    fn live() -> (Snapshot, Vec<ScoreEntry>) {
+        use peck_session::{Game, Rules, authority::*};
+        let mut game = Game::new(
+            Rules {
+                bots: 4,
+                seats: 8,
+                twists: peck_session::Twists::STANDARD,
+                ..Rules::default()
+            },
+            5,
+        );
+        for tick in 1..=3 * peck_session::HZ {
+            game.tick(Time::at_tick(u64::from(tick), peck_session::HZ).unwrap())
+                .unwrap();
+        }
+        let mut scores: Vec<_> = game.scores().collect();
+        scores.sort_by_key(|row| (std::cmp::Reverse(row.frags), row.id));
+        let own = scores[0].id;
+        (game.snapshot(own).unwrap(), scores)
+    }
+
+    const TABS: [Tab; 4] = [Tab::Graphics, Tab::Audio, Tab::Gameplay, Tab::HouseRules];
+
+    #[test]
+    fn the_skirmish_bot_count_lives_on_the_skirmish_page_not_in_settings() {
+        let settings = page_texts(
+            &context(),
+            &mut shot(Page::Settings, AccountView::default()),
+            None,
+        );
+        assert!(
+            !settings
+                .iter()
+                .any(|t| t.contains("bots") || t.contains("Opponents")),
+            "{settings:?}"
+        );
+        for tab in TABS {
+            let options = page_texts(
+                &context(),
+                &mut shot(Page::Advanced, AccountView::default()),
+                Some(tab),
+            );
+            assert!(
+                !options.iter().any(|t| t.contains("Skirmish bot")),
+                "{options:?}"
+            );
+        }
+        let skirmish = page_texts(
+            &context(),
+            &mut shot(Page::SkirmishSelect, AccountView::default()),
+            None,
+        );
+        assert!(skirmish.iter().any(|t| t == "Opponents"), "{skirmish:?}");
+        assert!(skirmish.iter().any(|t| t == "7 bots"), "{skirmish:?}");
+        let host = page_texts(
+            &context(),
+            &mut shot(Page::HostSelect, AccountView::default()),
+            None,
+        );
+        assert!(host.iter().any(|t| t == "Bot fill"), "{host:?}");
+        assert!(host.iter().any(|t| t == "No bots"), "{host:?}");
+    }
+
+    #[test]
+    fn settings_pages_show_values_a_person_reads_not_raw_floats() {
+        let mut quiet = shot(Page::Settings, AccountView::default());
+        quiet.settings.master_volume = 0.;
+        quiet.settings.sensitivity = 1.;
+        let settings = page_texts(&context(), &mut quiet, None);
+        for want in ["78°", "1.00×", "Muted"] {
+            assert!(
+                settings.iter().any(|t| t == want),
+                "{want} missing: {settings:?}"
+            );
+        }
+        let mut pages = vec![settings];
+        for tab in TABS {
+            let mut options = shot(Page::Advanced, AccountView::default());
+            options.settings.master_volume = 0.;
+            pages.push(page_texts(&context(), &mut options, Some(tab)));
+        }
+        pages.push(page_texts(
+            &context(),
+            &mut shot(Page::Accessibility, AccountView::default()),
+            None,
+        ));
+        for (i, texts) in pages.iter().enumerate() {
+            let raw: Vec<_> = texts.iter().filter(|t| raw_float(t)).collect();
+            assert!(raw.is_empty(), "page {i} shows raw numbers {raw:?}");
+        }
+        // Each tab's sliders say what their values are.
+        for want in ["60 fps", "100%"] {
+            assert!(pages[1].iter().any(|t| t == want), "{want}: {:?}", pages[1]);
+        }
+        for want in ["Muted", "55%", "32%"] {
+            assert!(pages[2].iter().any(|t| t == want), "{want}: {:?}", pages[2]);
+        }
+        assert!(pages[3].iter().any(|t| t == "25%"), "{:?}", pages[3]);
+    }
+
+    #[test]
+    fn button_labels_keep_clear_of_their_arrows() {
+        let ctx = context();
+        let mut seen = Vec::new();
+        let check = |seen: &mut Vec<String>| {
+            BUTTON_FACES.with(|faces| {
+                for (label, text, arrow) in faces.borrow().iter() {
+                    assert!(
+                        text.right() + 4. <= arrow.left(),
+                        "\"{label}\" runs into its arrow: {text:?} {arrow:?}"
+                    );
+                    seen.push(label.clone());
+                }
+            })
+        };
+        for page in [
+            Page::Settings,
+            Page::Home,
+            Page::SkirmishSelect,
+            Page::Accessibility,
+        ] {
+            page_texts(&ctx, &mut shot(page, AccountView::default()), None);
+            check(&mut seen);
+        }
+        for tab in TABS {
+            page_texts(
+                &ctx,
+                &mut shot(Page::Advanced, AccountView::default()),
+                Some(tab),
+            );
+            check(&mut seen);
+        }
+        // Pause in a Breakaway match: the half-width Steer and Drift buttons.
+        let (frame, scores) = live();
+        let mut pause = shot(Page::Pause, AccountView::default());
+        pause.frame = Some(&frame);
+        pause.scores = &scores;
+        page_texts(&ctx, &mut pause, None);
+        check(&mut seen);
+        for want in [
+            "Watch opening",
+            "Use recommended",
+            "Drift  Gentle",
+            "Restore default controller",
+        ] {
+            assert!(
+                seen.iter().any(|l| l.starts_with(want)),
+                "no {want} button painted: {seen:?}"
+            );
+        }
+        // A label far too long for its button shortens rather than overlapping.
+        let painter = ctx.layer_painter(egui::LayerId::background());
+        let rect = Rect::from_min_size(Pos2::ZERO, vec2(120., 41.));
+        let (text, arrow) = button_face(
+            &painter,
+            rect,
+            1.,
+            1.,
+            "A label far longer than any button",
+            (PAPER, PAPER),
+        );
+        assert!(text.right() + 4. <= arrow.left(), "{text:?} {arrow:?}");
+    }
+
+    #[test]
+    fn a_rider_who_never_signs_in_rides_under_their_own_name() {
+        let (frame, scores) = live();
+        let own = frame.id;
+        let character = usize::from(scores.iter().find(|s| s.id == own).unwrap().rider);
+        let tagged = |name: &str| format!("{name} · {}", crate::garage::COUNCIL[character].name);
+        // The Settings page edits it.
+        let mut settings = shot(Page::Settings, AccountView::default());
+        settings.settings.rider_name = "Wren Tally".into();
+        let texts = page_texts(&context(), &mut settings, None);
+        assert!(texts.iter().any(|t| t == "Rider name"), "{texts:?}");
+        assert!(texts.iter().any(|t| t == "Wren Tally"), "{texts:?}");
+        // The standings name the player's own row with it.
+        let mut results = shot(Page::Results, AccountView::default());
+        results.frame = Some(&frame);
+        results.scores = &scores;
+        results.settings.rider_name = "  Wren Tally ".into();
+        let texts = page_texts(&context(), &mut results, None);
+        let row = texts
+            .iter()
+            .find(|t| t.starts_with("Place ") && t.contains(", you"))
+            .unwrap_or_else(|| panic!("no own row: {texts:?}"));
+        assert!(row.contains(&tagged("Wren Tally")), "{row}");
+        // The name tag over the riding HUD reads the same.
+        let mut play = shot(Page::Play, AccountView::default());
+        play.frame = Some(&frame);
+        play.scores = &scores;
+        play.settings.rider_name = "Wren Tally".into();
+        page_texts(&context(), &mut play, None);
+        assert_eq!(race_name(&scores, own, character), tagged("Wren Tally"));
+        // Only the player's own seat takes it.
+        let other = scores.iter().find(|s| s.id != own).unwrap();
+        assert!(!race_name(&scores, other.id, usize::from(other.rider)).contains("Wren"));
+        // Unset, the character's name as before.
+        play.settings.rider_name = " ".into();
+        page_texts(&context(), &mut play, None);
+        assert_eq!(
+            race_name(&scores, own, character),
+            crate::garage::COUNCIL[character].name.as_str()
+        );
+        // Signed in, the My Signet name wins.
+        let mut signed = shot(
+            Page::Play,
+            AccountView {
+                name: Some("Alex Rider".into()),
+                ..Default::default()
+            },
+        );
+        signed.frame = Some(&frame);
+        signed.scores = &scores;
+        signed.settings.rider_name = "Wren Tally".into();
+        page_texts(&context(), &mut signed, None);
+        assert!(!race_name(&scores, own, character).contains("Wren"));
+        // The LAN lobby's roster shows it on the player's own row.
+        let lobby = peck_session::LobbyStatus {
+            arena: Default::default(),
+            riders: vec![
+                peck_session::LobbyRider {
+                    id: 1,
+                    character: 0,
+                },
+                peck_session::LobbyRider {
+                    id: 2,
+                    character: 3,
+                },
+            ],
+            seats: 4,
+            countdown: None,
+            mode: Default::default(),
+            bots: 0,
+            difficulty: 1,
+            round: 1,
+        };
+        let mut waiting = shot(Page::Waiting, AccountView::default());
+        waiting.lobby = Some((&lobby, ""));
+        waiting.settings.rider_name = "Wren Tally".into();
+        TEST_LOBBY_RIDER.with(|r| r.set(Some(2)));
+        let texts = page_texts(&context(), &mut waiting, None);
+        TEST_LOBBY_RIDER.with(|r| r.set(None));
+        let mine = format!("Wren Tally · {}, you", crate::garage::COUNCIL[3].name);
+        assert!(
+            texts.iter().any(|t| *t == mine),
+            "{mine} missing: {texts:?}"
+        );
+    }
+}

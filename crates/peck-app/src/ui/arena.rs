@@ -92,6 +92,15 @@ fn mode_selector(p: &mut Panel<'_>, y: f32, settings: &mut Settings) {
     }
 }
 
+/// "7 bots", "1 bot", or the word for none.
+fn bots_label(count: f64, none: &str) -> String {
+    match count.round() as u32 {
+        0 => none.to_owned(),
+        1 => "1 bot".to_owned(),
+        n => format!("{n} bots"),
+    }
+}
+
 pub(super) fn arena_menu(
     p: &mut Panel<'_>,
     screen: Rect,
@@ -229,9 +238,16 @@ pub(super) fn arena_menu(
         combat_basics(p, screen, m.settings, None);
         rules_line(p, base + 426., false, m.settings);
         p.text(28., base + 482., 16., "Opponents", INK, true);
-        p.ui.put(
-            p.rect(131., base + 479., 227., 28.),
-            egui::Slider::new(&mut m.settings.bots, 1..=15),
+        widgets::slider_at(
+            p,
+            [131., base + 479., 227.],
+            "Opponents",
+            false,
+            &mut m.settings.bots,
+            1..=15,
+            1.,
+            |v| bots_label(v, "None"),
+            &widgets::ON_PAPER,
         );
         p.text(28., base + 515., 16., "Bot skill", INK, true);
         for (i, label) in ["Rookie", "Club", "Pro"].into_iter().enumerate() {
@@ -250,9 +266,16 @@ pub(super) fn arena_menu(
         }
         rules_line(p, base + 426., true, m.settings);
         p.text(28., base + 470., 16., "Bot fill", INK, true);
-        p.ui.put(
-            p.rect(131., base + 467., 227., 28.),
-            egui::Slider::new(&mut m.settings.lan_bots, 0..=14),
+        widgets::slider_at(
+            p,
+            [131., base + 467., 227.],
+            "Bot fill",
+            false,
+            &mut m.settings.lan_bots,
+            0..=14,
+            1.,
+            |v| bots_label(v, "No bots"),
+            &widgets::ON_PAPER,
         );
         p.text(28., base + 497., 16., "Bot skill", INK, true);
         for (i, label) in ["Rookie", "Club", "Pro"].into_iter().enumerate() {
