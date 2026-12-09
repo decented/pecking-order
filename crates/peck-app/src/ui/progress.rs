@@ -140,6 +140,28 @@ enum CalloutKind {
     Next,
 }
 
+/// The height [`xp_card`] takes to show all it has to say once its bar
+/// has filled: the level up, new titles and rewards, the challenges moved
+/// on, and the next reward, in panel units.
+pub(super) fn xp_card_want(p: &Panel<'_>, report: &Report) -> f32 {
+    let callouts = usize::from(report.level_after() > report.level_before())
+        + report.new_titles.len()
+        + report
+            .new_rewards
+            .iter()
+            .filter(|r| r.kind != Kind::Title)
+            .count()
+        + report.notes.len()
+        + 1;
+    let rows = report.items().len().div_ceil(2) as f32;
+    let g1 = p.line_grow(22., true);
+    let g2 = g1 + p.line_grow(20., true);
+    let g3 = g2 + p.line_grow(12., false);
+    let row = ROW + p.line_grow(13., false);
+    let line_pitch = LINE + p.line_grow(15., true);
+    100. + g3 + rows * row + 6. + callouts as f32 * line_pitch + 8.
+}
+
 /// The XP gained by a match, an animated level bar and what it unlocked.
 /// `room` is the height available below `top`; the card condenses to fit.
 pub(super) fn xp_card(
@@ -757,8 +779,8 @@ pub(super) fn garage_tab(p: &mut Panel<'_>, base: f32, settings: &mut Settings) 
     );
     // Each card: its name, and under it its level or lock, a line below.
     let top = base + 298. + drop + p.line_grow(18., true);
-    let under = 1. + p.line_below((17., true), (11., false));
-    let card = (under + p.line_h(11., false)).max(33.);
+    let under = p.line_below((17., true), (11., false));
+    let card = (under + p.line_h(11., false) + 2.).max(33.);
     let pitch = card + 3.;
     let open = titles_open(level);
     let worn = progress.worn_title();
@@ -823,21 +845,22 @@ pub(super) fn garage_tab(p: &mut Panel<'_>, base: f32, settings: &mut Settings) 
                 if fill != Color32::TRANSPARENT {
                     p.ui.painter().rect_filled(rect, 2., fill);
                 }
-                p.text_in((x + 8., y + 1., 179.), 17., name, ink, true);
-                p.text_in(
-                    (x + 8., y + under, 179.),
-                    11.,
-                    &if unlocked {
-                        if on {
-                            "Worn".to_owned()
-                        } else {
-                            format!("Level {}", title_level(i))
-                        }
+                let note = if unlocked {
+                    if on {
+                        "Worn".to_owned()
                     } else {
-                        format!("Locked  ·  level {}", title_level(i))
-                    },
-                    ink,
-                    false,
+                        format!("Level {}", title_level(i))
+                    }
+                } else {
+                    format!("Locked  ·  level {}", title_level(i))
+                };
+                // The name over its note, the two centred in the card.
+                p.text_stack(
+                    (y + card * 0.5, Some(card)),
+                    &[
+                        (x + 8., 17., name, ink, true, Some(179.)),
+                        (x + 8., 11., &note, ink, false, Some(179.)),
+                    ],
                 );
             }
         },

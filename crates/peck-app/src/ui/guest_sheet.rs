@@ -567,10 +567,15 @@ fn bind_row(ui: &mut Ui, scale: f32, action: usize, sheet: &mut GuestSheet, mine
     let name = controls::KEYS[action].0;
     let button = mine.bindings.label(action).unwrap_or("Unbound");
     let listening = sheet.listening == Some(action);
-    let (rect, response) = ui.allocate_exact_size(
-        vec2(ui.available_width(), 24. * scale * fonts::factor()),
-        egui::Sense::click(),
-    );
+    // The row stands as tall as its name and button need, each centred
+    // in it by its glyph box.
+    let name_font = fonts::proportional(15. * scale);
+    let key_font = fonts::new(16. * scale, FontFamily::Name("Display".into()));
+    let pad = (2. * scale).max(2.5);
+    let height = widgets::label_height(ui.painter(), &key_font, 24. * scale, pad)
+        .max(widgets::label_height(ui.painter(), &name_font, 0., pad));
+    let (rect, response) =
+        ui.allocate_exact_size(vec2(ui.available_width(), height), egui::Sense::click());
     accessible_button(&response, &format!("{name}, {button}"));
     let hot = listening || response.hovered();
     let painter = ui.painter();
@@ -580,11 +585,12 @@ fn bind_row(ui: &mut Ui, scale: f32, action: usize, sheet: &mut GuestSheet, mine
         painter.rect_filled(rect, 2., widgets::SLATE);
     }
     let (name_ink, key_ink) = if hot { (INK, INK) } else { (PAPER, MINT) };
-    let mid = rect.center().y;
-    let name_galley =
-        painter.layout_no_wrap(name.to_owned(), fonts::proportional(15. * scale), name_ink);
+    let name_galley = painter.layout_no_wrap(name.to_owned(), name_font.clone(), name_ink);
     painter.galley(
-        pos2(rect.left() + 7. * scale, mid - name_galley.size().y * 0.5),
+        pos2(
+            rect.left() + 7. * scale,
+            widgets::centred_top(painter, &name_font, rect),
+        ),
         name_galley,
         name_ink,
     );
@@ -594,13 +600,13 @@ fn bind_row(ui: &mut Ui, scale: f32, action: usize, sheet: &mut GuestSheet, mine
         } else {
             button.to_owned()
         },
-        fonts::new(16. * scale, FontFamily::Name("Display".into())),
+        key_font.clone(),
         key_ink,
     );
     painter.galley(
         pos2(
             rect.left() + rect.width() * 0.62,
-            mid - key_galley.size().y * 0.5,
+            widgets::centred_top(painter, &key_font, rect),
         ),
         key_galley,
         key_ink,

@@ -1547,6 +1547,119 @@ impl Panel<'_> {
         );
         painter.galley(at, galley, color);
     }
+    /// [`Panel::text_mid_in`] by its glyph box (its font's capitals to its
+    /// descenders) rather than its ink: level with a button's label on
+    /// `mid`, whatever letters either uses. In a pressable row `row` panel
+    /// units high, the text is also kept small enough that its glyph box
+    /// stands clear of the row's top and foot. Returns its width in panel
+    /// units.
+    fn text_level(
+        &self,
+        (x, mid, width, row): (f32, f32, Option<f32>, Option<f32>),
+        size: f32,
+        text: &str,
+        color: Color32,
+        display: bool,
+    ) -> f32 {
+        let painter = self.ui.painter();
+        let room = width.map(|w| w * self.scale);
+        let mut galley = self.line_galley(x, size, text, color, display, room);
+        let mut font = galley
+            .job
+            .sections
+            .first()
+            .map(|s| s.format.font_id.clone())
+            .unwrap_or_default();
+        if let Some(row) = row {
+            let tallest = row * self.scale - 2. * widgets::label_clear(self.scale);
+            while widgets::glyph_box(painter, &font).span() > tallest
+                && font.size > size * self.scale * 0.6
+            {
+                font.size -= 0.5 * self.scale;
+                galley = painter.layout_no_wrap(text.to_owned(), font.clone(), color);
+            }
+        }
+        let at = pos2(
+            self.xy(x, 0.).x,
+            self.xy(0., mid).y - widgets::glyph_box(painter, &font).center(),
+        );
+        let wide = galley.size().x / self.scale;
+        painter.galley(at, galley, color);
+        wide
+    }
+    /// Lines of text one under another, each [`Panel::line_below`] the
+    /// last, the block of them centred on `mid` by their glyph boxes (the
+    /// first line's capitals to the last line's descenders): a tile's or a
+    /// row's title over its note. Each line is (x, size, text, colour,
+    /// display face, width it may take in panel units). In a pressable
+    /// tile `room` panel units high, a larger menu text size gives back
+    /// its growth until the block stands clear of the tile's top and foot.
+    #[allow(clippy::type_complexity)]
+    fn text_stack(
+        &self,
+        (mid, room): (f32, Option<f32>),
+        lines: &[(f32, f32, &str, Color32, bool, Option<f32>)],
+    ) {
+        let page = fonts::factor();
+        loop {
+            let fits = self.stack_at((mid, room), lines, false);
+            if fits || fonts::factor() <= 1. {
+                break;
+            }
+            fonts::set((fonts::factor() - 0.03).max(1.));
+        }
+        self.stack_at((mid, room), lines, true);
+        fonts::set(page);
+    }
+    /// [`Panel::text_stack`] at this text size: paints it when `paint`,
+    /// and says whether it fits its room.
+    #[allow(clippy::type_complexity)]
+    fn stack_at(
+        &self,
+        (mid, room): (f32, Option<f32>),
+        lines: &[(f32, f32, &str, Color32, bool, Option<f32>)],
+        paint: bool,
+    ) -> bool {
+        let painter = self.ui.painter();
+        let mut placed = Vec::new();
+        let mut below = 0.;
+        let mut last: Option<(f32, bool)> = None;
+        for &(x, size, text, color, display, width) in lines {
+            if let Some(above) = last {
+                below += self.line_below(above, (size, display));
+            }
+            last = Some((size, display));
+            let galley =
+                self.line_galley(x, size, text, color, display, width.map(|w| w * self.scale));
+            let font = galley
+                .job
+                .sections
+                .first()
+                .map(|s| s.format.font_id.clone())
+                .unwrap_or_default();
+            placed.push((
+                x,
+                below * self.scale,
+                widgets::glyph_box(painter, &font),
+                galley,
+                color,
+            ));
+        }
+        let (Some(first), Some(end)) = (placed.first(), placed.last()) else {
+            return true;
+        };
+        let (top, foot) = (first.1 + first.2.min, end.1 + end.2.max);
+        let fits = room.is_none_or(|room| {
+            foot - top <= room * self.scale - 2. * widgets::label_clear(self.scale)
+        });
+        if paint {
+            let at = self.xy(0., mid).y - (top + foot) * 0.5;
+            for (x, dy, _, galley, color) in placed {
+                painter.galley(pos2(self.xy(x, 0.).x, at + dy), galley, color);
+            }
+        }
+        fits
+    }
     /// [`Panel::text`] shortened with an ellipsis to fit `width`, then
     /// `suffix` in full (such as "  (you)").
     #[allow(clippy::too_many_arguments)]
@@ -1554,6 +1667,36 @@ impl Panel<'_> {
         &self,
         x: f32,
         y: f32,
+        size: f32,
+        text: (&str, &str),
+        color: Color32,
+        display: bool,
+        width: f32,
+    ) {
+        self.fit_text_at(x, Err(y), size, text, color, display, width);
+    }
+    /// [`Panel::fit_text`] with its glyph box centred on `mid`, as
+    /// [`Panel::text_level`] places a line.
+    #[allow(clippy::too_many_arguments)]
+    fn fit_text_level(
+        &self,
+        x: f32,
+        mid: f32,
+        size: f32,
+        text: (&str, &str),
+        color: Color32,
+        display: bool,
+        width: f32,
+    ) {
+        self.fit_text_at(x, Ok(mid), size, text, color, display, width);
+    }
+    /// [`Panel::fit_text`] from its top (`Err(y)`) or centred on its glyph
+    /// box (`Ok(mid)`).
+    #[allow(clippy::too_many_arguments)]
+    fn fit_text_at(
+        &self,
+        x: f32,
+        place: Result<f32, f32>,
         size: f32,
         (text, suffix): (&str, &str),
         color: Color32,
@@ -1589,7 +1732,13 @@ impl Panel<'_> {
             color,
             (width * self.scale - tail_width).max(size * self.scale),
         );
-        let at = self.xy(x, y);
+        let at = match place {
+            Err(y) => self.xy(x, y),
+            Ok(mid) => pos2(
+                self.xy(x, 0.).x,
+                self.xy(0., mid).y - widgets::glyph_box(painter, &font).center(),
+            ),
+        };
         let head_width = head.size().x;
         painter.galley(at, head, color);
         if !suffix.is_empty() {
@@ -3201,9 +3350,10 @@ fn paint_page_body(ui: &mut Ui, m: Menu<'_>) -> Option<Choice> {
                             p.ui.painter()
                                 .rect_filled(rect, 0., Color32::from_rgb(42, 54, 58));
                         }
-                        p.text_mid(
-                            47.,
-                            y + 10.5,
+                        // Each piece of the row stands in its middle by its
+                        // glyph box, small enough to keep clear of its edges.
+                        p.text_level(
+                            (47., y + 10.5, None, Some(21.)),
                             16.,
                             action,
                             if focus { INK } else { PAPER },
@@ -3223,11 +3373,16 @@ fn paint_page_body(ui: &mut Ui, m: Menu<'_>) -> Option<Choice> {
                         } else {
                             m.settings.bindings.label(i).to_string()
                         };
-                        p.text_mid(236., y + 10.5, 17., &label, ink, true);
+                        let key_w =
+                            p.text_level((236., y + 10.5, None, Some(21.)), 17., &label, ink, true);
                         if !note.is_empty() {
-                            let key_w =
-                                p.line_galley(236., 17., &label, ink, true, None).size().x / scale;
-                            p.text_mid(236. + key_w, y + 10.5, 13., note, ink, false);
+                            p.text_level(
+                                (236. + key_w, y + 10.5, None, Some(21.)),
+                                13.,
+                                note,
+                                ink,
+                                false,
+                            );
                         }
                         if m.binding.is_none() && response.clicked() {
                             fonts::set(page_factor);
@@ -4228,11 +4383,11 @@ fn paint_page_body(ui: &mut Ui, m: Menu<'_>) -> Option<Choice> {
                             - 269.
                             - under
                             - award_room
-                            - if finishes_line(m.kills).is_some() {
-                                22.
-                            } else {
-                                0.
-                            })
+                            // The match card's lines past the first.
+                            - (match_line_height(
+                                &p,
+                                match_lines(m.scores, m.kills, s.id).len().max(1),
+                            ) - match_line_height(&p, 1)))
                             / 22.) as usize)
                             .max(2);
                         let bottom = held_at_largest(|| {
@@ -4248,14 +4403,26 @@ fn paint_page_body(ui: &mut Ui, m: Menu<'_>) -> Option<Choice> {
                                 false,
                             )
                         });
-                        let bottom = match_line(&p, left, bottom + 6., m.scores, m.kills, s.id);
+                        // Above the notices waiting at the column's foot.
+                        let floor = (h - 14.).min(h - notify::results_rows_height(m.account));
+                        // The match card gives way to the XP card under it.
+                        let mut most = 3;
+                        if let Some(report) = m.award {
+                            let room =
+                                floor - 10. - progress::xp_card_want(&p, report) - (bottom + 6.);
+                            while most > 1 && match_line_height(&p, most) > room {
+                                most -= 1;
+                            }
+                        }
+                        let bottom =
+                            match_line(&p, left, bottom + 6., m.scores, m.kills, s.id, most);
                         right_top = bottom + 10.;
                         if let Some(report) = m.award {
                             right_top = progress::xp_card(
                                 &p,
                                 left,
                                 bottom + 10.,
-                                h - 14. - (bottom + 10.),
+                                floor - (bottom + 10.),
                                 report,
                                 &m.settings.progress,
                                 m.xp_seconds,
@@ -4498,21 +4665,21 @@ fn remove_actions(p: &mut Panel<'_>, x: f32, y: f32, id: u64, name: &str) -> Opt
         } else {
             (label, format!("{said} {name}"))
         };
-        let mut face = egui::RichText::new(shown).size(13. * p.scale);
-        if armed {
-            face = face.color(INK);
-        }
-        let mut button = egui::Button::new(face);
-        if armed {
-            button = button.fill(ORANGE);
-        }
-        // Its 21 rows' height even where egui's least height is taller.
-        let least = p.ui.spacing().interact_size.y;
-        p.ui.spacing_mut().interact_size.y = least.min(21. * p.scale);
+        // The menus' row button, its rows' 21 high: orange while armed.
+        let rect = p.rect(x + dx, y, w, 21.);
+        let scale = p.scale;
         let response =
-            p.ui.put(p.rect(x + dx, y, w, 21.), button.min_size(egui::Vec2::ZERO));
-        p.ui.spacing_mut().interact_size.y = least;
-        accessible_name(response.clone(), &said);
+            p.ui.scope_builder(egui::UiBuilder::new().max_rect(rect), |ui| {
+                widgets::sized_row_button(
+                    ui,
+                    scale,
+                    (Some(w), rect.height()),
+                    shown,
+                    &said,
+                    (true, armed),
+                )
+            })
+            .inner;
         let pressed = response.clicked();
         if pressed && armed {
             p.ui.data_mut(|d| d.remove::<f64>(key));
@@ -5264,8 +5431,14 @@ fn controller_reference(
                     } else {
                         egui::Sense::hover()
                     };
-                    let (rect, response) = ui
-                        .allocate_exact_size(vec2(row_width, 21. * scale * fonts::factor()), sense);
+                    // The row stands as tall as its name and button need,
+                    // each centred in it by its glyph box.
+                    let key_font = fonts::new(16. * scale, FontFamily::Name("Display".into()));
+                    let name_font = fonts::proportional(15. * scale);
+                    let pad = (2. * scale).max(2.5);
+                    let height = widgets::label_height(ui.painter(), &key_font, 21. * scale, pad)
+                        .max(widgets::label_height(ui.painter(), &name_font, 0., pad));
+                    let (rect, response) = ui.allocate_exact_size(vec2(row_width, height), sense);
                     if selected {
                         let label = format!("Listening for {name}");
                         response.widget_info(|| {
@@ -5292,11 +5465,10 @@ fn controller_reference(
                     } else {
                         (dim(PAPER), dim(MINT))
                     };
-                    let mid = rect.center().y;
                     // The action's name keeps short of its button's column:
                     // a larger text size gives back its growth first.
                     let room = rect.width() * 0.58 - 11. * scale;
-                    let mut font = fonts::proportional(15. * scale);
+                    let mut font = name_font;
                     while font.size > 15. * scale
                         && painter
                             .layout_no_wrap(name.to_owned(), font.clone(), name_ink)
@@ -5308,7 +5480,10 @@ fn controller_reference(
                     }
                     let name_galley = fitted(&painter, name, &font, name_ink, room);
                     painter.galley(
-                        pos2(rect.left() + 7. * scale, mid - name_galley.size().y * 0.5),
+                        pos2(
+                            rect.left() + 7. * scale,
+                            widgets::centred_top(&painter, &font, rect),
+                        ),
                         name_galley,
                         name_ink,
                     );
@@ -5318,13 +5493,13 @@ fn controller_reference(
                         } else {
                             button.to_owned()
                         },
-                        fonts::new(16. * scale, FontFamily::Name("Display".into())),
+                        key_font.clone(),
                         key_ink,
                     );
                     painter.galley(
                         pos2(
                             rect.left() + rect.width() * 0.58,
-                            mid - key_galley.size().y * 0.5,
+                            widgets::centred_top(&painter, &key_font, rect),
                         ),
                         key_galley,
                         key_ink,
@@ -5713,10 +5888,12 @@ fn chip_response(
     let font = |size: f32| fonts::new(size * p.scale, FontFamily::Name("Display".into()));
     let mut size = 19.;
     let mut galley = painter.layout_no_wrap(label.to_owned(), font(size), ink);
-    let fits = |g: &egui::Galley| {
-        g.size().x <= (w - 14.) * p.scale && g.mesh_bounds.height() <= (h - 4.) * p.scale
+    let fits = |g: &egui::Galley, size: f32| {
+        g.size().x <= (w - 14.) * p.scale
+            && widgets::glyph_box(painter, &font(size)).span()
+                <= h * p.scale - 2. * widgets::label_clear(p.scale)
     };
-    while !fits(&galley) && size > 12. {
+    while !fits(&galley, size) && size > 12. {
         size -= 0.5;
         galley = painter.layout_no_wrap(label.to_owned(), font(size), ink);
     }
@@ -5748,9 +5925,10 @@ fn chip_response(
     } else {
         p.xy(x + 9., y).x
     };
-    // Centre the ink, not the line box: the display face sits high in it.
-    let ink_middle = galley.mesh_bounds.center().y;
-    painter.galley(pos2(left, rect.center().y - ink_middle), galley, ink);
+    // Centre the glyph box, not the line box: the display face sits high
+    // in it.
+    let top = widgets::centred_top(painter, &font(size), rect);
+    painter.galley(pos2(left, top), galley, ink);
     response
 }
 
@@ -6077,8 +6255,14 @@ fn standings_board(
     }
     top + 58. + under + rows as f32 * 22.
 }
-/// The viewer's own match under the final standings: best streak, unseats
-/// and the rival who fragged them most. Returns the strip's bottom edge.
+/// The viewer's own match under the final standings, a line each: best
+/// streak and unseats (whichever is above zero), the rival who fragged them
+/// most, and how quickly throws were finished off. Lines with nothing to
+/// say are left out; with none, no card. Returns the card's bottom edge.
+/// Where the column is short (an XP card to fit under it, at a large text
+/// size), it keeps no more than `most` lines: the nemesis first, then the
+/// counts, then the throws.
+#[allow(clippy::too_many_arguments)]
 fn match_line(
     p: &Panel<'_>,
     left: f32,
@@ -6086,40 +6270,84 @@ fn match_line(
     scores: &[ScoreEntry],
     kills: &[KillRecord],
     rider: u64,
+    most: usize,
 ) -> f32 {
-    let line = stats::line(kills, rider);
-    let text = format!(
-        "Best streak {}   ·   Unseats {}",
-        line.best_streak, line.unseats
-    );
-    // The rival's name (a person's, with their character) is cut to the
-    // card rather than run past its edge; the count always shows.
-    let (head, count) = match line.nemesis {
-        Some((id, character, count)) => {
-            let name = race_name(scores, id, usize::from(character));
-            (format!("{text}   ·   Nemesis {name}"), format!(" ×{count}"))
-        }
-        None => (text, String::new()),
-    };
-    let finishes = finishes_line(kills);
-    let height = if finishes.is_some() { 52. } else { 30. };
+    let mut lines = match_lines(scores, kills, rider);
+    while lines.len() > most.max(1) {
+        // The throws go first, then the counts; the nemesis stays.
+        let drop = lines
+            .iter()
+            .rposition(|(head, ..)| !head.starts_with("Nemesis "))
+            .unwrap_or(lines.len() - 1);
+        lines.remove(drop);
+    }
+    if lines.is_empty() {
+        return top - 6.;
+    }
+    let pitch = match_line_pitch(p);
+    let height = match_line_height(p, lines.len());
     p.ui.painter()
         .rect_filled(p.rect(left, top, 314., height), 2., INK);
-    p.fit_text(left + 16., top + 6., 14., (&head, &count), MINT, false, 282.);
-    p.accessible_label(
-        p.rect(left + 16., top + 4., 282., 22.),
-        egui::Id::new("your match line"),
-        &format!("Your match: {head}{count}"),
-    );
-    if let Some(finishes) = finishes {
-        p.text_in((left + 16., top + 28., 282.), 13., &finishes, PAPER, false);
+    for (i, (head, tail, ink)) in lines.iter().enumerate() {
+        let y = top + 6. + i as f32 * pitch;
+        // A rival's name (a person's, with their character) is the one
+        // thing cut to the card rather than run past its edge; the count
+        // after it always shows. It has the line to itself, so it is cut
+        // only when it is longer than the card.
+        p.fit_text(left + 16., y, 14., (head, tail), *ink, false, 282.);
         p.accessible_label(
-            p.rect(left + 16., top + 26., 282., 22.),
-            egui::Id::new("thrown to killed"),
-            &finishes,
+            p.rect(left + 16., y - 2., 282., 22.),
+            egui::Id::new(("your match line", i)),
+            &format!("{}{head}{tail}", if i == 0 { "Your match: " } else { "" }),
         );
     }
     top + height
+}
+
+/// The lines of [`match_line`]: each a head, a tail that is never cut,
+/// and its ink.
+fn match_lines(
+    scores: &[ScoreEntry],
+    kills: &[KillRecord],
+    rider: u64,
+) -> Vec<(String, String, Color32)> {
+    let line = stats::line(kills, rider);
+    let mut out = Vec::new();
+    let counts: Vec<String> = [("Best streak", line.best_streak), ("Unseats", line.unseats)]
+        .into_iter()
+        .filter(|(_, n)| *n > 0)
+        .map(|(name, n)| format!("{name} {n}"))
+        .collect();
+    if !counts.is_empty() {
+        out.push((counts.join(" · "), String::new(), MINT));
+    }
+    if let Some((id, character, count)) = line.nemesis {
+        let name = race_name(scores, id, usize::from(character));
+        out.push((
+            format!("Nemesis {name}"),
+            format!(" · fragged you {count}×"),
+            MINT,
+        ));
+    }
+    if let Some(finishes) = finishes_line(kills) {
+        out.push((finishes, String::new(), PAPER));
+    }
+    out
+}
+
+/// The pitch of [`match_line`]'s lines, in panel units: 22 at the
+/// standard text size, more as the text grows.
+fn match_line_pitch(p: &Panel<'_>) -> f32 {
+    22. + p.line_grow(14., false)
+}
+
+/// The height of a [`match_line`] card of `lines` lines (none: no card).
+fn match_line_height(p: &Panel<'_>, lines: usize) -> f32 {
+    if lines == 0 {
+        0.
+    } else {
+        8. + lines as f32 * match_line_pitch(p)
+    }
 }
 
 /// The match's throws and how quickly they were finished off, for the

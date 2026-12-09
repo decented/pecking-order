@@ -214,9 +214,9 @@ pub(super) fn garage_menu(
                 Rect::from_min_max(pos2(u, v), pos2(u + 0.125, v + 0.25)),
                 Color32::WHITE,
             );
-            p.text(
-                x + 4.,
-                y + 92.,
+            // In the strip under the portrait, centred by its glyph box.
+            p.text_level(
+                (x + 4., y + 103., None, Some(26.)),
                 // A fixed tile under fixed art: its name keeps the standard
                 // size whatever the menu text size.
                 (if member.name.len() > 8 { 15. } else { 18. }) / super::fonts::factor(),

@@ -108,31 +108,36 @@ pub(super) fn daily_board_card(p: &mut Panel<'_>, bounds: [f32; 4], m: &Menu) ->
             p.ui.painter().rect_filled(rect, 2., fill);
         }
         let ink = if row.you { red } else { carbon };
-        p.text(rx, ry + 2., 15., &format!("{}", i + 1), soft, true);
+        // Every piece of the row stands in its middle by its glyph box.
+        let mid = ry - 2. + (row_h - 3.) * 0.5;
+        let band = Some(row_h - 3.);
+        p.text_level(
+            (rx, mid, None, band),
+            15.,
+            &format!("{}", i + 1),
+            soft,
+            true,
+        );
         // The times line up whether a row offers a ride or not.
         let ride_w = 64.;
         let result_w = 104.;
         let name_w = col_w - 22. - result_w - ride_w - 8.;
-        p.fit_text(
-            rx + 22.,
-            ry + 2.,
-            15.,
-            (&row.name, ""),
-            ink,
-            row.you,
-            name_w,
-        );
-        p.ui.painter().text(
-            p.xy(rx + col_w - ride_w - 6., ry + 3.),
-            Align2::RIGHT_TOP,
+        p.fit_text_level(rx + 22., mid, 15., (&row.name, ""), ink, row.you, name_w);
+        let result = p.ui.painter().layout_no_wrap(
             format!("{}  ·  {}", row.score, run_time(row.ticks)),
             FontId::proportional(15. * p.scale),
             ink,
         );
+        let font = FontId::proportional(15. * p.scale);
+        let right = p.xy(rx + col_w - ride_w - 6., mid);
+        let at = pos2(
+            right.x - result.size().x,
+            right.y - super::widgets::glyph_box(p.ui.painter(), &font).center(),
+        );
+        p.ui.painter().galley(at, result, ink);
         if row.ghost {
-            p.text(
-                rx + col_w - ride_w + 2.,
-                ry + 3.,
+            p.text_level(
+                (rx + col_w - ride_w + 2., mid, None, band),
                 15.,
                 "Ride  >",
                 green,

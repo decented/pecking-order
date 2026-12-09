@@ -544,6 +544,12 @@ const MET_FOOT: f32 = 34.;
 /// A collapsed met card, or the lone "Played with" button.
 const MET_BUTTON: f32 = 41.;
 
+/// The met card's title strip at the menu text size: its 14-point heading
+/// stands taller at a larger size, and the rows move down under it.
+fn met_head() -> f32 {
+    MET_HEAD + 14. * 1.2 * (super::fonts::factor() - 1.)
+}
+
 /// The height the met card takes in full; 0 when it has nothing to show.
 pub(super) fn met_card_height(a: &AccountView) -> f32 {
     if a.name.is_none() {
@@ -555,7 +561,7 @@ pub(super) fn met_card_height(a: &AccountView) -> f32 {
             MET_BUTTON
         }
     } else {
-        MET_HEAD + a.social.met.len().min(3) as f32 * MET_ROW + MET_FOOT
+        met_head() + a.social.met.len().min(3) as f32 * MET_ROW + MET_FOOT
     }
 }
 
@@ -598,18 +604,32 @@ pub(super) fn met_card(
     let button_w = 118.;
     let button_x = x + w - 12. - button_w;
     for (i, r) in rows.iter().enumerate().take(shown) {
-        let ry = y + MET_HEAD + i as f32 * MET_ROW;
+        let ry = y + met_head() + i as f32 * MET_ROW;
         let name = crate::account::clean(&r.name);
-        // The name and "Friend" share a line, level with the row's button
-        // (the display face sits lower, so it starts higher).
-        p.text(x + 12., ry + 4., 16., &name, PAPER, false);
+        // The name and "Friend" share a line, level with the label of the
+        // row's button: each centred on the button's middle by its glyph
+        // box.
+        let mid = ry + 13.;
+        p.text_level(
+            (x + 12., mid, Some(button_x - x - 20.), Some(26.)),
+            16.,
+            &name,
+            PAPER,
+            false,
+        );
         let label = if r.added_you {
             "Add back"
         } else {
             "Add friend"
         };
         if r.friend {
-            p.text(button_x + 13., ry + 2., 16., "Friend", MINT, true);
+            p.text_level(
+                (button_x + 13., mid, None, Some(26.)),
+                16.,
+                "Friend",
+                MINT,
+                true,
+            );
             p.accessible_label(
                 p.rect(x + 12., ry, w - 24., 26.),
                 egui::Id::new(("met friend", i)),
@@ -629,7 +649,7 @@ pub(super) fn met_card(
             chosen = Some(Choice::AddFriend(i));
         }
     }
-    let foot = y + MET_HEAD + shown as f32 * MET_ROW + 2.;
+    let foot = y + met_head() + shown as f32 * MET_ROW + 2.;
     if p.small_button(
         egui::Id::new("met played with"),
         x + 12.,
@@ -778,24 +798,27 @@ pub(super) fn passes_menu(p: &mut Panel<'_>, screen: Rect, base: f32, a: &Accoun
         p.ui.scope_builder(
             egui::UiBuilder::new().max_rect(p.rect(40., y, 400., 26.)),
             |ui| {
-                ui.checkbox(
+                // The menus' own check box: its label stands in the middle
+                // of its row at every text size.
+                super::widgets::toggle(
+                    ui,
+                    scale,
                     &mut give_back,
-                    // A trailing space: the italic's last glyph stays inside the box.
-                    egui::RichText::new("Give riders a pass back ")
-                        .size(16. * scale)
-                        .color(PAPER),
+                    "Give riders a pass back",
+                    true,
+                    &super::widgets::ON_INK,
                 )
             },
         )
         .inner;
-    accessible_name(check.clone(), "Give riders a pass back");
     if check.changed() {
         return Some(Choice::GiveReturnPasses(give_back));
     }
+    // Under the check box, which stands taller at a larger text size.
     para(
         p,
         40.,
-        y + 30.,
+        y + (check.rect.height() / scale).max(26.) + 4.,
         400.,
         13.,
         "After a match in your room, each rider with no pass of theirs gets one, saved in their My Keeps: 30 days for a signed-in rider, a day for a guest.",

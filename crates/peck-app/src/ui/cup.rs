@@ -30,35 +30,20 @@ pub(super) fn cup_card(p: &mut Panel<'_>, screen: Rect, base: f32, m: Menu<'_>) 
         } else {
             "OPEN".to_owned()
         };
-        let name_ink = p
-            .line_galley(0., 19., short, ink, true, Some(f32::INFINITY))
-            .mesh_bounds;
-        let tag_ink = p
-            .line_galley(0., 11., &tag, ink, true, Some(f32::INFINITY))
-            .mesh_bounds;
-        let under = p.line_below((19., true), (11., true));
-        let pair = under + (tag_ink.bottom() - name_ink.top()) / p.scale;
-        let top = bounds[1] + (bounds[3] - pair) * 0.5 - name_ink.top() / p.scale;
-        p.text_in(
-            (bounds[0] + 9., top, bounds[2] - 14.),
-            19.,
-            short,
-            ink,
-            true,
-        );
-        p.text(
-            bounds[0] + 9.,
-            top + under,
-            11.,
-            &tag,
-            if !open {
-                ORANGE
-            } else if id == i {
-                MINT
-            } else {
-                INK
-            },
-            true,
+        // The name over its tag, the two centred in the tile.
+        let tag_ink = if !open {
+            ORANGE
+        } else if id == i {
+            MINT
+        } else {
+            INK
+        };
+        p.text_stack(
+            (bounds[1] + bounds[3] * 0.5, Some(bounds[3])),
+            &[
+                (bounds[0] + 9., 19., short, ink, true, Some(bounds[2] - 14.)),
+                (bounds[0] + 9., 11., &tag, tag_ink, true, None),
+            ],
         );
         let description = if open {
             format!("{name}, open. {}", crate::cup::def(i).summary())

@@ -97,8 +97,13 @@ pub(super) fn column_button_face(
     (label_ink, arrow_ink): (Color32, Color32),
 ) -> (Rect, Rect, f32) {
     let arrow_font = fonts::proportional(16. * k * scale);
-    let arrow = painter.layout_no_wrap(">".to_owned(), arrow_font, arrow_ink);
-    let arrow_at = pos2(rect.right() - 26. * scale, rect.top() + 9. * k * scale);
+    let arrow = painter.layout_no_wrap(">".to_owned(), arrow_font.clone(), arrow_ink);
+    // The label and its arrow each stand in the middle of the button, by
+    // their glyph boxes.
+    let arrow_at = pos2(
+        rect.right() - 26. * scale,
+        centred_top(painter, &arrow_font, rect),
+    );
     let arrow_rect = Rect::from_min_size(arrow_at, arrow.size());
     let left = rect.left() + 13. * scale;
     let room = (arrow_rect.left() - ARROW_GAP * scale - left).max(scale);
@@ -119,13 +124,8 @@ pub(super) fn column_button_face(
         galley = painter.layout_no_wrap(label.to_owned(), display(size), label_ink);
     }
     // Nor may a larger size stand taller than the button.
-    let tallest = rect.height() - 4. * scale;
-    let tall = |size: f32| {
-        painter
-            .layout_no_wrap("HJgy".to_owned(), display(size), label_ink)
-            .mesh_bounds
-            .height()
-    };
+    let tallest = rect.height() - 2. * label_clear(scale);
+    let tall = |size: f32| glyph_box(painter, &display(size)).span();
     while tall(size) > tallest && size > floor {
         size -= 0.5 * k;
         galley = painter.layout_no_wrap(label.to_owned(), display(size), label_ink);
@@ -136,8 +136,8 @@ pub(super) fn column_button_face(
     let at = ink_inside(
         rect,
         &galley,
-        pos2(left, rect.top() + (4. * k + (full - size) * 0.5) * scale),
-        2. * scale,
+        pos2(left, centred_top(painter, &display(size), rect)),
+        0.,
     );
     let label_rect = Rect::from_min_size(at, galley.size());
     #[cfg(test)]
@@ -151,6 +151,54 @@ pub(super) fn column_button_face(
             .push((label.to_owned(), label_rect, arrow_rect))
     });
     (label_rect, arrow_rect, own)
+}
+
+/// The glyph box of a line of text in `font`, as an offset from the top
+/// of its galley: from the top of the tallest capital to the foot of the
+/// deepest descender (measured on "HJgy"), so every label in one font
+/// stands in the same box whatever letters it uses. Labels are centred on
+/// this box in their buttons, and the menu audit measures them by it.
+pub(super) fn glyph_box(painter: &egui::Painter, font: &FontId) -> egui::Rangef {
+    let bounds = painter
+        .layout_no_wrap("HJgy".to_owned(), font.clone(), Color32::WHITE)
+        .mesh_bounds;
+    bounds.y_range()
+}
+
+/// The clear space a label keeps from its button's top and foot: two
+/// pixels at least (what the menu audit asks, and a quarter over for
+/// rounding), more on a larger button.
+pub(super) fn label_clear(scale: f32) -> f32 {
+    (2. * scale).max(2.25)
+}
+
+/// Where a line of text in `font` starts (its galley's top) to stand in
+/// the middle of `rect`, up and down, by its [`glyph_box`].
+pub(super) fn centred_top(painter: &egui::Painter, font: &FontId, rect: Rect) -> f32 {
+    rect.center().y - glyph_box(painter, font).center()
+}
+
+/// The glyph box of `galley` laid out in `font`: from its first row's
+/// capitals to its last row's descenders, as an offset from its top.
+pub(super) fn glyph_block(
+    painter: &egui::Painter,
+    galley: &egui::Galley,
+    font: &FontId,
+) -> egui::Rangef {
+    let line = glyph_box(painter, font);
+    let first = galley.rows.first().map_or(0., |row| row.pos.y);
+    let last = galley.rows.last().map_or(0., |row| row.pos.y);
+    egui::Rangef::new(first + line.min, last + line.max)
+}
+
+/// The height a control in a flow takes for a label in `font`: `least`,
+/// or the label's glyph box and `pad` above and below it when that is
+/// taller, so a larger menu text size makes the control taller rather than
+/// its label smaller.
+pub(super) fn label_height(painter: &egui::Painter, font: &FontId, least: f32, pad: f32) -> f32 {
+    // Never closer than the clear space every label keeps, and a little
+    // over for rounding.
+    least.max(glyph_box(painter, font).span() + 2. * pad.max(label_clear(1.)))
 }
 
 fn display(size: f32) -> FontId {
@@ -345,14 +393,23 @@ pub(super) fn toggle(
     } else {
         look.value.gamma_multiply(0.45)
     };
+    let font = fonts::proportional(16. * scale);
     let galley = fit_layout(
         ui.painter(),
         label.to_owned(),
-        fonts::proportional(16. * scale),
+        font.clone(),
         ink,
         width - 34. * scale,
     );
-    let height = (galley.size().y + 6. * scale).max(28. * scale);
+    // Its lines stand in the middle of the row by their glyph boxes, three
+    // points clear above and below.
+    let font = galley
+        .job
+        .sections
+        .first()
+        .map_or(font, |s| s.format.font_id.clone());
+    let block = glyph_block(ui.painter(), &galley, &font);
+    let height = (block.span() + 2. * (3. * scale).max(label_clear(1.))).max(28. * scale);
     let sense = if enabled {
         egui::Sense::click()
     } else {
@@ -366,8 +423,11 @@ pub(super) fn toggle(
     }
     let hot = enabled && lit(&response);
     let painter = ui.painter();
-    let check = Rect::from_min_size(
-        rect.left_top() + vec2(0., 3. * scale),
+    let label_top = rect.center().y - block.center();
+    // The box stands level with the first line.
+    let first = label_top + glyph_box(painter, &font).center();
+    let check = Rect::from_center_size(
+        pos2(rect.left() + 11. * scale, first),
         vec2(22., 22.) * scale,
     );
     let fill = if *on { ORANGE } else { look.track };
@@ -399,7 +459,7 @@ pub(super) fn toggle(
             Stroke::new(3. * scale, INK),
         );
     }
-    painter.galley(rect.left_top() + vec2(32., 3.) * scale, galley, ink);
+    painter.galley(pos2(rect.left() + 32. * scale, label_top), galley, ink);
     response.widget_info(|| {
         egui::WidgetInfo::selected(egui::WidgetType::Checkbox, enabled, *on, label)
     });
@@ -494,35 +554,39 @@ pub(super) fn choices<T: PartialEq + Copy>(
                 egui::StrokeKind::Inside,
             );
         }
-        ui.painter().text(
-            chip.center(),
-            Align2::CENTER_CENTER,
-            *text,
-            display(size * scale),
-            ink,
+        let font = display(size * scale);
+        let galley = ui
+            .painter()
+            .layout_no_wrap((*text).to_owned(), font.clone(), ink);
+        let at = pos2(
+            chip.center().x - galley.size().x * 0.5,
+            centred_top(ui.painter(), &font, chip),
         );
+        ui.painter().galley(at, galley, ink);
         accessible_radio(response, &a11y(text), active);
         x += width + gap;
     }
     changed
 }
 
-/// A menu button in a flow: the [`Panel`] button's face, 32 high and as
-/// wide as its label needs.
+/// A menu button in a flow: the [`Panel`] button's face, 32 high (taller
+/// when a larger menu text size needs it) and as wide as its label needs.
 pub(super) fn button(ui: &mut Ui, scale: f32, label: &str, enabled: bool) -> bool {
     let k = 32. / 41.;
+    let font = display(24. * k * scale);
     let text = ui
         .painter()
-        .layout_no_wrap(label.to_owned(), display(24. * k * scale), PAPER)
+        .layout_no_wrap(label.to_owned(), font.clone(), PAPER)
         .size()
         .x;
     let width = (text + (13. + 26. + ARROW_GAP + 10.) * scale).min(ui.available_width());
+    let height = label_height(ui.painter(), &font, 32. * scale, 4. * scale);
     let sense = if enabled {
         egui::Sense::click()
     } else {
         egui::Sense::hover()
     };
-    let (rect, response) = ui.allocate_exact_size(vec2(width, 32. * scale), sense);
+    let (rect, response) = ui.allocate_exact_size(vec2(width, height), sense);
     accessible_button(&response, label);
     if !enabled {
         response
@@ -545,12 +609,27 @@ pub(super) fn button(ui: &mut Ui, scale: f32, label: &str, enabled: bool) -> boo
 
 /// A small button for a list row (Invite, Join, Remove): the menus' slate
 /// with its label in the display face, `w` wide (or the row's width when
-/// `w` is `None`) and 26 high, mint under the pointer or pad focus, orange
-/// when `hot`. `said` is what a screen reader announces.
+/// `w` is `None`) and 26 high (taller when a larger menu text size needs
+/// it), mint under the pointer or pad focus, orange when `hot`. `said` is
+/// what a screen reader announces.
 pub(super) fn row_button(
     ui: &mut Ui,
     scale: f32,
     w: Option<f32>,
+    label: &str,
+    said: &str,
+    state: (bool, bool),
+) -> egui::Response {
+    let height = label_height(ui.painter(), &display(17. * scale), 26. * scale, 3. * scale);
+    sized_row_button(ui, scale, (w, height), label, said, state)
+}
+
+/// A [`row_button`] exactly `h` pixels high, for a row of fixed height:
+/// its label grows no taller than the row lets it.
+pub(super) fn sized_row_button(
+    ui: &mut Ui,
+    scale: f32,
+    (w, height): (Option<f32>, f32),
     label: &str,
     said: &str,
     (enabled, hot): (bool, bool),
@@ -561,7 +640,7 @@ pub(super) fn row_button(
     } else {
         egui::Sense::hover()
     };
-    let (rect, response) = ui.allocate_exact_size(vec2(width, 26. * scale), sense);
+    let (rect, response) = ui.allocate_exact_size(vec2(width, height), sense);
     accessible_button(&response, said);
     if !enabled {
         response
@@ -590,14 +669,9 @@ pub(super) fn row_button(
         galley = painter.layout_no_wrap(label.to_owned(), display(size * scale), ink);
     }
     // Nor may a larger size stand taller than the button.
-    // The same height for every label: measured on capitals and descenders.
-    let tall = |size: f32| {
-        painter
-            .layout_no_wrap("HJgy".to_owned(), display(size * scale), ink)
-            .mesh_bounds
-            .height()
-    };
-    while tall(size) > rect.height() - 4. * scale && size > 13. / fonts::factor() {
+    // The same height for every label: its glyph box.
+    let tall = |size: f32| glyph_box(painter, &display(size * scale)).span();
+    while tall(size) > rect.height() - 2. * label_clear(scale) && size > 13. / fonts::factor() {
         size -= 0.5;
         galley = painter.layout_no_wrap(label.to_owned(), display(size * scale), ink);
     }
@@ -609,8 +683,11 @@ pub(super) fn row_button(
     let at = ink_inside(
         rect,
         &galley,
-        rect.center() - galley.size() * 0.5,
-        2. * scale,
+        pos2(
+            rect.center().x - galley.size().x * 0.5,
+            centred_top(painter, &display(size * scale), rect),
+        ),
+        0.,
     );
     painter.galley(at, galley, ink);
     response
