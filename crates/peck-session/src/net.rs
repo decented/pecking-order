@@ -13,9 +13,11 @@ use std::{
 mod held;
 mod keep_net;
 pub mod public_rooms;
+mod room_rules;
 mod seats;
 pub use held::{REMOVED, SEAT_HOLD, SeatChange, SeatEvent};
 pub use keep_net::{NoRelay, Probe, Probed, Seen, pass_days, utc_day};
+pub use room_rules::{RoomRules, RulesRefused};
 pub use seats::{MAX_SEATS_SHARED, SeatLink};
 const HELLO: &[u8] = &[b'P', b'E', b'C', b'K', VERSION, b'J', b'O', b'I', b'N'];
 const FINAL_FRAME: &[u8] = b"PECKFIN";
@@ -725,7 +727,7 @@ impl Host {
                         character: self.characters.get(&id).copied().unwrap_or(0),
                     })
                     .collect(),
-                seats: self.seats,
+                seats: self.shown_seats(),
                 countdown: grid.ticks_left.map(|ticks| ticks.div_ceil(HZ) as u8),
                 mode: self.rules.mode,
                 bots: self.rules.bots,
@@ -734,7 +736,10 @@ impl Host {
             };
             let mut message = GRID_STATUS.to_vec();
             message.extend(encode(&status));
+            // The twists too, for a 0.9.59+ guest; older ones ignore it.
+            let rules = room_rules::room_rules_message(&self.rules.into());
             for &peer in self.players.values() {
+                self.handle.send_reliable(peer, rules.clone().into());
                 self.handle.send_reliable(peer, message.clone().into());
             }
         }
@@ -880,6 +885,12 @@ impl Host {
                         let back = persona
                             .as_ref()
                             .and_then(|p| self.take_back(p.pubkey, peer));
+                        if back.is_none() && self.match_full() {
+                            // The bot fill grew since the room opened.
+                            self.handle
+                                .disconnect_with_reason(peer, "Room full: no seat is free.");
+                            continue;
+                        }
                         let id = back.unwrap_or_else(|| {
                             let id = self.next_id;
                             self.next_id += 1;
@@ -1198,6 +1209,9 @@ pub struct Client {
     pub keep_passes: Vec<([u8; 32], [u8; 32])>,
     /// Each seat as the host last told of it ([`seats::ROOM_SEATS`]).
     seats: Vec<SeatLink>,
+    /// The next match's rules as the host last told them
+    /// ([`room_rules::ROOM_RULES`]).
+    room_rules: Option<RoomRules>,
     /// Leave a host that does not prove this key (a pass join on the LAN).
     pin: Option<[u8; 32]>,
     /// The link to the host timed out or broke (rather than the host
@@ -1272,6 +1286,7 @@ impl Client {
             added_you: Vec::new(),
             keep_passes: Vec::new(),
             seats: Vec::new(),
+            room_rules: None,
             pin: None,
             link_lost: false,
             advanced: 0,
@@ -1339,6 +1354,12 @@ impl Client {
                             && let Some(list) = seats::read_room_seats(list)
                         {
                             self.seats = list;
+                        }
+                    } else if let Some(body) = b.strip_prefix(room_rules::ROOM_RULES) {
+                        if self.id.is_some()
+                            && let Some(rules) = room_rules::read_room_rules(body)
+                        {
+                            self.room_rules = Some(rules);
                         }
                     } else if let Some(grid) = b.strip_prefix(GRID_STATUS) {
                         let Some(id) = self.id else { continue };

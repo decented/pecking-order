@@ -1494,6 +1494,11 @@ impl Game {
     pub fn arena(&self) -> ArenaId {
         self.rules.map
     }
+    /// The seed this match was dealt with. Read only: a room that rebuilds
+    /// its next match in the lobby (new rules) deals it the same seed.
+    pub fn seed(&self) -> u64 {
+        self.seed
+    }
     pub fn is_practice(&self) -> bool {
         self.rules.practice
     }

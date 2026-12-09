@@ -121,7 +121,7 @@ impl Host {
             arena: self.rules.map.title().into(),
             mode: mode_label(&self.rules).into(),
             riders: u8::try_from(self.players.len()).unwrap_or(u8::MAX),
-            seats: self.seats,
+            seats: self.shown_seats(),
             build: build().into(),
             rules: VERSION,
             code: code.to_owned(),

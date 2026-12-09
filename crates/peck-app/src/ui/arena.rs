@@ -372,19 +372,27 @@ pub(super) fn arena_menu(
 /// The rules a skirmish or hosted room will use, in a title and a line:
 /// "Speed kills" when no house rule is on.
 pub(super) fn rules_summary(settings: &Settings, hosting: bool) -> (&'static str, String) {
-    use peck_session::Mode;
-    if !settings.house_rules(hosting) {
-        return (
-            "SPEED KILLS",
-            "Run to fire. The faster you ride, the harder you hit.".into(),
-        );
-    }
-    let twists = settings.twists;
     let mode = if hosting {
         settings.lan_mode
     } else {
         settings.skirmish_mode
     };
+    rules_summary_of(mode, settings.twists)
+}
+
+/// [`rules_summary`] for a mode and twists, wherever they come from (a
+/// hosted room's lobby names them for its guests).
+pub(super) fn rules_summary_of(
+    mode: peck_session::Mode,
+    twists: peck_session::Twists,
+) -> (&'static str, String) {
+    use peck_session::Mode;
+    if twists.standard() && mode == Mode::FreeForAll {
+        return (
+            "SPEED KILLS",
+            "Run to fire. The faster you ride, the harder you hit.".into(),
+        );
+    }
     let mut parts: Vec<&str> = Vec::new();
     match mode {
         Mode::Teams => parts.push("Team Frag"),
@@ -500,7 +508,7 @@ fn house_rules_panel(p: &mut Panel<'_>, base: f32, hosting: bool, settings: &mut
             .twists
             .with(peck_session::Twists::JOUST, !settings.twists.joust());
     }
-    twist_switch(p, [40., base + 302., 312., 34.], settings);
+    twist_switch(p, [40., base + 302., 312., 34.], hosting, settings);
     let twists = settings.twists;
     let note = if twists.bunting() {
         "Bunting needs Nobody dies and stands in for Breakaway."
@@ -529,14 +537,19 @@ fn house_rules_panel(p: &mut Panel<'_>, base: f32, hosting: bool, settings: &mut
 /// pages. The first chip picks the scoring: kills, Nobody dies (knock-offs),
 /// or Furthest run (metres, free-for-all only). Any saddle and Bunting need
 /// Nobody dies and so turn it on.
-fn twist_switch(p: &mut Panel<'_>, bounds: [f32; 4], settings: &mut Settings) {
+fn twist_switch(p: &mut Panel<'_>, bounds: [f32; 4], hosting: bool, settings: &mut Settings) {
     use peck_session::Twists;
     let [x, y, width, height] = bounds;
     let first = (width - 12.) * 0.35;
     let second = (width - 12.) * 0.31;
     let third = width - 12. - first - second;
     // Furthest run scores a free-for-all only.
-    let ffa = settings.skirmish_mode == peck_session::Mode::FreeForAll;
+    let mode = if hosting {
+        settings.lan_mode
+    } else {
+        settings.skirmish_mode
+    };
+    let ffa = mode == peck_session::Mode::FreeForAll;
     let on = settings.twists.nobody_dies();
     let furthest = ffa && settings.twists.furthest_run();
     let label = if furthest {
@@ -606,6 +619,136 @@ fn twist_switch(p: &mut Panel<'_>, bounds: [f32; 4], settings: &mut Settings) {
                 .with(Twists::BREAKAWAY, true)
         };
     }
+}
+
+/// A room's next match in one line: "Speed kills  ·  3 Club bots", or the
+/// house rules in place of speed kills, and the host's rotation if on.
+pub(super) fn room_rules_label(
+    mode: peck_session::Mode,
+    twists: peck_session::Twists,
+    bots: u8,
+    difficulty: u8,
+    rotation: crate::rotation::Rotation,
+) -> String {
+    use crate::rotation::Rotation;
+    let (title, line) = rules_summary_of(mode, twists);
+    let rules = if title == "SPEED KILLS" {
+        "Speed kills".to_owned()
+    } else {
+        line
+    };
+    let bots = match bots {
+        0 => "no bots".to_owned(),
+        n => format!(
+            "{n} {} bot{}",
+            ["Rookie", "Club", "Pro"][usize::from(difficulty.min(2))],
+            if n == 1 { "" } else { "s" }
+        ),
+    };
+    let mut parts = vec![rules, bots];
+    match rotation {
+        Rotation::Off => {}
+        Rotation::Cycle => parts.push("arenas cycle".into()),
+        Rotation::Random => parts.push("random arena".into()),
+    }
+    parts.join("  ·  ")
+}
+
+/// A hosted room's lobby before the countdown: the next match's arena as
+/// three chips, at `y` across `width`.
+pub(super) fn lobby_arena(p: &mut Panel<'_>, y: f32, width: f32, settings: &mut Settings) {
+    use peck_session::ArenaId;
+    let scale = p.scale;
+    let rect = p.rect(40., y, width, 30.);
+    let mut row = p.ui.new_child(egui::UiBuilder::new().max_rect(rect));
+    let arenas = ArenaId::ALL.map(|arena| (arena, arena.title()));
+    widgets::choices(
+        &mut row,
+        scale,
+        None,
+        &mut settings.map,
+        &arenas,
+        |label| format!("Next arena, {label}"),
+        &widgets::ON_INK,
+    );
+}
+
+/// A hosted room's house rules, in its lobby: the mode, the twists, the
+/// bot fill and the rotation, in a scrolling column at (40, `y`).
+pub(super) fn lobby_rules_panel(
+    p: &mut Panel<'_>,
+    y: f32,
+    width: f32,
+    height: f32,
+    settings: &mut Settings,
+) {
+    use crate::rotation::Rotation;
+    use peck_session::Mode;
+    use widgets::{ON_INK, button, choices, paragraph, slider};
+    let scale = p.scale;
+    let look = &ON_INK;
+    let rect = p.rect(40., y, width, height);
+    let mut body = p.ui.new_child(egui::UiBuilder::new().max_rect(rect));
+    body.spacing_mut().item_spacing = vec2(9., 9.) * scale;
+    egui::ScrollArea::vertical()
+        .id_salt("lobby house rules")
+        .max_height(rect.height())
+        .show(&mut body, |u| {
+            paragraph(u, scale, "After each match", MINT);
+            choices(
+                u,
+                scale,
+                None,
+                &mut settings.room_rotation,
+                &Rotation::CHOICES,
+                |label| format!("Arena rotation, {label}"),
+                look,
+            );
+            paragraph(u, scale, "Mode", MINT);
+            choices(
+                u,
+                scale,
+                None,
+                &mut settings.lan_mode,
+                &[
+                    (Mode::FreeForAll, "Free-for-all"),
+                    (Mode::Teams, "Team Frag"),
+                ],
+                |label| format!("Room mode, {label}"),
+                look,
+            );
+            slider(
+                u,
+                scale,
+                "Bot fill",
+                true,
+                &mut settings.lan_bots,
+                0..=14,
+                1.,
+                |v| bots_label(v, "No bots"),
+                look,
+            );
+            choices(
+                u,
+                scale,
+                Some(("Bot skill", 72.)),
+                &mut settings.difficulty,
+                &[(0, "Rookie"), (1, "Club"), (2, "Pro")],
+                |label| format!("Bot skill, {label}"),
+                look,
+            );
+            paragraph(u, scale, "Twists", MINT);
+            options::twist_toggles(u, scale, settings);
+            if button(
+                u,
+                scale,
+                "Back to standard  ·  Speed kills",
+                settings.house_rules(true),
+            ) {
+                settings.twists = peck_session::Twists::STANDARD;
+                settings.lan_mode = Mode::FreeForAll;
+            }
+        });
 }
 
 /// Where the host page's LAN / Internet chips sit, below the page's base.
