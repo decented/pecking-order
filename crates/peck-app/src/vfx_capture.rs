@@ -696,6 +696,58 @@ fn capture_arenas() -> Result<()> {
     Ok(())
 }
 
+/// The results podium on each match arena, as the results screen frames
+/// it (slid toward the open gap between the panel and the standings),
+/// across the camera's ease in and its swing: `podium-NAME-SECONDS.png`.
+#[test]
+#[ignore = "requires a GPU and PECK_CAPTURE_DIR"]
+fn capture_podium() -> Result<()> {
+    let Ok(dir) = std::env::var("PECK_CAPTURE_DIR") else {
+        println!("Set PECK_CAPTURE_DIR to save the podium views");
+        return Ok(());
+    };
+    let dir = std::path::PathBuf::from(dir);
+    std::fs::create_dir_all(&dir)?;
+    let mut rig = Rig::new()?;
+    let mut settings = Settings {
+        output: 1,
+        ..Settings::default()
+    };
+    crate::ui::GraphicsPreset::High.apply(&mut settings);
+    let mut demo = Exhibition::new();
+    demo.step()?;
+    let lounge = demo.frame().ok_or("a frame")?;
+    let stands: Vec<_> = lounge
+        .others
+        .iter()
+        .take(3)
+        .enumerate()
+        .map(|(i, r)| crate::finale::Stand {
+            id: 1 + i as u64,
+            livery: r.livery,
+            score: 0,
+        })
+        .collect();
+    rig.new.view_shift =
+        crate::ui::backdrop_pan(crate::ui::Page::Results, egui::vec2(W as f32, H as f32));
+    for map in ArenaId::ALL {
+        let mut base = lounge.clone();
+        base.arena.map = map;
+        let site = crate::finale::Site::find(map);
+        let frame = crate::finale::staged(&base, site, &stands);
+        let name = format!("{map:?}").to_lowercase();
+        println!("{name}: site {} facing {:.2}", site.pos, site.azimuth);
+        for clock in [0., 3., 7., 14., 21.] {
+            let shot = crate::finale::orbit(frame.clone(), site, base.tick, clock, false, 1., 1.);
+            let (pixels, _, _) = rig.after_with(&shot.frame, &settings, shot.camera, false)?;
+            image::RgbaImage::from_raw(W, H, pixels)
+                .ok_or("frame size")?
+                .save(dir.join(format!("podium-{name}-{clock:02}.png")))?;
+        }
+    }
+    Ok(())
+}
+
 /// A rider held forward from a spawn until pinned to a wall, in each match
 /// arena and on the Gorge Run drop-in: the saddle view with the eye's lean off
 /// the wall (`wall-NAME-after`) and without it (`wall-NAME-before`). Prints the

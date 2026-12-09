@@ -657,7 +657,7 @@ pub fn vantage(s: &Snapshot, focus: Vec3, offset: Vec3, fov: f32) -> Camera {
 }
 /// Orbit the riders in the frame. The centre is where they stand, so a caller shifts it
 /// across the screen with `Scene::view_shift` rather than by moving the camera.
-fn podium_camera(s: &Snapshot, angle: f32, radius: f32) -> (Vec3, Vec3, f32) {
+pub(crate) fn podium_camera(s: &Snapshot, angle: f32, radius: f32) -> (Vec3, Vec3, f32) {
     let count = s.others.len().max(1) as f32;
     let centre = s
         .others

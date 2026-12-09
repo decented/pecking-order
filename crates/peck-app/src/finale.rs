@@ -473,12 +473,14 @@ fn floor(map: ArenaId, at: Vec3) -> Option<f32> {
 }
 
 impl Site {
-    /// The flattest, clearest spawn point on the map.
+    /// The flattest, clearest spawn point on the map, faced so the podium
+    /// camera's whole swing has open sky above it and a clear view of
+    /// every rider's head: no roof over the shot, no wall across it.
     pub fn find(map: ArenaId) -> Self {
-        let mut best: Option<(f32, Self)> = None;
-        for id in 1..=16 {
-            for life in 0..2 {
-                let pos = Rider::spawn_for(map, id, life).pos;
+        // Every spawn's ground: how open and flat it is.
+        let mut spots: Vec<(f32, Vec3, [f32; 16])> = (1..=16)
+            .flat_map(|id| (0..2).map(move |life| Rider::spawn_for(map, id, life).pos))
+            .map(|pos| {
                 let reach: [f32; 16] = std::array::from_fn(|k| {
                     let a = k as f32 * std::f32::consts::TAU / 16.;
                     let direction = Vec3::new(a.sin(), 0., a.cos()) * 12.;
@@ -493,23 +495,28 @@ impl Site {
                     let probe = pos + Vec3::new(a.sin(), 0., a.cos()) * 2.6;
                     slope = slope.max(floor(map, probe).map_or(9., |y| (y - pos.y).abs()));
                 }
-                let score = mean + worst - slope * 10.;
+                (mean + worst - slope * 10., pos, reach)
+            })
+            .collect();
+        // Then the view from each way of facing the best of them, the
+        // best ground first, until even a perfect view couldn't catch up.
+        spots.sort_by(|a, b| b.0.total_cmp(&a.0));
+        let mut best: Option<(f32, Self)> = None;
+        for (ground, pos, reach) in spots {
+            if best.is_some_and(|(top, _)| ground + VIEW_WORTH <= top) {
+                break;
+            }
+            for k in 0..16 {
+                let wide = reach[k] + 0.5 * (reach[(k + 1) % 16] + reach[(k + 15) % 16]);
+                let site = Self {
+                    pos,
+                    azimuth: k as f32 * std::f32::consts::TAU / 16.,
+                };
+                let view = site.view(map);
+                let score =
+                    ground + 0.25 * wide + 40. * view.sky + 40. * view.sight + 30. * view.backdrop;
                 if best.is_none_or(|(top, _)| score > top) {
-                    let widest = (0..16)
-                        .max_by(|&i, &j| {
-                            let wide = |k: usize| {
-                                reach[k] + 0.5 * (reach[(k + 1) % 16] + reach[(k + 15) % 16])
-                            };
-                            wide(i).total_cmp(&wide(j))
-                        })
-                        .unwrap_or(0);
-                    best = Some((
-                        score,
-                        Self {
-                            pos,
-                            azimuth: widest as f32 * std::f32::consts::TAU / 16.,
-                        },
-                    ));
+                    best = Some((score, site));
                 }
             }
         }
@@ -521,19 +528,182 @@ impl Site {
             |(_, site)| site,
         )
     }
-    /// Podium slots: the winner in front, the others a little behind on either side. They
-    /// face the starting camera, a quarter turn off so the shot reads in three-quarter view.
+    /// How open the podium shot is from here: the share of the slots and
+    /// sampled camera eyes with 20 m of open sky over them, the share of
+    /// eyes that see every rider's head with nothing pulling the camera
+    /// in, and how far the top of the picture sees past the riders.
+    fn view(self, map: ArenaId) -> View {
+        let slots = self.slots(map);
+        let open_sky = |at: Vec3, radius: f32, height: f32| {
+            map.trace(at, Vec3::Y * 20., radius, height).is_none()
+                && blocked(map, at, Vec3::Y * 20.).is_none()
+        };
+        let slots_open = slots
+            .iter()
+            .filter(|(at, _)| open_sky(*at + Vec3::Y * 0.015, RADIUS, HEIGHT))
+            .count();
+        let focus = podium_focus(&slots);
+        let heads = slots.map(|(at, _)| at + Vec3::Y * 1.25);
+        let eyes = podium_eyes(self.azimuth, focus);
+        let (mut sky, mut sight, mut backdrop) = (0, 0, 0.);
+        for &eye in &eyes {
+            if blocked(map, eye, Vec3::Y * 20.).is_none() {
+                sky += 1;
+            }
+            // The top of the picture: how far the eye sees past the riders
+            // there, so a gantry or an arch close behind them doesn't fill it.
+            let ahead = (focus - eye).with_y(0.).normalize_or_zero();
+            let across = Vec3::new(ahead.z, 0., -ahead.x);
+            for (up, side) in [
+                (0.04, -0.2),
+                (0.04, 0.),
+                (0.04, 0.2),
+                (0.14, -0.2),
+                (0.14, 0.),
+                (0.14, 0.2),
+            ] {
+                let ray = (ahead + across * side + Vec3::Y * up).normalize() * BACKDROP_REACH;
+                backdrop += blocked(map, eye, ray).unwrap_or(1.) / 6.;
+            }
+            let arm = map.trace(focus, eye - focus, 0.14, 0.28).is_none();
+            if arm
+                && heads
+                    .iter()
+                    .all(|&head| blocked(map, eye, head - eye).is_none())
+            {
+                sight += 1;
+            }
+        }
+        let share = |n: usize, of: usize| n as f32 / of as f32;
+        View {
+            sky: 0.5 * share(slots_open, slots.len()) + 0.5 * share(sky, eyes.len()),
+            sight: share(sight, eyes.len()),
+            backdrop: backdrop / eyes.len() as f32,
+        }
+    }
+    /// Podium slots: the winner in front, the others a little behind on either side, close
+    /// enough that all three fit the gap between the results panel and the standings. They
+    /// face the middle of the camera's swing, a quarter turn off so the shot reads in
+    /// three-quarter view.
     fn slots(self, map: ArenaId) -> [(Vec3, i16); PODIUM] {
         let toward = Vec3::new(self.azimuth.sin(), 0., self.azimuth.cos());
         let side = Vec3::new(toward.z, 0., -toward.x);
-        let yaw = ((self.azimuth + 0.35) * 10430.378) as i32 as i16;
+        let yaw = ((self.azimuth + SWING_CENTRE + 0.35) * 10430.378) as i32 as i16;
         let place = |across: f32, back: f32| {
             let flat = self.pos + side * across - toward * back;
             let y = floor(map, flat.with_y(self.pos.y)).unwrap_or(self.pos.y);
             (flat.with_y(y + 0.01), yaw)
         };
-        [place(0., 0.), place(-2.0, 1.0), place(2.0, 1.0)]
+        [place(0., 0.), place(-1.6, 1.0), place(1.6, 1.0)]
     }
+}
+
+/// Where along `ray` from `from` (0 to 1) the first thing stands in the
+/// way: the arena's solids, or a tree's crown, which the arena drawing
+/// spreads over each trunk but nothing collides with.
+fn blocked(map: ArenaId, from: Vec3, ray: Vec3) -> Option<f32> {
+    let solid = map.trace(from, ray, 0., 0.).map(|(t, _)| t);
+    map.hulls()
+        .iter()
+        .filter(|h| h.name.starts_with("Tree_trunk"))
+        .filter_map(|h| crown_entry(from, ray, (h.min + h.max) * 0.5))
+        .chain(solid)
+        .reduce(f32::min)
+}
+
+/// A thorn tree's crown, as `stadium` draws one over a trunk centred at
+/// `trunk`: within this reach of the trunk, between these heights.
+const CROWN_REACH: f32 = 6.;
+const CROWN_LOW: f32 = 4.;
+const CROWN_HIGH: f32 = 10.5;
+
+/// Where `ray` from `from` enters the crown over `trunk`, if it does.
+fn crown_entry(from: Vec3, ray: Vec3, trunk: Vec3) -> Option<f32> {
+    let (fx, fz) = (from.x - trunk.x, from.z - trunk.z);
+    let a = ray.x * ray.x + ray.z * ray.z;
+    let c = fx * fx + fz * fz - CROWN_REACH * CROWN_REACH;
+    let (mut t0, mut t1) = if a < 1e-6 {
+        if c > 0. {
+            return None;
+        }
+        (0., 1.)
+    } else {
+        let b = 2. * (fx * ray.x + fz * ray.z);
+        let disc = b * b - 4. * a * c;
+        if disc < 0. {
+            return None;
+        }
+        let root = disc.sqrt();
+        ((-b - root) / (2. * a), (-b + root) / (2. * a))
+    };
+    t0 = t0.max(0.);
+    t1 = t1.min(1.);
+    if ray.y.abs() < 1e-6 {
+        if !(CROWN_LOW..=CROWN_HIGH).contains(&from.y) {
+            return None;
+        }
+    } else {
+        let at = |y: f32| (y - from.y) / ray.y;
+        let (a, b) = (at(CROWN_LOW), at(CROWN_HIGH));
+        t0 = t0.max(a.min(b));
+        t1 = t1.min(a.max(b));
+    }
+    (t0 <= t1).then_some(t0)
+}
+
+/// How open a site's podium shot is, each share 0 to 1.
+#[derive(Clone, Copy, Debug)]
+struct View {
+    sky: f32,
+    sight: f32,
+    backdrop: f32,
+}
+
+/// How far past the riders the top of the podium shot should look.
+const BACKDROP_REACH: f32 = 60.;
+/// The most a site's facing and view add to its ground's score.
+const VIEW_WORTH: f32 = 0.25 * 24. + 40. + 40. + 30.;
+
+/// The podium camera's swing about the site's azimuth: it sways about
+/// `SWING_CENTRE`, `SWING_REACH` either way. Off-centre, the rider on the
+/// standings card's side of the picture stands farther back and nearer
+/// the middle, clear of the card.
+const SWING_CENTRE: f32 = 0.3;
+const SWING_REACH: f32 = 0.25;
+/// The podium camera's distance as it eases in, and settled.
+const ORBIT_FAR: f32 = 17.;
+const ORBIT_NEAR: f32 = 12.5;
+/// The living menu backdrop's orbit, as a share of the podium's.
+const LOUNGE_ZOOM: f32 = 0.8;
+
+/// Where the podium camera looks: over the middle of the riders' feet,
+/// as [`scene`]'s podium camera finds it.
+fn podium_focus(slots: &[(Vec3, i16); PODIUM]) -> Vec3 {
+    slots.iter().fold(Vec3::ZERO, |sum, (at, _)| sum + *at) / PODIUM as f32 + Vec3::Y * 1.25
+}
+
+/// The podium camera's eye at `angle` and `radius` around `focus`.
+fn podium_eye(focus: Vec3, angle: f32, radius: f32) -> Vec3 {
+    focus
+        + Vec3::new(
+            angle.sin() * radius,
+            0.9 + radius * 0.09,
+            angle.cos() * radius,
+        )
+}
+
+/// Eyes along the podium camera's path: both ends and the middle of its
+/// swing, from its far start and where it settles, and the menu
+/// backdrop's nearer orbit.
+fn podium_eyes(azimuth: f32, focus: Vec3) -> Vec<Vec3> {
+    let mut eyes = Vec::new();
+    for swing in [-SWING_REACH, 0., SWING_REACH] {
+        let angle = azimuth + SWING_CENTRE + swing;
+        for radius in [ORBIT_NEAR, ORBIT_FAR, ORBIT_NEAR * LOUNGE_ZOOM] {
+            eyes.push(podium_eye(focus, angle, radius));
+        }
+    }
+    eyes
 }
 
 /// A rider standing on the podium.
@@ -1063,13 +1233,13 @@ impl Finale {
             clock,
             reduced,
             1.,
-            0.8,
+            LOUNGE_ZOOM,
         ))
     }
 }
 
 /// The podium camera at `clock` seconds: a slow swing around the riders, easing in from afar.
-fn orbit(
+pub(crate) fn orbit(
     mut frame: Snapshot,
     site: Site,
     tick: u32,
@@ -1079,11 +1249,11 @@ fn orbit(
     zoom: f32,
 ) -> Shot {
     let (swing, radius) = if reduced {
-        (0.3, 12.5 * zoom)
+        (SWING_CENTRE, ORBIT_NEAR * zoom)
     } else {
         (
-            0.55 * (clock * 0.22).cos(),
-            (17. - 4.5 * ease_out(clock / 3.)) * zoom,
+            SWING_CENTRE + SWING_REACH * (clock * 0.22).cos(),
+            (ORBIT_FAR - (ORBIT_FAR - ORBIT_NEAR) * ease_out(clock / 3.)) * zoom,
         )
     };
     frame.tick = tick + (clock * 60.) as u32;
@@ -1509,16 +1679,81 @@ mod tests {
                     "{map:?} podium under cover at {at}"
                 );
             }
-            // The camera's whole swing sees the winner.
-            let winner = frame.others[0].position() + Vec3::Y * 1.3;
-            for step in 0..=20 {
-                let swing = -0.55 + step as f32 * 0.055;
-                let radius = 7.;
-                let a = site.azimuth + swing;
-                let eye = site.pos + Vec3::new(a.sin() * radius, 2., a.cos() * radius);
-                let clear = !map.occluded(eye, winner);
-                if step == 10 {
-                    assert!(clear, "{map:?} straight-on view is blocked");
+            // Open sky over every rider: no roof over the shot.
+            for rider in &frame.others {
+                let at = rider.position();
+                assert!(
+                    blocked(map, at + Vec3::Y * 0.015, Vec3::Y * 20.).is_none(),
+                    "{map:?} podium slot {at} has cover within 20 m overhead"
+                );
+            }
+        }
+    }
+
+    /// The podium camera, all along its swing and its ease in, shoots
+    /// from under open sky and sees every rider's head: The Coop's shot
+    /// once came from under the pit shed's roof.
+    #[test]
+    fn the_podium_camera_sees_every_rider_under_open_sky_on_every_arena() {
+        for map in ArenaId::ALL {
+            let started = std::time::Instant::now();
+            let site = Site::find(map);
+            println!("{map:?}: podium site found in {:?}", started.elapsed());
+            let mut demo = Exhibition::new();
+            demo.step().unwrap();
+            let mut base = demo.frame().unwrap();
+            base.arena.map = map;
+            let stands: Vec<_> = (0..3)
+                .map(|i| Stand {
+                    id: 1 + i,
+                    livery: 0,
+                    score: 0,
+                })
+                .collect();
+            let frame = staged(&base, site, &stands);
+            let heads: Vec<_> = frame
+                .others
+                .iter()
+                .map(|r| r.position() + Vec3::Y * 1.25)
+                .collect();
+            // The eyes the shot itself takes as its clock runs, and in
+            // reduced motion.
+            let mut eyes = Vec::new();
+            for reduced in [false, true] {
+                for k in 0..=12 {
+                    let shot = orbit(frame.clone(), site, 0, k as f32 * 2.5, reduced, 1., 1.);
+                    let Camera::Podium { angle, radius } = shot.camera else {
+                        panic!("podium camera expected");
+                    };
+                    let swing = angle - site.azimuth;
+                    assert!(swing.abs() <= 0.55 + 1e-4, "{map:?} swing {swing}");
+                    assert!((12.5..=17. + 1e-4).contains(&radius), "{radius}");
+                    let (eye, _, _) = scene::podium_camera(&frame, angle, radius);
+                    eyes.push(scene::graphics(eye));
+                }
+            }
+            assert!(eyes.len() >= 8);
+            let focus = frame
+                .others
+                .iter()
+                .fold(Vec3::ZERO, |sum, r| sum + r.position())
+                / frame.others.len() as f32
+                + Vec3::Y * 1.25;
+            for eye in eyes {
+                // Nothing pulled the camera in: it is as far out as asked.
+                assert!(
+                    eye.distance(focus) > 12.,
+                    "{map:?}: camera pulled in to {eye}"
+                );
+                assert!(
+                    blocked(map, eye, Vec3::Y * 20.).is_none(),
+                    "{map:?}: cover over the camera at {eye}"
+                );
+                for &head in &heads {
+                    assert!(
+                        blocked(map, eye, head - eye).is_none(),
+                        "{map:?}: no sight from {eye} to the rider at {head}"
+                    );
                 }
             }
         }
