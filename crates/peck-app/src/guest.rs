@@ -120,6 +120,15 @@ impl Guest {
         }
     }
 
+    /// Start a tick with the own rider held still: stepping it moves it on.
+    pub fn hold_own(&mut self) {
+        match &mut self.link {
+            Link::Joined(c) => c.view.hold_own(),
+            Link::Local { view, .. } => view.hold_own(),
+            Link::Searching(..) => {}
+        }
+    }
+
     /// The rider id of a player seated in the game on this machine.
     pub fn local_id(&self) -> Option<u64> {
         match &self.link {

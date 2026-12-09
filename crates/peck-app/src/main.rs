@@ -3307,6 +3307,17 @@ impl GameApp {
         let mut training_restart = false;
         while self.accum >= 1. / 60. {
             self.accum -= 1. / 60.;
+            // A tick that doesn't step a view leaves its rider where it is.
+            match &mut self.link {
+                Some(Link::Local(o)) => o.view.hold_own(),
+                Some(Link::Lan {
+                    client: Some(c), ..
+                }) => c.view.hold_own(),
+                _ => {}
+            }
+            for g in &mut self.guests {
+                g.hold_own();
+            }
             let riding = self.riding_input();
             if riding && self.pad_look != glam::Vec2::ZERO {
                 let sensitivity = self.settings.controller_sensitivity;
@@ -3799,6 +3810,22 @@ impl GameApp {
             }
             _ => self.view().and_then(ClientView::frame),
         };
+        // Draw the own rider and the camera between the last two predicted
+        // ticks, by the part of a tick left over. Everything else in `frame`
+        // stays on whole ticks.
+        let tick_fraction = (self.accum * 60.) as f32;
+        let own_shift = match &self.link {
+            Some(Link::Local(_) | Link::Lan { .. })
+                if !matches!(
+                    self.page,
+                    Page::Results | Page::Lap | Page::TargetResults | Page::TrainingDone
+                ) =>
+            {
+                self.view()
+                    .map_or(glam::Vec3::ZERO, |v| v.own_shift_at(tick_fraction))
+            }
+            _ => glam::Vec3::ZERO,
+        };
         if matches!(self.link, Some(Link::Local(_) | Link::Lan { .. }))
             && let Some(frame) = &mut frame
             && frame.own.ack == 0
@@ -4037,11 +4064,20 @@ impl GameApp {
             ),
             _ => None,
         };
+        let shifted_frame = frame
+            .as_ref()
+            .filter(|_| own_shift != glam::Vec3::ZERO)
+            .map(|f| {
+                let mut f = f.clone();
+                f.own.pos += own_shift;
+                f
+            });
+        let drawn_frame = shifted_frame.as_ref().or(frame.as_ref());
         let mut chase_frame = None;
         if (live_chase || finished || fallen)
             && venue.is_none()
             && staged.is_none()
-            && let Some(s) = &frame
+            && let Some(s) = drawn_frame
             && (finished || !s.others.iter().any(|r| r.id == s.id))
         {
             let mut shot = s.clone();
@@ -4146,7 +4182,7 @@ impl GameApp {
                 if venue.is_some() {
                     None
                 } else {
-                    chase_frame.as_ref().or(frame.as_ref())
+                    chase_frame.as_ref().or(drawn_frame)
                 },
                 match &self.link {
                     Some(Link::Playback(v)) => {
@@ -4200,6 +4236,18 @@ impl GameApp {
             for ((g, f), part) in self.guests.iter_mut().zip(&guest_frames).zip(&parts[1..]) {
                 let (Some(f), Some(scene)) = (f, &mut d.scene) else {
                     continue;
+                };
+                let shift = g
+                    .view()
+                    .map_or(glam::Vec3::ZERO, |v| v.own_shift_at(tick_fraction));
+                let shifted;
+                let f = if shift == glam::Vec3::ZERO {
+                    f
+                } else {
+                    let mut moved = f.clone();
+                    moved.own.pos += shift;
+                    shifted = moved;
+                    &shifted
                 };
                 scene.swap_view(&mut g.view);
                 d.viewport = *part;
@@ -4385,6 +4433,7 @@ impl GameApp {
                     pending_scene: self.pending_scene,
                     world_visible: draw_world,
                     recommended_graphics: d.recommended_graphics,
+                    display_cap: d.display_cap(),
                     audio_available: self.sound.is_some(),
                     textures_loading: d.textures_loading(),
                     grid_ticks: self.grid_ticks,
@@ -4779,10 +4828,16 @@ impl ApplicationHandler<AccessibilityEvent> for GameApp {
                 }
                 self.request_redraw();
             }
+            WindowEvent::Moved(_) => {
+                if let Some(d) = &mut self.display {
+                    d.check_monitor();
+                }
+            }
             WindowEvent::Resized(s) => {
                 self.zero_window_size = s.width == 0 || s.height == 0;
                 let drawable = self.drawable();
                 if let Some(d) = &mut self.display {
+                    d.check_monitor();
                     d.resize(s.width, s.height);
                     if drawable {
                         d.window.request_redraw();
@@ -5013,7 +5068,15 @@ impl ApplicationHandler<AccessibilityEvent> for GameApp {
                     2
                 }
             } else {
-                self.settings.cap.clamp(30, 240)
+                let cap = self.settings.cap.clamp(30, 240);
+                match d.refresh_hz() {
+                    // At or above the display's rate, vsync paces the frames
+                    // (the surface presents FIFO). A software timer on top
+                    // would beat against it. The timer stays only as a net,
+                    // a quarter above the refresh rate.
+                    Some(hz) if cap >= hz => hz.saturating_add(hz / 4).max(30),
+                    _ => cap,
+                }
             };
             let interval = std::time::Duration::from_secs_f64(1. / f64::from(cap));
             let mut due = self.last + interval;

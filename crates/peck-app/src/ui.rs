@@ -491,6 +491,10 @@ pub struct Settings {
     pub dynamic: bool,
     pub minimum: f32,
     pub target: u16,
+    /// The frame limit. 0 until the display is known: a fresh profile then
+    /// matches the monitor's refresh rate (see [`Settings::match_display`]).
+    /// Left out of the saved profile while unset, so older builds read 60.
+    #[serde(default, skip_serializing_if = "frame_cap_unset")]
     pub cap: u16,
     pub speed_fov: bool,
     pub master_volume: f32,
@@ -599,7 +603,7 @@ impl Default for Settings {
             dynamic: false,
             minimum: 0.6,
             target: 60,
-            cap: 60,
+            cap: 0,
             speed_fov: true,
             master_volume: 1.,
             music: 0.32,
@@ -636,7 +640,24 @@ impl Default for Settings {
         }
     }
 }
+fn frame_cap_unset(cap: &u16) -> bool {
+    *cap == 0
+}
+/// The frame limit that matches a display refreshing at `refresh_millihertz`:
+/// its rate in whole hertz within the slider's 30–240, or 60 when unknown.
+pub fn display_cap(refresh_millihertz: Option<u32>) -> u16 {
+    refresh_millihertz
+        .filter(|&v| v > 0)
+        .map_or(60, |v| (v.saturating_add(500) / 1000).clamp(30, 240) as u16)
+}
 impl Settings {
+    /// On a fresh profile, set the frame limit to the display's refresh rate.
+    /// A saved limit is kept as it is.
+    pub fn match_display(&mut self, refresh_millihertz: Option<u32>) {
+        if self.cap == 0 {
+            self.cap = display_cap(refresh_millihertz);
+        }
+    }
     /// The local rider name, cleaned, when one is set.
     pub fn local_name(&self) -> Option<String> {
         let name = crate::account::clean(&self.rider_name);
@@ -1439,6 +1460,8 @@ pub struct Menu<'a> {
     pub can_drop_recordings: bool,
     pub world_visible: bool,
     pub recommended_graphics: GraphicsPreset,
+    /// The frame limit that matches this display.
+    pub display_cap: u16,
     pub audio_available: bool,
     pub textures_loading: bool,
     pub grid_ticks: u16,
@@ -2301,6 +2324,7 @@ fn paint_page_body(ui: &mut Ui, m: Menu<'_>) -> Option<Choice> {
                         base,
                         m.settings,
                         m.recommended_graphics,
+                        m.display_cap,
                         m.textures_loading,
                         m.audio_available,
                     ) {
@@ -7059,6 +7083,33 @@ mod race_hud_tests {
     }
 
     #[test]
+    fn a_fresh_profile_matches_the_display_and_a_saved_frame_limit_stays() {
+        let mut fresh = Settings::default();
+        fresh.match_display(Some(144_000));
+        assert_eq!(fresh.cap, 144);
+        // A profile from before this setting existed has no frame limit yet.
+        let mut quiet: Settings = serde_json::from_str(r#"{"master_volume":0.0}"#).unwrap();
+        quiet.match_display(Some(143_856));
+        assert_eq!(quiet.cap, 144);
+        let mut saved: Settings = serde_json::from_str(r#"{"cap":60}"#).unwrap();
+        saved.match_display(Some(144_000));
+        assert_eq!(saved.cap, 60);
+        let mut unknown = Settings::default();
+        unknown.match_display(None);
+        assert_eq!(unknown.cap, 60);
+        assert_eq!(display_cap(Some(59_940)), 60);
+        assert_eq!(display_cap(Some(360_000)), 240);
+        // An unset limit is not saved, so older builds keep their own default.
+        let json = serde_json::to_string(&Settings::default()).unwrap();
+        assert!(!json.contains("\"cap\""));
+        assert!(
+            serde_json::to_string(&fresh)
+                .unwrap()
+                .contains("\"cap\":144")
+        );
+    }
+
+    #[test]
     fn an_existing_profile_keeps_its_graphics_quality_on_upgrade() {
         let previous: Settings =
             serde_json::from_str(r#"{"seen_opening":true,"texture":2,"shadows":0,"scale":0.65}"#)
@@ -8538,6 +8589,7 @@ fn paint_page_with(
                     can_drop_recordings: false,
                     world_visible: true,
                     recommended_graphics: GraphicsPreset::Medium,
+                    display_cap: 60,
                     audio_available: true,
                     textures_loading: false,
                     grid_ticks: 0,

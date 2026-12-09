@@ -54,6 +54,8 @@ pub struct Display {
     pub plans: [egui::TextureHandle; 3],
     pub menu_art: egui::TextureHandle,
     pub recommended_graphics: crate::ui::GraphicsPreset,
+    /// The refresh rate of the monitor the window is on, when known.
+    pub refresh_millihertz: Option<u32>,
     /// The part of the window the next prepared view fills: x, y, width,
     /// height as fractions. The whole window unless split-screen is on.
     pub viewport: [f32; 4],
@@ -135,6 +137,10 @@ impl Display {
             settings.hardware_preset = false;
         }
         crate::crash::set_adapter(&adapter.get_info());
+        let refresh_millihertz = window
+            .current_monitor()
+            .and_then(|screen| screen.refresh_rate_millihertz());
+        settings.match_display(refresh_millihertz);
         let (d, q) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
             memory_hints: MEMORY,
             ..Default::default()
@@ -275,9 +281,27 @@ impl Display {
             portraits,
             plans: plans.try_into().ok().expect("three courses"),
             recommended_graphics,
+            refresh_millihertz,
             viewport: [0., 0., 1., 1.],
             views_drawn: 0,
         })
+    }
+    /// Look again at the monitor the window is on (after a move or resize).
+    pub fn check_monitor(&mut self) {
+        self.refresh_millihertz = self
+            .window
+            .current_monitor()
+            .and_then(|screen| screen.refresh_rate_millihertz());
+    }
+    /// The frame limit that matches the window's monitor.
+    pub fn display_cap(&self) -> u16 {
+        crate::ui::display_cap(self.refresh_millihertz)
+    }
+    /// The monitor's refresh rate in whole hertz, when known.
+    pub fn refresh_hz(&self) -> Option<u16> {
+        self.refresh_millihertz
+            .filter(|&v| v > 0)
+            .map(|v| (v.saturating_add(500) / 1000).min(u32::from(u16::MAX)) as u16)
     }
     pub fn load_scene(&mut self, texture: u8, anisotropy: u16) -> Result<()> {
         let texture = (texture.min(2), anisotropy);
