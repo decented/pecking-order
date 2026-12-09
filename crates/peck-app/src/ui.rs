@@ -1116,6 +1116,28 @@ impl HudLoad {
             d.insert_temp(Self::plates(), HudPlates::default());
         });
     }
+    /// Draw with `draw` and leave the main player's panel count and plates as
+    /// they were: a couch guest's HUD is not the main HUD's budget.
+    pub(crate) fn aside<R>(ctx: &egui::Context, draw: impl FnOnce() -> R) -> R {
+        let kept = ctx.data(|d| {
+            (
+                d.get_temp::<Self>(Self::id()),
+                d.get_temp::<HudPlates>(Self::plates()),
+            )
+        });
+        let out = draw();
+        ctx.data_mut(|d| {
+            d.remove::<Self>(Self::id());
+            d.remove::<HudPlates>(Self::plates());
+            if let Some(load) = kept.0 {
+                d.insert_temp(Self::id(), load);
+            }
+            if let Some(plates) = kept.1 {
+                d.insert_temp(Self::plates(), plates);
+            }
+        });
+        out
+    }
     /// A screen-fixed panel at `rect`.
     pub(crate) fn panel(ctx: &egui::Context, rect: Rect) {
         ctx.data_mut(|d| d.get_temp_mut_or_default::<Self>(Self::id()).panels += 1);
@@ -7152,13 +7174,24 @@ fn feed_name(roster: &[ScoreEntry], id: u64, rider: u8) -> std::borrow::Cow<'sta
 }
 
 /// Recent frags by anyone, plus unseats that involve the viewer, oldest first.
+#[cfg(test)]
 fn feed_entries(records: &[KillRecord], me: u64, tick: u32) -> Vec<&KillRecord> {
+    latest_feed_entries(records, me, tick, FEED_ROWS)
+}
+
+/// [`feed_entries`], at most `most` of the latest.
+fn latest_feed_entries(
+    records: &[KillRecord],
+    me: u64,
+    tick: u32,
+    most: usize,
+) -> Vec<&KillRecord> {
     let mut rows: Vec<_> = records
         .iter()
         .rev()
         .take_while(|r| tick.saturating_sub(r.tick) < FEED_TICKS)
         .filter(|r| r.is_frag() || r.killer == me || r.victim == me)
-        .take(FEED_ROWS)
+        .take(most)
         .collect();
     rows.reverse();
     rows
@@ -7299,7 +7332,27 @@ fn kill_feed(
     roster: &[ScoreEntry],
     awards: &[MedalAward],
 ) -> Rect {
-    let rows = feed_entries(records, me, tick);
+    feed_panel(
+        p,
+        (right, top),
+        (tick, me),
+        (records, roster, awards),
+        FEED_ROWS,
+        egui::Id::new("kill feed"),
+    )
+}
+
+/// [`kill_feed`] of at most `most` rows, announced under `id`: a couch
+/// guest's compact feed.
+fn feed_panel(
+    p: &Panel<'_>,
+    (right, top): (f32, f32),
+    (tick, me): (u32, u64),
+    (records, roster, awards): (&[KillRecord], &[ScoreEntry], &[MedalAward]),
+    most: usize,
+    id: egui::Id,
+) -> Rect {
+    let rows = latest_feed_entries(records, me, tick, most);
     if rows.is_empty() {
         return Rect::NOTHING;
     }
@@ -7449,10 +7502,7 @@ fn kill_feed(
         }
     }
     if let Some(newest) = rows.last() {
-        p.announce(
-            bounds,
-            egui::Id::new("kill feed"),
-            &feed_sentence(newest, roster, awards),
+        p.announce(bounds, id, &feed_sentence(newest, roster, awards),
         );
     }
     bounds
@@ -9520,7 +9570,7 @@ fn capture_menus(
         let lobby_rules = path.to_string_lossy().contains("lobby-host-rules");
         ctx.data_mut(|data| data.insert_temp(egui::Id::new("lobby house rules open"), lobby_rules));
         if let Some(tally) = TEST_TALLY.with(|t| t.borrow().clone()) {
-            ctx.data_mut(|data| data.insert_temp(hurt::tally_id(), tally));
+            ctx.data_mut(|data| data.insert_temp(hurt::tally_id(0), tally));
         }
         for (name, tab) in [
             ("-audio", options::Tab::Audio),

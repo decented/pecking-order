@@ -1,18 +1,31 @@
 //! Split-screen: where each local player's view goes, and the compact HUD
 //! drawn over an extra player's view.
 
+use super::play_hud::{death_recap, joust_warning, lower_the_beak, speed_gauge, wall_wedge_notice};
 use super::*;
 
 /// What an extra local player's HUD shows.
+#[derive(Default)]
 pub struct GuestHud {
     /// 2 to 4.
     pub number: usize,
     pub frame: Option<Snapshot>,
     pub scores: Vec<peck_session::ScoreEntry>,
+    /// The kill feed as this player's game has told it.
+    pub kills: Vec<KillRecord>,
     /// What the guest's controller calls Use, for the Breakaway gadget.
     pub use_key: &'static str,
+    /// How to lower the beak on the guest's controller: "Hold RB".
+    pub peck_verb: String,
     /// This player's Run forward is latched (a toggle or Cruise).
     pub cruise: bool,
+    /// Pinned head-on against a wall: say how to back off.
+    pub wall_wedged: bool,
+    /// The guest's camera: its view-projection and heading.
+    pub matrix: glam::Mat4,
+    pub camera_yaw: i16,
+    /// Reduce combat flashes: the joust warning holds steady.
+    pub calm: bool,
 }
 
 /// The parts of the window for `players` local players, as x, y, width and
@@ -60,14 +73,8 @@ pub fn paint_guests(ui: &mut Ui, parts: &[[f32; 4]], guests: &[GuestHud], large:
     let full = ui.max_rect();
     for (part, hud) in parts.iter().skip(1).zip(guests) {
         let rect = part_rect(full, *part);
-        let painter = ui.painter_at(rect);
         // Each view is small, so its HUD reads a size up from the menus'.
-        guest_hud(
-            &painter,
-            rect,
-            hud,
-            interface_scale(rect.size(), large) * 1.4,
-        );
+        guest_hud(ui, rect, hud, interface_scale(rect.size(), large) * 1.4);
     }
     let painter = ui.painter();
     for part in parts.iter().skip(1) {
@@ -105,85 +112,219 @@ pub fn paint_split_hint(ui: &mut Ui, players: usize) {
         .galley(back.min + vec2(8. * scale, 8. * scale), galley, PAPER);
 }
 
-fn guest_hud(p: &egui::Painter, rect: Rect, hud: &GuestHud, scale: f32) {
+/// A couch guest's HUD over their part `rect` of the window, drawn with the
+/// main HUD's own pieces at `scale`: the speed gauge, the joust warning and
+/// BEAK DOWN, the wall-wedge cue, a two-line kill feed and the death recap.
+/// Corners only: the tag top left, the feed top right, the gauge and health
+/// bottom left, the weapon and score bottom right.
+pub(super) fn guest_hud(ui: &mut Ui, rect: Rect, hud: &GuestHud, scale: f32) {
+    let ctx = ui.ctx().clone();
+    HudLoad::aside(&ctx, || {
+        ui.scope_builder(egui::UiBuilder::new().max_rect(rect), |u| {
+            u.set_clip_rect(rect);
+            let p = Panel {
+                ui: u,
+                origin: rect.min,
+                scale,
+            };
+            guest_panels(&p, rect, hud);
+        });
+    });
+}
+
+fn guest_panels(p: &Panel<'_>, rect: Rect, hud: &GuestHud) {
+    let scale = p.scale;
+    let painter = p.ui.painter().clone();
     let font = |size: f32| FontId::proportional(size * scale);
-    let text = |pos: Pos2, align: Align2, size: f32, text: &str, color: Color32| {
-        p.text(pos, align, text, font(size), color);
-    };
-    let pad = 14. * scale;
-    let tag = format!("P{}", hud.number);
+    let display = |size: f32| FontId::new(size * scale, FontFamily::Name("Display".into()));
+    let (w, h) = (rect.width() / scale, rect.height() / scale);
+    let pad = 14.;
+    let player = hud.number.saturating_sub(1);
     let Some(s) = &hud.frame else {
-        p.rect_filled(rect, 0., INK);
-        text(
+        painter.rect_filled(rect, 0., INK);
+        painter.text(
             rect.center(),
             Align2::CENTER_CENTER,
-            26.,
-            &format!("Player {} joining…", hud.number),
+            format!("Player {} joining…", hud.number),
+            font(26.),
             PAPER,
         );
         return;
     };
-    text(
-        rect.left_top() + vec2(pad, pad),
-        Align2::LEFT_TOP,
-        22.,
-        &tag,
-        MINT,
-    );
+    p.text(pad, pad, 22., &format!("P{}", hud.number), MINT, true);
+    // Kept every frame, alive or not, so the recap has the life's last 3 s.
+    let tally = hurt::tally(p.ui.ctx(), s, player);
     let centre = rect.center();
     let thrown = s.own.kit.foot_ticks > 0;
+    let feed = || {
+        if s.gallery.is_some() || s.practice {
+            return;
+        }
+        let awards = peck_session::medals(&hud.kills, s.id);
+        feed_panel(
+            p,
+            (w - pad, pad),
+            (s.tick, s.id),
+            (&hud.kills, &hud.scores, &awards),
+            2,
+            egui::Id::new(("kill feed", player)),
+        );
+    };
     if let Some(g) = &s.gallery {
-        course_hud(p, rect, g, s, scale);
+        course_hud(&painter, rect, g, s, scale);
     }
     if s.own.dead > 0 {
-        p.rect_filled(rect, 0., Color32::from_rgba_unmultiplied(20, 30, 35, 140));
+        painter.rect_filled(rect, 0., Color32::from_rgba_unmultiplied(20, 30, 35, 140));
+        // Who got you and when you're back, then how you went down.
+        let card = 300_f32.min(w - 2. * pad);
+        let x = (w - card) * 0.5;
+        let y = pad + 30.;
+        let back = p.rect(x, y, card, 64.);
+        painter.rect_filled(back, 2., Color32::from_rgba_unmultiplied(20, 30, 35, 224));
+        let weapon = s.own.hit_by.name();
+        let cause = match s
+            .own
+            .attacker_rider
+            .map(usize::from)
+            .filter(|&r| r < crate::garage::COUNCIL.len())
+        {
+            Some(rider) => match s.eliminated_by {
+                Some(id) => format!("{}  ·  {weapon}", race_name(&hud.scores, id, rider)),
+                None => format!("Rival {}  ·  {weapon}", crate::garage::COUNCIL[rider].name),
+            },
+            None => format!("Eliminated by {weapon}"),
+        };
+        p.fit_text(
+            x + 12.,
+            y + 6.,
+            15.,
+            (&cause, ""),
+            ORANGE,
+            false,
+            card - 24.,
+        );
         let finished = s.outcome.is_some();
-        let line = if finished {
+        let headline = if finished {
             "Match complete".to_owned()
         } else {
-            format!(
-                "Back on the grid in {:.1} s",
-                f32::from(s.own.dead) / peck_session::HZ as f32
-            )
+            format!("Back on the grid in {:.1} s", countdown_seconds(s.own.dead))
         };
-        text(centre, Align2::CENTER_CENTER, 28., &line, PAPER);
-    } else {
-        let r = 9. * scale;
-        let stroke = egui::Stroke::new(2. * scale, PAPER);
-        p.circle_stroke(centre, r, stroke);
-        p.circle_filled(centre, 1.8 * scale, PAPER);
-        if thrown {
-            text(
-                centre + vec2(0., 60. * scale),
-                Align2::CENTER_CENTER,
-                22.,
-                "THROWN · run back and jump into the saddle",
-                ORANGE,
+        p.fit_text(
+            x + 12.,
+            y + 28.,
+            24.,
+            (&headline, ""),
+            PAPER,
+            true,
+            card - 24.,
+        );
+        if !finished && !s.practice && s.gallery.is_none() {
+            death_recap(
+                p,
+                (x, y + 70.),
+                s,
+                (&hud.kills, &hud.scores),
+                &tally,
+                player,
             );
         }
+        feed();
+        return;
     }
-    // Breakaway: the laser's level, the gadget, the EMP and the crates.
-    if s.own.dead == 0 {
-        let aim = peck_session::Input {
-            yaw: s.own.yaw,
-            pitch: s.own.pitch,
-            ..Default::default()
-        }
-        .direction();
-        super::breakaway_hud::overlay(
-            p,
-            rect,
-            scale / 1.4,
-            centre,
-            None,
-            s,
-            aim,
-            hud.use_key,
-            super::breakaway_hud::crate_labels(s, false),
+    // Hits taken: an arc round the sight towards each shooter.
+    let hits = hurt::ledger(p.ui.ctx(), &s.own, s.tick, player);
+    hurt::draw(
+        &painter,
+        &hits,
+        s.tick,
+        hud.camera_yaw,
+        rect,
+        centre,
+        scale,
+        hud.calm,
+    );
+    let ring = egui::Stroke::new(2. * scale, PAPER);
+    painter.circle_stroke(centre, 9. * scale, ring);
+    painter.circle_filled(centre, 1.8 * scale, PAPER);
+    // A plate under the sight: what to do about the joust or the wall.
+    let plate = |offset: f32, line: String, fill: Color32, ink: Color32, face: FontId| {
+        let text = painter.layout_no_wrap(line, face, ink);
+        let back = Rect::from_center_size(
+            centre + vec2(0., offset * scale),
+            text.size() + vec2(14., 5.) * scale,
+        );
+        let back = back.translate(rect.shrink(4. * scale).clamp(back.center()) - back.center());
+        painter.rect_filled(back, 3., fill);
+        painter.galley(back.center() - text.size() * 0.5, text, ink);
+    };
+    if thrown {
+        plate(
+            60.,
+            "THROWN · run back and jump into the saddle".to_owned(),
+            INK.gamma_multiply(0.7),
+            ORANGE,
+            font(18.),
+        );
+    } else if s.couched {
+        plate(
+            44.,
+            "BEAK DOWN".to_owned(),
+            run_hud::CROWN_GOLD,
+            INK,
+            display(15.),
+        );
+    } else if lower_the_beak(s) {
+        plate(
+            44.,
+            format!("{}  ·  Lower the beak", hud.peck_verb),
+            INK.gamma_multiply(0.7),
+            PAPER,
+            font(13.),
         );
     }
-    // Bottom left: grip or health, and speed.
-    let bottom = rect.bottom() - pad;
+    if let Some(cue) = wall_wedge_notice(hud.wall_wedged, "Stick back") {
+        plate(96., cue, INK.gamma_multiply(0.7), ORANGE, font(15.));
+    }
+    // Breakaway: the laser's level, the gadget, the EMP and the crates.
+    let aim = peck_session::Input {
+        yaw: s.own.yaw,
+        pitch: s.own.pitch,
+        ..Default::default()
+    }
+    .direction();
+    super::breakaway_hud::overlay(
+        &painter,
+        rect,
+        scale / 1.4,
+        centre,
+        None,
+        s,
+        aim,
+        hud.use_key,
+        super::breakaway_hud::crate_labels(s, false),
+    );
+    // The joust: a gold arc on the side a lowered beak comes from.
+    let project = |world| {
+        let clip = hud.matrix * crate::scene::graphics(world).extend(1.);
+        (clip.w > 0.001).then(|| {
+            rect.center() + vec2(clip.x * rect.width(), -clip.y * rect.height()) / (2. * clip.w)
+        })
+    };
+    for threat in crate::rider_cues::joust_threats(s).iter().take(2) {
+        joust_warning(
+            &painter,
+            rect,
+            scale,
+            threat,
+            hud.camera_yaw,
+            &project,
+            s.tick,
+            hud.calm,
+        );
+    }
+    // Bottom left: the speed gauge, with health beside it.
+    let primary = s.primary_sight(aim).weapon;
+    speed_gauge(p, h - pad + 20., s, primary, hud.cruise);
     let hp = s.own.hp.max(0);
     let danger = hp <= 25;
     let label = if thrown {
@@ -193,34 +334,23 @@ fn guest_hud(p: &egui::Painter, rect: Rect, hud: &GuestHud, scale: f32) {
     } else {
         format!("{hp} HP")
     };
-    text(
-        pos2(rect.left() + pad, bottom - 26. * scale),
-        Align2::LEFT_BOTTOM,
-        24.,
+    let left = 196. + 8.;
+    p.text(
+        left,
+        h - pad - 46.,
+        22.,
         &label,
         if danger { ORANGE } else { PAPER },
+        true,
     );
-    let bar = Rect::from_min_size(
-        pos2(rect.left() + pad, bottom - 18. * scale),
-        vec2(150. * scale, 7. * scale),
-    );
-    p.rect_filled(bar, 2., Color32::from_rgba_unmultiplied(20, 30, 35, 200));
+    let bar = p.rect(left, h - pad - 14., 96., 7.);
+    painter.rect_filled(bar, 2., Color32::from_rgba_unmultiplied(20, 30, 35, 200));
     let mut fill = bar;
     fill.set_width(bar.width() * (f32::from(hp) / 100.).clamp(0., 1.));
-    p.rect_filled(fill, 2., if danger { ORANGE } else { MINT });
-    text(
-        pos2(rect.left() + pad, bottom),
-        Align2::LEFT_BOTTOM,
-        15.,
-        &if hud.cruise && s.own.kit.foot_ticks == 0 {
-            format!("{:.0} m/s · CRUISE", s.own.speed())
-        } else {
-            format!("{:.0} m/s", s.own.speed())
-        },
-        PAPER,
-    );
+    painter.rect_filled(fill, 2., if danger { ORANGE } else { MINT });
     // Bottom right: weapon, score and place.
-    let right = rect.right() - pad;
+    let right = rect.right() - pad * scale;
+    let bottom = rect.bottom() - pad * scale;
     let kit = &s.own.kit;
     let weapon = match kit.selected {
         0 => "Laser eyes".to_owned(),
@@ -232,13 +362,14 @@ fn guest_hud(p: &egui::Painter, rect: Rect, hud: &GuestHud, scale: f32) {
                 format!("{} · {}", slot.weapon.name(), slot.ammo)
             }),
     };
-    text(
+    painter.text(
         pos2(right, bottom),
         Align2::RIGHT_BOTTOM,
-        15.,
-        &weapon,
+        weapon,
+        font(15.),
         PAPER,
     );
+    feed();
     if s.gallery.is_some() {
         return;
     }
@@ -251,11 +382,11 @@ fn guest_hud(p: &egui::Painter, rect: Rect, hud: &GuestHud, scale: f32) {
             place_ordinal((i + 1).min(255) as u8),
             ranked.len()
         );
-        text(
+        painter.text(
             pos2(right, bottom - 22. * scale),
             Align2::RIGHT_BOTTOM,
-            22.,
-            &line,
+            line,
+            display(20.),
             PAPER,
         );
     }

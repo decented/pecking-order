@@ -24,7 +24,7 @@ fn riding_hud(p: Panel<'_>, screen: Rect, scale: f32, m: Menu<'_>) -> Option<Cho
         let (w, h) = (screen.width() / scale, screen.height() / scale);
         roster::connection_glyph(&p, w - 290., h - 24., link);
     }
-    let tally = hurt::tally(p.ui.ctx(), &s.own, s.tick);
+    let tally = hurt::tally(p.ui.ctx(), s, 0);
     if s.own.dead > 0 {
         let w = screen.width() / scale;
         let x = w * 0.5 - 150.;
@@ -86,7 +86,7 @@ fn riding_hud(p: Panel<'_>, screen: Rect, scale: f32, m: Menu<'_>) -> Option<Cho
         // How you went down, and what to try next: not once the match is
         // over, nor over the standings.
         let card = if finish.is_none() && !s.practice && !m.scoreboard {
-            death_recap(&p, (x, y + panel_h + 6.), s, &m, &tally)
+            death_recap(&p, (x, y + panel_h + 6.), s, (m.kills, m.roster), &tally, 0)
         } else {
             Rect::NOTHING
         };
@@ -252,25 +252,7 @@ fn riding_hud(p: Panel<'_>, screen: Rect, scale: f32, m: Menu<'_>) -> Option<Cho
         }
     }
     // The joust (v48): riding at a rival ahead, a reminder of the beak.
-    let (x, z) = (f32::from(s.own.yaw) / 10430.378).sin_cos();
-    let nose = glam::Vec3::new(x, 0., z);
-    // From v58 the joust is on under kills too, where it kills at a gallop.
-    let joust_rules = s.twists.joust_at(s.version) && !s.practice;
-    let joust_from = if s.twists.joust_kills(s.version) {
-        peck_session::JOUST_KILL_SPEED
-    } else {
-        peck_session::SpeedBand::TROT + 2.
-    };
-    let rival_ahead = s.others.iter().any(|o| {
-        let gap = (o.position() - s.own.pos).with_y(0.);
-        o.mounted && gap.length() < 25. && nose.dot(gap.normalize_or_zero()) > 0.85
-    });
-    if joust_rules
-        && !s.couched
-        && s.own.kit.foot_ticks == 0
-        && s.own.speed() >= joust_from
-        && rival_ahead
-    {
+    if lower_the_beak(s) {
         let hint = format!(
             "{}  ·  Lower the beak",
             m.settings
@@ -953,110 +935,7 @@ fn riding_hud(p: Panel<'_>, screen: Rect, scale: f32, m: Menu<'_>) -> Option<Cho
     }
     let kit = s.own.kit;
     let armed = kit.handheld();
-    panel(&p, 20., h - 88., 176., 68.);
-    // The gauge names the speed band rivals read from your bird's eyes.
-    let band = peck_session::SpeedBand::of(s.own.speed());
-    let (movement, shade) = if s.own.belly_sliding() {
-        ("SLIDING", MINT)
-    } else if s.own.crouched && s.own.grounded {
-        ("CROUCHED", MINT)
-    } else if s.own.kit.foot_ticks > 0 || band == peck_session::SpeedBand::Walk {
-        ("WALK", MINT)
-    } else {
-        (band.name(), band_shade(band))
-    };
-    p.text(32., h - 82., 13., movement, shade, true);
-    let power = if let Some(damage) = gauge_damage(s, primary) {
-        damage
-    } else if primary == Weapon::Peck {
-        "PECK".into()
-    } else if let Some(speed) = armed.projectile_speed() {
-        let direction = peck_session::Input {
-            yaw: s.own.yaw,
-            pitch: s.own.pitch,
-            ..Default::default()
-        }
-        .direction();
-        let launch = (s.own.vel + direction * speed).length();
-        format!("SHOT  {launch:.0} m/s")
-    } else if armed == peck_session::Weapon::Zap {
-        format!(
-            "CHARGE  {:.1} s",
-            f32::from(peck_session::Balance::at(s.version).charge_ticks(s.own.laser_power())) / 60.
-        )
-    } else if kit.foot_ticks > 0 {
-        "ON FOOT".into()
-    } else if s.breakaway.is_some() {
-        // Breakaway below a trot: nothing fires.
-        "RUN TO FIRE".into()
-    } else {
-        format!("LASER  {} DMG", s.own.laser_damage())
-    };
-    // One number: the damage a hit lands now, in the colour of your band
-    // under speed kills, where it grows with speed.
-    let power_shade = if speed_hits(s) && band != peck_session::SpeedBand::Walk {
-        band_shade(band)
-    } else {
-        ORANGE
-    };
-    p.text(94., h - 82., 13., &power, power_shade, true);
-    p.text(
-        31.,
-        h - 69.,
-        36.,
-        &format!("{:.1}", s.own.speed()),
-        PAPER,
-        true,
-    );
-    p.text(112., h - 52., 13., "m/s", PAPER, false);
-    // Run forward latched (a toggle or Cruise, Accessibility).
-    if m.cruise && s.own.kit.foot_ticks == 0 {
-        let tag = p.rect(140., h - 54., 48., 16.);
-        p.ui.painter().rect_filled(tag, 2., MINT);
-        p.text_mid(145., h - 46., 12., "CRUISE", INK, true);
-    }
-    // The slipstream (v58): riding a rival's wake lifts your top speed.
-    if crate::rider_cues::drafting(s) {
-        let pulse = 0.8 + 0.2 * (s.tick as f32 * 0.3).sin();
-        let chip = p.rect(20., h - 114., 120., 22.);
-        p.ui.painter().rect_filled(chip, 3., MINT.gamma_multiply(pulse));
-        p.text(30., h - 111., 15., "SLIPSTREAM", INK, true);
-    }
-    if s.own.kit.foot_ticks == 0 {
-        let rail = p.rect(31., h - 32., 127., 5.);
-        p.ui.painter().rect_filled(rail, 1., Color32::from_gray(77));
-        let speed = s.own.speed();
-        use peck_session::SpeedBand;
-        for (low, high, shade) in [
-            (0., SpeedBand::TROT, PAPER),
-            (
-                SpeedBand::TROT,
-                SpeedBand::GALLOP,
-                band_shade(SpeedBand::Trot),
-            ),
-            (
-                SpeedBand::GALLOP,
-                SpeedBand::REDLINE,
-                band_shade(SpeedBand::Gallop),
-            ),
-            (
-                SpeedBand::REDLINE,
-                peck_session::MAX_RIDE_SPEED,
-                band_shade(SpeedBand::Redline),
-            ),
-        ] {
-            if speed > low {
-                let start = rail.left() + rail.width() * low / peck_session::MAX_RIDE_SPEED;
-                let end =
-                    rail.left() + rail.width() * speed.min(high) / peck_session::MAX_RIDE_SPEED;
-                p.ui.painter().rect_filled(
-                    Rect::from_min_max(pos2(start, rail.top()), pos2(end, rail.bottom())),
-                    0.,
-                    shade,
-                );
-            }
-        }
-    }
+    speed_gauge(&p, h, s, primary, m.cruise);
     let weapon = if kit.selected > 0 {
         let ammo = kit.slots[(kit.selected - 1) as usize].ammo;
         format!(
@@ -1401,7 +1280,7 @@ fn riding_hud(p: Panel<'_>, screen: Rect, scale: f32, m: Menu<'_>) -> Option<Cho
             }
         }
     }
-    let hits = hurt::ledger(p.ui.ctx(), &s.own, s.tick);
+    let hits = hurt::ledger(p.ui.ctx(), &s.own, s.tick, 0);
     hurt::draw(
         p.ui.painter(),
         &hits,
@@ -1569,28 +1448,169 @@ fn riding_hud(p: Panel<'_>, screen: Rect, scale: f32, m: Menu<'_>) -> Option<Cho
     return None;
 }
 
+/// The speed gauge at the bottom left of a view `h` panel units tall: the
+/// speed band, the damage a hit of `primary` lands now, the speed and its
+/// rail, CRUISE when Run forward is latched, and the slipstream chip above.
+/// Shared by the main player's HUD and a couch guest's.
+pub(super) fn speed_gauge(p: &Panel<'_>, h: f32, s: &Snapshot, primary: Weapon, cruise: bool) {
+    let rect = p.rect(20., h - 88., 176., 68.);
+    HudLoad::panel(p.ui.ctx(), rect);
+    p.ui.painter()
+        .rect_filled(rect, 2., Color32::from_rgba_unmultiplied(20, 30, 35, 224));
+    let kit = s.own.kit;
+    let armed = kit.handheld();
+    // The gauge names the speed band rivals read from your bird's eyes.
+    let band = peck_session::SpeedBand::of(s.own.speed());
+    let (movement, shade) = if s.own.belly_sliding() {
+        ("SLIDING", MINT)
+    } else if s.own.crouched && s.own.grounded {
+        ("CROUCHED", MINT)
+    } else if s.own.kit.foot_ticks > 0 || band == peck_session::SpeedBand::Walk {
+        ("WALK", MINT)
+    } else {
+        (band.name(), band_shade(band))
+    };
+    p.text(32., h - 82., 13., movement, shade, true);
+    let power = if let Some(damage) = gauge_damage(s, primary) {
+        damage
+    } else if primary == Weapon::Peck {
+        "PECK".into()
+    } else if let Some(speed) = armed.projectile_speed() {
+        let direction = peck_session::Input {
+            yaw: s.own.yaw,
+            pitch: s.own.pitch,
+            ..Default::default()
+        }
+        .direction();
+        let launch = (s.own.vel + direction * speed).length();
+        format!("SHOT  {launch:.0} m/s")
+    } else if armed == peck_session::Weapon::Zap {
+        format!(
+            "CHARGE  {:.1} s",
+            f32::from(peck_session::Balance::at(s.version).charge_ticks(s.own.laser_power())) / 60.
+        )
+    } else if kit.foot_ticks > 0 {
+        "ON FOOT".into()
+    } else if s.breakaway.is_some() {
+        // Breakaway below a trot: nothing fires.
+        "RUN TO FIRE".into()
+    } else {
+        format!("LASER  {} DMG", s.own.laser_damage())
+    };
+    // One number: the damage a hit lands now, in the colour of your band
+    // under speed kills, where it grows with speed.
+    let power_shade = if speed_hits(s) && band != peck_session::SpeedBand::Walk {
+        band_shade(band)
+    } else {
+        ORANGE
+    };
+    p.text(94., h - 82., 13., &power, power_shade, true);
+    p.text(
+        31.,
+        h - 69.,
+        36.,
+        &format!("{:.1}", s.own.speed()),
+        PAPER,
+        true,
+    );
+    p.text(112., h - 52., 13., "m/s", PAPER, false);
+    // Run forward latched (a toggle or Cruise, Accessibility).
+    if cruise && s.own.kit.foot_ticks == 0 {
+        let tag = p.rect(140., h - 54., 48., 16.);
+        p.ui.painter().rect_filled(tag, 2., MINT);
+        p.text_mid(145., h - 46., 12., "CRUISE", INK, true);
+    }
+    // The slipstream (v58): riding a rival's wake lifts your top speed.
+    if crate::rider_cues::drafting(s) {
+        let pulse = 0.8 + 0.2 * (s.tick as f32 * 0.3).sin();
+        let chip = p.rect(20., h - 114., 120., 22.);
+        p.ui.painter()
+            .rect_filled(chip, 3., MINT.gamma_multiply(pulse));
+        p.text(30., h - 111., 15., "SLIPSTREAM", INK, true);
+    }
+    if s.own.kit.foot_ticks == 0 {
+        let rail = p.rect(31., h - 32., 127., 5.);
+        p.ui.painter().rect_filled(rail, 1., Color32::from_gray(77));
+        let speed = s.own.speed();
+        use peck_session::SpeedBand;
+        for (low, high, shade) in [
+            (0., SpeedBand::TROT, PAPER),
+            (
+                SpeedBand::TROT,
+                SpeedBand::GALLOP,
+                band_shade(SpeedBand::Trot),
+            ),
+            (
+                SpeedBand::GALLOP,
+                SpeedBand::REDLINE,
+                band_shade(SpeedBand::Gallop),
+            ),
+            (
+                SpeedBand::REDLINE,
+                peck_session::MAX_RIDE_SPEED,
+                band_shade(SpeedBand::Redline),
+            ),
+        ] {
+            if speed > low {
+                let start = rail.left() + rail.width() * low / peck_session::MAX_RIDE_SPEED;
+                let end =
+                    rail.left() + rail.width() * speed.min(high) / peck_session::MAX_RIDE_SPEED;
+                p.ui.painter().rect_filled(
+                    Rect::from_min_max(pos2(start, rail.top()), pos2(end, rail.bottom())),
+                    0.,
+                    shade,
+                );
+            }
+        }
+    }
+}
+
+/// The joust (v48): riding fast enough at a mounted rival close ahead with
+/// the beak still up, so the HUD reminds the rider to lower it.
+pub(super) fn lower_the_beak(s: &Snapshot) -> bool {
+    let (x, z) = (f32::from(s.own.yaw) / 10430.378).sin_cos();
+    let nose = glam::Vec3::new(x, 0., z);
+    // From v58 the joust is on under kills too, where it kills at a gallop.
+    let joust_rules = s.twists.joust_at(s.version) && !s.practice;
+    let joust_from = if s.twists.joust_kills(s.version) {
+        peck_session::JOUST_KILL_SPEED
+    } else {
+        peck_session::SpeedBand::TROT + 2.
+    };
+    let rival_ahead = s.others.iter().any(|o| {
+        let gap = (o.position() - s.own.pos).with_y(0.);
+        o.mounted && gap.length() < 25. && nose.dot(gap.normalize_or_zero()) > 0.85
+    });
+    joust_rules
+        && !s.couched
+        && s.own.kit.foot_ticks == 0
+        && s.own.speed() >= joust_from
+        && rival_ahead
+}
+
 /// Pinned head-on against a wall: under run to fire a stopped rider can't
 /// shoot, so say how to get out. Holding back (`back_key`) reverses the bird.
-fn wall_wedge_notice(wedged: bool, back_key: &str) -> Option<String> {
+pub(super) fn wall_wedge_notice(wedged: bool, back_key: &str) -> Option<String> {
     wedged.then(|| format!("{back_key} · Back off the wall"))
 }
 
 /// The death recap card under the "eliminated by" panel, its top left at
 /// `(x, y)`: the killer, their weapon, speed and range; your speed; the
-/// damage of the last 3 s by who dealt it; and one tip. Returns its rect.
-fn death_recap(
+/// damage of the last 3 s by who dealt it; and one tip. `player` is the
+/// local player (0 the main one) it is for. Returns its rect.
+pub(super) fn death_recap(
     p: &Panel<'_>,
     (x, y): (f32, f32),
     s: &Snapshot,
-    m: &Menu<'_>,
+    (kills, roster): (&[KillRecord], &[ScoreEntry]),
     tally: &hurt::Tally,
+    player: usize,
 ) -> Rect {
     const W: f32 = 300.;
     let down = tally.down_at.unwrap_or(s.tick);
     // The feed's record of this death: the latest naming you, from about
     // when you went down.
-    let record = m
-        .kills
+    let record = kills
         .iter()
         .rev()
         .find(|r| r.victim == s.id && r.tick <= s.tick && r.tick + 30 >= down);
@@ -1600,15 +1620,25 @@ fn death_recap(
         .or(s.own.attacker_rider)
         .map(usize::from)
         .filter(|&c| c < council.len());
-    let killer = match (record, killer_character) {
-        (Some(r), Some(c)) => race_name(m.roster, r.killer, c).into_owned(),
+    let killer_id = record.map(|r| r.killer).or(s.eliminated_by);
+    let killer = match (killer_id, killer_character) {
+        (Some(id), Some(c)) => race_name(roster, id, c).into_owned(),
         (None, Some(c)) => council[c].name.to_string(),
         _ => "The arena".to_owned(),
     };
-    let name = |attacker: Option<u8>| match attacker.map(usize::from) {
-        Some(c) if Some(c) == killer_character => killer.clone(),
-        Some(c) if c < council.len() => council[c].name.to_string(),
-        _ => "Splash or fall".to_owned(),
+    // Each row by the rider who dealt it: two riders may share a character.
+    let name = |source: &hurt::Source| match (
+        source
+            .attacker
+            .map(usize::from)
+            .filter(|&c| c < council.len()),
+        source.attacker_id,
+    ) {
+        (Some(_), Some(id)) if Some(id) == killer_id => killer.clone(),
+        (Some(c), Some(id)) => race_name(roster, id, c).into_owned(),
+        (Some(c), None) if Some(c) == killer_character => killer.clone(),
+        (Some(c), None) => council[c].name.to_string(),
+        (None, _) => "Splash or fall".to_owned(),
     };
     let sources = tally.sources();
     let recap = hurt::recap(
@@ -1648,7 +1678,7 @@ fn death_recap(
     }
     said.push(' ');
     said.push_str(recap.tip);
-    p.accessible_label(rect, egui::Id::new("death recap"), &said);
+    p.accessible_label(rect, egui::Id::new(("death recap", player)), &said);
     rect
 }
 
@@ -1752,7 +1782,7 @@ pub(crate) fn joust_arc_angle(threat: &crate::rider_cues::JoustThreat, camera_ya
     f32::from(bearing.wrapping_sub(camera_yaw)) * std::f32::consts::PI / 32768.
 }
 
-fn joust_warning(
+pub(super) fn joust_warning(
     painter: &egui::Painter,
     screen: Rect,
     scale: f32,
