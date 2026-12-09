@@ -452,6 +452,9 @@ struct GameApp {
     guests: Vec<guest::Guest>,
     /// Each couch guest's controls sheet, by slot, while open.
     guest_sheets: [Option<ui::GuestSheet>; MAX_GUESTS],
+    /// When a couch rider last joined mid-match to wait for the next one:
+    /// player 1's part says so for a few seconds.
+    couch_note: Option<Instant>,
     /// How this window reached its LAN room, so extra players can follow.
     lan_door: Option<guest::Door>,
     /// The room this window last joined as a guest, and the key it used.
@@ -676,6 +679,7 @@ impl GameApp {
             rumble: Default::default(),
             guests: Vec::new(),
             guest_sheets: Default::default(),
+            couch_note: None,
             lan_door: None,
             last_room: None,
             rejoin: None,
@@ -2748,22 +2752,57 @@ impl GameApp {
 
     /// QA: PECK_QA_GUEST=1 seats one padless rider beside player 1 on a
     /// course or in an offline arena match, for headless checks.
+    /// PECK_QA_GUEST=late waits until the match is five seconds under way,
+    /// so the rider joins the way a pad's Y does mid-match.
     fn qa_couch_guest(&mut self) -> Result<()> {
+        let late = std::env::var_os("PECK_QA_GUEST").is_some_and(|v| v == "late");
+        let under_way = match &self.link {
+            Some(Link::Local(o)) => self.grid_ticks == 0 && o.runner.game.tick_no > 5 * HZ,
+            _ => false,
+        };
         if self.couch_game()
             && matches!(self.page, Page::Play | Page::Pause)
             && self.guests.is_empty()
             && std::env::var_os("PECK_QA_GUEST").is_some()
+            && (!late || under_way)
         {
-            self.guests.push(guest::Guest::join(
-                &data_dir(),
-                None,
-                &guest::Door::Local(2),
-                self.settings.livery,
-                2,
-            )?);
-            self.seat_couch()?;
+            self.join_couch(None)?;
         }
         Ok(())
+    }
+
+    /// A spare pad's Y (`pad`; `None` for a padless QA rider) in a couch
+    /// game or on a page that starts one: the next free rider, 2 to 4,
+    /// sits beside player 1. False when the screen is full.
+    fn join_couch(&mut self, pad: Option<gilrs::GamepadId>) -> Result<bool> {
+        let menu = !matches!(self.page, Page::Play | Page::Pause);
+        let free = (2..=1 + MAX_GUESTS as u64)
+            .find(|n| self.guests.iter().all(|g| g.local_id() != Some(*n)));
+        let Some(n) = free.filter(|_| self.guests.len() < MAX_GUESTS) else {
+            self.status = format!("Up to {} players can share this screen.", MAX_GUESTS + 1);
+            return Ok(false);
+        };
+        let number = self.guests.len() + 2;
+        let guest = guest::Guest::join(
+            &data_dir(),
+            pad,
+            &guest::Door::Local(n),
+            self.settings.livery,
+            number,
+        )?;
+        if let (Some(gamepad), Some(id)) = (&mut self.gamepad, pad) {
+            gamepad.claim(id);
+        }
+        self.guests.push(guest);
+        if menu {
+            self.status = format!("Player {number} joined: they ride in your next match.");
+        } else {
+            // Riding: the new rider's part and player 1's note say it (the
+            // status line would land on Pause's Rider controls).
+            self.status.clear();
+            self.seat_couch()?;
+        }
+        Ok(true)
     }
 
     /// A game on this machine that couch riders can share: a course, or an
@@ -2792,23 +2831,42 @@ impl GameApp {
         }
     }
 
-    /// Seat the couch riders not yet in the game on this machine, and start
-    /// over so everyone sets off together. On a menu they wait for the next.
-    fn seat_couch(&mut self) -> Result<()> {
+    /// Seat the couch riders not yet in the game on this machine. A course
+    /// run, or an arena match still on the grid, starts over so everyone
+    /// sets off together. An arena match under way goes on: player 1 keeps
+    /// their frags, the clock and the recording, and the new riders wait
+    /// for the next match (Rematch, Next Ride, or Restart match in Pause).
+    /// True when someone waits.
+    fn seat_couch(&mut self) -> Result<bool> {
         if !self.couch_game() {
-            return Ok(());
+            return Ok(false);
         }
         if self.mode.is_course() {
+            // A run is short and a retry cheap: courses start over at once.
             if let Some(Link::Local(o)) = &mut self.link {
                 for rider in self.guests.iter().filter_map(guest::Guest::local_id) {
                     o.join(rider)?;
                 }
             }
-            self.choose_quietly(Choice::RetryCourse)
-        } else {
+            self.choose_quietly(Choice::RetryCourse)?;
+            Ok(false)
+        } else if self.grid_ticks > 0 {
             // A new match with them seated, a bot fewer for each.
-            self.choose_quietly(Choice::Bots)
+            self.choose_quietly(Choice::Bots)?;
+            Ok(false)
+        } else {
+            let waiting = !self.couch_waiting().is_empty();
+            if waiting {
+                self.couch_note = Some(Instant::now());
+            }
+            Ok(waiting)
         }
+    }
+
+    /// Couch riders (their numbers, 2 to 4) who joined an arena match
+    /// under way: on this screen, not yet in the game, riding from the next.
+    fn couch_waiting(&self) -> Vec<usize> {
+        couch_waiting_in(&self.link, self.mode, &self.guests)
     }
 
     /// A pad button pressed while the Controls page listens for `action`'s.
@@ -3085,23 +3143,15 @@ impl GameApp {
                 2,
             )?);
         }
-        let mut seated = false;
         for id in join {
-            let door = if couch {
+            if couch {
                 // Riders 2 to 4, beside player 1 in the game on this machine.
-                let free = (2..=1 + MAX_GUESTS as u64)
-                    .find(|n| self.guests.iter().all(|g| g.local_id() != Some(*n)));
-                match free {
-                    Some(n) => guest::Door::Local(n),
-                    None => {
-                        self.status =
-                            format!("Up to {} players can share this screen.", MAX_GUESTS + 1);
-                        break;
-                    }
+                if !self.join_couch(Some(id))? {
+                    break;
                 }
-            } else if let Some(door) = self.lan_door.clone() {
-                door
-            } else {
+                continue;
+            }
+            let Some(door) = self.lan_door.clone() else {
                 break;
             };
             if self.guests.len() >= MAX_GUESTS {
@@ -3119,19 +3169,8 @@ impl GameApp {
                 self.clear_pad_controls();
                 self.settings.controller_active = false;
             }
-            seated |= guest.local_id().is_some();
             self.guests.push(guest);
-            self.status = if menu {
-                format!("Player {number} joined: they ride in your next match.")
-            } else {
-                format!("Player {number} joined.")
-            };
-        }
-        if seated && !menu {
-            // Everyone sets off together.
-            let status = std::mem::take(&mut self.status);
-            self.seat_couch()?;
-            self.status = status;
+            self.status = format!("Player {number} joined.");
         }
         Ok(())
     }
@@ -4977,6 +5016,8 @@ impl GameApp {
             scene.view_shift = staged.as_ref().map_or(0., |shot| shot.shift * pan);
         }
         // Split-screen: each local player gets a part of the window while riding.
+        // A rider who joined mid-match has a part too, saying when they ride.
+        let waiting = couch_waiting_in(&self.link, self.mode, &self.guests);
         let guest_frames: Vec<Option<Snapshot>> = self
             .guests
             .iter()
@@ -4996,7 +5037,7 @@ impl GameApp {
             && staged.is_none()
             && venue.is_none()
             && couch_live
-            && guest_frames.iter().any(Option::is_some);
+            && (guest_frames.iter().any(Option::is_some) || !waiting.is_empty());
         let parts = if split {
             ui::split_parts(1 + self.guests.len())
         } else {
@@ -5198,6 +5239,7 @@ impl GameApp {
                 .enumerate()
                 .map(|(i, (g, frame))| ui::GuestHud {
                     number: i + 2,
+                    waiting: waiting.contains(&(i + 2)),
                     wall_wedged: g.wall_wedged(
                         frame.as_ref().filter(|_| page == Page::Play),
                         grid_ticks == 0,
@@ -5230,6 +5272,15 @@ impl GameApp {
         } else {
             Vec::new()
         };
+        // Player 1's word on a rider who joined mid-match, for a few seconds.
+        let couch_note = self
+            .couch_note
+            .map(|at| at.elapsed().as_secs_f32())
+            .filter(|_| split && self.page == Page::Play && !waiting.is_empty())
+            .and_then(|age| {
+                let fade = ui::couch_note_fade(age, self.settings.accessibility.reduce_motion)?;
+                Some((ui::couch_note_line(&waiting), fade))
+            });
         let lobby_players =
             (self.page == Page::Waiting && self.lan_door.is_some()).then(|| 1 + self.guests.len());
         let hosted_online = match &self.link {
@@ -5419,6 +5470,9 @@ impl GameApp {
             );
             if split {
                 ui::paint_guests(u, &parts, &guest_huds, large_hud);
+                if let Some((line, fade)) = &couch_note {
+                    ui::paint_couch_note(u, parts[0], line, large_hud, *fade);
+                }
             }
             if let Some(players) = lobby_players {
                 ui::paint_split_hint(u, players);
@@ -6139,7 +6193,33 @@ fn help_text() -> String {
     out
 }
 
-fn main() -> Result<()> {
+/// A launch argument the game can't use: printed as a plain line, and the
+/// process exits with status 2.
+#[derive(Debug)]
+struct Usage(String);
+impl std::fmt::Display for Usage {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+impl std::error::Error for Usage {}
+fn usage(line: impl Into<String>) -> Box<dyn std::error::Error + Send + Sync> {
+    Box::new(Usage(line.into()))
+}
+
+/// An error leaves one plain `Error: …` line on stderr: status 2 for a bad
+/// launch argument, 1 for anything else.
+fn main() -> std::process::ExitCode {
+    match launch() {
+        Ok(()) => std::process::ExitCode::SUCCESS,
+        Err(e) => {
+            eprintln!("Error: {e}");
+            std::process::ExitCode::from(if e.is::<Usage>() { 2 } else { 1 })
+        }
+    }
+}
+
+fn launch() -> Result<()> {
     // Help and the version touch nothing: no data folder, no crash hook.
     match std::env::args().nth(1).as_deref() {
         Some("-h" | "--help") => {
@@ -6161,7 +6241,9 @@ fn main() -> Result<()> {
     let mut launch = std::env::args_os().skip(1);
     if launch.next().is_some_and(|arg| arg == "--replay") {
         if launch.next().is_none() || launch.next().is_some() {
-            return Err("Provide one recording path for --replay. See --help.".into());
+            return Err(usage(
+                "Provide one recording path for --replay. See --help.",
+            ));
         }
         return run_desktop();
     }
@@ -6170,7 +6252,10 @@ fn main() -> Result<()> {
         let mut options = args.iter().skip(2).peekable();
         let mut seconds = 600;
         if let Some(value) = options.next_if(|arg| !arg.starts_with("--")) {
-            seconds = value.parse::<u32>()?.clamp(1, 600);
+            seconds = value
+                .parse::<u32>()
+                .map_err(|_| usage(format!("Benchmark seconds must be a number, not {value}.")))?
+                .clamp(1, 600);
         }
         let mut bots = 8;
         let mut map = ArenaId::default();
@@ -6182,22 +6267,26 @@ fn main() -> Result<()> {
         let mut software = false;
         while let Some(option) = options.next() {
             match option.as_str() {
-                "--arena" => map = options.next().ok_or("Missing arena name")?.parse()?,
+                "--arena" => {
+                    let name = options.next().ok_or_else(|| usage("Missing arena name."))?;
+                    map = name.parse().map_err(|e| usage(format!("{e}")))?;
+                }
                 "--scale" => {
                     let percent = options
                         .next()
-                        .ok_or("Missing render scale")?
-                        .parse::<u8>()?;
-                    if !(40..=100).contains(&percent) {
-                        return Err("Choose a render scale from 40 to 100 percent.".into());
-                    }
+                        .ok_or_else(|| usage("Missing render scale."))?
+                        .parse::<u8>()
+                        .ok()
+                        .filter(|p| (40..=100).contains(p))
+                        .ok_or_else(|| usage("Choose a render scale from 40 to 100 percent."))?;
                     scale = Some(f32::from(percent) / 100.);
                 }
                 "--bots" => {
                     bots = options
                         .next()
-                        .ok_or("Missing bot count")?
-                        .parse::<u8>()?
+                        .ok_or_else(|| usage("Missing bot count."))?
+                        .parse::<u8>()
+                        .map_err(|_| usage("The bot count must be a number from 1 to 16."))?
                         .clamp(1, 16);
                 }
                 "--high-shadows" => high_shadows = true,
@@ -6205,7 +6294,11 @@ fn main() -> Result<()> {
                 "--recommended" => recommended = true,
                 "--software" => software = true,
                 "--1080p" => output = (1920, 1080),
-                _ => return Err(format!("Unknown benchmark option {option}. See --help.").into()),
+                _ => {
+                    return Err(usage(format!(
+                        "Unknown benchmark option {option}. See --help."
+                    )));
+                }
             }
         }
         let rules = Rules {
@@ -6227,7 +6320,9 @@ fn main() -> Result<()> {
     }
     if args.get(1).is_some_and(|s| s == "--asset-check") {
         if args.len() > 3 || args.get(2).is_some_and(|path| path.starts_with("--")) {
-            return Err("Provide one output directory for --asset-check. See --help.".into());
+            return Err(usage(
+                "Provide one output directory for --asset-check. See --help.",
+            ));
         }
         return assets::check(
             args.get(2)
@@ -6252,7 +6347,7 @@ fn main() -> Result<()> {
         Some("--join") => {
             let typed = args[2..].join(" ");
             if peck_session::room_code(&typed).is_none() {
-                parse_invitation(&typed)?;
+                parse_invitation(&typed).map_err(|e| usage(e.to_string()))?;
             }
         }
         Some(link)
@@ -6274,7 +6369,9 @@ fn main() -> Result<()> {
             }
         }
         Some(option) => {
-            return Err(format!("Invalid launch arguments for {option}. See --help.").into());
+            return Err(usage(format!(
+                "Invalid launch arguments for {option}. See --help."
+            )));
         }
     }
     // Every window holds the lock if it's free, whatever it was launched
@@ -6470,6 +6567,22 @@ mod binding_edit_tests {
 
 /// The pages that keep the split views up while couch guests ride: riding,
 /// Pause, and every page reached from Pause.
+/// [`GameApp::couch_waiting`] from the parts it reads.
+fn couch_waiting_in(link: &Option<Link>, mode: Choice, guests: &[guest::Guest]) -> Vec<usize> {
+    let Some(Link::Local(o)) = link else {
+        return Vec::new();
+    };
+    if mode != Choice::Bots {
+        return Vec::new();
+    }
+    guests
+        .iter()
+        .enumerate()
+        .filter(|(_, g)| g.local_id().is_some_and(|id| !o.locals.contains(&id)))
+        .map(|(i, _)| i + 2)
+        .collect()
+}
+
 fn split_page(page: Page) -> bool {
     matches!(
         page,

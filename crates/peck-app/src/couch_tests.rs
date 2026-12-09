@@ -110,9 +110,9 @@ fn only_getting_back_on_where_you_fell_counts_as_a_remount() {
 }
 
 /// Round 18: a spare pad's rider joins an offline arena skirmish the way
-/// courses seat one (no room, no sockets): the match starts over with them
-/// in a bot's place, both riders get frames and scores, and the recording
-/// replays and verifies.
+/// courses seat one (no room, no sockets). On the grid the match starts
+/// over with them in a bot's place; both riders get frames and scores, and
+/// the recording replays and verifies.
 #[test]
 fn a_couch_rider_plays_an_offline_skirmish_and_the_recording_verifies() -> Result<()> {
     let dir = scratch();
@@ -129,16 +129,13 @@ fn a_couch_rider_plays_an_offline_skirmish_and_the_recording_verifies() -> Resul
         app.advance(DT)?;
     }
     assert!(app.couch_open(), "and during the match");
-    // What Y on a spare pad does mid-match: seat rider 2 and start over.
-    app.guests.push(guest::Guest::join(
-        &dir,
-        None,
-        &guest::Door::Local(2),
-        app.settings.livery,
-        2,
-    )?);
-    app.seat_couch()?;
+    assert!(app.grid_ticks > 0, "still on the grid");
+    // What Y on a spare pad does on the grid: seat rider 2 and start over.
+    let _ = &dir;
+    assert!(app.join_couch(None)?);
     assert!(app.page == Page::Play && app.mode == Choice::Bots);
+    assert_eq!(app.grid_ticks, GRID_TICKS, "a new grid");
+    assert!(app.couch_waiting().is_empty());
     let Some(Link::Local(o)) = &app.link else {
         panic!("an offline match");
     };
@@ -172,5 +169,104 @@ fn a_couch_rider_plays_an_offline_skirmish_and_the_recording_verifies() -> Resul
     };
     assert_eq!(o.locals, [2], "rider 2 comes along to Ride");
     app.link = None;
+    Ok(())
+}
+
+/// Player 1's frags in the running offline match.
+fn p1_frags(app: &GameApp) -> i16 {
+    let Some(Link::Local(o)) = &app.link else {
+        panic!("an offline match");
+    };
+    o.runner
+        .game
+        .scores()
+        .find(|e| e.id == 1)
+        .map_or(0, |e| e.frags)
+}
+
+/// Round 19: Y on a spare pad in a match under way doesn't throw player
+/// 1's match away. The new rider waits, with a plate in their part, and is
+/// seated at the next Rematch, or when player 1 picks Restart match.
+#[test]
+fn a_couch_rider_who_joins_mid_match_waits_for_the_next_one() -> Result<()> {
+    scratch();
+    for restart in [false, true] {
+        let mut app = GameApp::new();
+        app.settings.training.offered = true;
+        app.settings.bots = 3;
+        app.set_page(Page::SkirmishSelect);
+        app.choose_quietly(Choice::Bots)?;
+        for _ in 0..usize::from(GRID_TICKS) + 2 {
+            app.advance(DT)?;
+        }
+        assert_eq!(app.grid_ticks, 0, "past the grid");
+        // Player 1 rides the Pro autopilot until they have a frag.
+        let mut ticks = 0;
+        while p1_frags(&app) == 0 {
+            let Some(Link::Local(o)) = &mut app.link else {
+                panic!("an offline match");
+            };
+            let input = o.runner.game.autopilot_input(1, 2).unwrap_or_default();
+            o.step(input)?;
+            ticks += 1;
+            assert!(ticks < 60 * 300, "player 1 frags within five minutes");
+        }
+        let (tick, frags, path) = {
+            let Some(Link::Local(o)) = &app.link else {
+                panic!("an offline match");
+            };
+            (o.runner.game.tick_no, p1_frags(&app), o.runner.path.clone())
+        };
+        // A spare pad's Y, mid-match.
+        assert!(app.couch_open());
+        assert!(app.join_couch(None)?);
+        assert_eq!(app.couch_waiting(), [2], "rider 2 waits");
+        assert!(app.couch_note.is_some(), "player 1's note shows");
+        assert!(app.status.is_empty(), "{}", app.status);
+        let Some(Link::Local(o)) = &app.link else {
+            panic!("the same offline match");
+        };
+        assert_eq!(o.runner.game.tick_no, tick, "the clock goes on");
+        assert_eq!(p1_frags(&app), frags, "player 1 keeps their frags");
+        assert_eq!(o.runner.path, path, "the same recording");
+        assert!(o.locals.is_empty(), "rider 2 isn't in this match");
+        assert_eq!(o.runner.game.rules().bots, 3);
+        // The match rides on with rider 2 waiting; their pad sends nothing in.
+        for _ in 0..30 {
+            app.advance(DT)?;
+        }
+        let Some(Link::Local(o)) = &app.link else {
+            panic!("the same offline match");
+        };
+        assert_eq!(o.runner.path, path);
+        assert!(o.runner.game.tick_no > tick);
+        assert!(o.runner.game.rider(2).is_none());
+        assert!(app.guests[0].frame().is_none());
+        assert_eq!(app.guests.len(), 1, "rider 2 stays on the screen");
+        // Then Restart match from Pause, or Rematch from the results: the
+        // next match seats them in a bot's place.
+        if restart {
+            app.set_page(Page::Pause);
+        } else {
+            app.set_page(Page::Results);
+        }
+        app.choose(Choice::Rematch)?;
+        let Some(Link::Local(o)) = &app.link else {
+            panic!("a new offline match");
+        };
+        assert_ne!(o.runner.path, path, "a new match");
+        assert_eq!(o.locals, [2], "rider 2 rides now");
+        assert_eq!(o.runner.game.rules().bots, 2);
+        assert!(app.couch_waiting().is_empty());
+        for _ in 0..usize::from(GRID_TICKS) + 30 {
+            app.advance(DT)?;
+        }
+        let Some(Link::Local(o)) = &app.link else {
+            panic!("the new offline match");
+        };
+        assert!(o.runner.game.rider(2).is_some(), "rider 2 is in the game");
+        assert!(app.guests[0].frame().is_some(), "and has frames");
+        app.link = None;
+    }
     Ok(())
 }
