@@ -3,6 +3,7 @@
 
 use super::play_hud::{death_recap, joust_warning, lower_the_beak, speed_gauge, wall_wedge_notice};
 use super::*;
+use egui::Vec2;
 
 /// What an extra local player's HUD shows.
 #[derive(Default)]
@@ -54,18 +55,163 @@ fn part_rect(full: Rect, [x, y, w, h]: [f32; 4]) -> Rect {
     )
 }
 
+thread_local! {
+    /// The scale `interface_scale` gives while a split part is drawing.
+    static SCALE: std::cell::Cell<Option<f32>> = const { std::cell::Cell::new(None) };
+}
+
+/// The scale fixed for the part being drawn, if any.
+pub(super) fn scale_override() -> Option<f32> {
+    SCALE.with(std::cell::Cell::get)
+}
+
+/// Draw `paint` with `interface_scale` fixed at `scale`.
+pub(super) fn with_scale<T>(scale: f32, paint: impl FnOnce() -> T) -> T {
+    let before = SCALE.with(|s| s.replace(Some(scale)));
+    let out = paint();
+    SCALE.with(|s| s.set(before));
+    out
+}
+
+/// The riding HUD's scale in a split part of `part` points: the same for
+/// player 1 and for every guest, a size up from the menus' because each
+/// view is small.
+pub fn split_hud_scale(part: Vec2, large: bool) -> f32 {
+    base_interface_scale(part, large) * 1.4
+}
+
+/// The menus' design canvas: the narrowest the pages are laid out for, and
+/// the height they need.
+const MENU_CANVAS: Vec2 = vec2(1020., 680.);
+
+/// A menu page in a split part of `part` points, in a window of `window`:
+/// its scale and the canvas it lays out on. The scale is never under three
+/// quarters of the whole window's (nor the smallest scale), unless the
+/// part is too narrow for the menus' canvas at it. The canvas is the
+/// part, grown to the menus' canvas at that scale: where it is larger than
+/// the part, the page scrolls inside it.
+pub fn split_menu_canvas(part: Vec2, window: Vec2) -> (f32, Vec2) {
+    let floor = base_interface_scale(part, false).max(base_interface_scale(window, false) * 0.75);
+    let scale = floor.min((part.x / MENU_CANVAS.x).max(MIN_INTERFACE_SCALE));
+    (scale, part.max(MENU_CANVAS * scale))
+}
+
+/// A split part's menu scroll: the page it is for, how far it has
+/// scrolled, and the control the pad or keys last focused.
+#[derive(Clone, Copy, Default)]
+struct Scroll {
+    page: Option<Page>,
+    offset: Vec2,
+    focus: Option<egui::Id>,
+}
+
+fn scroll_id() -> egui::Id {
+    egui::Id::new("split menu scroll")
+}
+
 /// Paint the menus and the main player's HUD, inside `part` of the window
-/// when split-screen is on.
+/// when split-screen is on. The riding HUD takes the split HUD scale; a
+/// menu page lays out on its canvas, scrolled inside the part.
 pub fn paint_in(ui: &mut Ui, part: Option<[f32; 4]>, m: Menu<'_>) -> Option<Choice> {
     let Some(part) = part else {
         return paint(ui, m);
     };
-    let rect = part_rect(ui.max_rect(), part);
-    ui.scope_builder(egui::UiBuilder::new().max_rect(rect), |u| {
-        u.set_clip_rect(rect);
-        paint(u, m)
-    })
-    .inner
+    let full = ui.max_rect();
+    let rect = part_rect(full, part);
+    if m.page == Page::Play {
+        let scale = split_hud_scale(rect.size(), m.settings.accessibility.large_hud);
+        return with_scale(scale, || paint_child(ui, rect, rect, m));
+    }
+    let page = m.page;
+    let (scale, canvas) = split_menu_canvas(rect.size(), full.size());
+    let ctx = ui.ctx().clone();
+    let mut scroll = ctx
+        .data(|d| d.get_temp::<Scroll>(scroll_id()))
+        .filter(|s| s.page == Some(page))
+        .unwrap_or(Scroll {
+            page: Some(page),
+            ..Default::default()
+        });
+    let room = (canvas - rect.size()).max(Vec2::ZERO);
+    // The wheel over the part scrolls it (sideways when only that is left).
+    if ctx.pointer_hover_pos().is_some_and(|p| rect.contains(p)) {
+        let wheel = ctx.input(|i| i.smooth_scroll_delta);
+        let wheel = if room.y > 0. || wheel.x != 0. {
+            wheel
+        } else {
+            vec2(wheel.y, 0.)
+        };
+        scroll.offset -= wheel;
+    }
+    scroll.offset = scroll.offset.clamp(Vec2::ZERO, room);
+    let at = Rect::from_min_size(rect.min - scroll.offset, canvas);
+    let choice = with_scale(scale, || paint_child(ui, at, rect, m));
+    // A newly focused control (the pad's D-pad, or Tab) scrolls into view.
+    let focus = ctx.memory(|mem| mem.focused());
+    if focus != scroll.focus {
+        scroll.focus = focus;
+        if let Some(seen) = focus.and_then(|id| ctx.read_response(id)) {
+            scroll.offset =
+                (scroll.offset + into_view(seen.rect, rect, 24. * scale)).clamp(Vec2::ZERO, room);
+            ctx.request_repaint();
+        }
+    }
+    more_cues(ui, rect, scroll.offset, room, scale);
+    ctx.data_mut(|d| d.insert_temp(scroll_id(), scroll));
+    choice
+}
+
+/// Paint `m` laid out in `canvas`, clipped to `clip`, in a child that
+/// leaves the window's own rect as it was (a scope would grow it to hold a
+/// canvas scrolled past the part, and move the guests' views).
+fn paint_child(ui: &mut Ui, canvas: Rect, clip: Rect, m: Menu<'_>) -> Option<Choice> {
+    let mut child = ui.new_child(egui::UiBuilder::new().max_rect(canvas));
+    child.set_clip_rect(clip);
+    paint(&mut child, m)
+}
+
+/// How far to scroll so `seen` lies inside `view`, `margin` in from its
+/// edges where there is room.
+fn into_view(seen: Rect, view: Rect, margin: f32) -> Vec2 {
+    let want = view.shrink2((Vec2::splat(margin)).min(view.size() * 0.25));
+    let mut shift = Vec2::ZERO;
+    for axis in 0..2 {
+        let (lo, hi) = (seen.min[axis], seen.max[axis]);
+        if hi > want.max[axis] {
+            // Its far edge in, but never its near edge out.
+            shift[axis] = (hi - want.max[axis]).min(lo - want.min[axis]);
+        } else if lo < want.min[axis] {
+            shift[axis] = lo - want.min[axis];
+        }
+    }
+    shift
+}
+
+/// Arrows at the edges of a part with more of its page out of view.
+fn more_cues(ui: &Ui, rect: Rect, offset: Vec2, room: Vec2, scale: f32) {
+    let painter = ui.painter_at(rect);
+    let size = 9. * scale.max(0.75);
+    let arrow = |tip: Pos2, back: Vec2| {
+        let side = vec2(back.y, -back.x) * 0.8;
+        painter.add(egui::Shape::convex_polygon(
+            vec![tip, tip + back + side, tip + back - side],
+            MINT,
+            egui::Stroke::new(1.5_f32, INK),
+        ));
+    };
+    let pad = size * 0.6;
+    if offset.y > 0.5 {
+        arrow(pos2(rect.center().x, rect.top() + pad), vec2(0., size));
+    }
+    if offset.y < room.y - 0.5 {
+        arrow(pos2(rect.center().x, rect.bottom() - pad), vec2(0., -size));
+    }
+    if offset.x > 0.5 {
+        arrow(pos2(rect.left() + pad, rect.center().y), vec2(size, 0.));
+    }
+    if offset.x < room.x - 0.5 {
+        arrow(pos2(rect.right() - pad, rect.center().y), vec2(-size, 0.));
+    }
 }
 
 /// The extra players' HUDs and the lines between the views.
@@ -74,7 +220,7 @@ pub fn paint_guests(ui: &mut Ui, parts: &[[f32; 4]], guests: &[GuestHud], large:
     for (part, hud) in parts.iter().skip(1).zip(guests) {
         let rect = part_rect(full, *part);
         // Each view is small, so its HUD reads a size up from the menus'.
-        guest_hud(ui, rect, hud, interface_scale(rect.size(), large) * 1.4);
+        guest_hud(ui, rect, hud, split_hud_scale(rect.size(), large));
     }
     let painter = ui.painter();
     for part in parts.iter().skip(1) {
@@ -497,6 +643,47 @@ fn course_hud(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Round 18: in a split screen, player 1's riding HUD draws at the
+    /// guests' scale for the same part size (it was the menus' 0.53).
+    #[test]
+    fn player_one_and_the_guests_share_the_split_hud_scale() {
+        let mut s = Settings::default();
+        for (window, players) in [((1280., 720.), 2), ((1080., 648.), 2), ((1280., 720.), 4)] {
+            for large in [false, true] {
+                s.accessibility.large_hud = large;
+                let parts = split_parts(players);
+                let full = Rect::from_min_size(Pos2::ZERO, vec2(window.0, window.1));
+                TEST_SPLIT_PART.with(|p| p.set(Some(parts[0])));
+                crate::ui::hud_audit::draw_sized(&s, window);
+                TEST_SPLIT_PART.with(|p| p.set(None));
+                let p1 = TEST_LAST_SCALE.with(std::cell::Cell::get);
+                // Every guest's part is the same size as player 1's.
+                for part in &parts[1..] {
+                    let guest = split_hud_scale(part_rect(full, *part).size(), large);
+                    assert!(
+                        (p1 - guest).abs() < 1e-5,
+                        "{window:?} {players}: {p1} vs {guest}"
+                    );
+                }
+                assert!(p1 > 0.7, "{window:?} {players}: {p1}");
+            }
+        }
+    }
+
+    /// A newly focused control is scrolled into view, near edge first.
+    #[test]
+    fn a_focused_control_scrolls_into_view() {
+        let view = Rect::from_min_size(Pos2::ZERO, vec2(400., 200.));
+        let inside = Rect::from_min_size(pos2(50., 50.), vec2(100., 30.));
+        assert_eq!(into_view(inside, view, 10.), Vec2::ZERO);
+        let below = Rect::from_min_size(pos2(50., 300.), vec2(100., 30.));
+        assert_eq!(into_view(below, view, 10.), vec2(0., 140.));
+        let above = Rect::from_min_size(pos2(50., -60.), vec2(100., 30.));
+        assert_eq!(into_view(above, view, 10.), vec2(0., -70.));
+        let right = Rect::from_min_size(pos2(450., 50.), vec2(100., 30.));
+        assert_eq!(into_view(right, view, 10.), vec2(160., 0.));
+    }
 
     #[test]
     fn parts_cover_the_window_without_overlap() {

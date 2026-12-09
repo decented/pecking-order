@@ -2725,6 +2725,15 @@ impl GameApp {
         }
     }
 
+    /// Couch guests are riding in a live room or course, and player 1 is
+    /// riding or on a page reached from Pause: the split views stay up and
+    /// the guests keep their input and rumble.
+    fn couch_live(&self) -> bool {
+        !self.guests.is_empty()
+            && matches!(self.link, Some(Link::Local(_) | Link::Lan { .. }))
+            && split_page(self.page)
+    }
+
     /// QA: PECK_QA_GUEST=1 seats one padless rider beside player 1 on a
     /// course or in an offline arena match, for headless checks.
     fn qa_couch_guest(&mut self) -> Result<()> {
@@ -4114,6 +4123,7 @@ impl GameApp {
                 i,
             );
             (self.yaw, self.pitch) = (yaw, pitch);
+            let couch_live = self.couch_live();
             match &mut self.link {
                 Some(Link::Playback(play)) if !seeking => play.advance()?,
                 Some(Link::Exhibition(demo)) => {
@@ -4283,8 +4293,9 @@ impl GameApp {
                     ..
                 }) if self.aligned => {
                     client.step(i);
-                    // Player 1's pause menu or a lost window focus doesn't stop the others.
-                    let guests_riding = matches!(self.page, Page::Play | Page::Pause);
+                    // Player 1's pause menu, the pages behind it or a lost window
+                    // focus don't stop the others.
+                    let guests_riding = couch_live;
                     for (slot, g) in self.guests.iter_mut().enumerate() {
                         g.tick(self.settings.guest_pad(slot), guests_riding, DT);
                     }
@@ -4911,6 +4922,7 @@ impl GameApp {
             .rejoin
             .as_ref()
             .and_then(|r| r.seconds_left(Instant::now()));
+        let couch_live = self.couch_live();
         let Some(d) = &mut self.display else { return };
         // The Graphics tab's Monitor row: asked for only while it can show.
         let monitors = if self.page == Page::Advanced {
@@ -4970,7 +4982,7 @@ impl GameApp {
         let split = draw_world
             && staged.is_none()
             && venue.is_none()
-            && matches!(self.page, Page::Play | Page::Pause)
+            && couch_live
             && guest_frames.iter().any(Option::is_some);
         let parts = if split {
             ui::split_parts(1 + self.guests.len())
@@ -5077,7 +5089,7 @@ impl GameApp {
             d.viewport = [0., 0., 1., 1.];
         }
         // Each guest's pad rumbles for its own rider.
-        let guests_live = matches!(self.page, Page::Play | Page::Pause);
+        let guests_live = couch_live;
         for (g, f) in self.guests.iter_mut().zip(&guest_frames) {
             if let Some(pulse) = g.rumble(f.as_ref(), guests_live)
                 && let Some(pad) = &mut self.gamepad
@@ -6439,6 +6451,81 @@ mod binding_edit_tests {
         app.propose_binding(7, "KeyK".into());
         assert_eq!(app.binding, None);
         assert_eq!(app.settings.bindings.raw(7), "KeyK");
+    }
+}
+
+/// The pages that keep the split views up while couch guests ride: riding,
+/// Pause, and every page reached from Pause.
+fn split_page(page: Page) -> bool {
+    matches!(
+        page,
+        Page::Play
+            | Page::Pause
+            | Page::Settings
+            | Page::Advanced
+            | Page::Accessibility
+            | Page::Controls
+            | Page::Relays
+            | Page::Account
+            | Page::Contacts
+            | Page::Friends
+            | Page::FriendLink
+            | Page::PlayedWith
+            | Page::Keeps
+            | Page::Passes
+    )
+}
+
+#[cfg(test)]
+mod split_page_tests {
+    use super::*;
+
+    /// Round 18: with a couch guest in a LAN match, player 1 opening any
+    /// page from Pause keeps the split views up and the guest riding.
+    #[test]
+    fn pages_from_pause_keep_the_split_and_the_guests_riding() -> Result<()> {
+        let dir = std::env::temp_dir().join(format!("peck-split-pages-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let host = DesktopHost::open(&dir, Rules::default(), 42, false)?;
+        let mut app = GameApp::new();
+        app.link = Some(Link::Lan {
+            host: Some(Box::new(host)),
+            client: None,
+        });
+        app.set_page(Page::Pause);
+        assert!(!app.couch_live(), "no guest, no split");
+        app.guests.push(guest::Guest::join(
+            &dir,
+            None,
+            &guest::Door::Local(2),
+            app.settings.livery,
+            2,
+        )?);
+        for page in [
+            Page::Play,
+            Page::Pause,
+            Page::Settings,
+            Page::Advanced,
+            Page::Accessibility,
+            Page::Controls,
+            Page::Relays,
+            Page::Friends,
+            Page::Passes,
+        ] {
+            app.set_page(page);
+            assert!(
+                app.couch_live(),
+                "{page:?} keeps the split and the guests riding"
+            );
+        }
+        // The lobby and the results are the whole window's, as before.
+        for page in [Page::Waiting, Page::Results, Page::Home] {
+            app.set_page(page);
+            assert!(!app.couch_live(), "{page:?}");
+        }
+        drop(app);
+        let _ = std::fs::remove_dir_all(&dir);
+        Ok(())
     }
 }
 

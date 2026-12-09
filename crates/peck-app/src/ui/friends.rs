@@ -774,14 +774,19 @@ pub(super) fn passes_menu(p: &mut Panel<'_>, screen: Rect, base: f32, a: &Accoun
     ) + 10.;
     let mut give_back = s.give_back;
     let scale = p.scale;
-    let check = p
-        .ui
-        .scope_builder(egui::UiBuilder::new().max_rect(p.rect(40., y, 400., 26.)), |ui| {
-            ui.checkbox(
-                &mut give_back,
-                egui::RichText::new("Give riders a pass back").size(16. * scale).color(PAPER),
-            )
-        })
+    let check =
+        p.ui.scope_builder(
+            egui::UiBuilder::new().max_rect(p.rect(40., y, 400., 26.)),
+            |ui| {
+                ui.checkbox(
+                    &mut give_back,
+                    // A trailing space: the italic's last glyph stays inside the box.
+                    egui::RichText::new("Give riders a pass back ")
+                        .size(16. * scale)
+                        .color(PAPER),
+                )
+            },
+        )
         .inner;
     accessible_name(check.clone(), "Give riders a pass back");
     if check.changed() {

@@ -2136,8 +2136,20 @@ impl ReplayTimeline<'_> {
     }
 }
 
+/// The smallest interface scale.
+const MIN_INTERFACE_SCALE: f32 = 0.53;
+
+/// The scale the interface draws at in `size`, or the one fixed for the
+/// split-screen part being drawn.
 pub(crate) fn interface_scale(size: egui::Vec2, large_hud: bool) -> f32 {
-    let standard = (size.y / 680.).min(size.x / 900.).clamp(0.53, 1.7);
+    split_hud::scale_override().unwrap_or_else(|| base_interface_scale(size, large_hud))
+}
+
+/// The interface scale for a window of `size`.
+fn base_interface_scale(size: egui::Vec2, large_hud: bool) -> f32 {
+    let standard = (size.y / 680.)
+        .min(size.x / 900.)
+        .clamp(MIN_INTERFACE_SCALE, 1.7);
     if large_hud {
         // Preserve room between the side panels, captions and aiming area.
         (standard * 1.2)
@@ -2344,6 +2356,8 @@ fn paint_page_body(ui: &mut Ui, m: Menu<'_>) -> Option<Choice> {
         screen.size(),
         m.page == Page::Play && m.settings.accessibility.large_hud,
     );
+    #[cfg(test)]
+    TEST_LAST_SCALE.with(|s| s.set(scale));
     let mut p = Panel {
         ui,
         origin: screen.min,
@@ -2783,112 +2797,92 @@ fn paint_page_body(ui: &mut Ui, m: Menu<'_>) -> Option<Choice> {
                         }
                         controls_top += 52.;
                     }
-                    p.text(40., controls_top, 19., "RIDER CONTROLS", MINT, true);
                     // Peck, Use and Look are worded by their hold or toggle
-                    // setting ("Hold Q", "Tap Q (toggle)").
-                    let keys = {
+                    // setting ("Hold Q", "Tap Q (toggle)"). Each is one entry;
+                    // the entries flow into lines that fit the panel.
+                    let keys: Vec<String> = {
                         use crate::controls::{PECK, PRIMARY_FIRE};
                         use crate::steering::LOOK_AROUND;
                         let s = &*m.settings;
                         let key = |action| s.key(action);
-                        let peck_use = format!(
-                            "{}  •  Peck / beak down       {}  •  Use",
-                            s.verb(PECK, key(PECK)),
-                            key(6)
-                        );
                         let look = s.verb(LOOK_AROUND, key(LOOK_AROUND));
+                        let peck = format!("{}  •  Peck / beak down", s.verb(PECK, key(PECK)));
+                        let equip =
+                            format!("{}  •  Equip weapon", slots(key(12), key(13), key(14)));
                         // Cruise: Run forward is a tap, so the list says so.
                         let cruise =
                             s.press(crate::controls::RUN_FORWARD) == crate::controls::Press::Cruise;
-                        if s.controller_active {
+                        let mut keys = if s.controller_active {
                             let (steer, aim) = s.controller_sticks.names();
-                            [
+                            vec![
                                 if cruise {
-                                    format!(
-                                        "{steer}  •  Steer, full push cruises     {aim}  •  Aim"
-                                    )
+                                    format!("{steer}  •  Steer, full push cruises")
                                 } else {
-                                    format!("{steer}  •  Steer     {aim}  •  Aim")
+                                    format!("{steer}  •  Steer")
                                 },
-                                format!(
-                                    "{}  •  Fire / charge     {}  •  Cycle weapon",
-                                    key(PRIMARY_FIRE),
-                                    key(8),
-                                ),
-                                peck_use,
-                                format!(
-                                    "{}  •  Hop / flap     {}  •  Slide     {look}  •  Look",
-                                    key(4),
-                                    key(5)
-                                ),
-                                if practice {
-                                    format!(
-                                        "{}  •  Training blast     {}  •  Retry     F3  •  Diagnostics",
-                                        key(11),
-                                        key(9)
-                                    )
-                                } else {
-                                    format!("{}  •  Standings     F3  •  Diagnostics", key(15))
-                                },
-                                format!("{} / {} / {}  •  Equip weapon", key(12), key(13), key(14)),
+                                format!("{aim}  •  Aim"),
+                                format!("{}  •  Fire / charge", key(PRIMARY_FIRE)),
+                                format!("{}  •  Cycle weapon", key(8)),
+                                peck,
+                                format!("{}  •  Use", key(6)),
+                                format!("{}  •  Hop / flap", key(4)),
+                                format!("{}  •  Slide", key(5)),
+                                format!("{look}  •  Look"),
                             ]
                         } else {
-                            [
-                                {
-                                    let moves = format!(
-                                        "{} {} {} {}  •  {}",
-                                        key(0),
-                                        key(2),
-                                        key(1),
-                                        key(3),
-                                        movement_label(m.frame.map_or(s.twists, |s| s.twists))
-                                    );
-                                    if cruise {
-                                        format!(
-                                            "{moves}       {}",
-                                            s.verb(crate::controls::RUN_FORWARD, key(0))
-                                        )
-                                    } else {
-                                        moves
-                                    }
-                                },
+                            let mut keys = vec![
                                 format!(
-                                    "Mouse  •  Aim       {}  •  Fire / charge",
-                                    key(PRIMARY_FIRE)
+                                    "{} {} {} {}  •  {}",
+                                    key(0),
+                                    key(2),
+                                    key(1),
+                                    key(3),
+                                    movement_label(m.frame.map_or(s.twists, |s| s.twists))
                                 ),
-                                peck_use,
-                                format!("{}  •  Hop / flap       {}  •  Slide", key(4), key(5)),
-                                if practice {
-                                    format!(
-                                        "{}  •  Training blast       {}  •  Retry course       F3  •  Diagnostics",
-                                        key(11),
-                                        key(9)
-                                    )
-                                } else {
-                                    format!(
-                                        "{}  •  Cycle weapon       {}  •  Standings       F3  •  Diagnostics",
-                                        key(8),
-                                        key(15)
-                                    )
-                                },
-                                format!(
-                                    "{} / {} / {}  •  Equip weapon       {look}  •  Look",
-                                    key(12),
-                                    key(13),
-                                    key(14)
-                                ),
-                            ]
+                                "Mouse  •  Aim".to_owned(),
+                            ];
+                            if cruise {
+                                keys.push(s.verb(crate::controls::RUN_FORWARD, key(0)));
+                            }
+                            keys.extend([
+                                format!("{}  •  Fire / charge", key(PRIMARY_FIRE)),
+                                peck,
+                                format!("{}  •  Use", key(6)),
+                                format!("{}  •  Hop / flap", key(4)),
+                                format!("{}  •  Slide", key(5)),
+                            ]);
+                            if !practice {
+                                keys.push(format!("{}  •  Cycle weapon", key(8)));
+                            }
+                            keys
+                        };
+                        if practice {
+                            keys.push(format!("{}  •  Training blast", key(11)));
+                            keys.push(if s.controller_active {
+                                format!("{}  •  Retry", key(9))
+                            } else {
+                                format!("{}  •  Retry course", key(9))
+                            });
+                        } else {
+                            keys.push(format!("{}  •  Standings", key(15)));
                         }
+                        keys.push(equip);
+                        if !s.controller_active {
+                            keys.push(format!("{look}  •  Look"));
+                        }
+                        keys.push("F3  •  Diagnostics".to_owned());
+                        keys
                     };
-                    for (k, line) in keys.iter().enumerate() {
-                        p.text(
-                            40.,
-                            controls_top + 29. + k as f32 * 22.,
-                            16.,
-                            line,
-                            PAPER,
-                            false,
-                        );
+                    if practice {
+                        // A course has no Combat basics: the controls take its
+                        // card, and the column keeps its rows.
+                        rider_controls_card(&p, screen, &keys);
+                    } else {
+                        p.text(40., controls_top, 19., "RIDER CONTROLS", MINT, true);
+                        // Inside the slanted panel, whose edge runs from
+                        // width + 53 at the top to width - 25 at the bottom.
+                        let edge = |y: f32| width + 53. - 78. * (y / h) - 12.;
+                        flow_keys(&p, (40., controls_top + 29.), &keys, &edge, h - 12.);
                     }
                     if !practice && !m.target_practice {
                         combat_basics(&p, screen, m.settings, m.frame.map(|s| s.twists));
@@ -2902,16 +2896,26 @@ fn paint_page_body(ui: &mut Ui, m: Menu<'_>) -> Option<Choice> {
                         progress::this_week(&p, canvas - w - 20., top, w, m.settings, m.now);
                     }
                     if m.lan_role == Some(LanRole::Host) {
-                        if let Some(c) = room_riders_card(&mut p, screen, &m) {
-                            selected = Some(c);
+                        // The room's invite sits under its riders, clear of
+                        // the rider controls in the column.
+                        let (c, bottom) = room_riders_card(&mut p, screen, &m);
+                        if c.is_some() {
+                            selected = c;
+                        }
+                        if let Some((address, invite)) = m.invite {
+                            let canvas = screen.width() / scale;
+                            room_invite(
+                                &mut p,
+                                (canvas - 304., bottom + 14.),
+                                280.,
+                                address,
+                                invite,
+                            );
                         }
                         if let Some(news) = m.room_news {
                             let canvas = screen.width() / scale;
                             room_news_plate(&p, canvas - 164., 80., news);
                         }
-                    }
-                    if let Some((address, invite)) = m.invite {
-                        room_invite(&mut p, base + 551., bw, address, invite);
                     }
                     if p.fullscreen_button(screen, m.settings) {
                         selected = Some(Choice::Fullscreen);
@@ -3491,7 +3495,7 @@ fn paint_page_body(ui: &mut Ui, m: Menu<'_>) -> Option<Choice> {
                         room_code_card(&p, base + 318., code, m.relays);
                     }
                     if let Some((address, invite)) = m.invite {
-                        room_invite(&mut p, base + 376., bw, address, invite);
+                        room_invite(&mut p, (40., base + 376.), bw, address, invite);
                     }
                     if hosting {
                         let half = (bw - 8.) / 2.;
@@ -3535,7 +3539,7 @@ fn paint_page_body(ui: &mut Ui, m: Menu<'_>) -> Option<Choice> {
                         } else {
                             "Passes work in this LAN room for riders on this network."
                         };
-                        p.text(40., base + 545., 14., line, MINT, false);
+                        p.text_in((40., base + 545., 400.), 14., line, MINT, false);
                     }
                     if hosting
                         && let Some(c) = public_rooms::lobby_listing(
@@ -4280,7 +4284,12 @@ fn remove_actions(p: &mut Panel<'_>, x: f32, y: f32, id: u64, name: &str) -> Opt
         if armed {
             button = button.fill(ORANGE);
         }
-        let response = p.ui.put(p.rect(x + dx, y, w, 21.), button);
+        // Its 21 rows' height even where egui's least height is taller.
+        let least = p.ui.spacing().interact_size.y;
+        p.ui.spacing_mut().interact_size.y = least.min(21. * p.scale);
+        let response =
+            p.ui.put(p.rect(x + dx, y, w, 21.), button.min_size(egui::Vec2::ZERO));
+        p.ui.spacing_mut().interact_size.y = least;
         accessible_name(response.clone(), &said);
         let pressed = response.clicked();
         if pressed && armed {
@@ -4326,7 +4335,7 @@ fn room_news_plate(p: &Panel<'_>, x: f32, y: f32, news: &str) {
 
 /// The riders in a hosted match, on the Pause page, each with Remove and
 /// Block: the Tab board's rows, where the pointer is free to press them.
-fn room_riders_card(p: &mut Panel<'_>, screen: Rect, m: &Menu<'_>) -> Option<Choice> {
+fn room_riders_card(p: &mut Panel<'_>, screen: Rect, m: &Menu<'_>) -> (Option<Choice>, f32) {
     let rows: Vec<(u64, String)> = m
         .removable
         .iter()
@@ -4338,14 +4347,19 @@ fn room_riders_card(p: &mut Panel<'_>, screen: Rect, m: &Menu<'_>) -> Option<Cho
             (id, name)
         })
         .collect();
+    let top = 100.;
     if rows.is_empty() {
-        return None;
+        return (None, top - 14.);
     }
     let canvas = screen.width() / p.scale;
     let left = canvas - 304.;
-    let top = 100.;
-    // Above the combat basics card.
-    let room = (screen.height() / p.scale - 272. - top - 50.).max(23.);
+    // Above the combat basics card, and the room's invite under it.
+    let invite = if m.invite.is_some() {
+        ROOM_INVITE_HEIGHT
+    } else {
+        0.
+    };
+    let room = (screen.height() / p.scale - 272. - top - 50. - invite).max(23.);
     let shown = rows.len().min((room / 23.) as usize).max(1);
     let height = 50. + shown as f32 * 23.;
     p.ui.painter()
@@ -4374,7 +4388,7 @@ fn room_riders_card(p: &mut Panel<'_>, screen: Rect, m: &Menu<'_>) -> Option<Cho
             chosen = Some(c);
         }
     }
-    chosen
+    (chosen, top + height)
 }
 
 fn room_roster(
@@ -4471,7 +4485,7 @@ fn room_code_card(p: &Panel<'_>, y: f32, code: &str, relays: Option<(usize, usiz
     }
 }
 
-fn room_invite(p: &mut Panel<'_>, y: f32, width: f32, address: &str, invite: &str) {
+fn room_invite(p: &mut Panel<'_>, (x, y): (f32, f32), width: f32, address: &str, invite: &str) {
     let ctx = p.ui.ctx().clone();
     let id = egui::Id::new("room invite copied");
     let now = ctx.input(|i| i.time);
@@ -4485,11 +4499,126 @@ fn room_invite(p: &mut Panel<'_>, y: f32, width: f32, address: &str, invite: &st
     } else {
         "Copy access token"
     };
-    if p.button(40., y, width, label, false) {
+    if p.button(x, y, width, label, false) {
         ctx.copy_text(invite.to_owned());
         ctx.data_mut(|d| d.insert_temp(id, now));
     }
-    p.text(40., y + 47., 14., address, MINT, false);
+    p.text_in((x, y + 47., width), 14., address, MINT, false);
+}
+
+/// The three weapon slots' keys, one word they share said once: "1 / 2 / 3",
+/// "D-pad left / up / right".
+fn slots(a: &str, b: &str, c: &str) -> String {
+    let shared = |k: &str| k.split_once(' ').map(|(head, _)| head.to_owned());
+    match (shared(a), shared(b), shared(c)) {
+        (Some(x), Some(y), Some(z)) if x == y && y == z => {
+            let tail = |k: &str| k[x.len() + 1..].to_owned();
+            format!("{x} {} / {} / {}", tail(a), tail(b), tail(c))
+        }
+        _ => format!("{a} / {b} / {c}"),
+    }
+}
+
+/// Height the room invite takes under the riders card.
+const ROOM_INVITE_HEIGHT: f32 = 84.;
+
+/// `keys` in lines from (`x`, `top`) at text `size`, as many entries to a
+/// line as fit before `edge(line's bottom)`: each line's top and text, the
+/// line pitch, and the bottom of the last line.
+fn key_lines(
+    p: &Panel<'_>,
+    (x, top): (f32, f32),
+    size: f32,
+    keys: &[String],
+    edge: &dyn Fn(f32) -> f32,
+) -> (Vec<(f32, String)>, f32, f32) {
+    const GAP: &str = "      ";
+    let measure = |text: &str| {
+        p.line_galley(x, size, text, PAPER, false, Some(f32::INFINITY))
+            .size()
+    };
+    let pitch = (measure("Mg").y / p.scale + 4.).max(size + 6.);
+    let mut y = top;
+    let mut line = String::new();
+    let mut lines = Vec::new();
+    for key in keys {
+        let longer = if line.is_empty() {
+            key.clone()
+        } else {
+            format!("{line}{GAP}{key}")
+        };
+        if line.is_empty() || measure(&longer).x / p.scale <= edge(y + pitch) - x {
+            line = longer;
+        } else {
+            lines.push((y, std::mem::replace(&mut line, key.clone())));
+            y += pitch;
+        }
+    }
+    if !line.is_empty() {
+        lines.push((y, line));
+        y += pitch;
+    }
+    (lines, pitch, y)
+}
+
+/// The rider controls' text sizes, largest first: a smaller one where the
+/// larger would run past the space they have.
+const KEY_SIZES: [f32; 6] = [16., 15., 14., 13., 12., 11.];
+
+/// The largest [`KEY_SIZES`] whose [`key_lines`] end by `bottom` (else the
+/// smallest), laid out.
+fn fit_keys(
+    p: &Panel<'_>,
+    at: (f32, f32),
+    keys: &[String],
+    edge: &dyn Fn(f32) -> f32,
+    bottom: f32,
+) -> (f32, Vec<(f32, String)>, f32, f32) {
+    let mut out = None;
+    for size in KEY_SIZES {
+        let (lines, pitch, end) = key_lines(p, at, size, keys, edge);
+        out = Some((size, lines, pitch, end));
+        if end <= bottom {
+            break;
+        }
+    }
+    out.expect("a key size")
+}
+
+/// Draw `keys` laid out by [`fit_keys`].
+fn flow_keys(
+    p: &Panel<'_>,
+    at: (f32, f32),
+    keys: &[String],
+    edge: &dyn Fn(f32) -> f32,
+    bottom: f32,
+) {
+    let (size, lines, pitch, _) = fit_keys(p, at, keys, edge, bottom);
+    for (y, text) in &lines {
+        // One entry alone that is still too long gives back its growth.
+        p.text_in((at.0, *y, edge(y + pitch) - at.0), size, text, PAPER, false);
+    }
+}
+
+/// A course's rider controls, in Combat basics' card at the bottom right.
+fn rider_controls_card(p: &Panel<'_>, screen: Rect, keys: &[String]) {
+    let canvas = screen.width() / p.scale;
+    let w = (canvas - 520.).min(424.);
+    let x = canvas - w - 20.;
+    let bottom = screen.height() / p.scale - 20.;
+    let edge = |_: f32| x + w - 16.;
+    // Laid out once to learn its height (no taller than Combat basics'
+    // 272), then drawn ending at the bottom.
+    let (_, _, _, lines) = fit_keys(p, (x + 16., 0.), keys, &edge, 272. - 49.);
+    let h = 43. + lines + 6.;
+    let y = bottom - h;
+    p.ui.painter().rect_filled(
+        p.rect(x, y, w, h),
+        2.,
+        Color32::from_rgba_unmultiplied(20, 30, 35, 240),
+    );
+    p.text(x + 16., y + 10., 21., "RIDER CONTROLS", MINT, true);
+    flow_keys(p, (x + 16., y + 43.), keys, &edge, y + h);
 }
 
 /// The rider name of a player who isn't signed in: theirs to edit, kept in
@@ -4527,11 +4656,13 @@ fn rider_name_field(p: &mut Panel<'_>, y: f32, settings: &mut Settings, account:
         p.rect(40., y + 20., 305., 30.),
         egui::TextEdit::singleline(&mut settings.rider_name)
             .char_limit(RIDER_NAME_LIMIT)
-            .font(font)
+            .font(font.clone())
             .background_color(widgets::SLATE)
             .text_color(PAPER)
             .margin(vec2(9. * p.scale, margin_y))
-            .hint_text("Name your rider"),
+            // The hint at the field's size: egui's own would make the field
+            // taller than its row at a small scale.
+            .hint_text(egui::RichText::new("Name your rider").font(font.clone())),
     );
     pad_keyboard::attach(
         p,
@@ -4816,9 +4947,8 @@ fn controller_reference(
         PAPER,
         false,
     );
-    p.text(
-        x + 17.,
-        y + 96.,
+    p.text_in(
+        (x + 17., y + 96., width - 30.),
         15.,
         "Menu pauses · Right stick click changes camera",
         PAPER,
@@ -5689,7 +5819,7 @@ fn match_line(
         &format!("Your match: {head}{count}"),
     );
     if let Some(finishes) = finishes {
-        p.text(left + 16., top + 28., 13., &finishes, PAPER, false);
+        p.text_in((left + 16., top + 28., 282.), 13., &finishes, PAPER, false);
         p.accessible_label(
             p.rect(left + 16., top + 26., 282., 22.),
             egui::Id::new("thrown to killed"),
@@ -9742,6 +9872,14 @@ thread_local! {
     /// room's news; and a guest's Rejoin offer (seconds left).
     static TEST_HOSTING: std::cell::RefCell<TestHosting> =
         std::cell::RefCell::new(Default::default());
+    /// Draw the test page in this part of the window, as split-screen does.
+    pub(crate) static TEST_SPLIT_PART: std::cell::Cell<Option<[f32; 4]>> =
+        const { std::cell::Cell::new(None) };
+    /// The scale the last page drew at.
+    pub(crate) static TEST_LAST_SCALE: std::cell::Cell<f32> = const { std::cell::Cell::new(0.) };
+    /// The hosted room's address and invite, for a test of the host's Pause.
+    static TEST_INVITE: std::cell::RefCell<Option<(String, String)>> =
+        const { std::cell::RefCell::new(None) };
     /// The next match's rules as a guest's host names them, for a test of
     /// the Waiting page.
     static TEST_ROOM_RULES: std::cell::Cell<Option<peck_session::RoomRules>> =
@@ -9991,8 +10129,9 @@ fn paint_page_with(
             ..Default::default()
         },
         |ui| {
-            choice = paint(
+            choice = split_hud::paint_in(
                 ui,
+                TEST_SPLIT_PART.with(std::cell::Cell::get),
                 Menu {
                     prior_course_best: CourseBest::default(),
                     ghost: GhostLine::default(),
@@ -10038,7 +10177,11 @@ fn paint_page_with(
                     pad_binding: TEST_PAD.with(std::cell::Cell::get).1,
                     pad_note: TEST_PAD.with(std::cell::Cell::get).2,
                     pickup_label: None,
-                    invite: None,
+                    invite: TEST_INVITE.with(|i| {
+                        i.borrow()
+                            .clone()
+                            .map(|invite| &*Box::leak(Box::new(invite)))
+                    }),
                     // An empty code: a LAN room.
                     room_code: shot.lobby.map(|(_, code)| code).filter(|c| !c.is_empty()),
                     relays: None,

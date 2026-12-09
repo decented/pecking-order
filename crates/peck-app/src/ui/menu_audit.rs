@@ -1,8 +1,9 @@
 //! A fit audit of the menu pages as drawn: every page, with representative
-//! data, at 1280×720, 1080×648 and 660×440, at each menu text size. On
-//! each, every piece of text lies inside the control it labels and on
-//! screen, no two controls overlap, and the buttons of one column share one
-//! label size.
+//! data, at 1280×720, 1080×648 and 660×440, at each menu text size; and
+//! Pause and the pages reached from it in player 1's part of a split
+//! screen. On each, every piece of text lies inside the control it labels,
+//! inside the panel it starts on, and on screen, no two controls overlap,
+//! and the buttons of one column share one label size.
 use super::*;
 use crate::ui::account::tests::{lobby, shot, social, social_open, view};
 use egui::accesskit::Role;
@@ -16,6 +17,16 @@ thread_local! {
     /// that measures glyphs, as a rasterised glyph rounds to whole pixels.
     static DRAW_PPP: std::cell::Cell<f32> = const { std::cell::Cell::new(1.) };
 }
+/// Player 1's part of a split screen, and the window it is part of: two
+/// players at 1280×720 and 1080×648, and four at 1280×720, 1080×648 and
+/// the smallest window.
+const PARTS: [((f32, f32), (f32, f32)); 5] = [
+    ((1280., 360.), (1280., 720.)),
+    ((1080., 324.), (1080., 648.)),
+    ((640., 360.), (1280., 720.)),
+    ((540., 324.), (1080., 648.)),
+    ((330., 220.), (660., 440.)),
+];
 
 /// One piece of text as painted.
 #[derive(Debug)]
@@ -41,6 +52,8 @@ struct Control {
 
 struct Drawn {
     texts: Vec<Text>,
+    /// The filled panels text sits on, as polygons.
+    panels: Vec<Vec<Pos2>>,
     controls: Vec<Control>,
     /// Each button's label and the text painted for it.
     labels: Vec<(String, String)>,
@@ -69,6 +82,50 @@ fn flatten(clip: Rect, shape: &egui::Shape, out: &mut Vec<Text>) {
         egui::Shape::Vec(v) => v.iter().for_each(|s| flatten(clip, s, out)),
         _ => {}
     }
+}
+
+/// The near-opaque filled rectangles and polygons in `shape`: the panels
+/// text is drawn on.
+fn panels(shape: &egui::Shape, out: &mut Vec<Vec<Pos2>>) {
+    let solid = |c: Color32| c.a() >= 200;
+    match shape {
+        egui::Shape::Rect(r) if solid(r.fill) && r.rect.is_positive() => {
+            let r = r.rect;
+            out.push(vec![
+                r.left_top(),
+                r.right_top(),
+                r.right_bottom(),
+                r.left_bottom(),
+            ]);
+        }
+        egui::Shape::Path(p) if p.closed && solid(p.fill) && p.points.len() >= 3 => {
+            out.push(p.points.clone());
+        }
+        egui::Shape::Vec(v) => v.iter().for_each(|s| panels(s, out)),
+        _ => {}
+    }
+}
+
+/// Whether `point` is inside the convex polygon `poly`, `slack` points of
+/// give at its edges.
+fn in_polygon(poly: &[Pos2], point: Pos2, slack: f32) -> bool {
+    let mut sign = 0.;
+    for (i, a) in poly.iter().enumerate() {
+        let b = poly[(i + 1) % poly.len()];
+        let edge = b - *a;
+        let length = edge.length();
+        if length < 0.01 {
+            continue;
+        }
+        let cross = (edge.x * (point - *a).y - edge.y * (point - *a).x) / length;
+        if sign == 0. && cross.abs() > slack {
+            sign = cross.signum();
+        }
+        if cross * sign < -slack {
+            return false;
+        }
+    }
+    true
 }
 
 /// The game's fonts, so text measures as the desktop draws it.
@@ -130,6 +187,7 @@ fn draw(page: &mut Fixture, (w, h): (f32, f32)) -> Drawn {
     });
     TEST_ROOM_RULES.with(|r| r.set(guest_rules));
     version_help(&page.name);
+    live_room(&page.name);
     TEST_PAD.with(|pad| pad.set(page.pad));
     TEST_MONITORS.with(|m| *m.borrow_mut() = page.monitors.clone());
     TEST_GUEST_SHEET.with(|s| {
@@ -153,13 +211,16 @@ fn draw(page: &mut Fixture, (w, h): (f32, f32)) -> Drawn {
     let labels = widgets::PAINTED_LABELS.with(|labels| std::mem::take(&mut *labels.borrow_mut()));
     TEST_ROOM_RULES.with(|r| r.set(None));
     version_help("");
+    live_room("");
     TEST_PAD.with(|pad| pad.set(Default::default()));
     TEST_MONITORS.with(|m| m.borrow_mut().clear());
     TEST_GUEST_SHEET.with(|s| *s.borrow_mut() = None);
     TEST_REPLAYS.with(|r| *r.borrow_mut() = Default::default());
     let mut texts = Vec::new();
+    let mut solid = Vec::new();
     for clipped in &out.shapes {
         flatten(clipped.clip_rect, &clipped.shape, &mut texts);
+        panels(&clipped.shape, &mut solid);
     }
     let update = out.platform_output.accesskit_update.expect("accesskit");
     let nodes: std::collections::HashMap<_, _> = update.nodes.into_iter().collect();
@@ -182,6 +243,7 @@ fn draw(page: &mut Fixture, (w, h): (f32, f32)) -> Drawn {
     });
     Drawn {
         texts,
+        panels: solid,
         controls,
         labels,
     }
@@ -202,6 +264,48 @@ pub(super) fn version_help(name: &str) {
                 apt: name.ends_with("-apt"),
             });
     });
+}
+
+/// Round 18's live LAN match, by fixture name: the host's Pause with the
+/// room's invite and two guests it may remove.
+fn live_room(name: &str) {
+    let host = name.starts_with("pause-lan-host");
+    TEST_INVITE.with(|i| {
+        *i.borrow_mut() = host.then(|| {
+            (
+                "192.168.1.24:20901".into(),
+                "pecking-order 192.168.1.24:20901 KMTRWXPQ".into(),
+            )
+        });
+    });
+    TEST_HOSTING.with(|h| {
+        *h.borrow_mut() = if host {
+            (vec![1002, 1003], Vec::new(), None, None)
+        } else {
+            Default::default()
+        };
+    });
+}
+
+/// A couch course ride, paused: two riders sharing The Narrows.
+fn course_frame(live: &Snapshot) -> &'static Snapshot {
+    let mut frame = live.clone();
+    frame.practice = true;
+    frame.gallery = Some(peck_session::GalleryView {
+        map: peck_session::ArenaId::Narrows,
+        riders: vec![
+            peck_session::gallery::RiderLine {
+                id: 1001,
+                ..Default::default()
+            },
+            peck_session::gallery::RiderLine {
+                id: 2,
+                ..Default::default()
+            },
+        ],
+        ..Default::default()
+    });
+    Box::leak(Box::new(frame))
 }
 
 /// Join a match hearing a room listed on newer rules.
@@ -458,6 +562,31 @@ fn pages() -> Vec<Fixture> {
     pause_week.shot.now = 1_765_324_800; // 2025-12-10
     pause_week.shot.settings.progress = week_progress(pause_week.shot.now);
     out.push(pause_week);
+    // Round 18: a live LAN match's Pause, the host's (invite, riders card)
+    // and a guest's, and a couch course's Pause (retry, level, ride as).
+    for (name, role) in [
+        ("pause-lan-host", LanRole::Host),
+        ("pause-lan-guest", LanRole::Guest),
+    ] {
+        let mut f = fixture(name, Page::Pause, AccountView::default());
+        f.shot.frame = Some(live);
+        f.shot.scores = live_scores;
+        f.shot.lan_role = Some(role);
+        out.push(f);
+    }
+    let mut lan_pad = fixture("pause-lan-host-pad", Page::Pause, AccountView::default());
+    lan_pad.shot.frame = Some(live);
+    lan_pad.shot.scores = live_scores;
+    lan_pad.shot.lan_role = Some(LanRole::Host);
+    lan_pad.shot.settings.controller_active = true;
+    out.push(lan_pad);
+    for (name, pad) in [("pause-course", false), ("pause-course-pad", true)] {
+        let mut f = fixture(name, Page::Pause, AccountView::default());
+        f.shot.frame = Some(course_frame(live));
+        f.shot.scores = live_scores;
+        f.shot.settings.controller_active = pad;
+        out.push(f);
+    }
     // The service record, each tab, with a career behind it.
     for (name, tab) in [
         ("service-record", service::Tab::Record),
@@ -560,6 +689,25 @@ fn faults(drawn: &Drawn, screen: Rect) -> Vec<String> {
         if clipped && !t.clip.contains_rect(t.ink) {
             continue;
         }
+        // On a panel, it stays on it: the panels under its first letter,
+        // one of which holds the whole of it.
+        let start = pos2(t.ink.left() + 1., t.ink.center().y);
+        let mut under = drawn
+            .panels
+            .iter()
+            .filter(|p| in_polygon(p, start, 0.))
+            .peekable();
+        let corners = [
+            t.ink.left_top(),
+            t.ink.right_top(),
+            t.ink.right_bottom(),
+            t.ink.left_bottom(),
+        ];
+        if under.peek().is_some()
+            && !under.any(|p| corners.iter().all(|c| in_polygon(p, *c, slack)))
+        {
+            out.push(format!("\"{}\" runs off its panel: {:?}", t.text, t.ink));
+        }
         // The control it labels: the smallest one its middle is in (where
         // the control shows, not where its scroll area hides it).
         let owner = drawn
@@ -660,6 +808,117 @@ fn audit_at(pages: &mut [Fixture], sizes: &[(f32, f32)]) -> Vec<String> {
         page.shot.settings.accessibility.text_size = TextSize::Standard;
     }
     out
+}
+
+/// Whether `name` is Pause or a page reached from it, which player 1 sees
+/// in their part of a split screen while couch guests ride.
+fn from_pause(name: &str) -> bool {
+    [
+        "pause",
+        "settings",
+        "game-options",
+        "accessibility",
+        "controls",
+        "relays",
+        "friends",
+        "friend-link",
+        "played-with",
+        "my-keeps",
+        "passes",
+        "account",
+        "contacts",
+    ]
+    .iter()
+    .any(|prefix| name.starts_with(prefix))
+}
+
+/// Every fault on Pause and the pages reached from it in player 1's part of
+/// a split screen, at every menu text size. The page lays out on its split
+/// canvas (scrolled inside the part), so it must fit that canvas whole.
+fn audit_split(pages: &mut [Fixture]) -> Vec<String> {
+    let mut out = Vec::new();
+    for page in pages.iter_mut().filter(|p| from_pause(&p.name)) {
+        for text in TextSize::ALL {
+            page.shot.settings.accessibility.text_size = text;
+            for (part, window) in PARTS {
+                let (scale, canvas) =
+                    split_hud::split_menu_canvas(vec2(part.0, part.1), vec2(window.0, window.1));
+                let drawn = split_hud::with_scale(scale, || draw(page, (canvas.x, canvas.y)));
+                let screen = Rect::from_min_size(Pos2::ZERO, canvas);
+                for fault in faults(&drawn, screen) {
+                    out.push(format!(
+                        "{} in a {}x{} part, {text:?} text: {fault}",
+                        page.name, part.0, part.1
+                    ));
+                }
+            }
+        }
+        page.shot.settings.accessibility.text_size = TextSize::Standard;
+    }
+    out
+}
+
+#[test]
+fn pause_and_its_pages_fit_in_a_split_part() {
+    let mut pages = pages();
+    assert!(
+        pages.iter().filter(|p| from_pause(&p.name)).count() >= 30,
+        "the split audit covers Pause and the pages behind it"
+    );
+    let faults = audit_split(&mut pages);
+    assert!(
+        faults.is_empty(),
+        "{} faults:\n{}",
+        faults.len(),
+        faults.join("\n")
+    );
+}
+
+/// The split menu scale: never under three quarters of the window's where
+/// the part is wide enough, never narrower than the menus' canvas.
+#[test]
+fn a_split_part_keeps_a_readable_menu_scale() {
+    for (part, window) in PARTS {
+        let (part, window) = (vec2(part.0, part.1), vec2(window.0, window.1));
+        let (scale, canvas) = split_hud::split_menu_canvas(part, window);
+        assert!(scale >= 0.53, "{part:?}: {scale}");
+        assert!(canvas.x >= part.x && canvas.y >= part.y);
+        assert!(canvas.x / scale >= 1019.9 && canvas.y / scale >= 679.9);
+        if part.x / 1020. >= interface_scale(window, false) * 0.75 {
+            assert!(scale >= interface_scale(window, false) * 0.75 - 1e-4);
+        }
+    }
+    // Two players at 1080x648: the menu was 0.53 in the part, now 0.71.
+    let (scale, _) = split_hud::split_menu_canvas(vec2(1080., 324.), vec2(1080., 648.));
+    assert!(scale > 0.7, "{scale}");
+}
+
+/// The panel check: text running off the panel it starts on is caught.
+#[test]
+fn the_audit_catches_text_running_off_its_panel() {
+    let square = vec![pos2(0., 0.), pos2(100., 0.), pos2(100., 50.), pos2(0., 50.)];
+    let drawn = |ink: Rect| Drawn {
+        texts: vec![Text {
+            text: "F3  •  Diagnostics".into(),
+            size: 16.,
+            ink,
+            clip: Rect::EVERYTHING,
+        }],
+        panels: vec![square.clone()],
+        controls: Vec::new(),
+        labels: Vec::new(),
+    };
+    let screen = Rect::from_min_size(Pos2::ZERO, vec2(400., 400.));
+    let inside = drawn(Rect::from_min_size(pos2(10., 10.), vec2(80., 16.)));
+    assert!(faults(&inside, screen).is_empty());
+    let over = drawn(Rect::from_min_size(pos2(10., 10.), vec2(120., 16.)));
+    assert!(
+        faults(&over, screen)
+            .iter()
+            .any(|f| f.contains("runs off its panel")),
+        "{:?}",
+        faults(&over, screen)
+    );
 }
 
 #[test]
@@ -1131,4 +1390,37 @@ fn capture_guest_controls_sheet() -> Result<(), Box<dyn std::error::Error>> {
     let result = capture_menus(&mut shots);
     TEST_GUEST_SHEET.with(|s| *s.borrow_mut() = None);
     result
+}
+
+/// Round 18: Pause (a skirmish's, a LAN host's, a couch course's) and
+/// Settings in player 1's part of a split screen, at each audited part
+/// size; the rest of the window is left as the sky.
+/// `PECK_CAPTURE_DIR=dir cargo test --release -p pecking-order capture_round18_split -- --ignored`
+#[test]
+#[ignore = "requires a GPU and PECK_CAPTURE_DIR"]
+fn capture_round18_split() -> Result<(), Box<dyn std::error::Error>> {
+    let dir = std::path::PathBuf::from(std::env::var("PECK_CAPTURE_DIR")?);
+    std::fs::create_dir_all(&dir)?;
+    for name in [
+        "pause",
+        "pause-lan-host",
+        "pause-course",
+        "settings",
+        "controls",
+    ] {
+        for (part, window) in PARTS {
+            let page = pages()
+                .into_iter()
+                .find(|p| p.name == name)
+                .expect("a fixture");
+            live_room(name);
+            TEST_SPLIT_PART.with(|p| p.set(Some([0., 0., part.0 / window.0, part.1 / window.1])));
+            let file = dir.join(format!("split-{name}-{}x{}.png", part.0, part.1));
+            let result = capture_menus(&mut [(file, window.0 as u32, window.1 as u32, page.shot)]);
+            TEST_SPLIT_PART.with(|p| p.set(None));
+            live_room("");
+            result?;
+        }
+    }
+    Ok(())
 }

@@ -170,6 +170,30 @@ fn draw_page_ctx(
     )
 }
 
+/// The riding HUD three seconds into a standard match, in a `window`.
+pub(crate) fn draw_sized(settings: &Settings, window: (f32, f32)) -> Drawn {
+    let mut game = Game::new(
+        Rules {
+            map: ArenaId::Coop,
+            bots: 3,
+            seats: 8,
+            twists: Twists::STANDARD,
+            ..Rules::default()
+        },
+        11,
+    );
+    for tick in 1..=3 * peck_session::HZ {
+        game.tick(Time::at_tick(u64::from(tick), peck_session::HZ).unwrap())
+            .unwrap();
+    }
+    let frame = game.snapshot(1001).expect("a seat");
+    let scores: Vec<_> = game.scores().collect();
+    let before = AUDIT_SCREEN.with(|s| s.replace(window));
+    let drawn = draw_with(&frame, &scores, &[], settings, Default::default());
+    AUDIT_SCREEN.with(|s| s.set(before));
+    drawn
+}
+
 /// A newcomer's first Ride: the standard rules on The Coop against the
 /// newcomer's field, seen from the first seat, sampled every `every` ticks
 /// for `seconds`.
