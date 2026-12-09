@@ -233,7 +233,7 @@ pub(super) fn slider<N: egui::emath::Numeric>(
         }
     }
     let text = format(v);
-    let hot = response.hovered() || response.has_focus() || response.dragged();
+    let hot = lit(&response) || response.dragged();
     let painter = ui.painter();
     if show_name {
         painter.text(
@@ -364,7 +364,7 @@ pub(super) fn toggle(
         *on = !*on;
         response.mark_changed();
     }
-    let hot = enabled && (response.hovered() || response.has_focus());
+    let hot = enabled && lit(&response);
     let painter = ui.painter();
     let check = Rect::from_min_size(
         rect.left_top() + vec2(0., 3. * scale),
@@ -477,7 +477,7 @@ pub(super) fn choices<T: PartialEq + Copy>(
             changed = true;
         }
         let active = *current == *value;
-        let hot = response.hovered() || response.has_focus();
+        let hot = lit(&response);
         let (bg, ink) = if active {
             (look.active, look.active_text)
         } else if hot {
@@ -530,7 +530,7 @@ pub(super) fn button(ui: &mut Ui, scale: f32, label: &str, enabled: bool) -> boo
             .accesskit_node_builder(response.id, |node| node.set_disabled());
     }
     note_hover(&response);
-    let hot = enabled && (response.hovered() || response.has_focus());
+    let hot = enabled && lit(&response);
     let (bg, ink) = if hot {
         (MINT, INK)
     } else if enabled {
@@ -569,7 +569,7 @@ pub(super) fn row_button(
             .accesskit_node_builder(response.id, |node| node.set_disabled());
     }
     note_hover(&response);
-    let lit = enabled && (response.hovered() || response.has_focus());
+    let lit = enabled && lit(&response);
     let (bg, ink) = if lit {
         (MINT, INK)
     } else if !enabled {

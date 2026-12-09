@@ -216,7 +216,7 @@ pub(super) fn garage_menu(
                 if selected { INK } else { PAPER },
                 true,
             );
-            if selected || res.hovered() || res.has_focus() {
+            if selected || lit(&res) {
                 p.ui.painter().rect_stroke(
                     tile,
                     1.,
@@ -406,7 +406,7 @@ pub(super) fn garage_menu(
                 }
                 p.ui.painter()
                     .rect_filled(rect, 2., Color32::from_rgb(c[0], c[1], c[2]));
-                if (custom.is_none() && *which == i) || response.hovered() || response.has_focus() {
+                if (custom.is_none() && *which == i) || lit(&response) {
                     p.ui.painter().rect_stroke(
                         rect.expand(2. * p.scale),
                         3.,

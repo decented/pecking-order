@@ -524,7 +524,12 @@ pub(super) fn attach(
     }
     open.panel = panel;
     if !done && !closed {
-        let clicked = paint_panel(&ctx, panel, scale, key_size, &rows, &open, text, field);
+        let (clicked, pointed) =
+            paint_panel(&ctx, panel, scale, key_size, &rows, &open, text, field);
+        if let Some((row, key)) = pointed {
+            open.row = row;
+            open.key = key;
+        }
         if let Some((row, key)) = clicked {
             open.row = row;
             open.key = key;
@@ -558,7 +563,7 @@ pub(super) fn attach(
 }
 
 /// Draw the keyboard in `panel`, on top of the page. Returns a key clicked
-/// with the pointer.
+/// with the pointer, and the key the pointer moved onto.
 #[allow(clippy::too_many_arguments)]
 fn paint_panel(
     ctx: &egui::Context,
@@ -569,7 +574,7 @@ fn paint_panel(
     open: &Open,
     text: &str,
     field: Field,
-) -> Option<(usize, usize)> {
+) -> (Option<(usize, usize)>, Option<(usize, usize)>) {
     let area_id = open.target.with("pad keyboard panel");
     egui::Area::new(area_id)
         .order(egui::Order::Foreground)
@@ -691,14 +696,36 @@ fn paint_panel(
             // The keys.
             let mut clicked = None;
             let top = PAD + HEADER;
-            for (r, row) in rows.iter().enumerate() {
-                let mut column = 0u8;
-                for (k, &(key, width)) in row.iter().enumerate() {
-                    let x = PAD + f32::from(column) * (key_size.x + GAP);
-                    let y = top + r as f32 * (key_size.y + GAP);
-                    let w = f32::from(width) * key_size.x + f32::from(width - 1) * GAP;
-                    column += width;
-                    let rect = Rect::from_min_size(at(x, y), vec2(w, key_size.y) * scale);
+            let keys: Vec<(usize, usize, Key, Rect)> = rows
+                .iter()
+                .enumerate()
+                .flat_map(|(r, row)| {
+                    let mut column = 0u8;
+                    row.iter().enumerate().map(move |(k, &(key, width))| {
+                        let x = PAD + f32::from(column) * (key_size.x + GAP);
+                        let y = top + r as f32 * (key_size.y + GAP);
+                        let w = f32::from(width) * key_size.x + f32::from(width - 1) * GAP;
+                        column += width;
+                        (
+                            r,
+                            k,
+                            key,
+                            Rect::from_min_size(at(x, y), vec2(w, key_size.y) * scale),
+                        )
+                    })
+                })
+                .collect();
+            // The pointer moving onto a key takes the pad's cursor there, so
+            // one key is lit and A types the key that shows. A pointer
+            // resting still leaves the cursor to the pad.
+            let pointed = ui
+                .input(|i| (i.pointer.delta() != egui::Vec2::ZERO).then(|| i.pointer.hover_pos()))
+                .flatten()
+                .and_then(|pos| keys.iter().find(|(.., rect)| rect.contains(pos)))
+                .map(|&(r, k, ..)| (r, k));
+            let cursor = pointed.unwrap_or((open.row, open.key));
+            {
+                for &(r, k, key, rect) in &keys {
                     let response = ui.interact(rect, area_id.with((r, k)), egui::Sense::CLICK);
                     let label = key.label(open.shift);
                     let said = match key {
@@ -707,8 +734,8 @@ fn paint_panel(
                     };
                     accessible_button(&response, &said);
                     note_hover(&response);
-                    let chosen = open.row == r && open.key == k;
-                    let (bg, ink) = if chosen || response.hovered() {
+                    let chosen = cursor == (r, k);
+                    let (bg, ink) = if chosen {
                         (MINT, INK)
                     } else if key == Key::Done {
                         (ORANGE, INK)
@@ -778,7 +805,7 @@ fn paint_panel(
                 );
                 x += width + 14. * scale;
             }
-            clicked
+            (clicked, pointed)
         })
         .inner
 }

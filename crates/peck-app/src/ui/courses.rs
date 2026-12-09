@@ -210,7 +210,7 @@ pub(super) fn courses_menu(p: &mut Panel<'_>, screen: Rect, base: f32, m: &Menu)
                 course.name().to_owned()
             },
         );
-        let lit = response.hovered() || response.has_focus();
+        let lit = lit(&response);
         let on = course == picked;
         let fill = if on {
             carbon

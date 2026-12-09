@@ -145,7 +145,7 @@ pub(super) fn race_program(
             let action =
                 p.ui.interact(rect, egui::Id::new(title), egui::Sense::click());
             accessible_button(&action, said);
-            let active = primary || action.hovered() || action.has_focus();
+            let active = primary || lit(&action);
             if active {
                 p.ui.painter()
                     .rect_filled(rect, 0., if primary { red } else { green });

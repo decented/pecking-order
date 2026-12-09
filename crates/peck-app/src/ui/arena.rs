@@ -34,7 +34,7 @@ fn mode_selector(p: &mut Panel<'_>, y: f32, settings: &mut Settings) {
         let active = settings.skirmish_mode == mode;
         let rect = p.rect(x, y, width, 30.);
         let response = p.ui.interact(rect, id, egui::Sense::click());
-        let hot = response.hovered() || response.has_focus();
+        let hot = lit(&response);
         p.ui.painter().rect_filled(
             rect,
             2.,
@@ -199,7 +199,7 @@ pub(super) fn arena_menu(
         });
         let bg = if hot {
             INK
-        } else if response.hovered() || response.has_focus() {
+        } else if lit(response) {
             Color32::WHITE
         } else {
             Color32::from_rgb(226, 213, 188)
