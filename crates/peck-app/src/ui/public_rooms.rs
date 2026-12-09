@@ -19,6 +19,9 @@ pub struct PublicRow {
 pub struct PublicView {
     /// Rooms open to join, fullest first.
     pub rooms: Vec<PublicRow>,
+    /// Rooms listed on newer rules, as "Red Gorge · Speed kills · needs
+    /// 0.9.60": shown greyed, with no Join.
+    pub newer: Vec<String>,
     /// The list's relays, reached of those tried, once it listens.
     pub relays: Option<(usize, usize)>,
     /// Not signed in: joining by code (and so a public room) needs it.
@@ -70,7 +73,7 @@ pub(super) fn join_public(
     }
     let empty = if v.signed_out {
         Some("Sign in with My Signet to see the rooms hosts have listed, and to join one.")
-    } else if v.rooms.is_empty() {
+    } else if v.rooms.is_empty() && v.newer.is_empty() {
         Some(match v.relays {
             None | Some((0, _)) => "Reaching the relays…",
             Some(_) => {
@@ -123,9 +126,34 @@ pub(super) fn join_public(
                     }
                 });
             }
+            // On newer rules: this build can't join them, so no Join.
+            for row in &v.newer {
+                u.vertical(|u| {
+                    u.set_min_height(42. * scale);
+                    u.set_width(350. * scale);
+                    u.add(
+                        egui::Label::new(egui::RichText::new(row).size(16. * scale).color(GREYED))
+                            .truncate(),
+                    );
+                    u.add(
+                        egui::Label::new(
+                            egui::RichText::new(format!(
+                                "A newer version than yours ({})",
+                                crate::update::THIS
+                            ))
+                            .size(12. * scale)
+                            .color(GREYED),
+                        )
+                        .truncate(),
+                    );
+                });
+            }
         });
     chosen
 }
+
+/// A row this build can't join.
+const GREYED: Color32 = Color32::from_rgb(150, 156, 150);
 
 /// The host's "List publicly" switch, in an internet room's lobby: orange
 /// while on, with what it means under it.

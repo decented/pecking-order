@@ -306,6 +306,8 @@ pub enum Choice {
     HostPublic,
     /// In an internet room's lobby: list the room publicly, or stop.
     ListPublicly(bool),
+    /// Home's update chip: open the release page.
+    DownloadUpdate,
     Home,
     Rematch,
 }
@@ -637,6 +639,12 @@ pub struct Settings {
     /// The name a player who isn't signed in rides under, on this machine:
     /// their name tag and the standings. Empty: the character's name.
     pub rider_name: String,
+    /// Ask for the newest release once a session (Game options ›
+    /// Gameplay). Off unless the player turns it on: see `crate::update`.
+    pub check_updates: bool,
+    /// The highest build this game has seen named, by a public listing or
+    /// the update check, as `0.9.60`. Empty: none yet.
+    pub newest_seen: String,
 }
 impl Default for Settings {
     fn default() -> Self {
@@ -714,6 +722,8 @@ impl Default for Settings {
             ride_lasts: 0,
             alerts_in_play: true,
             rider_name: String::new(),
+            check_updates: false,
+            newest_seen: String::new(),
         }
     }
 }
@@ -1672,6 +1682,10 @@ pub struct Menu<'a> {
     /// The next match's rules as a 0.9.59+ host names them to its guests.
     pub room_rules: Option<&'a peck_session::RoomRules>,
     pub searching: bool,
+    /// Seconds Join a match has searched this network, while searching.
+    pub search_secs: f32,
+    /// Home's chip: a newer build is out.
+    pub update: Option<&'a crate::update::Notice>,
     pub debug: Option<String>,
     pub heat: bool,
     pub target_practice: bool,
@@ -1745,6 +1759,64 @@ impl Menu<'_> {
             .then(|| crate::cup::def(self.settings.pick()).heat_ticks())
     }
 }
+/// Seconds Join a match searches with nothing heard before it says why.
+pub const JOIN_HELP_SECONDS: f32 = 8.;
+
+/// The lines Join a match adds when no room has turned up: the three usual
+/// reasons, this build's version named.
+pub fn join_help_lines() -> Vec<String> {
+    let mut lines = vec![
+        "No room yet? Check:".to_owned(),
+        "· Same network: both on one Wi-Fi or router.".to_owned(),
+        format!(
+            "· Same version: you have {} (rules {}).",
+            crate::update::THIS,
+            peck_session::VERSION
+        ),
+    ];
+    if windows_help() {
+        lines.push(
+            "· Windows: allow Pecking Order through Windows Firewall on Private networks."
+                .to_owned(),
+        );
+    }
+    lines
+}
+
+#[cfg(not(test))]
+fn windows_help() -> bool {
+    cfg!(windows)
+}
+#[cfg(test)]
+fn windows_help() -> bool {
+    cfg!(windows) || TEST_WINDOWS_HELP.with(std::cell::Cell::get)
+}
+#[cfg(test)]
+thread_local! {
+    /// A test's stand-in for Windows, for the firewall line.
+    pub(crate) static TEST_WINDOWS_HELP: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Join a match's help under "Searching for local rooms…", from `top`. A
+/// line that would pass `bottom` is left out.
+fn join_help(p: &mut Panel<'_>, top: f32, bottom: f32) {
+    let lines = join_help_lines();
+    let mut y = top;
+    for (i, line) in lines.iter().enumerate() {
+        let (size, color) = if i == 0 { (15., MINT) } else { (14., PAPER) };
+        let rows = if line.len() > 50 { 2. } else { 1. };
+        if y + rows * size * 1.3 > bottom {
+            break;
+        }
+        y += account::para(p, 40., y, 345., size, line, color) + 3.;
+    }
+    p.announce(
+        p.rect(40., top, 345., 20.),
+        egui::Id::new("join help"),
+        &lines.join(" "),
+    );
+}
+
 fn timeline_tick(pos: Pos2, span: Rect, duration: u32) -> u32 {
     let fraction = ((pos.x - span.left()) / span.width()).clamp(0., 1.);
     (f64::from(fraction) * f64::from(duration)).round() as u32
@@ -2931,6 +3003,13 @@ fn paint_page_body(ui: &mut Ui, m: Menu<'_>) -> Option<Choice> {
                             MINT,
                             false,
                         );
+                        // Nothing heard for a while: say why that may be.
+                        if m.searching && m.rejoin.is_none() && m.search_secs >= JOIN_HELP_SECONDS {
+                            join_help(&mut p, list_top + 36., base + 298.);
+                        } else if m.searching {
+                            p.ui.ctx()
+                                .request_repaint_after(std::time::Duration::from_secs(1));
+                        }
                     } else {
                         let rect = p.rect(40., list_top, 357., base + 284. - list_top);
                         let mut list = p.ui.new_child(egui::UiBuilder::new().max_rect(rect));
@@ -9348,6 +9427,14 @@ fn capture_menus(
     Ok(())
 }
 
+#[cfg(test)]
+thread_local! {
+    /// Join a match searching this many seconds (`None`: not searching).
+    pub(crate) static TEST_SEARCH_SECS: std::cell::Cell<Option<f32>> = const { std::cell::Cell::new(None) };
+    /// Home's update chip.
+    pub(crate) static TEST_UPDATE: std::cell::RefCell<Option<crate::update::Notice>> = const { std::cell::RefCell::new(None) };
+}
+
 /// One `paint` pass over a capture page.
 #[cfg(test)]
 fn paint_page(
@@ -9378,6 +9465,7 @@ fn paint_page_with(
     let (removable, held, room_news, rejoin) = TEST_HOSTING.with(|r| r.borrow().clone());
     let room_rules = TEST_ROOM_RULES.with(std::cell::Cell::get);
     let replays = TEST_REPLAYS.with(|r| r.take());
+    let update = TEST_UPDATE.with(|u| u.borrow().clone());
     let mut choice = None;
     let output = ctx.run_ui(
         egui::RawInput {
@@ -9434,7 +9522,9 @@ fn paint_page_with(
                     lobby: shot.lobby.map(|(lobby, _)| lobby),
                     lobby_rider: TEST_LOBBY_RIDER.with(std::cell::Cell::get),
                     room_rules: room_rules.as_ref(),
-                    searching: false,
+                    searching: TEST_SEARCH_SECS.with(std::cell::Cell::get).is_some(),
+                    search_secs: TEST_SEARCH_SECS.with(std::cell::Cell::get).unwrap_or(0.),
+                    update: update.as_ref(),
                     debug: None,
                     heat: shot.heat,
                     target_practice: false,
@@ -10009,6 +10099,52 @@ fn capture_round16_access() -> Result<(), Box<dyn std::error::Error>> {
     let result = capture_menus(&mut garage);
     TEST_PAD_KEYBOARD.with(|k| k.set(false));
     result
+}
+
+/// Round 17's version help: Join a match after 8 s with nothing heard, a
+/// room listed on a newer version, Home's update chip, the host page's
+/// version line and the Gameplay tab's "Check for new versions".
+/// `PECK_CAPTURE_DIR=/some/dir cargo test --release -p pecking-order capture_round17_version -- --ignored`
+#[cfg(test)]
+#[test]
+#[ignore = "requires a GPU and PECK_CAPTURE_DIR"]
+fn capture_round17_version() -> Result<(), Box<dyn std::error::Error>> {
+    use account::tests::shot;
+    let dir = std::path::PathBuf::from(std::env::var("PECK_CAPTURE_DIR")?);
+    std::fs::create_dir_all(&dir)?;
+    for (name, page, account) in [
+        ("join-empty-help", Page::Join, AccountView::default()),
+        ("join-newer-room", Page::Join, menu_audit::newer_room()),
+        ("home-update-chip", Page::Home, AccountView::default()),
+        ("home-update-chip-apt", Page::Home, AccountView::default()),
+        (
+            "host-version-line",
+            Page::HostSelect,
+            AccountView::default(),
+        ),
+        (
+            "game-options-gameplay",
+            Page::Advanced,
+            AccountView::default(),
+        ),
+    ] {
+        menu_audit::version_help(name);
+        let mut shots: Vec<_> = [(1280, 720), (1080, 648), (660, 440)]
+            .into_iter()
+            .map(|(w, h)| {
+                (
+                    dir.join(format!("{name}-{w}x{h}.png")),
+                    w,
+                    h,
+                    shot(page, account.clone()),
+                )
+            })
+            .collect();
+        let result = capture_menus(&mut shots);
+        menu_audit::version_help("");
+        result?;
+    }
+    Ok(())
 }
 
 /// The front door: Home, the skirmish and host setup pages and Game options,

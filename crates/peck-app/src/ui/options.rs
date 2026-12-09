@@ -306,6 +306,20 @@ pub(super) fn advanced_options(
                     true,
                     look,
                 );
+                toggle(
+                    u,
+                    scale,
+                    &mut settings.check_updates,
+                    "Check for new versions",
+                    true,
+                    look,
+                );
+                paragraph(
+                    u,
+                    scale,
+                    "Once a session, asks GitHub which release is newest. Sends nothing about you or this game. Off: no request is made.",
+                    PAPER,
+                );
                 rule(u, scale);
                 heading(u, scale, "Controller sticks");
                 toggle(

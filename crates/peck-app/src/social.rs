@@ -178,20 +178,50 @@ fn open_first(rows: &mut [ui::KeepRow]) {
     rows.sort_by_key(|r| (!r.open, r.index));
 }
 
+/// What a plain second launch leaves in the inbox: "bring the open window
+/// to the front". Not a link: no link starts with it.
+pub const RAISE: &str = "pecking-order:raise";
+
 /// Hand a link to the window that is already open (`--join`-style launch
 /// while a game runs). The file is private: a pass link holds its secret.
 pub fn forward(dir: &Path, link: &str) -> std::io::Result<()> {
     passes::write_private_atomic(&dir.join(INBOX), link.trim())
 }
 
-/// A link another launch left for this window, taken out of the inbox.
-pub fn take_forwarded(dir: &Path) -> Option<String> {
+/// Ask the open window to come to the front (a plain second launch). A link
+/// already waiting in the inbox is left alone: opening it raises the window
+/// too.
+pub fn forward_raise(dir: &Path) -> std::io::Result<()> {
+    if dir.join(INBOX).exists() {
+        return Ok(());
+    }
+    forward(dir, RAISE)
+}
+
+/// What another launch handed this window.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Forwarded {
+    /// Come to the front.
+    Raise,
+    /// Open this link (and come to the front).
+    Link(String),
+}
+
+/// What another launch left for this window, taken out of the inbox.
+pub fn take_forwarded(dir: &Path) -> Option<Forwarded> {
     let path: PathBuf = dir.join(INBOX);
     let text = std::fs::read_to_string(&path).ok();
     if text.is_some() {
         let _ = std::fs::remove_file(&path);
     }
-    text.map(|t| t.trim().to_owned()).filter(|t| !t.is_empty() && t.len() <= 8192)
+    let text = text
+        .map(|t| t.trim().to_owned())
+        .filter(|t| !t.is_empty() && t.len() <= 8192)?;
+    Some(if text == RAISE {
+        Forwarded::Raise
+    } else {
+        Forwarded::Link(text)
+    })
 }
 
 /// What the Friends and Keeps pages show this frame.
@@ -354,5 +384,24 @@ mod tests {
         open_first(&mut rows);
         let order: Vec<usize> = rows.iter().map(|r| r.index).collect();
         assert_eq!(order, [1, 3, 0, 2]);
+    }
+
+    /// A plain second launch's "raise" comes back as a raise, never as a
+    /// link to open; a link waiting in the inbox isn't overwritten by it.
+    #[test]
+    fn a_forwarded_raise_reads_back_as_a_raise_not_a_link() {
+        let dir = std::env::temp_dir().join(format!("peck-raise-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        assert_eq!(take_forwarded(&dir), None);
+        forward_raise(&dir).unwrap();
+        assert_eq!(take_forwarded(&dir), Some(Forwarded::Raise));
+        assert_eq!(take_forwarded(&dir), None, "taken once");
+        let link = "pecking-order://friend/abc";
+        forward(&dir, link).unwrap();
+        forward_raise(&dir).unwrap();
+        assert_eq!(take_forwarded(&dir), Some(Forwarded::Link(link.into())));
+        assert!(!keeps::is_pass_link(RAISE) && !account::is_friend_link(RAISE));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
