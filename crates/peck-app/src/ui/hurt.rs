@@ -213,6 +213,306 @@ pub(super) fn ledger(ctx: &egui::Context, own: &peck_session::Rider, tick: u32) 
     })
 }
 
+/// The death recap counts the damage of the last 3 s of a life.
+pub(super) const RECAP_TICKS: u32 = 3 * peck_session::HZ;
+
+/// One drop in health, and who the rules say dealt it.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) struct Blow {
+    pub tick: u32,
+    /// The attacker's character, as `Rider::attacker_rider`: none for a
+    /// rider's own splash or the arena.
+    pub attacker: Option<u8>,
+    pub weapon: Weapon,
+    pub damage: u16,
+}
+
+/// Damage from one attacker over the recap's window.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) struct Source {
+    pub attacker: Option<u8>,
+    /// The weapon of their latest hit.
+    pub weapon: Weapon,
+    pub damage: u16,
+}
+
+/// A per-tick tally of the rider's health drops, keyed on who dealt them,
+/// and the rider's own speed on their last tick alive: what the death
+/// recap reads. Like [`Ledger`] it resets on a new life or a rewind.
+#[derive(Clone, Default)]
+pub(super) struct Tally {
+    last_tick: u32,
+    spawn_tick: u32,
+    hp: i16,
+    blows: Vec<Blow>,
+    /// Ground speed on the last tick alive, in m/s.
+    pub speed: f32,
+    /// When the rider went down, while down.
+    pub down_at: Option<u32>,
+}
+
+impl Tally {
+    pub fn observe(&mut self, own: &peck_session::Rider, tick: u32) {
+        if tick < self.last_tick || own.spawn_tick != self.spawn_tick {
+            self.blows.clear();
+            self.down_at = None;
+            self.spawn_tick = own.spawn_tick;
+            self.hp = own.hp;
+            self.speed = own.speed();
+        }
+        let lost = self.hp - own.hp.max(0);
+        if lost > 0 && self.down_at.is_none() {
+            self.blows.push(Blow {
+                tick,
+                attacker: own.attacker_rider,
+                weapon: own.hit_by,
+                damage: lost.min(i16::from(u8::MAX) * 4) as u16,
+            });
+        }
+        if own.dead > 0 {
+            self.down_at.get_or_insert(tick);
+        } else {
+            self.down_at = None;
+            self.speed = own.speed();
+            self.blows
+                .retain(|b| tick.saturating_sub(b.tick) < RECAP_TICKS);
+        }
+        self.hp = own.hp.max(0);
+        self.last_tick = tick;
+    }
+    /// Damage by attacker over the last [`RECAP_TICKS`] before going down
+    /// (or before now), most first.
+    pub fn sources(&self) -> Vec<Source> {
+        let end = self.down_at.unwrap_or(self.last_tick);
+        let mut out: Vec<Source> = Vec::new();
+        for b in self
+            .blows
+            .iter()
+            .filter(|b| end.saturating_sub(b.tick) < RECAP_TICKS && b.tick <= end)
+        {
+            match out.iter_mut().find(|s| s.attacker == b.attacker) {
+                Some(s) => {
+                    s.damage = s.damage.saturating_add(b.damage);
+                    s.weapon = b.weapon;
+                }
+                None => out.push(Source {
+                    attacker: b.attacker,
+                    weapon: b.weapon,
+                    damage: b.damage,
+                }),
+            }
+        }
+        out.sort_by(|a, b| b.damage.cmp(&a.damage));
+        out
+    }
+}
+
+pub(super) fn tally_id() -> egui::Id {
+    egui::Id::new("death recap tally")
+}
+
+/// The tally kept in egui's memory between frames.
+pub(super) fn tally(ctx: &egui::Context, own: &peck_session::Rider, tick: u32) -> Tally {
+    let id = tally_id();
+    ctx.data_mut(|d| {
+        let tally = d.get_temp_mut_or_default::<Tally>(id);
+        tally.observe(own, tick);
+        tally.clone()
+    })
+}
+
+/// The death recap's lines: how you went down and what to try next.
+#[derive(Clone, Debug, PartialEq)]
+pub(super) struct Recap {
+    /// "DNI · LASER at 31 m/s · 42 m"
+    pub how: String,
+    /// "You: 6 m/s (walk: nothing fires)"
+    pub you: String,
+    /// "DNI · Laser · 58", most damage first.
+    pub sources: Vec<String>,
+    pub tip: &'static str,
+}
+
+/// The recap for a rider who went down at `own_speed` to `killer` (their
+/// name), by the kill `record` if the feed has it, else by `weapon`.
+/// `run_to_fire` is the standard rules', where nothing fires below a trot.
+/// `name` names an attacker in the damage rows.
+pub(super) fn recap(
+    killer: &str,
+    record: Option<&KillRecord>,
+    weapon: Weapon,
+    own_speed: f32,
+    run_to_fire: bool,
+    sources: &[Source],
+    name: impl Fn(Option<u8>) -> String,
+) -> Recap {
+    use peck_session::SpeedBand;
+    let how = match record {
+        Some(r) => format!(
+            "{killer}  ·  {} at {:.0} m/s  ·  {:.0} m",
+            r.weapon.label(),
+            r.killer_speed(),
+            r.distance()
+        ),
+        None => format!("{killer}  ·  {}", weapon.label()),
+    };
+    let band = SpeedBand::of(own_speed);
+    let walking = band == SpeedBand::Walk;
+    let note = if walking && run_to_fire {
+        ": nothing fires"
+    } else {
+        ""
+    };
+    let you = format!(
+        "You: {own_speed:.0} m/s ({}{note})",
+        band.name().to_lowercase()
+    );
+    let sources: Vec<String> = sources
+        .iter()
+        .take(3)
+        .map(|s| {
+            format!(
+                "{}  ·  {}  ·  {}",
+                name(s.attacker),
+                s.weapon.label(),
+                s.damage
+            )
+        })
+        .collect();
+    let killer_speed = record.map_or(0., KillRecord::killer_speed);
+    let tip = if run_to_fire && walking {
+        "Gallop to fire: you were below a trot."
+    } else if killer_speed >= SpeedBand::REDLINE {
+        "Slipstream behind a rider to reach the redline."
+    } else if killer_speed >= own_speed + 8. {
+        "They were faster: speed is power, so keep your gallop."
+    } else if sources.len() >= 2 {
+        "Two riders on you: break away from the crossfire."
+    } else if record.is_some_and(|r| r.distance() >= peck_session::LONG_SHOT) {
+        "A long shot: ride behind cover to break their line."
+    } else {
+        "Outride them: the faster you ride, the harder you hit."
+    };
+    Recap {
+        how,
+        you,
+        sources,
+        tip,
+    }
+}
+
+#[cfg(test)]
+mod recap_tests {
+    use super::*;
+
+    #[test]
+    fn a_laser_at_the_redline_against_a_walk_reads_as_the_lesson() {
+        let record = KillRecord {
+            seq: 0,
+            tick: 900,
+            killer: 7,
+            victim: 1001,
+            killer_rider: 3,
+            victim_rider: 0,
+            weapon: Weapon::Laser,
+            flags: 0,
+            speed: 312,
+            distance: 420,
+        };
+        let sources = [Source {
+            attacker: Some(3),
+            weapon: Weapon::Laser,
+            damage: 100,
+        }];
+        let recap = recap(
+            "DNI",
+            Some(&record),
+            Weapon::Laser,
+            6.0,
+            true,
+            &sources,
+            |_| "DNI".into(),
+        );
+        assert_eq!(recap.how, "DNI  ·  LASER at 31 m/s  ·  42 m");
+        assert_eq!(recap.you, "You: 6 m/s (walk: nothing fires)");
+        assert_eq!(recap.tip, "Gallop to fire: you were below a trot.");
+        assert_eq!(recap.sources, ["DNI  ·  LASER  ·  100"]);
+        // At a gallop, the redliner's lesson is the slipstream.
+        let fast = super::recap("DNI", Some(&record), Weapon::Laser, 22., true, &[], |_| {
+            String::new()
+        });
+        assert_eq!(fast.you, "You: 22 m/s (gallop)");
+        assert_eq!(fast.tip, "Slipstream behind a rider to reach the redline.");
+        // Outside the standard rules a walk is only a walk.
+        let classic = super::recap("DNI", None, Weapon::Egg, 6., false, &[], |_| String::new());
+        assert_eq!(classic.how, "DNI  ·  EGG");
+        assert_eq!(classic.you, "You: 6 m/s (walk)");
+    }
+
+    #[test]
+    fn two_attackers_over_three_seconds_give_two_rows_summing_to_the_health_lost() {
+        let mut r = rider();
+        r.spawn_tick = 10;
+        r.hp = 100;
+        r.vel = glam::Vec3::Z * 6.;
+        let mut tally = Tally::default();
+        tally.observe(&r, 50);
+        // An early hit, more than 3 s before going down: left out.
+        r.hp = 90;
+        r.attacker_rider = Some(5);
+        r.hit_by = Weapon::Egg;
+        tally.observe(&r, 60);
+        let start_hp = 90;
+        for (tick, attacker, weapon, hp) in [
+            (300, 2u8, Weapon::Laser, 70),
+            (320, 4, Weapon::Egg, 55),
+            (350, 2, Weapon::Laser, 30),
+            (400, 4, Weapon::Peck, 0),
+        ] {
+            r.hp = hp;
+            r.attacker_rider = Some(attacker);
+            r.hit_by = weapon;
+            if hp == 0 {
+                r.dead = 120;
+                r.vel = glam::Vec3::ZERO;
+            }
+            tally.observe(&r, tick);
+        }
+        // Still down a second later: nothing changes.
+        tally.observe(&r, 460);
+        assert_eq!(tally.down_at, Some(400));
+        assert!(
+            (tally.speed - 6.).abs() < 1e-3,
+            "speed alive {}",
+            tally.speed
+        );
+        let sources = tally.sources();
+        assert_eq!(sources.len(), 2, "{sources:?}");
+        let total: u16 = sources.iter().map(|s| s.damage).sum();
+        assert_eq!(i16::try_from(total).unwrap(), start_hp);
+        assert_eq!(sources[0].attacker, Some(2));
+        assert_eq!(sources[0].damage, 45);
+        assert_eq!(sources[0].weapon, Weapon::Laser);
+        assert_eq!(sources[1].attacker, Some(4));
+        assert_eq!(sources[1].damage, 45);
+        assert_eq!(sources[1].weapon, Weapon::Peck);
+        // A new life starts a clean tally.
+        r.spawn_tick = 520;
+        r.dead = 0;
+        r.hp = 100;
+        tally.observe(&r, 520);
+        assert!(tally.sources().is_empty() && tally.down_at.is_none());
+    }
+
+    fn rider() -> peck_session::Rider {
+        let mut r = peck_session::Exhibition::new().frame().unwrap().own;
+        r.spawn_tick = 10;
+        r.hurt_tick = 0;
+        r.hp = 100;
+        r
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

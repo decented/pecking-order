@@ -70,6 +70,8 @@ pub struct DesktopHost {
     pub online: Option<Online>,
     pub recording_path: PathBuf,
     pub recording_error: Option<String>,
+    /// The room's rules, which hold for its whole life (for the replay card).
+    pub rules: Rules,
     /// What each seated rider showed of itself (key, persona attestation,
     /// inbox relays), by rider id. Unchecked: the account checks it.
     pub personas: BTreeMap<u64, PeerPersona>,
@@ -158,6 +160,7 @@ impl DesktopHost {
             online: online.then(Online::default),
             recording_path,
             recording_error,
+            rules,
             personas: BTreeMap::new(),
             host_key,
             added_you: Vec::new(),

@@ -543,6 +543,82 @@ pub(super) fn row_button(
     response
 }
 
+/// A [`row_button`] that asks twice, for an action that can't be undone
+/// (Delete): the first press arms it for three seconds and its label asks
+/// again ("Sure?"); the second does it. `key` names the thing it acts on,
+/// so focus and the armed state stay with it while the label changes.
+pub(super) fn confirm_row_button(
+    ui: &mut Ui,
+    scale: f32,
+    w: f32,
+    (label, again): (&str, &str),
+    said: &str,
+    key: egui::Id,
+) -> bool {
+    let now = ui.input(|input| input.time);
+    let armed = ui
+        .data(|data| data.get_temp::<f64>(key))
+        .is_some_and(|at| now - at < CONFIRM_SECONDS);
+    if armed {
+        ui.ctx()
+            .request_repaint_after(std::time::Duration::from_millis(250));
+    }
+    let asked = format!("{said}: press again to confirm");
+    let response = row_button(
+        ui,
+        scale,
+        Some(w),
+        if armed { again } else { label },
+        if armed { &asked } else { said },
+        (true, armed),
+    );
+    let clicked = response.clicked();
+    if clicked && !armed {
+        ui.data_mut(|data| data.insert_temp(key, now));
+    } else if clicked || !armed {
+        ui.data_mut(|data| data.remove::<f64>(key));
+    }
+    clicked && armed
+}
+
+/// A one-line text field in the paper pages' look (ink on sand, the menus'
+/// type), with the pad keyboard: it opens when the field gets focus from the
+/// pad. `name` is what a screen reader calls it, and in capitals heads the
+/// pad keyboard. Returns the field and whether the player entered it (Enter,
+/// or Done on the pad keyboard).
+pub(super) fn text_field(
+    p: &mut Panel<'_>,
+    [x, y, w, h]: [f32; 4],
+    text: &mut String,
+    hint: &str,
+    (name, pad): (&str, super::pad_keyboard::Field),
+) -> (egui::Response, bool) {
+    let scale = p.scale;
+    let rect = p.rect(x, y, w, h);
+    let field = p.ui.put(
+        rect,
+        egui::TextEdit::singleline(text)
+            .hint_text(egui::RichText::new(hint).color(INK.gamma_multiply(0.55)))
+            .font(FontId::proportional(16. * scale))
+            .text_color(INK)
+            .background_color(SAND)
+            .margin(vec2(8. * scale, 5. * scale)),
+    );
+    if field.has_focus() {
+        p.ui.painter().rect_stroke(
+            rect,
+            2. * scale,
+            Stroke::new(2. * scale, ORANGE),
+            egui::StrokeKind::Outside,
+        );
+    }
+    let left = field.lost_focus();
+    let done = super::pad_keyboard::attach(p, &field, text, pad);
+    accessible_name(field.clone(), name);
+    let entered = done || left && p.ui.input(|i| i.key_pressed(egui::Key::Enter));
+    (field, entered)
+}
+
 /// A section heading in the display face.
 pub(super) fn heading(ui: &mut Ui, scale: f32, text: &str) {
     let galley = ui
