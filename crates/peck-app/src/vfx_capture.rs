@@ -1024,6 +1024,60 @@ fn capture_readability() -> Result<()> {
     Ok(())
 }
 
+/// The saddle view along The Coop's back straight at Medium: standing still,
+/// then eight frames riding at 24 m/s to judge the track 5–25 m ahead for
+/// sharpness and for shimmer from one frame to the next.
+#[test]
+#[ignore = "requires a GPU and PECK_CAPTURE_DIR"]
+fn capture_track_grazing() -> Result<()> {
+    let Ok(dir) = std::env::var("PECK_CAPTURE_DIR") else {
+        println!("Set PECK_CAPTURE_DIR to save the grazing track views");
+        return Ok(());
+    };
+    let dir = std::path::PathBuf::from(dir);
+    std::fs::create_dir_all(&dir)?;
+    let mut rig = Rig::new()?;
+    rig.new = Scene::new(&rig.device, &rig.queue, HDR, 512)?;
+    let mut settings = Settings {
+        output: 1,
+        ..Settings::default()
+    };
+    crate::ui::GraphicsPreset::Medium.apply(&mut settings);
+    let mut snap = arena();
+    snap.others.clear();
+    let start = Vec3::new(53., 30., -10.);
+    let (t, _) = snap
+        .arena
+        .map
+        .trace(start, Vec3::NEG_Y * 50., 0., 0.)
+        .ok_or("no ground on the back straight")?;
+    let start = start.with_y(30. - 50. * t + 0.16);
+    snap.own.pos = start;
+    let (frame, _, _) = rig.after(&snap, &settings)?;
+    image::RgbaImage::from_raw(W, H, frame)
+        .ok_or("frame size")?
+        .save(dir.join("grazing-still.png"))?;
+    // Nudged 2 cm at a time on the same tick: a band-limited track barely changes
+    // far out, while detail finer than the pixels flickers.
+    for k in 0..4u32 {
+        snap.own.pos = start + Vec3::Z * (0.02 * k as f32);
+        let (frame, _, _) = rig.after(&snap, &settings)?;
+        image::RgbaImage::from_raw(W, H, frame)
+            .ok_or("frame size")?
+            .save(dir.join(format!("grazing-nudge-{k}.png")))?;
+    }
+    snap.own.vel = Vec3::Z * 24.;
+    for k in 0..8u32 {
+        snap.tick += 1;
+        snap.own.pos = start + Vec3::Z * (0.4 * k as f32);
+        let (frame, _, _) = rig.after(&snap, &settings)?;
+        image::RgbaImage::from_raw(W, H, frame)
+            .ok_or("frame size")?
+            .save(dir.join(format!("grazing-move-{k}.png")))?;
+    }
+    Ok(())
+}
+
 /// The Coop grandstand crowd from track level at 15, 22 and 30 m, to judge the
 /// fans at the range a rider sees them.
 #[test]

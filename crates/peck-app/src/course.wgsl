@@ -212,7 +212,7 @@ fn rider_shade(p:vec3f, sun:vec3f)->f32 {
     let road=smoothstep(9.8,10.25,route)*(1.-smoothstep(19.8,20.25,route));
     c=mix(c,asphalt+grain+(material.b-.5)*.17,road);
     let apron=smoothstep(37.,39.,radial)*(1.-smoothstep(62.,64.,radial));
-    c=mix(c,oxide*.85+grain,apron);
+    c=mix(c,oxide*.85*(1.+.34*(material.b-.49)+.22*(material.r-.62))+grain,apron);
     // The infield is mown in alternating bands, ragged where it meets the dust.
     // The ragged edge lies within 1.5 m of 36.5 m, so nothing outside 38 m is lawn.
     if radial<38. {
@@ -228,10 +228,10 @@ fn rider_shade(p:vec3f, sun:vec3f)->f32 {
     c=mix(c,crest_paint.rgb*(.96+.06*grain),crest_paint.a*.94);
     let route_span = fwidth(route);
     let ground_span = fwidth(p.xz);
-    c=mix(c,paper,painted_band(route-10.65,.06,.13,route_span)*.89);
-    let lane=painted_band(route-18.9,.065,.16,route_span)*painted_repeat(p.z*.11,.425,ground_span.y*.11);
+    c=mix(c,paper,painted_band(route-10.65,.085,.105,route_span)*.89);
+    let lane=painted_band(route-18.9,.1025,.1225,route_span)*painted_repeat(p.z*.11,.425,ground_span.y*.11);
     c=mix(c,paper,lane);
-    c=mix(c,paper,painted_band(radial-40.,.07,.16,fwidth(radial))*.9);
+    c=mix(c,paper,painted_band(radial-40.,.105,.125,fwidth(radial))*.9);
     let grid = painted_band(p.z-35.1,1.1,1.1,ground_span.y) * painted_band(p.x+3.,6.,6.,ground_span.x);
     if grid > 0. {
         let x_check = painted_repeat(p.x/2.2,.5,ground_span.x/2.2);
@@ -284,19 +284,36 @@ fn rider_shade(p:vec3f, sun:vec3f)->f32 {
     var paint = 0.;
     for(var k=0;k<4;k++){
         let lane = 48. + f32(k)*3.7;
-        paint += painted_band(radial-lane,.055,.13,across);
+        paint += painted_band(radial-lane,.0825,.1025,across);
     }
     c=mix(c,paper,clamp(paint,0.,1.)*.8);
-    c+=(textureSample(surface,repeating,vec2f(radial*.24,(p.x+p.z)*.068)).g-.50)*.23;
+    c+=(textureSample(surface,repeating,vec2f(radial*.24,(p.x+p.z)*.068)).g-.50)*.15;
+    // Loose grit and clods lie the same way in every direction, so the clay keeps
+    // a grain at the saddle's grazing angle rather than only streaks along the lanes.
+    // The mipmapped, anisotropic texture fades the grain before it can shimmer.
+    let crumb=textureSample(surface,repeating,mat2x2f(.8,.6,-.6,.8)*p.xz*.31).b;
+    c*=1.+.40*(material.b-.49)+.22*(material.r-.62)+.30*(crumb-.49);
     // Rubbed-in streaks follow the lanes, with hoof pits scattered where riders land.
-    // Low and Ultra low leave the lanes clean.
+    // Low and Ultra low leave the lanes clean. Pits fade out before they shrink below a pixel.
     if track.animation.w>1.5 {
         let streak=smoothstep(.55,.9,noise(vec2f(radial*1.6,(p.x+p.z)*.045)));
-        let cell=floor(p.xz*vec2f(1.7,1.7));
-        let pit=step(.972,hash(cell))*(1.-smoothstep(.1,.22,length(fract(p.xz*1.7)-.5)));
-        c*=1.-.09*streak-.13*pit;
+        let grid=p.xz*1.7;
+        let cell=floor(grid);
+        let footprint=max(fwidth(grid.x),fwidth(grid.y));
+        let rim=length(fract(grid)-.5);
+        let pit=step(.972,hash(cell))*(1.-smoothstep(.1,.22+footprint*.5,rim))*(1.-smoothstep(.15,.45,footprint));
+        c*=1.-.09*streak-.16*pit;
+        // The harrow leaves fine ridges along the lanes. Seen edge-on they keep their
+        // width across the track, so they stay sharp far ahead; each wave fades out
+        // before it is too fine for the pixels across it.
+        let rake=radial*vec2f(7.,11.3);
+        let rake_span=fwidth(rake.x);
+        let tines=noise(vec2f(radial*1.3,(p.x+p.z)*.21));
+        let ridge=cos(6.283185*rake.x)*(1.-smoothstep(.18,.42,rake_span))
+            +.6*cos(6.283185*rake.y+2.*tines)*(1.-smoothstep(.11,.26,rake_span));
+        c*=1.+.10*ridge*(.35+.65*tines);
     }
-    let kerb=painted_band(radial-46.7,.35,.52,across);
+    let kerb=painted_band(radial-46.7,.415,.455,across);
     let kerb_phase = (p.x+p.z)*.14;
     c=mix(c,mix(oxide,paper,painted_repeat(kerb_phase,.5,fwidth(kerb_phase))),kerb);
  }
