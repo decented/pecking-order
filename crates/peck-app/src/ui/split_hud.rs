@@ -2,8 +2,8 @@
 //! drawn over an extra player's view.
 
 use super::play_hud::{
-    FragStyle, death_recap, frag_moment, joust_warning, lower_the_beak, speed_gauge,
-    wall_wedge_notice,
+    FragStyle, after_death_card, death_cause, death_recap, death_record, frag_moment,
+    joust_warning, keep_death, lower_the_beak, recap_of, speed_gauge, wall_wedge_notice,
 };
 use super::*;
 use egui::Vec2;
@@ -504,19 +504,8 @@ fn guest_panels(p: &Panel<'_>, rect: Rect, hud: &GuestHud) {
         let y = pad + 30.;
         let back = p.rect(x, y, card, 64.);
         painter.rect_filled(back, 2., Color32::from_rgba_unmultiplied(20, 30, 35, 224));
-        let weapon = s.own.hit_by.name();
-        let cause = match s
-            .own
-            .attacker_rider
-            .map(usize::from)
-            .filter(|&r| r < crate::garage::COUNCIL.len())
-        {
-            Some(rider) => match s.eliminated_by {
-                Some(id) => format!("{}  ·  {weapon}", race_name(&hud.scores, id, rider)),
-                None => format!("Rival {}  ·  {weapon}", crate::garage::COUNCIL[rider].name),
-            },
-            None => format!("Eliminated by {weapon}"),
-        };
+        let record = death_record(&hud.kills, s, &tally);
+        let cause = death_cause(s, record, &hud.scores);
         p.fit_text(
             x + 12.,
             y + 6.,
@@ -542,12 +531,12 @@ fn guest_panels(p: &Panel<'_>, rect: Rect, hud: &GuestHud) {
             card - 24.,
         );
         if !finished && !s.practice && s.gallery.is_none() {
+            let recap = recap_of(s, record, &hud.scores, &tally);
+            keep_death(p.ui.ctx(), player, s, record, &cause, recap.clone(), &tally);
             death_recap(
                 p,
                 (x, y + 70.),
-                s,
-                (&hud.kills, &hud.scores),
-                &tally,
+                &recap,
                 player,
                 // A guest's part is already scaled to its screen share.
                 1.,
@@ -555,6 +544,15 @@ fn guest_panels(p: &Panel<'_>, rect: Rect, hud: &GuestHud) {
         }
         feed();
         return;
+    }
+    // Back on the grid: how you went down, under the tag and left of the
+    // feed, for 6 s or until you fire.
+    if let Some(last) = hurt::last_death(p.ui.ctx(), s, player)
+        && let Some(opacity) = last.card_opacity(s.tick).filter(|_| !s.practice)
+    {
+        let width = 300_f32.min(w * 0.5 + 140. - pad).min(w - 2. * pad);
+        // A guest's part is already scaled to its screen share.
+        after_death_card(p, (pad, pad + 32., width), &last, opacity, player, 1.);
     }
     // Hits taken: an arc round the sight towards each shooter.
     let hits = hurt::ledger(p.ui.ctx(), &s.own, s.tick, player);

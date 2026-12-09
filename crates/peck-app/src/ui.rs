@@ -131,6 +131,9 @@ pub enum Choice {
     SelectSkirmish,
     SelectHost,
     Replay,
+    /// Results: open the match's replay 3 s before the local rider's last
+    /// death, at this tick.
+    ReplayDeath(u32),
     ReplayLibrary,
     WatchRecording(usize),
     /// Keep (star) a saved replay, or stop keeping it.
@@ -152,6 +155,8 @@ pub enum Choice {
     },
     ReplaySpeed,
     ReplayCamera,
+    /// Killer's view in the replay viewer, on or off.
+    ReplayKillerView,
     /// Enter or leave photo mode in the replay viewer.
     ReplayPhoto,
     /// Save the current photo-mode view as a picture.
@@ -3061,13 +3066,47 @@ fn paint_page_body(ui: &mut Ui, m: Menu<'_>) -> Option<Choice> {
                         let top = combat_basics(&p, screen, m.settings, m.frame.map(|s| s.twists));
                         basics_top = basics_top.min(top);
                     }
-                    // The week's challenges, above Combat basics. A host's
-                    // room card has that side.
+                    // How you went down last, until the next death.
+                    let last_death = hurt::kept_death(p.ui.ctx(), 0).filter(|last| {
+                        live && m
+                            .frame
+                            .is_some_and(|s| s.id == last.id && s.tick >= last.tick)
+                    });
+                    let canvas = screen.width() / scale;
+                    // The week's challenges, above Combat basics, and the last
+                    // death above them. A host's room card has that side.
                     if m.lan_role != Some(LanRole::Host) {
-                        let canvas = screen.width() / scale;
                         let w = (canvas - 520.).min(424.);
-                        let top = basics_top - 10. - progress::week_height(&p);
-                        progress::this_week(&p, canvas - w - 20., top, w, m.settings, m.now);
+                        let week_top = basics_top - 10. - progress::week_height(&p);
+                        // Clear of the fullscreen button over them.
+                        let ceiling = 70. + p.line_grow(20., true);
+                        let last_h = last_death
+                            .as_ref()
+                            .map(|last| play_hud::last_death_panel_height(&p, last, w) + 10.);
+                        // Where both don't fit, the week's challenges give
+                        // way to the last death: it is about this match.
+                        let week = match last_h {
+                            Some(h) => week_top - h >= ceiling,
+                            None => true,
+                        };
+                        if week {
+                            progress::this_week(
+                                &p,
+                                canvas - w - 20.,
+                                week_top,
+                                w,
+                                m.settings,
+                                m.now,
+                            );
+                        }
+                        if let (Some(last), Some(h)) = (&last_death, last_h) {
+                            let top = if week { week_top } else { basics_top } - h;
+                            if top >= ceiling {
+                                let at = (canvas - w - 20., top, w);
+                                let id = egui::Id::new("pause last death");
+                                play_hud::last_death_panel(&p, at, last, id);
+                            }
+                        }
                     }
                     if m.lan_role == Some(LanRole::Host) {
                         // The room's invite sits under its riders, clear of
@@ -3077,7 +3116,6 @@ fn paint_page_body(ui: &mut Ui, m: Menu<'_>) -> Option<Choice> {
                             selected = c;
                         }
                         if let Some((address, invite)) = m.invite {
-                            let canvas = screen.width() / scale;
                             room_invite(
                                 &mut p,
                                 (canvas - 304., bottom + 14.),
@@ -3085,6 +3123,17 @@ fn paint_page_body(ui: &mut Ui, m: Menu<'_>) -> Option<Choice> {
                                 address,
                                 invite,
                             );
+                        }
+                        // Last death left of the room's cards, right of the
+                        // panel's top edge.
+                        if let Some(last) = &last_death {
+                            let w = (canvas - 304. - 16. - (width + 53. + 16.)).min(300.);
+                            let h = play_hud::last_death_panel_height(&p, last, w);
+                            if w >= 200. && 100. + h <= basics_top - 10. {
+                                let id = egui::Id::new("pause last death");
+                                let at = (canvas - 304. - 16. - w, 100., w);
+                                play_hud::last_death_panel(&p, at, last, id);
+                            }
                         }
                         if let Some(news) = m.room_news {
                             let canvas = screen.width() / scale;
@@ -4293,6 +4342,13 @@ fn paint_page_body(ui: &mut Ui, m: Menu<'_>) -> Option<Choice> {
                     {
                         return Some(Choice::Replay);
                     }
+                    // Only when you died: the replay from 3 s before it.
+                    let died = results_death(p.ui.ctx(), m.frame, m.replay_available);
+                    if let Some(tick) = died
+                        && p.button(40., base + 511. + shift, bw, "Watch how you died", false)
+                    {
+                        return Some(Choice::ReplayDeath(tick));
+                    }
                     if p.button(40., base + 397. + shift, bw, "Main menu", false) {
                         return Some(Choice::Home);
                     }
@@ -4303,7 +4359,12 @@ fn paint_page_body(ui: &mut Ui, m: Menu<'_>) -> Option<Choice> {
                     // Notices waiting take the foot of the right column.
                     let right_floor = (h - 14.).min(h - notify::results_rows_height(m.account));
                     let right_room = right_floor - right_top;
-                    let left_top = base + if m.replay_available { 511. } else { 454. } + shift;
+                    let left_top =
+                        base + match (m.replay_available, died.is_some()) {
+                            (true, true) => 568.,
+                            (true, false) => 511.,
+                            (false, _) => 454.,
+                        } + shift;
                     // The status line takes the foot of the left column.
                     let left_floor = if m.status.is_empty() {
                         h - 10.
@@ -4557,6 +4618,19 @@ fn room_news_plate(p: &Panel<'_>, x: f32, y: f32, news: &str) {
 
 /// The riders in a hosted match, on the Pause page, each with Remove and
 /// Block: the Tab board's rows, where the pointer is free to press them.
+/// Results: the tick the local rider last died this match, when they did and
+/// the match's replay can be watched; "Watch how you died" opens it there.
+fn results_death(
+    ctx: &egui::Context,
+    frame: Option<&Snapshot>,
+    replay_available: bool,
+) -> Option<u32> {
+    let s = frame?;
+    hurt::kept_death(ctx, 0)
+        .filter(|last| replay_available && last.id == s.id && last.tick <= s.tick)
+        .map(|last| last.tick)
+}
+
 fn room_riders_card(p: &mut Panel<'_>, screen: Rect, m: &Menu<'_>) -> (Option<Choice>, f32) {
     let rows: Vec<(u64, String)> = m
         .removable
@@ -10177,6 +10251,9 @@ thread_local! {
     static TEST_PICKUP: std::cell::Cell<Option<&'static str>> = const { std::cell::Cell::new(None) };
     /// A death recap tally for a capture of the riding HUD.
     static TEST_TALLY: std::cell::RefCell<Option<hurt::Tally>> = const { std::cell::RefCell::new(None) };
+    /// A last death for a capture of the riding HUD or a page.
+    static TEST_LAST_DEATH: std::cell::RefCell<Option<hurt::LastDeath>> =
+        const { std::cell::RefCell::new(None) };
     /// The room's seats and the guest's link, for a test of the riding HUD.
     static TEST_ROOM: std::cell::RefCell<(SeatPings, Option<LinkQuality>)> =
         std::cell::RefCell::new(Default::default());
@@ -10258,6 +10335,18 @@ fn capture_menus(
         if let Some(tally) = TEST_TALLY.with(|t| t.borrow().clone()) {
             ctx.data_mut(|data| data.insert_temp(hurt::tally_id(0), tally));
         }
+        // Round 20: a last death, carried over from an audit or a fixture's.
+        let death = TEST_LAST_DEATH
+            .with(|d| d.borrow().clone())
+            .or_else(|| menu_audit::last_death_for(&path.to_string_lossy(), shot.frame));
+        ctx.data_mut(|data| match death {
+            Some(death) => {
+                data.insert_temp(hurt::last_death_id(0), death);
+            }
+            None => {
+                data.remove::<hurt::LastDeath>(hurt::last_death_id(0));
+            }
+        });
         for (name, tab) in [
             ("-audio", options::Tab::Audio),
             ("-gameplay", options::Tab::Gameplay),

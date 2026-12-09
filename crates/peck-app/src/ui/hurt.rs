@@ -371,13 +371,118 @@ pub(super) fn tally(ctx: &egui::Context, s: &Snapshot, player: usize) -> Tally {
 /// The death recap's lines: how you went down and what to try next.
 #[derive(Clone, Debug, PartialEq)]
 pub(super) struct Recap {
-    /// "DNI · LASER at 31 m/s · 42 m"
+    /// "DNI · Laser eyes at 31 m/s · 42 m"
     pub how: String,
     /// "You: 6 m/s (walk: nothing fires)"
     pub you: String,
-    /// "DNI · Laser · 58", most damage first.
+    /// "DNI · Laser eyes · 58", most damage first.
     pub sources: Vec<String>,
     pub tip: &'static str,
+}
+
+/// The weapon a death is put down to, in the words of both the "eliminated
+/// by" header and the recap card: the kill record's if the feed has it,
+/// else the rules' last hit.
+pub(super) fn death_weapon(record: Option<&KillRecord>, hit_by: Weapon) -> &'static str {
+    record.map_or(hit_by, |r| r.weapon).name()
+}
+
+/// After a respawn the recap stays, compact, for 6 s…
+pub(super) const AFTER_RESPAWN_TICKS: u32 = 6 * peck_session::HZ;
+/// …fading over its last second.
+const AFTER_RESPAWN_FADE: u32 = peck_session::HZ;
+
+/// A local player's last death, kept until the next: the compact card after
+/// the respawn, and "Last death" on the Tab standings and Pause read it.
+#[derive(Clone, Debug, PartialEq)]
+pub(super) struct LastDeath {
+    /// The rider who died: a replay's camera may move to another.
+    pub id: u64,
+    /// When they went down.
+    pub tick: u32,
+    /// The header's line: "shillie  ·  Egg Launcher".
+    pub cause: String,
+    pub recap: Recap,
+    /// The next life's spawn tick, once back on the grid.
+    pub respawn: Option<u32>,
+    /// Fired since the respawn: the compact card has gone.
+    pub fired: bool,
+}
+
+impl LastDeath {
+    /// Watch a frame of `own` (rider `id`) at `tick`. False when this death
+    /// no longer applies: a rewind to before it, or another rider.
+    fn observe(&mut self, id: u64, own: &peck_session::Rider, tick: u32) -> bool {
+        if id != self.id || tick < self.tick {
+            return false;
+        }
+        if own.dead == 0 && own.spawn_tick > self.tick {
+            if self.respawn != Some(own.spawn_tick) {
+                self.respawn = Some(own.spawn_tick);
+                self.fired = false;
+            }
+            self.fired |= own.shot >= own.spawn_tick && own.shot > 0;
+        }
+        true
+    }
+    /// The compact card's opacity at `tick`: for 6 s after the respawn,
+    /// fading at the end, and gone once the rider fires.
+    pub fn card_opacity(&self, tick: u32) -> Option<f32> {
+        let age = tick.checked_sub(self.respawn?)?;
+        (!self.fired && age < AFTER_RESPAWN_TICKS).then(|| {
+            let left = AFTER_RESPAWN_TICKS - age;
+            (left as f32 / AFTER_RESPAWN_FADE as f32).min(1.)
+        })
+    }
+    /// The card's text in reading order, for a screen reader.
+    pub fn spoken(&self) -> String {
+        let mut said = format!("Last death: {}. {}.", self.recap.how, self.recap.you);
+        for row in &self.recap.sources {
+            said.push_str(&format!(" {row}."));
+        }
+        said.push(' ');
+        said.push_str(self.recap.tip);
+        said
+    }
+}
+
+/// Where local player `player`'s last death is kept.
+pub(super) fn last_death_id(player: usize) -> egui::Id {
+    egui::Id::new(("last death", player))
+}
+
+/// Keep `death` as local player `player`'s last death (while down).
+pub(super) fn remember_death(ctx: &egui::Context, player: usize, death: LastDeath) {
+    ctx.data_mut(|d| {
+        let kept = d.get_temp_mut_or_insert_with(last_death_id(player), || death.clone());
+        // The same death keeps its place; a new one replaces it.
+        if kept.id != death.id || kept.tick != death.tick || kept.respawn.is_some() {
+            *kept = death;
+        } else {
+            kept.cause = death.cause;
+            kept.recap = death.recap;
+        }
+    });
+}
+
+/// Local player `player`'s last death as of frame `s`, if it still applies.
+pub(super) fn last_death(ctx: &egui::Context, s: &Snapshot, player: usize) -> Option<LastDeath> {
+    let id = last_death_id(player);
+    ctx.data_mut(|d| {
+        let mut kept = d.get_temp::<LastDeath>(id)?;
+        if kept.observe(s.id, &s.own, s.tick) {
+            d.insert_temp(id, kept.clone());
+            Some(kept)
+        } else {
+            d.remove::<LastDeath>(id);
+            None
+        }
+    })
+}
+
+/// The kept last death without a frame to check it by: Pause and Results.
+pub(super) fn kept_death(ctx: &egui::Context, player: usize) -> Option<LastDeath> {
+    ctx.data(|d| d.get_temp::<LastDeath>(last_death_id(player)))
 }
 
 /// The recap for a rider who went down at `own_speed` to `killer` (their
@@ -397,11 +502,11 @@ pub(super) fn recap(
     let how = match record {
         Some(r) => format!(
             "{killer}  ·  {} at {:.0} m/s  ·  {:.0} m",
-            r.weapon.label(),
+            death_weapon(record, weapon),
             r.killer_speed(),
             r.distance()
         ),
-        None => format!("{killer}  ·  {}", weapon.label()),
+        None => format!("{killer}  ·  {}", death_weapon(None, weapon)),
     };
     let band = SpeedBand::of(own_speed);
     let walking = band == SpeedBand::Walk;
@@ -417,7 +522,7 @@ pub(super) fn recap(
     let sources: Vec<String> = sources
         .iter()
         .take(3)
-        .map(|s| format!("{}  ·  {}  ·  {}", name(s), s.weapon.label(), s.damage))
+        .map(|s| format!("{}  ·  {}  ·  {}", name(s), s.weapon.name(), s.damage))
         .collect();
     let killer_speed = record.map_or(0., KillRecord::killer_speed);
     let tip = if run_to_fire && walking {
@@ -474,10 +579,10 @@ mod recap_tests {
             &sources,
             |_| "DNI".into(),
         );
-        assert_eq!(recap.how, "DNI  ·  LASER at 31 m/s  ·  42 m");
+        assert_eq!(recap.how, "DNI  ·  Laser eyes at 31 m/s  ·  42 m");
         assert_eq!(recap.you, "You: 6 m/s (walk: nothing fires)");
         assert_eq!(recap.tip, "Gallop to fire: you were below a trot.");
-        assert_eq!(recap.sources, ["DNI  ·  LASER  ·  100"]);
+        assert_eq!(recap.sources, ["DNI  ·  Laser eyes  ·  100"]);
         // At a gallop, the redliner's lesson is the slipstream.
         let fast = super::recap("DNI", Some(&record), Weapon::Laser, 22., true, &[], |_| {
             String::new()
@@ -486,7 +591,7 @@ mod recap_tests {
         assert_eq!(fast.tip, "Slipstream behind a rider to reach the redline.");
         // Outside the standard rules a walk is only a walk.
         let classic = super::recap("DNI", None, Weapon::Egg, 6., false, &[], |_| String::new());
-        assert_eq!(classic.how, "DNI  ·  EGG");
+        assert_eq!(classic.how, "DNI  ·  Egg Launcher");
         assert_eq!(classic.you, "You: 6 m/s (walk)");
     }
 
@@ -591,8 +696,8 @@ mod recap_tests {
         assert_eq!(
             recap.sources,
             [
-                format!("#{east}  ·  LASER  ·  60"),
-                format!("#{west}  ·  LASER  ·  25")
+                format!("#{east}  ·  Laser eyes  ·  60"),
+                format!("#{west}  ·  Laser eyes  ·  25")
             ]
         );
     }

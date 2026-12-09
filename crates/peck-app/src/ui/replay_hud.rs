@@ -87,7 +87,10 @@ pub(super) fn replay_hud(
                     (count, true) => format!("Knockout and {}", frag_count(i16::from(count))),
                     (count, false) => format!("{count} frags scored"),
                 };
-                format!("{event}   ·   Click to pause at {}", timestamp(at, true))
+                format!(
+                    "{event}   ·   Click to watch from {}",
+                    timestamp(at.saturating_sub(crate::viewer::LEAD_IN), false)
+                )
             } else {
                 format!("Seek to {}", timestamp(tick, true))
             };
@@ -170,7 +173,11 @@ pub(super) fn replay_hud(
         |(s, number)| {
             let character = peck_session::Appearance::unpack(s.own.livery).rider;
             let name = character_label(s.id, character, number.shared_character);
-            format!("Rider {}/{}   ·   {name}", number.index, number.count)
+            if replay.following_killer {
+                format!("Killer's view   ·   {name}")
+            } else {
+                format!("Rider {}/{}   ·   {name}", number.index, number.count)
+            }
         },
     );
     p.text(32., y - 32., 18., &follow, PAPER, true);
@@ -295,6 +302,15 @@ pub(super) fn replay_hud(
     }
     if m.frame.is_some() && chip(&mut p, [32., y + 152., 157., 30.], "Photo mode   P", false) {
         control = Some(Choice::ReplayPhoto);
+    }
+    // Killer's view: a knockout's lead-in seen from the eliminator's saddle.
+    if chip(
+        &mut p,
+        [362., y + 152., 127., 30.],
+        "Killer's view",
+        replay.killer_view,
+    ) {
+        control = Some(Choice::ReplayKillerView);
     }
     // Photo and clip outcomes, and replay errors.
     if !m.status.is_empty() {

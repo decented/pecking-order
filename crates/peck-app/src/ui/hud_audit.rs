@@ -14,6 +14,17 @@ const FIRST_MATCH_PANELS: u32 = 7;
 /// The most world labels (crates, pads, guide markers) a newcomer sees at once.
 const FIRST_MATCH_LABELS: u32 = 2;
 
+/// The first-match panel budget at `frame`: one more while the death
+/// recap's compact card is up after the respawn. The recap is the dead
+/// screen's own panel, outside the budget while dead, carried a few seconds
+/// into the new life.
+fn first_match_panels(ctx: &egui::Context, frame: &Snapshot) -> u32 {
+    let card = hurt::kept_death(ctx, 0)
+        .filter(|last| last.id == frame.id)
+        .and_then(|last| last.card_opacity(frame.tick));
+    FIRST_MATCH_PANELS + u32::from(card.is_some())
+}
+
 /// What one HUD frame put on screen.
 pub(crate) struct Drawn {
     pub texts: Vec<String>,
@@ -474,14 +485,15 @@ fn a_newcomers_first_match_stays_inside_the_hud_budget() {
     let settings = Settings::default();
     assert!(settings.newcomer());
     let mut worst = HudLoad::default();
-    first_match(90, 20, &settings, |tick, frame, drawn| {
+    let account = AccountView::default();
+    first_match_for(90, 20, &settings, &account, |tick, frame, drawn, ctx| {
         if frame.own.dead > 0 {
             return;
         }
         worst.panels = worst.panels.max(drawn.load.panels);
         worst.world_labels = worst.world_labels.max(drawn.load.world_labels);
         assert!(
-            drawn.load.panels <= FIRST_MATCH_PANELS
+            drawn.load.panels <= first_match_panels(ctx, frame)
                 && drawn.load.world_labels <= FIRST_MATCH_LABELS
                 && drawn.load.overlaps == 0,
             "tick {tick}: {:?}: {:?}",
@@ -504,13 +516,14 @@ fn the_cruise_tag_stays_inside_the_hud_budget() {
     let settings = Settings::default();
     let mut tagged = 0;
     super::TEST_CRUISE.with(|c| c.set(true));
-    first_match(60, 20, &settings, |tick, frame, drawn| {
+    let account = AccountView::default();
+    first_match_for(60, 20, &settings, &account, |tick, frame, drawn, ctx| {
         if frame.own.dead > 0 || frame.own.kit.foot_ticks > 0 {
             return;
         }
         tagged += usize::from(drawn.texts.iter().any(|t| t == "CRUISE"));
         assert!(
-            drawn.load.panels <= FIRST_MATCH_PANELS && drawn.load.overlaps == 0,
+            drawn.load.panels <= first_match_panels(ctx, frame) && drawn.load.overlaps == 0,
             "tick {tick}: {:?}: {:?}",
             drawn.load,
             drawn.texts
@@ -1477,8 +1490,9 @@ fn a_couch_guest_rides_with_the_speed_kills_hud() {
         let (texts, part) = last.expect("the guest went down");
         let said: Vec<&str> = texts.iter().map(|t| t.text.as_str()).collect();
         assert!(
-            said.iter()
-                .any(|t| t.contains("LASER at ") && t.contains(" m/s  ·  ") && t.ends_with(" m")),
+            said.iter().any(|t| t.contains("Laser eyes at ")
+                && t.contains(" m/s  ·  ")
+                && t.ends_with(" m")),
             "{size:?}: the recap's how line: {said:?}"
         );
         assert!(
@@ -1803,4 +1817,415 @@ fn capture_frag_banner() -> Result<(), Box<dyn std::error::Error>> {
     }
     TEST_PICKUP.with(|p| p.set(None));
     result
+}
+
+/// Round 20: the frames of [`first_death`]'s rider from 4 s before the
+/// death to `after` ticks past the respawn, drawn at `size` with
+/// `settings` (the Tab board held open with `scoreboard`). Back on the
+/// grid the rider holds fire, unless `fire_at` ticks after the respawn.
+/// Returns the last frame's drawing, its context, the frame and its
+/// [`DeathField`].
+fn after_death_frames(
+    size: (f32, f32),
+    settings: &Settings,
+    (after, fire_at, scoreboard): (u32, Option<u32>, bool),
+) -> (Drawn, egui::Context, Snapshot, DeathField) {
+    let (rules, victim, death) = first_death();
+    let mut game = Game::new(rules, 11);
+    let mut log = peck_session::KillLog::default();
+    MATCH_CTX.with(|c| *c.borrow_mut() = None);
+    let ctx = audit_context();
+    MATCH_CTX.with(|c| *c.borrow_mut() = Some(ctx.clone()));
+    AUDIT_SCREEN.with(|s| s.set(size));
+    let mut respawn = None;
+    let mut tick = 0;
+    let last = loop {
+        tick += 1;
+        assert!(tick < death + 20 * peck_session::HZ, "no respawn");
+        game.tick(Time::at_tick(u64::from(tick), peck_session::HZ).unwrap())
+            .unwrap();
+        log.merge(game.kill_records().copied());
+        if tick + 4 * peck_session::HZ < death {
+            continue;
+        }
+        let Some(mut frame) = game.snapshot(victim) else {
+            continue;
+        };
+        let back = (tick > death && frame.own.dead == 0).then(|| {
+            let at = *respawn.get_or_insert(frame.own.spawn_tick);
+            frame.own.shot = match fire_at {
+                Some(fire) if tick >= at + fire => tick,
+                _ => 0,
+            };
+            tick - at
+        });
+        let last = back.is_some_and(|age| age >= after);
+        let draw = last
+            || match back {
+                Some(age) => age % 6 == 0 || fire_at.is_some_and(|f| age == f),
+                None if frame.own.dead > 0 => tick % 4 == 0,
+                None => tick % 2 == 0,
+            };
+        if !draw {
+            continue;
+        }
+        let scores: Vec<_> = game.scores().collect();
+        TEST_SCOREBOARD.with(|b| b.set(scoreboard && last));
+        let drawn = draw_for(
+            &frame,
+            &scores,
+            log.records(),
+            settings,
+            Default::default(),
+            AccountView::default(),
+        )
+        .0;
+        TEST_SCOREBOARD.with(|b| b.set(false));
+        if last {
+            break (drawn, frame, (scores, log.records().to_vec()));
+        }
+    };
+    AUDIT_SCREEN.with(|s| s.set((1280., 720.)));
+    MATCH_CTX.with(|c| *c.borrow_mut() = None);
+    let (drawn, frame, field) = last;
+    (drawn, ctx, frame, field)
+}
+
+/// The text sizes the riding HUD's reading cards take: Larger match HUD
+/// off, and on at each menu text size.
+fn reading_settings() -> Vec<Settings> {
+    let mut out = vec![Settings::default()];
+    for text in [
+        TextSize::Standard,
+        TextSize::Large,
+        TextSize::Largest,
+        TextSize::Huge,
+    ] {
+        let mut s = Settings::default();
+        s.accessibility.large_hud = true;
+        s.accessibility.text_size = text;
+        out.push(s);
+        // Without Larger match HUD the menu text size leaves the HUD be.
+        let mut plain = Settings::default();
+        plain.accessibility.text_size = text;
+        out.push(plain);
+    }
+    out
+}
+
+/// No two HUD panels overlap, each is on screen, and no text runs into
+/// another (a text and its own drop shadow aside).
+fn hud_faults(drawn: &Drawn, ctx: &egui::Context, screen: Rect) -> Vec<String> {
+    let mut out = Vec::new();
+    if drawn.load.overlaps != 0 {
+        out.push(format!("world labels on panels: {:?}", drawn.load));
+    }
+    let panels = super::notify::hud_panels(ctx);
+    for (i, a) in panels.iter().enumerate() {
+        if !screen.expand(0.5).contains_rect(*a) {
+            out.push(format!("panel {a:?} off screen"));
+        }
+        for b in &panels[i + 1..] {
+            let both = a.intersect(*b);
+            if both.is_positive() && both.area() > 1. {
+                out.push(format!("panels {a:?} and {b:?} overlap"));
+            }
+        }
+    }
+    let mut texts = Vec::new();
+    for clipped in &drawn.shapes {
+        inked(&clipped.shape, &mut texts);
+    }
+    for (i, a) in texts.iter().enumerate() {
+        for b in &texts[i + 1..] {
+            let both = a.ink.intersect(b.ink);
+            if both.is_positive()
+                && both.area() > 1.
+                && !shadow_pair(&a.text, &b.text, a.ink, b.ink)
+            {
+                out.push(format!("\"{}\" overlaps \"{}\"", a.text, b.text));
+            }
+        }
+    }
+    out
+}
+
+/// Where `text` was painted in `drawn`.
+fn ink_of(drawn: &Drawn, text: &str) -> Option<Rect> {
+    let mut texts = Vec::new();
+    for clipped in &drawn.shapes {
+        inked(&clipped.shape, &mut texts);
+    }
+    texts.into_iter().find(|t| t.text == text).map(|t| t.ink)
+}
+
+/// Round 20: 3 s after the respawn, the recap stays as a compact card
+/// (who, with what, how fast, and the tip) under the map and feed, out of
+/// the centre: clear of the reticle and every other panel and text, with
+/// and without Larger match HUD at every text size, at 1280×720 and
+/// 660×440.
+#[test]
+fn the_recap_stays_three_seconds_after_the_respawn() {
+    for size in [(1280., 720.), (660., 440.)] {
+        for settings in reading_settings() {
+            let (drawn, ctx, frame, _) =
+                after_death_frames(size, &settings, (3 * peck_session::HZ, None, false));
+            let tag = format!(
+                "{size:?} large {} {:?}",
+                settings.accessibility.large_hud, settings.accessibility.text_size
+            );
+            assert_eq!(frame.own.dead, 0, "{tag}: back on the grid");
+            let last = ctx
+                .data(|d| d.get_temp::<super::hurt::LastDeath>(super::hurt::last_death_id(0)))
+                .expect("the death is kept");
+            assert!(last.card_opacity(frame.tick).is_some(), "{tag}: {last:?}");
+            let how = ink_of(&drawn, &last.recap.how)
+                .unwrap_or_else(|| panic!("{tag}: the how line: {:?}", drawn.texts));
+            assert!(
+                drawn.texts.iter().any(|t| t == last.recap.tip),
+                "{tag}: the tip: {:?}",
+                drawn.texts
+            );
+            // The card sits right of centre, well clear of the reticle.
+            let screen = Rect::from_min_size(Pos2::ZERO, vec2(size.0, size.1));
+            let card = super::notify::hud_panels(&ctx)
+                .into_iter()
+                .find(|p| p.contains_rect(how))
+                .expect("the card is a HUD panel");
+            let sight = Rect::from_center_size(screen.center(), vec2(150., 150.));
+            assert!(!card.intersects(sight), "{tag}: {card:?} on the reticle");
+            assert!(card.center().x > screen.center().x, "{tag}: {card:?}");
+            assert_eq!(
+                hud_faults(&drawn, &ctx, screen),
+                Vec::<String>::new(),
+                "{tag}"
+            );
+        }
+    }
+}
+
+/// Round 20: the compact card goes at once when the rider fires, and by
+/// itself 6 s after the respawn; Tab's standings keep "Last death" until
+/// the next, at every text size.
+#[test]
+fn firing_or_six_seconds_ends_the_card_and_tab_keeps_the_last_death() {
+    let size = (1280., 720.);
+    let settings = Settings::default();
+    let (drawn, ctx, ..) = after_death_frames(size, &settings, (60, Some(30), false));
+    let last = ctx
+        .data(|d| d.get_temp::<super::hurt::LastDeath>(super::hurt::last_death_id(0)))
+        .expect("the death is kept");
+    assert!(last.fired);
+    assert!(!drawn.texts.contains(&last.recap.how), "{:?}", drawn.texts);
+    let (drawn, ctx, ..) = after_death_frames(size, &settings, (6 * peck_session::HZ, None, false));
+    let last = ctx
+        .data(|d| d.get_temp::<super::hurt::LastDeath>(super::hurt::last_death_id(0)))
+        .expect("the death is kept");
+    assert!(!drawn.texts.contains(&last.recap.how), "{:?}", drawn.texts);
+    for settings in reading_settings() {
+        for screen in [(1280., 720.), (660., 440.)] {
+            let (drawn, ctx, ..) = after_death_frames(screen, &settings, (400, Some(30), true));
+            let tag = format!(
+                "{screen:?} large {} {:?}",
+                settings.accessibility.large_hud, settings.accessibility.text_size
+            );
+            let last = ctx
+                .data(|d| d.get_temp::<super::hurt::LastDeath>(super::hurt::last_death_id(0)))
+                .expect("the death is kept");
+            assert!(
+                drawn.texts.iter().any(|t| t == "MATCH STANDINGS"),
+                "{tag}: {:?}",
+                drawn.texts
+            );
+            for line in [
+                "LAST DEATH",
+                &last.recap.how,
+                &last.recap.you,
+                last.recap.tip,
+            ] {
+                assert!(
+                    drawn.texts.iter().any(|t| t == line),
+                    "{tag}: {line:?} in {:?}",
+                    drawn.texts
+                );
+            }
+            let rect = Rect::from_min_size(Pos2::ZERO, vec2(screen.0, screen.1));
+            assert_eq!(
+                hud_faults(&drawn, &ctx, rect),
+                Vec::<String>::new(),
+                "{tag}"
+            );
+        }
+    }
+}
+
+/// Round 20: one weapon name. The "eliminated by" header and the recap
+/// card name the weapon in the same words, the kill record's when the feed
+/// has it.
+#[test]
+fn the_header_and_the_card_name_the_weapon_alike() {
+    let (rules, victim, death) = first_death();
+    let mut game = Game::new(rules, 11);
+    let mut log = peck_session::KillLog::default();
+    for tick in 1..=death + 2 {
+        game.tick(Time::at_tick(u64::from(tick), peck_session::HZ).unwrap())
+            .unwrap();
+        log.merge(game.kill_records().copied());
+    }
+    let mut s = game.snapshot(victim).unwrap();
+    assert!(s.own.dead > 0);
+    let scores: Vec<_> = game.scores().collect();
+    let tally = super::hurt::Tally::default();
+    for weapon in [Weapon::Egg, Weapon::Laser, Weapon::HotEgg, Weapon::Seed] {
+        // The rules' last hit and the feed's record may name two weapons:
+        // both lines take the record's.
+        s.own.hit_by = Weapon::Peck;
+        let mut kills = log.records().to_vec();
+        let record = kills.iter_mut().rev().find(|r| r.victim == victim).unwrap();
+        record.weapon = weapon;
+        let record = super::play_hud::death_record(&kills, &s, &tally);
+        assert_eq!(record.map(|r| r.weapon), Some(weapon));
+        let header = super::play_hud::death_cause(&s, record, &scores);
+        let recap = super::play_hud::recap_of(&s, record, &scores, &tally);
+        let said = super::hurt::death_weapon(record, s.own.hit_by);
+        assert_eq!(said, weapon.name());
+        assert!(header.ends_with(&format!("·  {said}")), "{header}");
+        assert!(
+            recap.how.contains(&format!("  ·  {said} at ")),
+            "{}",
+            recap.how
+        );
+        assert!(!recap.how.contains(weapon.label()), "{}", recap.how);
+        // Without a record, both take the rules' last hit.
+        s.own.hit_by = weapon;
+        let header = super::play_hud::death_cause(&s, None, &scores);
+        let recap = super::play_hud::recap_of(&s, None, &scores, &tally);
+        assert!(header.ends_with(weapon.name()), "{header}");
+        assert!(recap.how.ends_with(weapon.name()), "{}", recap.how);
+    }
+}
+
+/// Round 20: a couch guest keeps the recap card 3 s after the respawn, in
+/// their own part, clear of their other text.
+#[test]
+fn a_couch_guest_keeps_the_recap_after_the_respawn() {
+    let (rules, victim, death) = first_death();
+    for size in [(540., 324.), (640., 360.)] {
+        let ctx = audit_context();
+        let mut game = Game::new(rules, 11);
+        let mut log = peck_session::KillLog::default();
+        let mut respawn = None;
+        let mut last = None;
+        for tick in 1..death + 20 * peck_session::HZ {
+            game.tick(Time::at_tick(u64::from(tick), peck_session::HZ).unwrap())
+                .unwrap();
+            log.merge(game.kill_records().copied());
+            if tick + 4 * peck_session::HZ < death || tick % 2 == 1 {
+                continue;
+            }
+            let Some(mut frame) = game.snapshot(victim) else {
+                continue;
+            };
+            if tick > death && frame.own.dead == 0 {
+                respawn.get_or_insert(frame.own.spawn_tick);
+                frame.own.shot = 0;
+            }
+            let done = respawn.is_some_and(|at| tick >= at + 3 * peck_session::HZ);
+            let hud = GuestHud {
+                number: 2,
+                frame: Some(frame),
+                scores: game.scores().collect(),
+                kills: log.records().to_vec(),
+                ..Default::default()
+            };
+            let drawn = draw_guest(&ctx, size, &hud);
+            if done {
+                last = Some(drawn);
+                break;
+            }
+        }
+        let (texts, part) = last.expect("back on the grid");
+        let kept = ctx
+            .data(|d| d.get_temp::<super::hurt::LastDeath>(super::hurt::last_death_id(1)))
+            .expect("the guest's death is kept as theirs");
+        assert!(
+            ctx.data(|d| d.get_temp::<super::hurt::LastDeath>(super::hurt::last_death_id(0)))
+                .is_none()
+        );
+        let said: Vec<&str> = texts.iter().map(|t| t.text.as_str()).collect();
+        assert!(
+            said.contains(&kept.recap.how.as_str()),
+            "{size:?}: {said:?}"
+        );
+        assert!(said.contains(&kept.recap.tip), "{size:?}: {said:?}");
+        assert_eq!(guest_faults(&texts, part), Vec::<String>::new(), "{size:?}");
+    }
+}
+
+/// Round 20: the compact recap 3 s after the respawn, `after-death.png`
+/// (1280×720), `after-death-small.png` (660×440) and with Larger match HUD
+/// at Huge; and Tab's "Last death", `after-death-tab.png`.
+/// `PECK_CAPTURE_DIR=dir cargo test --release -p pecking-order capture_after_death -- --ignored`
+#[test]
+#[ignore = "requires a GPU and PECK_CAPTURE_DIR"]
+fn capture_after_death() -> Result<(), Box<dyn std::error::Error>> {
+    let dir = std::path::PathBuf::from(std::env::var("PECK_CAPTURE_DIR")?);
+    std::fs::create_dir_all(&dir)?;
+    let mut large = Settings::default();
+    large.accessibility.large_hud = true;
+    large.accessibility.text_size = TextSize::Huge;
+    for (name, size, settings, tab) in [
+        (
+            "after-death.png",
+            (1280u32, 720u32),
+            Settings::default(),
+            false,
+        ),
+        (
+            "after-death-small.png",
+            (660, 440),
+            Settings::default(),
+            false,
+        ),
+        (
+            "after-death-large-huge.png",
+            (1280, 720),
+            large.clone(),
+            false,
+        ),
+        (
+            "after-death-tab.png",
+            (1280, 720),
+            Settings::default(),
+            true,
+        ),
+        (
+            "after-death-tab-large-huge.png",
+            (1280, 720),
+            large.clone(),
+            true,
+        ),
+    ] {
+        let (_, ctx, frame, (scores, kills)) = after_death_frames(
+            (size.0 as f32, size.1 as f32),
+            &settings,
+            (3 * peck_session::HZ, None, tab),
+        );
+        let mut shot = hud_shot(&dir, name, Page::Play, Some(&frame), &settings);
+        shot.3.scores = &scores;
+        shot.3.kills = &kills;
+        (shot.1, shot.2) = size;
+        // The capture paints in its own context: carry the death over.
+        let last =
+            ctx.data(|d| d.get_temp::<super::hurt::LastDeath>(super::hurt::last_death_id(0)));
+        TEST_LAST_DEATH.with(|t| *t.borrow_mut() = last);
+        TEST_SCOREBOARD.with(|b| b.set(tab));
+        TEST_CAMERA.with(|c| c.set(Some(camera(&frame, size.0 as f32 / size.1 as f32))));
+        let result = capture_menus(&mut [shot]);
+        TEST_CAMERA.with(|c| c.set(None));
+        TEST_SCOREBOARD.with(|b| b.set(false));
+        TEST_LAST_DEATH.with(|t| *t.borrow_mut() = None);
+        result?;
+    }
+    Ok(())
 }

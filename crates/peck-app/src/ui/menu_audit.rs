@@ -231,6 +231,9 @@ fn draw(page: &mut Fixture, (w, h): (f32, f32)) -> Drawn {
         difficulty: 2,
     });
     TEST_ROOM_RULES.with(|r| r.set(guest_rules));
+    if let Some(death) = last_death_for(&page.name, page.shot.frame) {
+        ctx.data_mut(|data| data.insert_temp(hurt::last_death_id(0), death));
+    }
     version_help(&page.name);
     live_room(&page.name);
     TEST_PAD.with(|pad| pad.set(page.pad));
@@ -818,7 +821,60 @@ fn pages() -> Vec<Fixture> {
     with_xp.shot.award = Some(course_report());
     out.push(results);
     out.push(with_xp);
+    // Round 20: a last death kept, for Pause's "Last death" and Results'
+    // "Watch how you died".
+    for (name, role) in [
+        ("pause-last-death", None),
+        ("pause-lan-host-last-death", Some(LanRole::Host)),
+        ("pause-lan-guest-last-death", Some(LanRole::Guest)),
+    ] {
+        let mut f = fixture(name, Page::Pause, AccountView::default());
+        f.shot.frame = Some(live);
+        f.shot.scores = live_scores;
+        f.shot.lan_role = role;
+        out.push(f);
+    }
+    let mut week = fixture(
+        "pause-this-week-last-death",
+        Page::Pause,
+        AccountView::default(),
+    );
+    week.shot.frame = Some(live);
+    week.shot.scores = live_scores;
+    week.shot.now = 1_765_324_800;
+    week.shot.settings.progress = week_progress(week.shot.now);
+    out.push(week);
+    for (name, award) in [
+        ("results-last-death", None),
+        ("results-xp-last-death", Some(course_report())),
+    ] {
+        let mut f = fixture(name, Page::Results, signed());
+        f.shot.frame = Some(finished);
+        f.shot.scores = done_scores;
+        f.shot.kills = kills;
+        f.shot.award = award;
+        out.push(f);
+    }
     out
+}
+
+/// Round 20: the last death a fixture keeps, by its name, for the rider of
+/// `frame`: a long killer's name, the longest weapon name and tip.
+pub(super) fn last_death_for(name: &str, frame: Option<&Snapshot>) -> Option<hurt::LastDeath> {
+    let s = frame.filter(|_| name.contains("last-death"))?;
+    Some(hurt::LastDeath {
+        id: s.id,
+        tick: s.tick.saturating_sub(90),
+        cause: "Rival Grumbleweed  ·  Hot Potato Egg".into(),
+        recap: hurt::Recap {
+            how: "Grumbleweed  ·  Hot Potato Egg at 31 m/s  ·  42 m".into(),
+            you: "You: 6 m/s (walk: nothing fires)".into(),
+            sources: vec!["Grumbleweed  ·  Hot Potato Egg  ·  100".into()],
+            tip: "They were faster: speed is power, so keep your gallop.",
+        },
+        respawn: None,
+        fired: false,
+    })
 }
 
 /// Every action that can toggle, set to.
@@ -2004,4 +2060,103 @@ fn capture_round19_text_overlap() -> Result<(), Box<dyn std::error::Error>> {
         }
     }
     Ok(())
+}
+
+/// Round 20: Pause carries "Last death" (the recap's lines) until the next
+/// death, a host's and a guest's too; Results offers "Watch how you died"
+/// only when the rider died, at that death.
+#[test]
+fn pause_shows_the_last_death_and_results_offer_how_you_died() {
+    let texts = |name: &str, text: TextSize| {
+        let mut page = pages()
+            .into_iter()
+            .find(|p| p.name == name)
+            .expect("a fixture");
+        page.shot.settings.accessibility.text_size = text;
+        live_room(name);
+        let drawn = draw(&mut page, (1280., 720.));
+        live_room("");
+        drawn.texts.into_iter().map(|t| t.text).collect::<Vec<_>>()
+    };
+    let (live, _, finished, ..) = matches();
+    let death = last_death_for("last-death", Some(live)).unwrap();
+    for text in [TextSize::Standard, TextSize::Huge] {
+        for name in [
+            "pause-last-death",
+            "pause-this-week-last-death",
+            "pause-lan-host-last-death",
+            "pause-lan-guest-last-death",
+        ] {
+            let said = texts(name, text);
+            assert!(
+                said.iter().any(|t| t == "LAST DEATH"),
+                "{name} {text:?}: {said:?}"
+            );
+            for line in [&death.recap.how, &death.recap.you, death.recap.tip] {
+                assert!(
+                    said.iter().any(|t| t == line),
+                    "{name} {text:?}: {line:?} in {said:?}"
+                );
+            }
+        }
+        // No death kept, no card.
+        let said = texts("pause", text);
+        assert!(!said.iter().any(|t| t == "LAST DEATH"), "{said:?}");
+        for (name, died) in [
+            ("results-last-death", true),
+            ("results-xp-last-death", true),
+            ("results", false),
+            ("results-xp", false),
+        ] {
+            let said = texts(name, text);
+            assert_eq!(
+                said.iter().any(|t| t == "Watch how you died"),
+                died,
+                "{name} {text:?}: {said:?}"
+            );
+        }
+    }
+    // The button takes the death's tick; another rider's death, or no
+    // recording, gives no button.
+    let ctx = context();
+    let death = last_death_for("last-death", Some(finished)).unwrap();
+    ctx.data_mut(|d| d.insert_temp(hurt::last_death_id(0), death.clone()));
+    assert_eq!(results_death(&ctx, Some(finished), true), Some(death.tick));
+    assert_eq!(results_death(&ctx, Some(finished), false), None);
+    let other = hurt::LastDeath {
+        id: finished.id + 1,
+        ..death
+    };
+    ctx.data_mut(|d| d.insert_temp(hurt::last_death_id(0), other));
+    assert_eq!(results_death(&ctx, Some(finished), true), None);
+}
+
+/// Round 20: Pause with "Last death" (a host's too) and Results with and
+/// without "Watch how you died", at Standard and Huge, 1280x720.
+/// `PECK_CAPTURE_DIR=dir cargo test --release -p pecking-order capture_round20_last_death -- --ignored`
+#[test]
+#[ignore = "requires a GPU and PECK_CAPTURE_DIR"]
+fn capture_round20_last_death() -> Result<(), Box<dyn std::error::Error>> {
+    let dir = std::path::PathBuf::from(std::env::var("PECK_CAPTURE_DIR")?);
+    std::fs::create_dir_all(&dir)?;
+    let mut shots = Vec::new();
+    for name in [
+        "pause-last-death",
+        "pause-this-week-last-death",
+        "pause-lan-host-last-death",
+        "results-last-death",
+        "results-xp-last-death",
+        "results",
+    ] {
+        for text in [TextSize::Standard, TextSize::Huge] {
+            let mut page = pages()
+                .into_iter()
+                .find(|p| p.name == name)
+                .expect("a fixture");
+            page.shot.settings.accessibility.text_size = text;
+            let file = dir.join(format!("r20-{name}-{text:?}.png"));
+            shots.push((file, 1280, 720, page.shot));
+        }
+    }
+    capture_menus(&mut shots)
 }

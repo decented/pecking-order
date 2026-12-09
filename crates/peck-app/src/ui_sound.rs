@@ -20,8 +20,8 @@ pub fn choice_cue(choice: Choice) -> Option<UiCue> {
         | SkipTrainingStep | Quit | RemoveRider(_) | BlockRider(_) | DeleteRecording(_)
         | RemoveUnreadable => UiCue::Back,
         // Flipping an option or a transport control.
-        Fullscreen | ReplayToggle | ReplaySpeed | ReplayCamera | ReplayPhoto | RideCamera
-        | SteeringScheme | DriftBack | CourseLevel | CourseTwist | CoursePair
+        Fullscreen | ReplayToggle | ReplaySpeed | ReplayCamera | ReplayKillerView | ReplayPhoto
+        | RideCamera | SteeringScheme | DriftBack | CourseLevel | CourseTwist | CoursePair
         | SetCourseLevel(_) | SetCourseTwist(_) | SetSteering(_) | SetDrift(_) | PickCourse(_)
         | RelayTab(_) | RelayMove(..) | GiveReturnPasses(_) | InvitePicker | ListPublicly(_)
         | DailyBoard(_)
@@ -37,6 +37,7 @@ pub fn choice_cue(choice: Choice) -> Option<UiCue> {
         | SelectSkirmish
         | SelectHost
         | Replay
+        | ReplayDeath(_)
         | ReplayLibrary
         | WatchRecording(_)
         | OpenRecording
@@ -213,6 +214,7 @@ mod tests {
             SelectSkirmish,
             SelectHost,
             Replay,
+            ReplayDeath(0),
             ReplayLibrary,
             WatchRecording(0),
             OpenRecording,
@@ -228,6 +230,7 @@ mod tests {
             },
             ReplaySpeed,
             ReplayCamera,
+            ReplayKillerView,
             ReplayPhoto,
             ReplayPhotoSave,
             ReplayClip,
