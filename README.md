@@ -22,6 +22,10 @@ sudo apt update && sudo apt install pecking-order
 
 Windows may warn about an unrecognised app because the game isn't code-signed: choose **More info** → **Run anyway**. Windows saves settings and recordings under `%LOCALAPPDATA%\pecking-order`.
 
+**Update check.** The game can tell you when a newer release is out: turn on **Check for new versions** in **Settings → Game options → Gameplay**. It is off by default. While it is on, the game makes one HTTPS GET per session to `api.github.com` for this repository's latest release, sending nothing but a generic `pecking-order/<version>` User-Agent; while it is off, no request is made. A newer build shows as a quiet chip on Home that opens the release page (or, on an apt install, says to run your software updates). Rooms listed publicly on newer rules also name their build, which costs no extra request.
+
+`pecking-order --version` prints the build and its rules version (for example `pecking-order 0.9.58 (rules 60)`), and `pecking-order --help` lists every launch option, the `PECK_DATA_DIR` and `PECK_RELAYS` environment variables and where the data folder is.
+
 On Apple Silicon Macs, build from source using the steps below. The macOS build has been smoke-tested on macOS 14.6.1.
 
 ## Build from source
@@ -84,6 +88,8 @@ The Courses page, or the pause page on a course, sets the level and a twist; the
 
 Your best clean run on each course, level and twist comes back as a **ghost**: a shimmering rider who can't be hit, with a line under the status box saying how many seconds ahead or behind it you are. The **Daily gorge** (or `pecking-order --daily`) picks one of the two gorges, a level and a twist from the date, the same for everyone, and keeps its own ghost.
 
+**Daily gorge friends board.** Signed in with My Signet, you can turn on the friends board on the Daily gorge card of the Courses page; it is off until you do, and the choice is kept per persona on this computer. While it is on, your best Daily gorge run of the day is published to your game relays as one Nostr event of kind 30913, replaced by each new best: its `d` tag is the UTC day (`peck-daily-2026-12-09`), with `expiration` (three days, NIP-40), `alt`, `rules`, `setup` (the day's course and setup), `score`, `ticks` and, when the run is short enough, `ghost` with the run itself in the content so friends can race it. It is signed by this install's game key, never your persona's key, so a relay sees a time but not whose it is. The board reads the day's events back and shows only friends you chose (Add friend, a friend link, or My Signet contacts you have played with), each checked against their My Signet attestation; **Ride against** races a friend's ghost. Turning the board off publishes nothing more, replaces the days this install published (the last three) with an empty `withdrawn` event and asks relays to delete them (NIP-09).
+
 Up to four people can ride a course on one screen. On a course, press Y on another controller to join, and everyone starts again side by side, each in their own split view; B on a guest's controller on the pause page leaves. Riding together, **Ride as** on the pause page switches between **Co-op** and **Versus**. Targets fly a flag in the colour of the rider they belong to. In co-op only that rider can drop them, the score is the team's, and a rockfall needs eggs from two riders within three seconds, each at least 70% charged. In versus anyone can shoot anything, and shooting a rival's target first steals 50 points. Riding close behind another bird pulls you along in its slipstream.
 
 Hold forward to build toward a 24 m/s gallop. Chain air strafes, surfs and blasts for more speed, up to 42 m/s. The arena ink follows cover edges and ramp lips. Adjust **Ink outlines** in Settings.
@@ -144,9 +150,29 @@ The skirmish and host setup pages say which rules the match will use: **SPEED KI
 
 In every mode, a bird's speed shows in its eyes. They glow amber at a **trot** (10 m/s), bright gold at a **gallop** (20 m/s, a long straight holding forward) and flickering white at the **redline** (30 m/s, which takes hops, surfs and air strafes). A redline rider's Laser Eyes burn white, and their bird gives a rising whine that you hear from your own bird or from a rival within 35 metres. The speed gauge names your band in the same colour. Far away, the glow keeps a least size, so the three bands still read apart at 40 metres.
 
+## Progress: XP, challenges and the Service record
+
+Every completed match or Cup heat pays XP: 100 for finishing, 25 a frag, medals by type (at most 300 a match), 150 for first place and 75 for second or third (100 for the winning team in Team Frag). Leaving early pays nothing. The courses pay on a smaller scale: 60 for reaching the finish, 40 for a clean run, 50 for beating your ghost or your best time, and 100 for the day's first Daily gorge clear, up to 300 XP of course runs a UTC day. XP raises your level from 1 to 50; every five levels unlocks a rider title, and level 50 earns a prestige badge. Home's progress panel shows your level, title and the week's challenges.
+
+Three **weekly challenges** are active at a time, picked from the ISO week (UTC), the same for everyone; each pays its own 100 to 300 XP once, and progress resets when the week changes. The pause page shows them too, and a small chip tells you when one moves while you ride (turning off **Invite pop-ups and chime while riding** in Settings → Game options → Gameplay hides it).
+
+The **Service record**, from the foot of Home's progress panel or from the Cup page, is your career: four tabs (Record, Arenas, Weapons, Courses) with the medal case beside them. Everything here is kept in your profile on this computer; nothing of it is published.
+
+## Accessibility
+
+**Settings → Accessibility** gathers the options that change how the game reads and plays:
+
+- **Text size**: Standard, Large, Largest or Huge (1.5×) menu text. It applies to every menu page, the invite and friend notices and the on-screen pad keyboard; a long line gives back some growth rather than being cut.
+- **Larger match HUD**: enlarges the speed, health, equipment and race information while riding, and sets the death recap and the riding notices at your text size.
+- **Hold or toggle**: Run forward, Fire / charge, Peck and Look around can each be held (the default) or tapped on and off.
+- **Cruise**: tap Run forward, or push the steering stick all the way, and the bird keeps running until Run backward. The Controls list, Basic training and the pause page's controls all word themselves for Cruise and toggles.
+- **Reticle** style, **Reduce camera motion** (no camera shake, speed zoom or weapon bob), **Reduce combat flashes** and **Directional combat captions** (where nearby shots and egg blasts come from).
+
+Controls can be rebound for keyboard, mouse and gamepad in **Settings → Controls**. **Display mode** (windowed or borderless fullscreen, and the monitor when there are two or more) is in **Settings → Game options → Graphics**.
+
 ## Host, join and replay
 
-A graphical LAN host supports 16 seats. The host selects **Host a match**, which plays the standard speed-kills rules unless house rules are on (Team Frag among them), and can fill up to 14 seats with Rookie, Club or Pro bots; other players use **Join a match**. Choose a discovered room by its displayed arena, room code and available seats. For a direct join, the host chooses **Copy room invite** from the lobby or the pause menu. Paste it in the **Room invite** field and choose **Join with invite**. Check who has arrived in the lobby roster. The lobby names each rider's garage character and shows the room's mode and bots. Once a second rider or a bot is in the room, the host can choose **Start match**. Everyone on the grid enters the arena together after a three-second countdown. After the results, the host's **Back to the room** returns everyone to the same lobby for another match. Dedicated hosting uses `peck-host --arena coop`, `--arena red-gorge` or `--arena thornwatch`. Its experimental `--seats N` switch accepts up to 128 for load testing. Pass `--join ADDRESS:PORT TOKEN` to the graphical executable to join directly. Other launch switches are `--ride` (the standard match), `--host`, `--practice` and `--skirmish`.
+A graphical LAN host supports 16 seats. The host selects **Host a match**, which plays the standard speed-kills rules unless house rules are on (Team Frag among them), and can fill up to 14 seats with Rookie, Club or Pro bots; other players use **Join a match**. Choose a discovered room by its displayed arena, room code and available seats. For a direct join, the host chooses **Copy room invite** from the lobby or the pause menu. Paste it in the **Room invite** field and choose **Join with invite**. Check who has arrived in the lobby roster. The lobby names each rider's garage character and shows the room's mode and bots. Once a second rider or a bot is in the room, the host can choose **Start match**. Everyone on the grid enters the arena together after a three-second countdown. After the results, the host's **Back to the room** returns everyone to the same lobby for another match. Dedicated hosting uses `peck-host --arena coop`, `--arena red-gorge` or `--arena thornwatch`. Its experimental `--seats N` switch accepts up to 128 for load testing. Pass `--join ADDRESS:PORT TOKEN` to the graphical executable to join directly. Other launch switches are `--ride` (the standard match), `--host`, `--practice` and `--skirmish`; `pecking-order --help` lists them all. On Windows, the first time you host or join on a LAN, Windows Firewall asks whether Pecking Order may use the network: allow it through the firewall on **Private networks**, or rooms on other machines won't find yours (Join a match says so after a few seconds without a room).
 
 ### Internet rooms
 

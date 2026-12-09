@@ -118,10 +118,27 @@ pub(super) fn column_button_face(
         size = cap;
         galley = painter.layout_no_wrap(label.to_owned(), display(size), label_ink);
     }
+    // Nor may a larger size stand taller than the button.
+    let tallest = rect.height() - 4. * scale;
+    let tall = |size: f32| {
+        painter
+            .layout_no_wrap("HJgy".to_owned(), display(size), label_ink)
+            .mesh_bounds
+            .height()
+    };
+    while tall(size) > tallest && size > floor {
+        size -= 0.5 * k;
+        galley = painter.layout_no_wrap(label.to_owned(), display(size), label_ink);
+    }
     if galley.size().x > room {
         galley = fitted(painter, label, &display(size), label_ink, room);
     }
-    let at = pos2(left, rect.top() + (4. * k + (full - size) * 0.5) * scale);
+    let at = ink_inside(
+        rect,
+        &galley,
+        pos2(left, rect.top() + (4. * k + (full - size) * 0.5) * scale),
+        2. * scale,
+    );
     let label_rect = Rect::from_min_size(at, galley.size());
     #[cfg(test)]
     note_painted(label, &galley);
@@ -572,13 +589,45 @@ pub(super) fn row_button(
         size -= 0.5;
         galley = painter.layout_no_wrap(label.to_owned(), display(size * scale), ink);
     }
+    // Nor may a larger size stand taller than the button.
+    // The same height for every label: measured on capitals and descenders.
+    let tall = |size: f32| {
+        painter
+            .layout_no_wrap("HJgy".to_owned(), display(size * scale), ink)
+            .mesh_bounds
+            .height()
+    };
+    while tall(size) > rect.height() - 4. * scale && size > 13. / fonts::factor() {
+        size -= 0.5;
+        galley = painter.layout_no_wrap(label.to_owned(), display(size * scale), ink);
+    }
     if galley.size().x > room {
         galley = fitted(painter, label, &display(size * scale), ink, room);
     }
     #[cfg(test)]
     note_painted(label, &galley);
-    painter.galley(rect.center() - galley.size() * 0.5, galley, ink);
+    let at = ink_inside(
+        rect,
+        &galley,
+        rect.center() - galley.size() * 0.5,
+        2. * scale,
+    );
+    painter.galley(at, galley, ink);
     response
+}
+
+/// `at`, moved up or down as little as it takes for `galley`'s glyphs
+/// to stand `margin` inside `rect`'s top and foot: a larger text size's
+/// label stays inside its button.
+pub(super) fn ink_inside(rect: Rect, galley: &egui::Galley, mut at: Pos2, margin: f32) -> Pos2 {
+    if fonts::factor() <= 1. {
+        return at;
+    }
+    let ink = galley.mesh_bounds.translate(at.to_vec2());
+    at.y -= (ink.bottom() - (rect.bottom() - margin)).max(0.);
+    let ink = galley.mesh_bounds.translate(at.to_vec2());
+    at.y += (rect.top() + margin - ink.top()).max(0.);
+    at
 }
 
 /// A [`row_button`] that asks twice, for an action that can't be undone

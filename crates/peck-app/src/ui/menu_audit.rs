@@ -11,6 +11,12 @@ use egui::accesskit::Role;
 /// window, and the smallest supported.
 const SIZES: [(f32, f32); 3] = [(1280., 720.), (1080., 648.), (660., 440.)];
 
+thread_local! {
+    /// The pixels per point pages are drawn at: finer than 1 for a test
+    /// that measures glyphs, as a rasterised glyph rounds to whole pixels.
+    static DRAW_PPP: std::cell::Cell<f32> = const { std::cell::Cell::new(1.) };
+}
+
 /// One piece of text as painted.
 #[derive(Debug)]
 struct Text {
@@ -105,6 +111,7 @@ fn interactive(role: Role) -> bool {
 /// Draw one page (twice: the second with the first's measurements).
 fn draw(page: &mut Fixture, (w, h): (f32, f32)) -> Drawn {
     let ctx = context();
+    ctx.set_pixels_per_point(DRAW_PPP.with(std::cell::Cell::get));
     if let Some(tab) = page.tab {
         ctx.data_mut(|data| data.insert_temp(options::tab_id(), tab));
     }
@@ -233,7 +240,7 @@ fn fixture(name: &str, page: Page, account: AccountView) -> Fixture {
 
 /// A live Breakaway match three seconds in, for Pause, and a finished one,
 /// for Results.
-fn matches() -> (
+pub(super) fn matches() -> (
     &'static Snapshot,
     &'static [ScoreEntry],
     &'static Snapshot,
@@ -677,6 +684,48 @@ fn larger_menu_text_draws_larger_and_leaves_the_hud_alone() {
         crate::ui::hud_audit::draw_with(live, scores, &[], &s, Default::default()).texts
     };
     assert_eq!(hud(TextSize::Standard), hud(TextSize::Largest));
+}
+
+/// Round 18: a friend's room invite, the thing a player must read to join,
+/// follows the menu text size: on a card (Home) and in a row (Courses), its
+/// glyphs stand taller by the size's factor.
+#[test]
+fn an_invite_notice_grows_with_the_menu_text_size() {
+    let invite = || AccountView {
+        invites: vec![InviteRow {
+            from: "Sam".into(),
+            code: "KMTRWX".into(),
+        }],
+        ..view()
+    };
+    for (page, line) in [(Page::Home, "Sam invited you"), (Page::Courses, "from Sam")] {
+        let mut f = fixture("invite", page, invite());
+        let mut height = |text: TextSize| {
+            f.shot.settings.accessibility.text_size = text;
+            DRAW_PPP.with(|p| p.set(8.));
+            let drawn = draw(&mut f, (1280., 720.));
+            DRAW_PPP.with(|p| p.set(1.));
+            // The notice's line: the largest of that text (Home may name the
+            // invite elsewhere too, smaller).
+            let t = drawn
+                .texts
+                .iter()
+                .filter(|t| t.text == line)
+                .max_by(|a, b| a.size.total_cmp(&b.size))
+                .unwrap_or_else(|| panic!("{line} not drawn"));
+            (t.ink.height(), t.size)
+        };
+        let (standard, size) = height(TextSize::Standard);
+        for text in [TextSize::Largest, TextSize::Huge] {
+            let (grown, grown_size) = height(text);
+            assert!(
+                (grown - standard * text.factor()).abs() <= 0.5,
+                "{line} at {text:?}: glyphs {standard} → {grown} px, font {size} → {grown_size}, want ×{}",
+                text.factor()
+            );
+            assert!((grown_size - size * text.factor()).abs() < 0.01);
+        }
+    }
 }
 
 #[test]

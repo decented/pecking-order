@@ -1,0 +1,76 @@
+//! The command line a bug report starts from: `--version` names the build
+//! and its rules, and `--help` lists every option, the environment
+//! variables and the data folder. Neither opens a window.
+
+use std::process::Command;
+
+fn run(arg: &str) -> (i32, String) {
+    let dir = std::env::temp_dir().join(format!("peck-cli-{}", std::process::id()));
+    let out = Command::new(env!("CARGO_BIN_EXE_pecking-order"))
+        .arg(arg)
+        .env("PECK_DATA_DIR", &dir)
+        .output()
+        .unwrap();
+    (
+        out.status.code().unwrap_or(-1),
+        String::from_utf8_lossy(&out.stdout).into_owned(),
+    )
+}
+
+#[test]
+fn version_names_the_build_and_its_rules() {
+    for arg in ["--version", "-V"] {
+        let (code, out) = run(arg);
+        assert_eq!(code, 0, "{arg}: {out}");
+        assert!(out.contains(env!("CARGO_PKG_VERSION")), "{arg}: {out}");
+        assert!(out.contains("rules 60"), "{arg}: {out}");
+    }
+}
+
+#[test]
+fn help_lists_the_options_the_environment_and_the_data_folder() {
+    let (code, out) = run("--help");
+    assert_eq!(code, 0, "{out}");
+    for want in [
+        "--join CODE",
+        "--version",
+        "--software",
+        "--benchmark",
+        "--replay",
+        "--daily",
+        "PECK_DATA_DIR",
+        "PECK_RELAYS",
+        "pecking-order://",
+        "Data folder",
+        ".local/share/pecking-order",
+    ] {
+        assert!(out.contains(want), "no {want} in:\n{out}");
+    }
+    // One line per option, each with its description.
+    let flag = out
+        .lines()
+        .find(|l| l.trim_start().starts_with("--host"))
+        .expect("--host line");
+    assert!(flag.split_whitespace().count() > 2, "{flag}");
+}
+
+/// The README tells a player what reaches the internet and what helps them
+/// play: the friends board's kind, the update check, Accessibility and the
+/// Windows firewall prompt.
+#[test]
+fn the_readme_documents_what_goes_online_and_accessibility() {
+    let readme = include_str!("../../../README.md");
+    for want in [
+        "30913",
+        "30912",
+        "api.github.com",
+        "Cruise",
+        "Text size",
+        "Hold or toggle",
+        "firewall",
+        "Service record",
+        "--version",
+    ] {
+        assert!(readme.contains(want), "the README never mentions {want}");
+    }
+}

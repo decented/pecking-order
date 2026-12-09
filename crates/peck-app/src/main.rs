@@ -6026,7 +6026,106 @@ fn photo_path() -> std::path::PathBuf {
     ))
 }
 
+/// `--version`: the build and the rules it plays, for a bug report or to
+/// match a friend's room.
+fn version_line() -> String {
+    format!(
+        "pecking-order {} (rules {})",
+        env!("CARGO_PKG_VERSION"),
+        peck_session::VERSION
+    )
+}
+
+/// `--help`: every launch option on a line of its own, the environment
+/// variables, and where the data folder is.
+fn help_text() -> String {
+    let rows: &[(&str, &str)] = &[
+        (
+            "(no option)",
+            "Open the game at Home; a second launch raises the open window",
+        ),
+        (
+            "--ride",
+            "Ride the standard match against bots, as Ride on Home",
+        ),
+        (
+            "--skirmish",
+            "Start a bot match on your saved Arena skirmish setup",
+        ),
+        ("--practice", "Ride the Movement course"),
+        ("--target-practice", "Ride the Firing range"),
+        ("--gallery", "Ride the Gallop Gallery"),
+        ("--gorge", "Ride Gorge Run"),
+        ("--narrows", "Ride The Narrows"),
+        ("--daily", "Ride today's Daily gorge"),
+        ("--host", "Host a room on your saved host setup"),
+        ("--join", "Open Join a match and search for rooms"),
+        (
+            "--join CODE",
+            "Join an internet room by its six-letter code (--join KMTRWX)",
+        ),
+        (
+            "--join ADDRESS:PORT TOKEN",
+            "Join a room from a pasted room invite",
+        ),
+        ("--replay FILE.peck", "Watch a recording"),
+        (
+            "pecking-order://...",
+            "Open a friend link, a Keep pass or a sign-in callback",
+        ),
+        (
+            "--benchmark [SECONDS]",
+            "Time a bot match without a window (1-600 s, default 600)",
+        ),
+        ("  --arena NAME", "  coop, red-gorge or thornwatch"),
+        ("  --bots N", "  1-16 bots (default 8)"),
+        ("  --1080p", "  Render at 1920x1080 instead of 1280x720"),
+        ("  --scale PERCENT", "  Render scale, 40-100"),
+        (
+            "  --recommended",
+            "  The graphics preset recommended for this GPU",
+        ),
+        ("  --high-shadows", "  High shadow quality"),
+        ("  --antialias", "  Turn antialiasing on"),
+        ("  --software", "  Use the software renderer"),
+        (
+            "--asset-check [DIR]",
+            "Write the art check report (default reports/art)",
+        ),
+        ("-V, --version", "Print the version and rules version"),
+        ("-h, --help", "Print this help"),
+    ];
+    let mut out = format!("{}\n\nUsage: pecking-order [OPTION]\n\n", version_line());
+    for (flag, what) in rows {
+        out.push_str(&format!("  {flag:<27} {what}\n"));
+    }
+    out.push_str(
+        "\nEnvironment:\n  \
+         PECK_DATA_DIR               Use this folder for settings, recordings and saves\n  \
+         PECK_RELAYS                 Nostr relays for this run, comma separated (wss://...)\n\n\
+         Data folder (settings, recordings, crash reports):\n  ",
+    );
+    out.push_str(&data_dir().display().to_string());
+    out.push_str(
+        "\n  Linux: $XDG_DATA_HOME/pecking-order, else ~/.local/share/pecking-order\n  \
+         Windows: %LOCALAPPDATA%\\pecking-order\n",
+    );
+    out
+}
+
 fn main() -> Result<()> {
+    // Help and the version touch nothing: no data folder, no crash hook.
+    match std::env::args().nth(1).as_deref() {
+        Some("-h" | "--help") => {
+            print!("{}", help_text());
+            return Ok(());
+        }
+        Some("-V" | "--version") => {
+            println!("{}", version_line());
+            return Ok(());
+        }
+        _ => {}
+    }
     // A panic anywhere writes crash-<time>.txt to the data folder. The
     // benchmark runs from a terminal or CI, where a modal dialog would hang.
     let benchmark = std::env::args_os()
@@ -6041,15 +6140,6 @@ fn main() -> Result<()> {
         return run_desktop();
     }
     let args: Vec<_> = std::env::args().collect();
-    if matches!(args.get(1).map(String::as_str), Some("-h" | "--help")) {
-        println!(
-            "pecking-order [--practice | --target-practice | --gallery | --gorge | --narrows | --daily | --ride | --skirmish | --host | --join [ADDRESS:PORT TOKEN]]\n\
-             pecking-order --replay RECORDING.peck\n\
-             pecking-order --benchmark [SECONDS] [--arena coop|red-gorge|thornwatch] [--bots N] [--1080p] [--scale PERCENT] [--recommended] [--high-shadows] [--antialias] [--software]\n\
-             pecking-order --asset-check [DIRECTORY]"
-        );
-        return Ok(());
-    }
     if args.get(1).is_some_and(|s| s == "--benchmark") {
         let mut options = args.iter().skip(2).peekable();
         let mut seconds = 600;

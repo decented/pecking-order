@@ -1650,28 +1650,36 @@ pub(super) fn death_recap(
         &sources,
         name,
     );
+    // Larger match HUD sets this reading card at the menu text size: wider
+    // about the panel's centre, and its lines further apart.
+    let k = m.settings.accessibility.reading_factor();
+    let outer = fonts::factor();
+    fonts::set(k);
+    let wide = W * k;
+    let x = x - (wide - W) * 0.5;
     let rows = recap.sources.len() as f32;
-    let h = 8. + 20. + 20. + if rows > 0. { 17. + 17. * rows } else { 0. } + 4. + 18. + 8.;
-    let rect = p.rect(x, y, W, h);
+    let h = 8. + 40. * k + if rows > 0. { 17. * k * (1. + rows) } else { 0. } + 4. + 18. * k + 8.;
+    let rect = p.rect(x, y, wide, h);
     HudLoad::panel(p.ui.ctx(), rect);
     p.ui.painter()
         .rect_filled(rect, 2., Color32::from_rgba_unmultiplied(20, 30, 35, 224));
-    let inner = W - 24.;
+    let inner = wide - 24.;
     let mut at = y + 8.;
     p.fit_text(x + 12., at, 15., (&recap.how, ""), ORANGE, false, inner);
-    at += 20.;
+    at += 20. * k;
     p.fit_text(x + 12., at, 15., (&recap.you, ""), PAPER, false, inner);
-    at += 20.;
+    at += 20. * k;
     if !recap.sources.is_empty() {
         p.text(x + 12., at, 13., "Damage in the last 3 s", MINT, false);
-        at += 17.;
+        at += 17. * k;
         for row in &recap.sources {
             p.fit_text(x + 12., at, 14., (row, ""), PAPER, false, inner);
-            at += 17.;
+            at += 17. * k;
         }
     }
     at += 4.;
     p.fit_text(x + 12., at, 14., (recap.tip, ""), MINT, false, inner);
+    fonts::set(outer);
     let mut said = format!("{}. {}.", recap.how, recap.you);
     for row in &recap.sources {
         said.push_str(&format!(" {row}."));

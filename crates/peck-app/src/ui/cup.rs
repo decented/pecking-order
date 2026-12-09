@@ -25,7 +25,8 @@ pub(super) fn cup_card(p: &mut Panel<'_>, screen: Rect, base: f32, m: Menu<'_>) 
         };
         p.text(
             bounds[0] + 9.,
-            bounds[1] + 26.,
+            // A larger text size's tag rises to stay in its chip.
+            bounds[1] + 26. - 6. * (fonts::factor() - 1.),
             11.,
             &tag,
             if !open {
