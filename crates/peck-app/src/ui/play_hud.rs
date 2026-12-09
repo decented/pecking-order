@@ -120,6 +120,7 @@ fn riding_hud(p: Panel<'_>, screen: Rect, scale: f32, m: Menu<'_>) -> Option<Cho
                 (peck_session::unpack(rival.xyz), 2.4, &label),
                 p.rect(x, y, 300., panel_h).union(card),
                 &[],
+                None,
             );
         }
         if m.scoreboard {
@@ -263,28 +264,77 @@ fn riding_hud(p: Panel<'_>, screen: Rect, scale: f32, m: Menu<'_>) -> Option<Cho
             }
         }
     }
-    // The joust (v48): riding at a rival ahead, a reminder of the beak.
-    if lower_the_beak(s) {
-        let hint = format!(
-            "{}  ·  Lower the beak",
-            m.settings
-                .verb(crate::controls::PECK, m.settings.key(crate::controls::PECK))
-        );
+    // The lane round the sight (round 20): The Coop's TURN IN, when it shows.
+    let crossing = m.spring_cue == Some(crate::spring_return::SpringCue::Airborne);
+    let outside = (s.arena.map == peck_session::ArenaId::Coop && s.own.hp > 0 && !crossing)
+        .then(|| peck_session::coop_return::guided_return_deck(&s.own))
+        .flatten()
+        .filter(|deck| {
+            // Once the spring has fired, resume guidance to the rider's next destination.
+            s.own.vel.y < 9. || deck.distance_squared(s.own.pos.with_y(0.)) > 14.
+        });
+    let bird_target = companion.filter(|bird| {
+        (!bird.in_reach || !s.arena.map.can_mount(&s.own, bird.at))
+            && (outside.is_none() || peck_session::coop_return::return_deck(bird.at).is_some())
+    });
+    let turn_in = (!m.scoreboard
+        && bird_target.is_none()
+        && outside.is_none()
+        && s.arena.map == peck_session::ArenaId::Coop
+        && s.own.hp > 0
+        && !crossing)
+        .then(|| peck_session::coop_return::turn_in_point(&s.own))
+        .flatten();
+    let beak = s.couched || lower_the_beak(s);
+    let bunting = s.bunting > 0 && s.own.kit.foot_ticks == 0 && !s.couched;
+    // Who holds the lane: a frag, then the joust, then TURN IN, then a pickup.
+    let lane = lane_holder([
+        frag_showing(s, m.target_practice).then_some(CentreCue::Frag),
+        beak.then_some(CentreCue::Joust),
+        turn_in.map(|_| CentreCue::TurnIn),
+        Some(CentreCue::Pickup),
+    ]);
+    // The joust (v48): riding at a rival ahead, a reminder of the beak; with
+    // the beak down, no shooting until it's up. Under a frag, beside the sight.
+    if beak {
         let painter = p.ui.painter();
-        let text = painter.layout_no_wrap(
-            hint,
-            FontId::proportional(13. * scale),
-            PAPER.gamma_multiply(0.85),
-        );
-        let plate = Rect::from_center_size(
-            centre + vec2(0., 44. * scale),
-            text.size() + vec2(12., 4.) * scale,
-        );
-        painter.rect_filled(plate, 3., INK.gamma_multiply(0.7));
-        painter.galley(plate.center() - text.size() * 0.5, text, PAPER);
+        let (text, fill) = if s.couched {
+            (
+                painter.layout_no_wrap(
+                    "BEAK DOWN".into(),
+                    FontId::new(15. * scale, FontFamily::Name("Display".into())),
+                    INK,
+                ),
+                run_hud::CROWN_GOLD,
+            )
+        } else {
+            let hint = format!(
+                "{}  ·  Lower the beak",
+                m.settings
+                    .verb(crate::controls::PECK, m.settings.key(crate::controls::PECK))
+            );
+            (
+                painter.layout_no_wrap(
+                    hint,
+                    FontId::proportional(13. * scale),
+                    PAPER.gamma_multiply(0.85),
+                ),
+                INK.gamma_multiply(0.7),
+            )
+        };
+        let size = text.size() + vec2(14., 5.) * scale;
+        let plate = if lane == Some(CentreCue::Joust) {
+            Rect::from_center_size(centre + vec2(0., 44. * scale), size)
+        } else {
+            side_slot(screen, centre, size, joust_side(s, m.viewpoint.yaw), scale)
+        };
+        HudLoad::card(p.ui.ctx(), plate);
+        painter.rect_filled(plate, 3., fill);
+        let ink = if s.couched { INK } else { PAPER };
+        painter.galley(plate.center() - text.size() * 0.5, text, ink);
     }
-    // Bunting (v49): carrying a kit.
-    if s.bunting > 0 && s.own.kit.foot_ticks == 0 && !s.couched {
+    // Bunting (v49): carrying a kit. A pickup's prompt waits for the lane.
+    if bunting && lane == Some(CentreCue::Pickup) {
         let painter = p.ui.painter();
         let text = painter.layout_no_wrap(
             format!("{}  ·  String bunting", m.settings.key(6)),
@@ -298,23 +348,11 @@ fn riding_hud(p: Panel<'_>, screen: Rect, scale: f32, m: Menu<'_>) -> Option<Cho
         painter.rect_filled(plate, 3., INK.gamma_multiply(0.7));
         painter.galley(plate.center() - text.size() * 0.5, text, PAPER);
     }
-    // Breakaway (v52): laser level, gadget, EMP, hot egg and crates.
-    breakaway_hud::breakaway_hud(&p, screen, scale, centre, &project, s, &m);
-    // The joust (v48): your beak is down. No shooting until it's up.
-    if s.couched {
-        let painter = p.ui.painter();
-        let text = painter.layout_no_wrap(
-            "BEAK DOWN".into(),
-            FontId::new(15. * scale, FontFamily::Name("Display".into())),
-            INK,
-        );
-        let plate = Rect::from_center_size(
-            centre + vec2(0., 44. * scale),
-            text.size() + vec2(14., 5.) * scale,
-        );
-        painter.rect_filled(plate, 3., run_hud::CROWN_GOLD);
-        painter.galley(plate.center() - text.size() * 0.5, text, INK);
-    }
+    // Breakaway (v52): laser level, gadget, EMP, hot egg and crates. The
+    // gadget's prompt is a pickup's: it waits for the lane, and the
+    // bunting's prompt, sharing its place, goes first.
+    let prompt = lane == Some(CentreCue::Pickup) && !bunting;
+    breakaway_hud::breakaway_hud(&p, screen, scale, centre, &project, s, &m, prompt);
     // Bunting (v49): every line within 45 m is marked, so a rider at
     // full speed has a fair second's warning.
     for line in s
@@ -652,7 +690,6 @@ fn riding_hud(p: Panel<'_>, screen: Rect, scale: f32, m: Menu<'_>) -> Option<Cho
             training::cleared(&p, w, step, age, m.settings.accessibility.reduce_motion);
         }
     }
-    let crossing = m.spring_cue == Some(crate::spring_return::SpringCue::Airborne);
     if !m.scoreboard && !m.captions.is_empty() {
         let y = if upper_panel.is_finite() {
             (upper_panel.bottom() - screen.top()) / scale + 11.
@@ -769,19 +806,8 @@ fn riding_hud(p: Panel<'_>, screen: Rect, scale: f32, m: Menu<'_>) -> Option<Cho
         painter.rect_filled(plate, 3., INK);
         painter.galley(bounds.min, label, tint);
     }
-    let outside = (s.arena.map == peck_session::ArenaId::Coop && s.own.hp > 0 && !crossing)
-        .then(|| peck_session::coop_return::guided_return_deck(&s.own))
-        .flatten()
-        .filter(|deck| {
-            // Once the spring has fired, resume guidance to the rider's next destination.
-            s.own.vel.y < 9. || deck.distance_squared(s.own.pos.with_y(0.)) > 14.
-        });
     let mut markers = [None; 2];
     if !m.scoreboard {
-        let bird_target = companion.filter(|bird| {
-            (!bird.in_reach || !s.arena.map.can_mount(&s.own, bird.at))
-                && (outside.is_none() || peck_session::coop_return::return_deck(bird.at).is_some())
-        });
         if let Some(bird) = bird_target {
             markers[0] = Some(
                 outside
@@ -801,23 +827,24 @@ fn riding_hud(p: Panel<'_>, screen: Rect, scale: f32, m: Menu<'_>) -> Option<Cho
                 };
                 markers[0] = Some((deck, 0.4, cue));
             }
-        } else if outside.is_none()
-            && s.arena.map == peck_session::ArenaId::Coop
-            && s.own.hp > 0
-            && !crossing
-            && let Some(turn) = peck_session::coop_return::turn_in_point(&s.own)
-        {
+        } else if let Some(turn) = turn_in {
             // Warn while the rider can still hold the bank, not after the lip.
             markers[0] = Some((turn, 0.6, "TURN IN"));
-            let to_turn = turn - s.own.pos;
-            let left = m.aim.x * to_turn.z - m.aim.z * to_turn.x > 0.;
-            let text = if left { "<  TURN IN" } else { "TURN IN  >" };
-            let painter = p.ui.painter();
-            let font = FontId::new(26. * scale, FontFamily::Name("Display".into()));
-            let label = painter.layout_no_wrap(text.to_owned(), font, ORANGE);
-            let bounds = Rect::from_center_size(p.xy(w * 0.5, h * 0.5 + 64.), label.size());
-            painter.rect_filled(bounds.expand2(vec2(10., 4.) * scale), 3., INK);
-            painter.galley(bounds.min, label, ORANGE);
+            // The banner under the sight only while it holds the lane: under
+            // a frag or the joust, the marker alone says it.
+            if lane == Some(CentreCue::TurnIn) {
+                let to_turn = turn - s.own.pos;
+                let left = m.aim.x * to_turn.z - m.aim.z * to_turn.x > 0.;
+                let text = if left { "<  TURN IN" } else { "TURN IN  >" };
+                let painter = p.ui.painter();
+                let font = FontId::new(26. * scale, FontFamily::Name("Display".into()));
+                let label = painter.layout_no_wrap(text.to_owned(), font, ORANGE);
+                let bounds = Rect::from_center_size(centre + vec2(0., 64. * scale), label.size());
+                let plate = bounds.expand2(vec2(10., 4.) * scale);
+                HudLoad::card(p.ui.ctx(), plate);
+                painter.rect_filled(plate, 3., INK);
+                painter.galley(bounds.min, label, ORANGE);
+            }
         }
         if markers[0].is_none()
             && !crossing
@@ -1254,7 +1281,15 @@ fn riding_hud(p: Panel<'_>, screen: Rect, scale: f32, m: Menu<'_>) -> Option<Cho
     for marker in markers.into_iter().flatten() {
         // Markers steer round the panels and the training card.
         HudLoad::world_label(p.ui.painter(), true, || {
-            world_marker(&p, screen, &m, marker, upper_panel.union(card), &lower)
+            world_marker(
+                &p,
+                screen,
+                &m,
+                marker,
+                upper_panel.union(card),
+                &lower,
+                Some(centre),
+            )
         });
     }
     let hit_centre = if s.confirmed_peck {
@@ -1844,6 +1879,74 @@ pub(super) fn joust_warning(
     }
 }
 
+/// The cues that want the lane round the sight, highest first (round 20).
+/// Only the holder draws there. A lower cue yields: the joust's plate moves
+/// to the side slot, TURN IN leaves its banner to its world marker, and a
+/// pickup's prompt waits.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(super) enum CentreCue {
+    /// The frag word and its banner, over the sight.
+    Frag,
+    /// BEAK DOWN, or the reminder to lower it.
+    Joust,
+    /// The Coop's TURN IN banner.
+    TurnIn,
+    /// A gadget's or a kit's prompt.
+    Pickup,
+}
+
+/// Which of the cues that want it holds the lane round the sight.
+pub(super) fn lane_holder(
+    wanting: impl IntoIterator<Item = Option<CentreCue>>,
+) -> Option<CentreCue> {
+    wanting.into_iter().flatten().min()
+}
+
+/// Whether [`frag_moment`] draws this frame: a frag's 75 ticks, an
+/// unseat's 54.
+pub(super) fn frag_showing(s: &Snapshot, target_practice: bool) -> bool {
+    let frag = s.last_frag.tick >= s.last_unseat;
+    let tick = s.last_frag.tick.max(s.last_unseat);
+    let duration = if frag { 75 } else { 54 };
+    !(s.practice && !target_practice)
+        && tick != 0
+        && s.tick.checked_sub(tick).is_some_and(|age| age < duration)
+}
+
+/// Beside the sight, clear of its keep-out, level with it: where a cue
+/// that yields the lane goes, a plate `size` big on `side` (-1 left, 1
+/// right), or the other side when that one runs off `screen`.
+pub(super) fn side_slot(
+    screen: Rect,
+    centre: Pos2,
+    size: egui::Vec2,
+    side: f32,
+    scale: f32,
+) -> Rect {
+    let reach = (RETICLE_KEEP_OUT + 8.) * scale + size.x * 0.5;
+    let at = |side: f32| Rect::from_center_size(centre + vec2(side * reach, 6. * scale), size);
+    let rect = at(side);
+    if screen.shrink(4. * scale).contains_rect(rect) {
+        rect
+    } else {
+        at(-side)
+    }
+}
+
+/// The side of the sight away from the first joust threat's arc, so the
+/// side slot's plate never sits on the arc's JOUST plate: right by default.
+pub(super) fn joust_side(s: &Snapshot, camera_yaw: i16) -> f32 {
+    crate::rider_cues::joust_threats(s)
+        .first()
+        .map_or(1., |threat| {
+            if joust_arc_angle(threat, camera_yaw).sin() > 0.1 {
+                -1.
+            } else {
+                1.
+            }
+        })
+}
+
 /// The gold of a frag: its hit marker, its word and its banner.
 pub(super) const FRAG_GOLD: Color32 = Color32::from_rgb(255, 211, 134);
 
@@ -1883,13 +1986,10 @@ pub(super) fn frag_moment(
     let frag_tick = s.last_frag.tick;
     let frag = frag_tick >= s.last_unseat;
     let tick = frag_tick.max(s.last_unseat);
-    let duration = if frag { 75 } else { 54 };
-    let Some(age) = s.tick.checked_sub(tick) else {
-        return;
-    };
-    if (s.practice && !style.target_practice) || tick == 0 || age >= duration {
+    if !frag_showing(s, style.target_practice) {
         return;
     }
+    let age = s.tick - tick;
     let painter = p.ui.painter();
     if frag && age < 30 {
         // A large X on the hit, held for half a second.
@@ -1936,6 +2036,7 @@ pub(super) fn frag_moment(
             ("UNSEATED", MINT)
         };
         let rect = chip(label.to_owned(), ink, base_y, INK);
+        HudLoad::card(p.ui.ctx(), rect);
         if !style.guest && frag {
             p.announce(rect, egui::Id::new("frag banner"), label);
         }
@@ -2019,6 +2120,8 @@ pub(super) fn frag_moment(
         font,
         shade.gamma_multiply(fade),
     );
+    // The banner holds the lane: a world marker landing on it gives way.
+    HudLoad::card(p.ui.ctx(), bounds.union(drawn));
     if style.guest {
         return;
     }

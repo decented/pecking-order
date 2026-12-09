@@ -6278,7 +6278,14 @@ fn team_standings(
     }
     top + height
 }
+/// The disc round the sight, in points before scaling, that a world
+/// marker's plate keeps out of (round 20): the aim point stays clear.
+pub(super) const RETICLE_KEEP_OUT: f32 = 48.;
+
 /// Lift the pin above the destination while measuring range to its base.
+/// With a `reticle`, the plate keeps out of its disc, its pointer still on
+/// the destination.
+#[allow(clippy::too_many_arguments)]
 fn world_marker(
     p: &Panel<'_>,
     screen: Rect,
@@ -6286,6 +6293,7 @@ fn world_marker(
     (target, height, guide): (glam::Vec3, f32, &str),
     upper_panel: Rect,
     lower_panels: &[Rect],
+    reticle: Option<Pos2>,
 ) -> Rect {
     let Some(frame) = m.frame else {
         return Rect::NOTHING;
@@ -6334,6 +6342,9 @@ fn world_marker(
     let gap = size.y * 0.5 + 9. * p.scale;
     let (preferred, edge_direction) = marker_anchor(screen, safe, clip, bearing, offscreen, gap);
     let center = marker_position(safe, preferred, size, p.scale, upper_panel, lower_panels);
+    let center = reticle.map_or(center, |sight| {
+        clear_of_reticle(safe, center, size, sight, RETICLE_KEEP_OUT * p.scale)
+    });
     let pointer =
         edge_direction.unwrap_or_else(|| (preferred + vec2(0., gap) - center).normalized());
     let plate = Rect::from_center_size(center, size);
@@ -6401,6 +6412,47 @@ fn marker_anchor(
     let edge = safe.clamp(preferred);
     let pointer = (projected - edge).normalized() * (1. - turn) + direction * turn;
     (edge.lerp(rim, turn), Some(pointer.normalized()))
+}
+
+/// Where a plate `size` big centred at `center` goes to keep out of the
+/// disc of `radius` round the `sight`: slid straight out from the sight
+/// (up when it sits dead on), or, when that leaves the `safe` area, the
+/// nearest of up, down, left and right that stays in it.
+fn clear_of_reticle(safe: Rect, center: Pos2, size: egui::Vec2, sight: Pos2, radius: f32) -> Pos2 {
+    let clear = |at: Pos2| Rect::from_center_size(at, size).distance_to_pos(sight) >= radius;
+    if clear(center) {
+        return center;
+    }
+    let away = center - sight;
+    let radial = if away.length() > 0.5 {
+        away.normalized()
+    } else {
+        vec2(0., -1.)
+    };
+    // Far enough along `direction`, by halving: at `far` the plate is clear.
+    let slide = |direction: egui::Vec2| {
+        let (mut near, mut far) = (0., radius + size.length());
+        for _ in 0..24 {
+            let mid = (near + far) * 0.5;
+            if clear(center + direction * mid) {
+                far = mid;
+            } else {
+                near = mid;
+            }
+        }
+        center + direction * far
+    };
+    let first = slide(radial);
+    let inside = |at: Pos2| safe.expand(0.5).contains(at);
+    if inside(first) {
+        return first;
+    }
+    [vec2(0., -1.), vec2(0., 1.), vec2(-1., 0.), vec2(1., 0.)]
+        .into_iter()
+        .map(slide)
+        .filter(|&at| inside(at))
+        .min_by(|a, b| a.distance(center).total_cmp(&b.distance(center)))
+        .unwrap_or(first)
 }
 
 /// Keep the plate and pointer clear of the HUD. The diagonal transition lets

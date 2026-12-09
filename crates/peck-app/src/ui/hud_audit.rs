@@ -1804,3 +1804,305 @@ fn capture_frag_banner() -> Result<(), Box<dyn std::error::Error>> {
     TEST_PICKUP.with(|p| p.set(None));
     result
 }
+
+/// Round 20: a marker's plate never lands in the sight's keep-out. Swept
+/// over plate centres across the whole screen, at interface scales from a
+/// small window's to Huge text on Larger match HUD, with short and long
+/// plates: each comes out clear of the disc, inside the safe area.
+#[test]
+fn a_marker_plate_keeps_out_of_the_sight() {
+    let screen = Rect::from_min_size(Pos2::ZERO, vec2(1280., 720.));
+    let sight = screen.center();
+    let mut moved = 0;
+    for scale in [0.75, 1., 1.25, 1.5, 1.875, 2.25] {
+        for width in [90., 160., 260.] {
+            let size = vec2(width, 22.) * scale;
+            let safe = Rect::from_min_max(
+                screen.min + vec2(size.x * 0.5 + 28. * scale, 184. * scale),
+                screen.max - vec2(size.x * 0.5 + 28. * scale, 122. * scale),
+            );
+            let radius = RETICLE_KEEP_OUT * scale;
+            for dx in (-80..=80).map(|i| i as f32 * 4.) {
+                for dy in (-30..=30).map(|i| i as f32 * 4.) {
+                    let at = safe.clamp(sight + vec2(dx, dy));
+                    let out = clear_of_reticle(safe, at, size, sight, radius);
+                    let plate = Rect::from_center_size(out, size);
+                    assert!(
+                        plate.distance_to_pos(sight) >= radius - 0.01,
+                        "scale {scale}, width {width}: {at:?} went to {out:?}"
+                    );
+                    // Where the safe area has room round the disc, the
+                    // plate stays in it; the keep-out wins where it hasn't.
+                    let roomy = safe.height() >= 2. * radius + size.y
+                        || safe.width() >= 2. * radius + size.x;
+                    assert!(
+                        !roomy || safe.expand(0.5).contains(out),
+                        "scale {scale}, width {width}: {at:?} left the safe area"
+                    );
+                    if out != at {
+                        moved += 1;
+                        // Only as far as it must: just outside the disc.
+                        assert!(plate.distance_to_pos(sight) < radius + 1., "{at:?}");
+                    }
+                }
+            }
+        }
+    }
+    assert!(moved > 0);
+}
+
+/// Where a test frame's sight is: the middle of the window, as the saddle
+/// view holds it for the laser.
+fn sight_at() -> Pos2 {
+    let (w, h) = AUDIT_SCREEN.with(std::cell::Cell::get);
+    pos2(w * 0.5, h * 0.5)
+}
+
+/// The world marker's plate text for The Coop's TURN IN ("TURN IN   38 m"),
+/// as against the banner ("TURN IN  >").
+fn turn_in_marker(texts: &[Lettered]) -> Option<&Lettered> {
+    texts
+        .iter()
+        .find(|t| t.text.starts_with("TURN IN   ") && t.text.ends_with(" m"))
+}
+
+/// Round 20: through the real HUD, The Coop's TURN IN marker swept across
+/// the sight by turning the head, at Standard and Huge text, with and
+/// without Larger match HUD: its plate's lettering never enters the keep-out.
+#[test]
+fn the_turn_in_marker_sweeps_round_the_sight() {
+    let (base, scores) = guest_frame(peck_session::SpeedBand::GALLOP + 1.);
+    let turn = peck_session::coop_return::turn_in_point(&base.own).expect("a turn-in point");
+    let (mut near, mut seen_near) = (0, 0);
+    for large_hud in [false, true] {
+        for text_size in [TextSize::Standard, TextSize::Huge] {
+            let mut settings = Settings::default();
+            settings.accessibility.large_hud = large_hud;
+            settings.accessibility.text_size = text_size;
+            for pitch in [-1400_i16, -700, -300, 0] {
+                for step in -24_i16..=24 {
+                    let mut s = base.clone();
+                    s.own.yaw = (f32::from(step) * 2.5_f32.to_radians() * 10430.378) as i16;
+                    s.own.pitch = pitch;
+                    let drawn = draw_with(&s, &scores, &[], &settings, Default::default());
+                    let scale = TEST_LAST_SCALE.with(std::cell::Cell::get);
+                    let sight = sight_at();
+                    let radius = RETICLE_KEEP_OUT * scale;
+                    let (w, h) = AUDIT_SCREEN.with(std::cell::Cell::get);
+                    let clip = camera(&s, w / h).matrix
+                        * crate::scene::graphics(turn + glam::Vec3::Y * 0.6).extend(1.);
+                    let target = (clip.w > 0.001)
+                        .then(|| sight + vec2(clip.x * w, -clip.y * h) / (2. * clip.w));
+                    // The plate would sit just over its target: on the sight.
+                    let close = target.is_some_and(|t| t.distance(sight) < radius + 30. * scale);
+                    near += usize::from(close);
+                    let texts = lettered(&drawn);
+                    let Some(marker) = turn_in_marker(&texts) else {
+                        continue;
+                    };
+                    seen_near += usize::from(close);
+                    assert!(
+                        marker.ink.distance_to_pos(sight) >= radius,
+                        "{text_size:?}, large HUD {large_hud}, yaw step {step}, pitch {pitch}: \
+                         \"{}\" at {:?}, {:.1} from the sight (keep-out {radius:.1})",
+                        marker.text,
+                        marker.ink,
+                        marker.ink.distance_to_pos(sight)
+                    );
+                }
+            }
+        }
+    }
+    eprintln!("target near the sight on {near} frames, its plate shown on {seen_near}");
+    assert!(near > 0 && seen_near > 0, "the sweep crossed the sight");
+}
+
+/// The texts with a plate in the band under the sight: as wide as the
+/// side slots reach and 160 points deep. The sight's own ring word (the
+/// speed band under the laser's ring) belongs to the sight, not a plate.
+fn plates_under_the_sight(texts: &[Lettered], sight: Pos2, scale: f32) -> Vec<String> {
+    let band = Rect::from_min_max(
+        sight + vec2(-170., 4.) * scale,
+        sight + vec2(170., 160.) * scale,
+    );
+    texts
+        .iter()
+        .filter(|t| band.contains(t.ink.center()))
+        .filter(|t| {
+            !(t.font.size <= 11. * scale + 0.1
+                && (SPEED_WORDS.contains(&t.text.as_str()) || t.text == "RUN TO FIRE"))
+        })
+        .map(|t| t.text.clone())
+        .collect()
+}
+
+/// Every overlap between two texts, drop shadows aside.
+fn all_overlaps(texts: &[Lettered]) -> Vec<String> {
+    let all: Vec<&str> = texts.iter().map(|t| t.text.as_str()).collect();
+    overlaps_of(texts, &all)
+}
+
+/// Round 20: the frag-banner centre stack. A gallop kill on The Coop's
+/// bank, with TURN IN due and a pickup note showing: the banner holds the
+/// lane, TURN IN leaves its banner to the marker (out of the keep-out), at
+/// most one text plate sits under the sight, and no text lies on another,
+/// at every text size with and without Larger match HUD. With the beak
+/// down as well, BEAK DOWN moves beside the sight. Without the frag, TURN
+/// IN holds the lane; with the beak down, the joust does.
+#[test]
+fn the_frag_banner_holds_the_lane_round_the_sight() {
+    const PICKUP: &str = "Egg Launcher  +1 ammo";
+    TEST_PICKUP.with(|p| p.set(Some(PICKUP)));
+    let banner = |t: &str| t.contains("TURN IN  ") && (t.starts_with('<') || t.ends_with('>'));
+    for large_hud in [false, true] {
+        for text_size in TextSize::ALL {
+            let mut settings = Settings::default();
+            settings.accessibility.large_hud = large_hud;
+            settings.accessibility.text_size = text_size;
+            let at = format!("{text_size:?}, large HUD {large_hud}");
+            let sight = sight_at();
+            for couched in [false, true] {
+                let (mut s, scores, kills) =
+                    frag_frame(peck_session::SpeedBand::GALLOP + 1., 5, false);
+                s.couched = couched;
+                let drawn = draw_with(&s, &scores, &kills, &settings, Default::default());
+                let scale = TEST_LAST_SCALE.with(std::cell::Cell::get);
+                let texts = lettered(&drawn);
+                let said: Vec<&str> = texts.iter().map(|t| t.text.as_str()).collect();
+                assert!(said.contains(&"GALLOP KILL"), "{at}: {said:?}");
+                assert!(
+                    !said.iter().any(|t| banner(t)),
+                    "{at}: the TURN IN banner under a frag: {said:?}"
+                );
+                if let Some(marker) = turn_in_marker(&texts) {
+                    assert!(
+                        marker.ink.distance_to_pos(sight) >= RETICLE_KEEP_OUT * scale,
+                        "{at}: {:?}",
+                        marker.ink
+                    );
+                }
+                let under = plates_under_the_sight(&texts, sight, scale);
+                assert!(under.len() <= 1, "{at}, beak down {couched}: {under:?}");
+                assert_eq!(
+                    all_overlaps(&texts),
+                    Vec::<String>::new(),
+                    "{at}, beak down {couched}"
+                );
+                if couched {
+                    let beak = texts
+                        .iter()
+                        .find(|t| t.text == "BEAK DOWN")
+                        .unwrap_or_else(|| panic!("{at}: {said:?}"));
+                    assert!(
+                        (beak.ink.center().x - sight.x).abs()
+                            > RETICLE_KEEP_OUT * scale + beak.ink.width() * 0.5,
+                        "{at}: BEAK DOWN beside the sight: {:?}",
+                        beak.ink
+                    );
+                }
+            }
+            // Without the frag, TURN IN holds the lane: its banner under the
+            // sight, and nothing else there.
+            let (s, scores) = guest_frame(peck_session::SpeedBand::GALLOP + 1.);
+            let drawn = draw_with(&s, &scores, &[], &settings, Default::default());
+            let scale = TEST_LAST_SCALE.with(std::cell::Cell::get);
+            let texts = lettered(&drawn);
+            let under = plates_under_the_sight(&texts, sight, scale);
+            assert!(under.len() == 1 && banner(&under[0]), "{at}: {under:?}");
+            assert_eq!(all_overlaps(&texts), Vec::<String>::new(), "{at}");
+            // With the beak down, the joust holds it: BEAK DOWN under the
+            // sight and no TURN IN banner.
+            let mut s = s;
+            s.couched = true;
+            let drawn = draw_with(&s, &scores, &[], &settings, Default::default());
+            let texts = lettered(&drawn);
+            let under = plates_under_the_sight(&texts, sight, scale);
+            assert_eq!(under, vec!["BEAK DOWN".to_owned()], "{at}");
+            assert_eq!(all_overlaps(&texts), Vec::<String>::new(), "{at}");
+        }
+    }
+    TEST_PICKUP.with(|p| p.set(None));
+}
+
+/// Round 20: a couch guest's part keeps the same lane. A frag with the beak
+/// down: the word over the sight, BEAK DOWN beside it, every text in the
+/// part and clear of the others.
+#[test]
+fn a_couch_guests_frag_moves_beak_down_beside_the_sight() {
+    for size in [(540., 324.), (640., 360.)] {
+        let ctx = audit_context();
+        let (mut s, scores, kills) = frag_frame(peck_session::SpeedBand::GALLOP + 1., 5, false);
+        s.couched = true;
+        let hud = GuestHud {
+            number: 2,
+            frame: Some(s),
+            scores,
+            kills,
+            ..Default::default()
+        };
+        let (texts, part) = draw_guest(&ctx, size, &hud);
+        let said: Vec<&str> = texts.iter().map(|t| t.text.as_str()).collect();
+        assert!(said.contains(&"GALLOP KILL"), "{size:?}: {said:?}");
+        let beak = texts
+            .iter()
+            .find(|t| t.text == "BEAK DOWN")
+            .unwrap_or_else(|| panic!("{size:?}: {said:?}"));
+        assert!(
+            (beak.ink.center().x - part.center().x).abs() > beak.ink.width() * 0.5,
+            "{size:?}: BEAK DOWN beside the sight: {:?}",
+            beak.ink
+        );
+        assert_eq!(guest_faults(&texts, part), Vec::<String>::new(), "{size:?}");
+    }
+}
+
+/// Round 20: the frag-banner centre stack at Standard and Larger match HUD,
+/// with and without the beak down:
+/// `frag-centre-stack-{standard,large}{,-beak-down}.png`; and The Coop's
+/// TURN IN point dead on the sight: `turn-in-on-sight-{standard,large}.png`.
+/// `PECK_CAPTURE_DIR=dir cargo test --release -p pecking-order capture_frag_centre_stack -- --ignored`
+#[test]
+#[ignore = "requires a GPU and PECK_CAPTURE_DIR"]
+fn capture_frag_centre_stack() -> Result<(), Box<dyn std::error::Error>> {
+    let dir = std::path::PathBuf::from(std::env::var("PECK_CAPTURE_DIR")?);
+    std::fs::create_dir_all(&dir)?;
+    TEST_PICKUP.with(|p| p.set(Some("Egg Launcher  +1 ammo")));
+    let mut result = Ok(());
+    'all: for (hud, large_hud) in [("standard", false), ("large", true)] {
+        let mut settings = Settings::default();
+        settings.accessibility.large_hud = large_hud;
+        for couched in [false, true] {
+            let (mut frame, scores, kills) =
+                frag_frame(peck_session::SpeedBand::GALLOP + 1., 5, false);
+            frame.couched = couched;
+            let beak = if couched { "-beak-down" } else { "" };
+            let name = format!("frag-centre-stack-{hud}{beak}.png");
+            let mut shot = hud_shot(&dir, &name, Page::Play, Some(&frame), &settings);
+            shot.3.scores = &scores;
+            shot.3.kills = &kills;
+            TEST_CAMERA.with(|c| c.set(Some(camera(&frame, 1280. / 720.))));
+            result = capture_menus(&mut [shot]);
+            TEST_CAMERA.with(|c| c.set(None));
+            if result.is_err() {
+                break 'all;
+            }
+        }
+        // The turn-in point dead on the sight: its plate slides out.
+        let (mut frame, scores) = guest_frame(peck_session::SpeedBand::GALLOP + 1.);
+        let turn = peck_session::coop_return::turn_in_point(&frame.own).expect("turn-in");
+        let to = turn + glam::Vec3::Y * 0.6 - frame.own.eye();
+        frame.own.yaw = (to.x.atan2(to.z) * 10430.378) as i16;
+        frame.own.pitch = (to.y.atan2(to.with_y(0.).length()) * 20860.756) as i16;
+        let name = format!("turn-in-on-sight-{hud}.png");
+        let mut shot = hud_shot(&dir, &name, Page::Play, Some(&frame), &settings);
+        shot.3.scores = &scores;
+        TEST_CAMERA.with(|c| c.set(Some(camera(&frame, 1280. / 720.))));
+        result = capture_menus(&mut [shot]);
+        TEST_CAMERA.with(|c| c.set(None));
+        if result.is_err() {
+            break;
+        }
+    }
+    TEST_PICKUP.with(|p| p.set(None));
+    result
+}
