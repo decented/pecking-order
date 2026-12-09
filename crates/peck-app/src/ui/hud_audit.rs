@@ -9,21 +9,11 @@ pub(super) const SPEED_WORDS: [&str; 4] = ["WALK", "TROT", "GALLOP", "REDLINE"];
 /// The laser's own tier words, which once sat beside the bands.
 const TIER_WORDS: [&str; 3] = ["PULSE", "BEAM", "BLINK"];
 
-/// The most panels a newcomer's riding HUD shows at once.
+/// The most panels a newcomer's riding HUD shows at once, the death
+/// recap's card after a respawn included.
 const FIRST_MATCH_PANELS: u32 = 7;
 /// The most world labels (crates, pads, guide markers) a newcomer sees at once.
 const FIRST_MATCH_LABELS: u32 = 2;
-
-/// The first-match panel budget at `frame`: one more while the death
-/// recap's compact card is up after the respawn. The recap is the dead
-/// screen's own panel, outside the budget while dead, carried a few seconds
-/// into the new life.
-fn first_match_panels(ctx: &egui::Context, frame: &Snapshot) -> u32 {
-    let card = hurt::kept_death(ctx, 0)
-        .filter(|last| last.id == frame.id)
-        .and_then(|last| last.card_opacity(frame.tick));
-    FIRST_MATCH_PANELS + u32::from(card.is_some())
-}
 
 /// What one HUD frame put on screen.
 pub(crate) struct Drawn {
@@ -485,15 +475,23 @@ fn a_newcomers_first_match_stays_inside_the_hud_budget() {
     let settings = Settings::default();
     assert!(settings.newcomer());
     let mut worst = HudLoad::default();
+    let mut recap = 0;
     let account = AccountView::default();
     first_match_for(90, 20, &settings, &account, |tick, frame, drawn, ctx| {
         if frame.own.dead > 0 {
             return;
         }
+        // The death recap's card after a respawn is inside the budget too.
+        recap += usize::from(
+            hurt::kept_death(ctx, 0)
+                .filter(|last| last.id == frame.id)
+                .and_then(|last| last.card_opacity(frame.tick))
+                .is_some(),
+        );
         worst.panels = worst.panels.max(drawn.load.panels);
         worst.world_labels = worst.world_labels.max(drawn.load.world_labels);
         assert!(
-            drawn.load.panels <= first_match_panels(ctx, frame)
+            drawn.load.panels <= FIRST_MATCH_PANELS
                 && drawn.load.world_labels <= FIRST_MATCH_LABELS
                 && drawn.load.overlaps == 0,
             "tick {tick}: {:?}: {:?}",
@@ -502,6 +500,7 @@ fn a_newcomers_first_match_stays_inside_the_hud_budget() {
         );
     });
     assert!(worst.panels >= 4, "the audit counted the HUD: {worst:?}");
+    assert!(recap > 0, "the match showed the death recap's card");
 }
 
 /// Round 16: with Run forward latched the gauge says CRUISE, inside the
@@ -517,13 +516,13 @@ fn the_cruise_tag_stays_inside_the_hud_budget() {
     let mut tagged = 0;
     super::TEST_CRUISE.with(|c| c.set(true));
     let account = AccountView::default();
-    first_match_for(60, 20, &settings, &account, |tick, frame, drawn, ctx| {
+    first_match_for(60, 20, &settings, &account, |tick, frame, drawn, _| {
         if frame.own.dead > 0 || frame.own.kit.foot_ticks > 0 {
             return;
         }
         tagged += usize::from(drawn.texts.iter().any(|t| t == "CRUISE"));
         assert!(
-            drawn.load.panels <= first_match_panels(ctx, frame) && drawn.load.overlaps == 0,
+            drawn.load.panels <= FIRST_MATCH_PANELS && drawn.load.overlaps == 0,
             "tick {tick}: {:?}: {:?}",
             drawn.load,
             drawn.texts

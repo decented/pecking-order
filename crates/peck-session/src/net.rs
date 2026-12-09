@@ -304,16 +304,15 @@ impl RiderBook {
 struct GridLobby {
     ticks_left: Option<u32>,
 }
-/// Public Nostr relays an internet room's code is announced on: Fray's own
-/// three and some more, since a relay can refuse some networks or time out.
+/// Public Nostr relays an internet room's code is announced on. Each took
+/// every kind the game sends (rooms, board, joins, sign-in, deletion, a
+/// 32 KB ghost) in three live probes on 2026-12-09. relay.primal.net is also
+/// in every list since 0.9.55, so older players still meet newer ones there.
 /// Only the encrypted offer and answer pass through them, never the game.
-pub const DEFAULT_RELAYS: [&str; 6] = [
-    "wss://relay.damus.io",
-    "wss://nos.lol",
+pub const DEFAULT_RELAYS: [&str; 3] = [
     "wss://relay.primal.net",
-    "wss://nostr.mom",
-    "wss://relay.nostr.net",
-    "wss://offchain.pub",
+    "wss://relay.nostrcheck.me",
+    "wss://relay.ditto.pub",
 ];
 /// The relay file in the data folder: one `wss://` address per line, `#`
 /// starts a comment. It replaces the defaults.
@@ -1697,7 +1696,7 @@ mod tests {
             ["wss://a.example", "ws://b.example"]
         );
         assert!(parse_relays("").is_empty());
-        assert!(DEFAULT_RELAYS.len() > 3);
+        assert_eq!(DEFAULT_RELAYS.len(), 3);
         let dir = std::env::temp_dir().join(format!("peck-relays-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         assert_eq!(relays(&dir).len(), DEFAULT_RELAYS.len());
