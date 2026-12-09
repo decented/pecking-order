@@ -78,6 +78,7 @@ pub fn choice_cue(choice: Choice) -> Option<UiCue> {
         | RelayRemove(_)
         | RelayRestore
         | RelayCheck
+        | RelayTest
         | DismissInvite(_)
         | OpenCrashFolder
         | DismissCrash
@@ -304,6 +305,7 @@ mod tests {
             RelayMove(0, true),
             RelayRestore,
             RelayCheck,
+            RelayTest,
             DismissInvite(0),
             Friends,
             ShareFriendLink,

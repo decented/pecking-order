@@ -41,6 +41,7 @@ mod profile;
 mod public;
 mod progression;
 mod rejoin;
+mod relay_test;
 mod relays;
 mod rider_cues;
 mod rival_marker;
@@ -1903,6 +1904,9 @@ impl GameApp {
             Choice::RelayCheck => {
                 self.relays.notice = None;
                 self.relays.check_all(self.relays.tab);
+            }
+            Choice::RelayTest => {
+                self.relays.test_relays(self.relays.tab);
             }
             Choice::RelayAdd
             | Choice::RelayRemove(_)
@@ -4984,6 +4988,7 @@ impl GameApp {
             },
         );
         account_view.notice_age = notice_age;
+        self.relays.poll_tests();
         let relays_view = ui::RelaysView::of(&self.relays);
         // The room's seats for the standings' ping column, and a guest's own
         // link for the connection glyph.

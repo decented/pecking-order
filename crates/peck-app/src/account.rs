@@ -1096,7 +1096,12 @@ impl Account {
         };
         crate::daily_board::Net {
             connector,
-            relays: self.signet.config().relays.clone(),
+            // Less any relay the player's last relay test found refusing the board.
+            relays: peck_session::skip_refusing(
+                &self.data_dir,
+                crate::daily_board::KIND,
+                self.signet.config().relays.clone(),
+            ),
             timeout: self.signet.config().fetch_timeout,
         }
     }
