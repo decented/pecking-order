@@ -51,6 +51,8 @@ pub use friends::{
 };
 pub mod relays;
 pub use relays::RelaysView;
+mod public_rooms;
+pub use public_rooms::{PublicRow, PublicView};
 mod roster;
 pub use roster::{LinkQuality, LossWindow, SeatPings};
 const PICKUP_MARKER_HEIGHT: f32 = 1.65;
@@ -265,6 +267,14 @@ pub enum Choice {
     GiveReturnPasses(bool),
     /// In the lobby: make a guest pass and copy its link.
     LobbyGuestPass,
+    /// Public rooms: join the listed room at this place on Join a match.
+    PublicRoom(usize),
+    /// Join the fullest listed room.
+    QuickPlay,
+    /// Quick play found none: set up an internet room to list.
+    HostPublic,
+    /// In an internet room's lobby: list the room publicly, or stop.
+    ListPublicly(bool),
     Home,
     Rematch,
 }
@@ -2550,6 +2560,11 @@ fn paint_page_body(ui: &mut Ui, m: Menu<'_>) -> Option<Choice> {
                     if let Some(c) = friends::friends_rooms(&mut p, screen, base, m.account) {
                         return Some(c);
                     }
+                    if let Some(c) =
+                        public_rooms::join_public(&mut p, screen, base, &m.account.social.public)
+                    {
+                        return Some(c);
+                    }
                     if m.rooms.is_empty() {
                         p.text(
                             40.,
@@ -2766,6 +2781,15 @@ fn paint_page_body(ui: &mut Ui, m: Menu<'_>) -> Option<Choice> {
                             "Passes work in this LAN room for riders on this network."
                         };
                         p.text(40., base + 545., 14., line, MINT, false);
+                    }
+                    if hosting
+                        && let Some(c) = public_rooms::lobby_listing(
+                            &mut p,
+                            base + 566.,
+                            &m.account.social.public,
+                        )
+                    {
+                        return Some(c);
                     }
                     let back = if hosting {
                         "Close room"

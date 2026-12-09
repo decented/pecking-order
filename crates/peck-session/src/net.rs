@@ -11,6 +11,7 @@ use std::{
     time::{Duration, Instant},
 };
 mod keep_net;
+pub mod public_rooms;
 mod seats;
 pub use keep_net::{NoRelay, Probe, Probed, Seen, pass_days, utc_day};
 pub use seats::{MAX_SEATS_SHARED, SeatLink};

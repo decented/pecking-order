@@ -880,6 +880,26 @@ pub(in crate::ui) mod tests {
         }
     }
 
+    /// [`social_open`] with three public rooms listed, fullest first.
+    fn public_rooms() -> crate::ui::SocialView {
+        let row = |title: &str| crate::ui::PublicRow {
+            title: title.into(),
+            build: "0.9.58".into(),
+        };
+        crate::ui::SocialView {
+            public: crate::ui::PublicView {
+                rooms: vec![
+                    row("The Coop · 6/8 · Speed kills"),
+                    row("The Coop · 3/16 · Speed kills"),
+                    row("Thornwatch · 1/16 · Team Frag"),
+                ],
+                relays: Some((4, 6)),
+                ..Default::default()
+            },
+            ..social_open()
+        }
+    }
+
     /// [`social`] once the presence looks have answered: Sam's Keep open,
     /// Lee's not hosting, Kit's answer old, and Dee's room on this network.
     fn social_open() -> crate::ui::SocialView {
@@ -1353,6 +1373,70 @@ pub(in crate::ui) mod tests {
         );
     }
 
+    /// Join a match lists public rooms with Join on each and Quick play;
+    /// with none, Quick play offers to host one; signed out, to sign in.
+    /// The lobby's "List publicly" shows only in a hosted internet room.
+    #[test]
+    fn join_lists_public_rooms_and_the_lobby_can_list() {
+        let b = buttons(&mut shot(
+            Page::Join,
+            AccountView {
+                social: public_rooms(),
+                ..view()
+            },
+        ));
+        for want in [
+            "Quick play",
+            "Join The Coop · 6/8 · Speed kills",
+            "Join Thornwatch · 1/16 · Team Frag",
+        ] {
+            assert!(b.iter().any(|l| l == want), "{want}: {b:?}");
+        }
+        let none = AccountView {
+            social: crate::ui::SocialView {
+                public: crate::ui::PublicView {
+                    relays: Some((3, 6)),
+                    ..Default::default()
+                },
+                ..social_open()
+            },
+            ..view()
+        };
+        let b = buttons(&mut shot(Page::Join, none));
+        assert!(b.iter().any(|l| l == "Host a public room"), "{b:?}");
+        let signed_out = AccountView {
+            social: crate::ui::SocialView {
+                public: crate::ui::PublicView {
+                    signed_out: true,
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let b = buttons(&mut shot(Page::Join, signed_out));
+        assert!(b.iter().any(|l| l == "Sign in"), "{b:?}");
+        let lobby = lobby();
+        let mut s = shot(Page::Waiting, view());
+        s.lobby = Some((&lobby, "KMTRWX"));
+        assert!(!buttons(&mut s).iter().any(|l| l == "List publicly"));
+        let mut s = shot(
+            Page::Waiting,
+            AccountView {
+                social: crate::ui::SocialView {
+                    public: crate::ui::PublicView {
+                        listed: Some(peck_session::public_rooms::Listed::Off),
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                },
+                ..view()
+            },
+        );
+        s.lobby = Some((&lobby, "KMTRWX"));
+        assert!(buttons(&mut s).iter().any(|l| l == "List publicly"));
+    }
+
     /// The My Signet pages as the desktop draws them.
     /// `PECK_CAPTURE_DIR=/some/dir cargo test --release -p pecking-order capture_account_pages -- --ignored`
     #[test]
@@ -1492,6 +1576,28 @@ pub(in crate::ui) mod tests {
                 Page::Join,
                 AccountView {
                     social: social_open(),
+                    ..view()
+                },
+            ),
+            (
+                "join-public-rooms",
+                Page::Join,
+                AccountView {
+                    social: public_rooms(),
+                    ..view()
+                },
+            ),
+            (
+                "lobby-listed",
+                Page::Waiting,
+                AccountView {
+                    social: crate::ui::SocialView {
+                        public: crate::ui::PublicView {
+                            listed: Some(peck_session::public_rooms::Listed::Listed),
+                            ..Default::default()
+                        },
+                        ..social()
+                    },
                     ..view()
                 },
             ),

@@ -3375,6 +3375,7 @@ dependencies = [
  "ctrlc",
  "fray-net",
  "fray-netlab",
+ "fray-relays 0.1.0 (git+https://github.com/forgesworn/fray?rev=dd6d39044491459ba9323a2f50e1f460af0a2324)",
  "lz4_flex",
  "nostr",
  "peck-core",

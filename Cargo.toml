@@ -8,6 +8,7 @@ edition = "2024"
 fray-net = { git = "https://github.com/forgesworn/fray", rev = "dd6d39044491459ba9323a2f50e1f460af0a2324" }
 fray-session = { git = "https://github.com/forgesworn/fray", rev = "dd6d39044491459ba9323a2f50e1f460af0a2324", default-features = false, features = ["authority"] }
 fray-keep = { git = "https://github.com/forgesworn/fray", rev = "dd6d39044491459ba9323a2f50e1f460af0a2324" }
+fray-relays = { git = "https://github.com/forgesworn/fray", rev = "dd6d39044491459ba9323a2f50e1f460af0a2324" }
 fray-netlab = { git = "https://github.com/forgesworn/fray", rev = "dd6d39044491459ba9323a2f50e1f460af0a2324" }
 decented-signet = { git = "https://github.com/forgesworn/signet-play", rev = "7ad1fc80acb1b53e5a22501e94fc48e7bf363ea8" }
 nostr = { version = "=0.44.8", features = ["nip44"] }

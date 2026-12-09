@@ -21,7 +21,9 @@ pub fn choice_cue(choice: Choice) -> Option<UiCue> {
         Fullscreen | ReplayToggle | ReplaySpeed | ReplayCamera | ReplayPhoto | RideCamera
         | SteeringScheme | DriftBack | CourseLevel | CourseTwist | CoursePair
         | SetCourseLevel(_) | SetCourseTwist(_) | SetSteering(_) | SetDrift(_) | PickCourse(_)
-        | RelayTab(_) | RelayMove(..) | GiveReturnPasses(_) | InvitePicker => UiCue::Toggle,
+        | RelayTab(_) | RelayMove(..) | GiveReturnPasses(_) | InvitePicker | ListPublicly(_) => {
+            UiCue::Toggle
+        }
         // Stepping through a replay.
         ReplayNext | ReplayRewind | ReplaySeek(_) | ReplayFight(_) => UiCue::Slider,
         ReplayFrame(_) | ReplayScrub { .. } | ReconnectAudio => return None,
@@ -96,7 +98,10 @@ pub fn choice_cue(choice: Choice) -> Option<UiCue> {
         | NewGuestPass
         | RevokePass(_)
         | ClearPasses
-        | LobbyGuestPass => UiCue::Confirm,
+        | LobbyGuestPass
+        | PublicRoom(_)
+        | QuickPlay
+        | HostPublic => UiCue::Confirm,
     })
 }
 
@@ -317,6 +322,10 @@ mod tests {
             ClearPasses,
             GiveReturnPasses(true),
             LobbyGuestPass,
+            PublicRoom(0),
+            QuickPlay,
+            HostPublic,
+            ListPublicly(true),
             Home,
             Rematch,
         ]
