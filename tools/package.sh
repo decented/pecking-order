@@ -1,6 +1,8 @@
 #!/bin/bash
 set -eu
 cd "$(dirname "$0")/.."
+# Packaged files and folders get 0644 and 0755 whatever the caller's umask.
+umask 022
 # The 600B council characters come from the characters submodule (git submodule update --init).
 if [[ -z ${PECK_RIDER_PACK:-} && -f characters/roster.json ]]; then
     export PECK_RIDER_PACK="$(realpath characters)"
@@ -32,7 +34,7 @@ for size in 16 24 32 48 64 128 256; do
 done
 install -Dm644 assets/fonts/OFL.txt "$stage/usr/share/doc/pecking-order/Barlow-LICENSE.txt"
 install -Dm644 README.md "$stage/usr/share/doc/pecking-order/README.md"
-if [[ -d "${PECK_RIDER_PACK:-characters}" ]]; then
+if [[ -f "${PECK_RIDER_PACK:-characters}/roster.json" ]]; then
     pack="${PECK_RIDER_PACK:-characters}"
     install -m644 "$pack/roster.json" "$pack"/credits/*.json "$stage/usr/share/doc/pecking-order/"
     if [[ -f "$pack/LICENSE" ]]; then
@@ -44,7 +46,7 @@ cat > "$stage/usr/share/applications/org.peckingorder.Game.desktop" <<'ENTRY'
 [Desktop Entry]
 Type=Application
 Name=Pecking Order
-Comment=Ride a Nostrich into three arenas in solo or LAN matches
+Comment=Ride a racing ostrich in arena matches, courses and internet rooms
 Exec=/usr/games/pecking-order %u
 MimeType=x-scheme-handler/pecking-order;
 Icon=pecking-order
@@ -52,7 +54,77 @@ StartupWMClass=org.peckingorder.Game
 Terminal=false
 Categories=Game;ActionGame;
 ENTRY
-desktop-file-validate "$stage/usr/share/applications/org.peckingorder.Game.desktop"
+# AppStream metadata for software centres (GNOME Software, KDE Discover, Mint Software Manager).
+released=$(git log -1 --format=%cs 2>/dev/null || date -u +%F)
+licence="MIT AND OFL-1.1"
+if [[ -n ${pack:-} ]]; then
+    licence="$licence AND LicenseRef-proprietary=https://github.com/decented/600b-characters/blob/main/LICENSE"
+fi
+mkdir -p "$stage/usr/share/metainfo"
+cat > "$stage/usr/share/metainfo/org.peckingorder.Game.metainfo.xml" <<METAINFO
+<?xml version="1.0" encoding="UTF-8"?>
+<component type="desktop-application">
+  <id>org.peckingorder.Game</id>
+  <name>Pecking Order</name>
+  <summary>Mounted momentum arena shooter</summary>
+  <metadata_license>MIT</metadata_license>
+  <project_license>$licence</project_license>
+  <developer id="io.github.decented">
+    <name>decented</name>
+  </developer>
+  <description>
+    <p>
+      Ride a racing ostrich through three arenas where speed is power: the faster your bird
+      runs, the harder its laser hits and the sooner its cannon charges.
+    </p>
+    <ul>
+      <li>Arena skirmishes against Rookie, Club or Pro bots</li>
+      <li>Solo courses, the Gorge Run and the Gallop Gallery, with ghosts and a daily gorge</li>
+      <li>Split-screen for up to four players on one computer</li>
+      <li>LAN matches and internet rooms joined by a six-letter code, with public rooms and quick play</li>
+      <li>Optional My Signet sign-in for friends, invites and passes back to your room</li>
+      <li>Replays with photo mode and GIF clips</li>
+    </ul>
+  </description>
+  <launchable type="desktop-id">org.peckingorder.Game.desktop</launchable>
+  <icon type="stock">pecking-order</icon>
+  <url type="homepage">https://github.com/decented/pecking-order</url>
+  <url type="bugtracker">https://github.com/decented/pecking-order/issues</url>
+  <categories>
+    <category>Game</category>
+    <category>ActionGame</category>
+  </categories>
+  <provides>
+    <binary>pecking-order</binary>
+  </provides>
+  <supports>
+    <control>keyboard</control>
+    <control>pointing</control>
+    <control>gamepad</control>
+  </supports>
+  <requires>
+    <display_length compare="ge">768</display_length>
+  </requires>
+  <content_rating type="oars-1.1">
+    <content_attribute id="violence-cartoon">moderate</content_attribute>
+    <content_attribute id="social-info">mild</content_attribute>
+  </content_rating>
+  <releases>
+    <release version="$version" date="$released"/>
+  </releases>
+</component>
+METAINFO
+# Fail the build on invalid menu or AppStream data when the validators are installed.
+if command -v desktop-file-validate >/dev/null; then
+    desktop-file-validate "$stage/usr/share/applications/org.peckingorder.Game.desktop"
+else
+    echo "warning: desktop-file-validate not found; the menu entry is not validated" >&2
+fi
+if command -v appstreamcli >/dev/null; then
+    appstreamcli validate --no-net "$stage/usr/share/metainfo/org.peckingorder.Game.metainfo.xml"
+else
+    echo "warning: appstreamcli not found; the AppStream metadata is not validated" >&2
+fi
 # Refresh the icon cache and the application menu so the entry shows its icon at once.
 for hook in postinst postrm; do
     cat > "$stage/DEBIAN/$hook" <<'HOOK'
@@ -67,16 +139,22 @@ fi
 HOOK
     chmod 755 "$stage/DEBIAN/$hook"
 done
+# TODO(owner): set a real Maintainer address
 cat > "$stage/DEBIAN/control" <<CONTROL
 Package: pecking-order
 Version: $version
 Architecture: amd64
 Maintainer: Pecking Order Project <maintainers@localhost>
+Homepage: https://github.com/decented/pecking-order
 Depends: libc6 (>= 2.39), libgcc-s1, libasound2t64 | libasound2, libudev1, libxkbcommon0, libvulkan1 | libegl1, libwayland-client0, libx11-6, libx11-xcb1, libxcursor1, libxi6, libxkbcommon-x11-0
 Section: games
 Priority: optional
 Description: Mounted momentum arena shooter
- Race the movement course, spar against bots or host a match over a LAN.
+ Ride a racing ostrich through three arenas where speed is power: the faster
+ your bird runs, the harder its laser hits. Spar against bots, ride the solo
+ courses and the Gorge Run, share one screen with up to four players, or play
+ over a LAN and in internet rooms joined by code. Optional My Signet sign-in
+ adds friends, invites and passes back to your room.
 CONTROL
 artifact="$stage.deb"
 trap 'rm -rf -- "$stage"; rm -f -- "$artifact"' EXIT

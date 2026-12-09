@@ -1,0 +1,65 @@
+# Tests and lints on Linux; tests and a headless benchmark smoke run on Windows.
+# The 600B council characters (the `characters` submodule) are not checked out:
+# CI builds with the open club riders, as any checkout without the pack does.
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: 0
+
+jobs:
+  linux:
+    name: Linux tests and clippy
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: false
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends pkg-config libasound2-dev libudev-dev
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - uses: Swatinem/rust-cache@v2
+      - name: Tests
+        run: cargo test --locked --release --workspace
+      - name: Clippy
+        # peck-core's bot tables trip approx_constant (pre-existing); every other
+        # error-level lint still fails the job. Warnings are reported, not fatal.
+        run: cargo clippy --locked --workspace --all-targets -- -A clippy::approx_constant
+
+  windows:
+    name: Windows tests and benchmark smoke
+    runs-on: windows-latest
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: false
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Tests
+        run: cargo test --locked --release --workspace
+      - name: Build the game
+        run: cargo build --locked --release -p pecking-order --bin pecking-order
+      - name: Benchmark smoke on the WARP software adapter
+        shell: bash
+        env:
+          WGPU_BACKEND: dx12
+        run: bash tools/benchmark-smoke.sh target/release/pecking-order.exe 10

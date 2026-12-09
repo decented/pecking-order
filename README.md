@@ -188,14 +188,14 @@ Open **Replays** to choose a locally recorded race. The newest recordings appear
 
 ## Build and verify
 
-The three Rust crates separate deterministic game rules, the Fray authority and transport, and the desktop client. The client uses wgpu and Stampede’s pinned character renderer. Mint build prerequisites include a C toolchain, pkg-config, ALSA development headers and `libudev-dev`. Debian packaging uses dpkg-deb, strip and desktop-file-validate.
+The three Rust crates separate deterministic game rules, the Fray authority and transport, and the desktop client. The client uses wgpu and Stampede’s pinned character renderer. Mint build prerequisites include a C toolchain, pkg-config, ALSA development headers and `libudev-dev`. Debian packaging uses dpkg-deb and strip, and validates the menu entry and AppStream metadata with desktop-file-validate and appstreamcli when they are installed. CI (`.github/workflows/ci.yml`) runs the tests and clippy on Linux, and the tests plus `tools/benchmark-smoke.sh` (a short `--benchmark --software` run on WARP) on Windows.
 
 | Command | Result |
 | --- | --- |
 | `cargo test --locked --workspace` | Movement, lag compensation, combat, replay, capacity and fixed-tick tests |
 | `cargo run --locked --release -p peck-session --example tournament` | Complete 4- and 8-rider tournaments with kills, shots and pickups by weapon |
 | `pecking-order --asset-check reports/flight/art` | GLB validation, turntables, animation contact sheets and crest |
-| `pecking-order --benchmark 600` | Two ten-minute runs of the offscreen 720p world renderer with eight active bots and GPU timestamps. Select a venue with `--arena coop\|red-gorge\|thornwatch`. Use `--1080p` for larger output, `--scale 85` to render the world at 85% size, `--recommended` for the adapter’s default preset, `--high-shadows` for directional rider shadows, `--antialias` for edge smoothing, or `--bots 16` for a full field. Each window also reports the 99th-percentile GPU time of the arena pass, the bloom chain and the resolve, and of the arena pass by camera; `PECK_BENCH_TRACE=1` prints every frame's arena time |
+| `pecking-order --benchmark 600` | Two ten-minute runs of the offscreen 720p world renderer with eight active bots and GPU timestamps. Select a venue with `--arena coop\|red-gorge\|thornwatch`. Use `--1080p` for larger output, `--scale 85` to render the world at 85% size, `--recommended` for the adapter’s default preset, `--high-shadows` for directional rider shadows, `--antialias` for edge smoothing, `--software` for the CPU fallback adapter (WARP on Windows, llvmpipe on Linux; `WGPU_BACKEND=dx12` or `vulkan` narrows the search), or `--bots 16` for a full field. Each window also reports the 99th-percentile GPU time of the arena pass, the bloom chain and the resolve, and of the arena pass by camera; `PECK_BENCH_TRACE=1` prints every frame's arena time |
 | `SOAK_REPORT_DIR=reports/flight/network tools/soak.sh` | Six shaped link profiles with 8 and 16 real Fray clients |
 | `tools/package.sh release` | Local Linux amd64 desktop package and headless host/client tools |
 | `tools/package-windows.sh` | Standalone Windows x64 executable using the Rust Windows GNU target, MinGW, CairoSVG and Pillow |
