@@ -86,7 +86,15 @@ fn riding_hud(p: Panel<'_>, screen: Rect, scale: f32, m: Menu<'_>) -> Option<Cho
         // How you went down, and what to try next: not once the match is
         // over, nor over the standings.
         let card = if finish.is_none() && !s.practice && !m.scoreboard {
-            death_recap(&p, (x, y + panel_h + 6.), s, (m.kills, m.roster), &tally, 0)
+            death_recap(
+                &p,
+                (x, y + panel_h + 6.),
+                s,
+                (m.kills, m.roster),
+                &tally,
+                0,
+                m.settings.accessibility.reading_factor(),
+            )
         } else {
             Rect::NOTHING
         };
@@ -1605,6 +1613,7 @@ pub(super) fn death_recap(
     (kills, roster): (&[KillRecord], &[ScoreEntry]),
     tally: &hurt::Tally,
     player: usize,
+    reading: f32,
 ) -> Rect {
     const W: f32 = 300.;
     let down = tally.down_at.unwrap_or(s.tick);
@@ -1652,7 +1661,7 @@ pub(super) fn death_recap(
     );
     // Larger match HUD sets this reading card at the menu text size: wider
     // about the panel's centre, and its lines further apart.
-    let k = m.settings.accessibility.reading_factor();
+    let k = reading;
     let outer = fonts::factor();
     fonts::set(k);
     let wide = W * k;

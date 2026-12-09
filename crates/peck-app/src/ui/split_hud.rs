@@ -226,6 +226,8 @@ fn guest_panels(p: &Panel<'_>, rect: Rect, hud: &GuestHud) {
                 (&hud.kills, &hud.scores),
                 &tally,
                 player,
+                // A guest's part is already scaled to its screen share.
+                1.,
             );
         }
         feed();
