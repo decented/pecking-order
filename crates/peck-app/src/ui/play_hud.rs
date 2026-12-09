@@ -1505,7 +1505,7 @@ fn riding_hud(p: Panel<'_>, screen: Rect, scale: f32, m: Menu<'_>) -> Option<Cho
         p.text(w - 435., 23., 12., &info, PAPER, false);
     }
     if m.scoreboard {
-        cake_hud::standings(
+        let bottom = cake_hud::standings(
             &p,
             w / 2. - 157.,
             95.,
@@ -1516,6 +1516,12 @@ fn riding_hud(p: Panel<'_>, screen: Rect, scale: f32, m: Menu<'_>) -> Option<Cho
             "MATCH STANDINGS",
             true,
         );
+        if m.lan_role == Some(LanRole::Host) && !m.removable.is_empty() {
+            // The pointer rides the bird here: the rows' Remove and Block
+            // wait on the Pause page.
+            let line = "Esc  •  Pause to remove a rider";
+            room_news_plate(&p, w / 2., bottom + 16., line);
+        }
     } else if let Some((label, opacity)) =
         camera_notice(m.settings.ride_camera, m.first_person, m.camera_notice_left)
     {
@@ -1532,6 +1538,10 @@ fn riding_hud(p: Panel<'_>, screen: Rect, scale: f32, m: Menu<'_>) -> Option<Cho
             INK.gamma_multiply(opacity),
         );
         painter.galley(bounds.min, text, PAPER.gamma_multiply(opacity));
+    }
+    // Hosting: who dropped, who is back. Above the camera notice.
+    if let Some(news) = m.room_news.filter(|_| m.lan_role == Some(LanRole::Host)) {
+        room_news_plate(&p, w * 0.5, h - 72., news);
     }
     // The Gallery's results go over everything else, the sight included.
     if let Some(g) = s.gallery.as_ref().filter(|g| g.finished.is_some()) {

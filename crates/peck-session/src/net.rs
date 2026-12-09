@@ -10,9 +10,11 @@ use std::{
     path::Path,
     time::{Duration, Instant},
 };
+mod held;
 mod keep_net;
 pub mod public_rooms;
 mod seats;
+pub use held::{REMOVED, SEAT_HOLD, SeatChange, SeatEvent};
 pub use keep_net::{NoRelay, Probe, Probed, Seen, pass_days, utc_day};
 pub use seats::{MAX_SEATS_SHARED, SeatLink};
 const HELLO: &[u8] = &[b'P', b'E', b'C', b'K', VERSION, b'J', b'O', b'I', b'N'];
@@ -524,6 +526,11 @@ pub struct Host {
     pub added_you: Vec<String>,
     /// What goes in the seats message ([`seats::ROOM_SEATS`]).
     seat_share: seats::SeatShare,
+    /// Seats held for dropped riders, seats taken back, and riders removed
+    /// ([`held`]).
+    holds: held::Holds,
+    /// Seat news since the app last took it ([`Host::take_seat_events`]).
+    seat_events: Vec<SeatEvent>,
 }
 /// What one seat has been told of the other riders.
 #[derive(Default)]
@@ -638,6 +645,8 @@ impl Host {
             added_sent: BTreeMap::new(),
             added_you: Vec::new(),
             seat_share: seats::SeatShare::default(),
+            holds: held::Holds::default(),
+            seat_events: Vec::new(),
         }
     }
     /// This room's runtime public key, as a Keep pass names it. It is this
@@ -743,6 +752,9 @@ impl Host {
         self.runner.flush()?;
         self.runner = Runner::new_optional(path, self.rules, seed)?;
         self.snapshots.clear();
+        // A new match numbers every seat's inputs from the start.
+        self.holds.resumed.clear();
+        self.release_held(true);
         self.grid = Some(GridLobby::default());
         self.round = self.round.saturating_add(1);
         self.handle.set_open(true);
@@ -798,6 +810,11 @@ impl Host {
                     ..
                 } => {
                     let persona = PeerPersona::new(&pubkey, attestation, inbox_relays);
+                    if self.blocked(&persona.pubkey) {
+                        // Removed and blocked: turned away before any pass is used.
+                        self.handle.disconnect_with_reason(peer, REMOVED);
+                        continue;
+                    }
                     if let net::Admission::Invite(id) = admitted_by {
                         // A pass is checked (and its use written down) before
                         // the joiner gets a seat. The reason stays here: the
@@ -816,14 +833,29 @@ impl Host {
                     self.admitted.remove(&peer);
                     self.pending.remove(&peer);
                     self.joining.remove(&peer);
+                    let removed = self.holds.removed.remove(&peer);
                     if let Some(id) = self.id(peer) {
                         self.players.remove(&id);
-                        self.personas.remove(&id);
                         self.shared.remove(&id);
+                        self.snapshots.remove(&id);
+                        // A link lost mid-match keeps the seat a while.
+                        if !removed
+                            && !finished
+                            && self.grid.is_none()
+                            && held::holds(&reason)
+                            && self.hold(id, format!("{reason:?}"))
+                        {
+                            self.share_riders();
+                            continue;
+                        }
+                        if !removed {
+                            self.seat_event(id, SeatChange::Left);
+                        }
+                        self.personas.remove(&id);
                         self.added_sent.remove(&id);
+                        self.holds.resumed.remove(&id);
                         self.share_riders();
                         self.characters.remove(&id);
-                        self.snapshots.remove(&id);
                         if let Some(grid) = &mut self.grid {
                             if self.players.is_empty()
                                 || self.players.len() + usize::from(self.rules.bots) < 2
@@ -836,18 +868,26 @@ impl Host {
                                 .events
                                 .push(Action::Leave(id, format!("{reason:?}")));
                         }
-                        self.notices.push(format!("Rider {id} left"));
                     }
                 }
                 HostEvent::Reliable { peer, bytes } => {
                     if let Some(character) = hello_character(&bytes)
                         && self.pending.remove(&peer).is_some()
                     {
-                        let id = self.next_id;
-                        self.next_id += 1;
+                        let persona = self.joining.remove(&peer);
+                        // The same runtime key as a held seat (or one still
+                        // seated on a dead link): the seat it had.
+                        let back = persona
+                            .as_ref()
+                            .and_then(|p| self.take_back(p.pubkey, peer));
+                        let id = back.unwrap_or_else(|| {
+                            let id = self.next_id;
+                            self.next_id += 1;
+                            id
+                        });
                         self.players.insert(id, peer);
                         self.characters.insert(id, character);
-                        if let Some(persona) = self.joining.remove(&peer) {
+                        if let Some(persona) = persona {
                             self.personas.insert(id, persona);
                         }
                         self.handle
@@ -855,10 +895,19 @@ impl Host {
                         self.share_riders();
                         if self.grid.is_some() {
                             self.publish_grid();
+                        } else if back.is_some() {
+                            self.catch_up(peer);
                         } else {
                             self.runner.events.push(Action::Join(id));
                         }
-                        self.notices.push(format!("Rider {id} joined"));
+                        self.seat_event(
+                            id,
+                            if back.is_some() {
+                                SeatChange::Back
+                            } else {
+                                SeatChange::Joined
+                            },
+                        );
                     } else if let Some(rest) = bytes.strip_prefix(ADDED_YOU)
                         && let Some(from) = self.id(peer)
                     {
@@ -876,11 +925,20 @@ impl Host {
                         && self.runner.events.len() < 4096
                         && let Some(bytes) = input_from_wire(&bytes)
                     {
+                        // A seat taken back: its new link numbers inputs afresh.
+                        let bytes = match self.holds.resumed.get(&id) {
+                            Some(resumed) => match resumed.inputs(&bytes) {
+                                Some(bytes) => bytes,
+                                None => continue,
+                            },
+                            None => bytes,
+                        };
                         self.runner.events.push(Action::Input(id, bytes));
                     }
                 }
             }
         }
+        self.release_held(finished);
         self.joining.retain(|p, _| self.pending.contains_key(p));
         self.share_seats();
         self.pending.retain(|&p, t| {
@@ -974,6 +1032,13 @@ impl Host {
     pub fn player_count(&self) -> usize {
         self.players.len()
     }
+    /// A snapshot as rider `id`'s link reads it (see [`held::Resumed`]).
+    fn for_seat(&self, id: u64, bytes: Vec<u8>) -> Vec<u8> {
+        match self.holds.resumed.get(&id) {
+            Some(resumed) => resumed.snapshot(bytes),
+            None => bytes,
+        }
+    }
     fn id(&self, peer: PeerId) -> Option<u64> {
         self.players
             .iter()
@@ -981,7 +1046,9 @@ impl Host {
             .map(|(&id, _)| id)
     }
     pub fn step(&mut self) -> Result<()> {
-        let idle = self.players.is_empty() && self.runner.game.bot_count() == 0;
+        let idle = self.players.is_empty()
+            && self.holds.seats.is_empty()
+            && self.runner.game.bot_count() == 0;
         if self.finished() || (idle && self.runner.events.is_empty()) {
             return Ok(());
         }
@@ -1001,6 +1068,7 @@ impl Host {
                 .events
                 .extend(self.players.keys().copied().map(Action::Join));
         }
+        self.feed_held();
         let tick = self.runner.game.tick_no + 1;
         let commands = self.runner.step_with_snapshots(|game, id| {
             let Some(&peer) = self.players.get(&id) else {
@@ -1013,11 +1081,16 @@ impl Host {
                 .handle
                 .link_stats(peer)
                 .map_or(0, |stats| stats.lossy_send_overflows);
-            self.snapshots.entry(id).or_default().pace.should_send(
-                tick,
-                game.last_received_snapshot(id),
-                overflows,
-            )
+            let echoed = game.last_received_snapshot(id);
+            let echoed = match self.holds.resumed.get(&id) {
+                Some(resumed) => resumed.echoed(echoed),
+                None => echoed,
+            };
+            self.snapshots
+                .entry(id)
+                .or_default()
+                .pace
+                .should_send(tick, echoed, overflows)
         })?;
         let finished = self.finished();
         if idle || finished {
@@ -1038,9 +1111,10 @@ impl Host {
                 } = command
                     && let Some(&peer) = self.players.get(&id.0)
                 {
+                    let bytes = self.for_seat(id.0, bytes.clone());
                     let mut frame = Vec::with_capacity(FINAL_FRAME.len() + bytes.len());
                     frame.extend_from_slice(FINAL_FRAME);
-                    frame.extend_from_slice(bytes);
+                    frame.extend_from_slice(&bytes);
                     self.handle.send_reliable(peer, frame.into());
                 }
             }
@@ -1057,6 +1131,12 @@ impl Host {
                             Delivery::Reliable => self.handle.send_reliable(p, bytes.into()),
                             Delivery::Lossy if !finished => {
                                 let echoed = self.runner.game.last_received_snapshot(id.0);
+                                let (echoed, bytes) = match self.holds.resumed.get(&id.0) {
+                                    Some(&resumed) => {
+                                        (resumed.echoed(echoed), resumed.snapshot(bytes))
+                                    }
+                                    None => (echoed, bytes),
+                                };
                                 let packet = self
                                     .snapshots
                                     .entry(id.0)
@@ -1120,6 +1200,9 @@ pub struct Client {
     seats: Vec<SeatLink>,
     /// Leave a host that does not prove this key (a pass join on the LAN).
     pin: Option<[u8; 32]>,
+    /// The link to the host timed out or broke (rather than the host
+    /// closing it): a host holds the seat a while for the same key.
+    pub link_lost: bool,
     advanced: u32,
     retry_ticks: u8,
 }
@@ -1190,6 +1273,7 @@ impl Client {
             keep_passes: Vec::new(),
             seats: Vec::new(),
             pin: None,
+            link_lost: false,
             advanced: 0,
             retry_ticks: 0,
         }
@@ -1289,6 +1373,12 @@ impl Client {
                     }
                 }
                 ClientEvent::Disconnected { reason } => {
+                    self.link_lost = matches!(
+                        reason,
+                        net::DisconnectReason::TimedOut
+                            | net::DisconnectReason::ConfirmTimeout
+                            | net::DisconnectReason::Error(_)
+                    );
                     let message = match reason {
                         net::DisconnectReason::HostLeft => "The host closed the room.".to_owned(),
                         net::DisconnectReason::Kicked => {
@@ -1420,6 +1510,10 @@ impl Browse {
     pub fn with_identity(mut self, identity: Identity) -> Self {
         self.id = identity;
         self
+    }
+    /// The key rooms are joined with: the same again takes a held seat back.
+    pub fn identity(&self) -> &Identity {
+        &self.id
     }
     pub fn refresh(&mut self) {
         if self
@@ -1675,6 +1769,97 @@ mod tests {
             clients[0].riders().is_empty() && clients[1].riders().len() == 1
         });
         assert_eq!(host.riders(), 2, "nobody else was turned away");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The host removes a guest who came in by the room's code: the guest is
+    /// told why, a block keeps them out for the room's life (others still
+    /// get in), a plain removal doesn't, and the host's own seat can't be
+    /// removed.
+    #[test]
+    fn the_host_removes_and_blocks_a_guest_by_code() {
+        let (mut host, hub, cfg, code, dir) = code_room("remove");
+        let join = |id: &Identity| {
+            Client::from_handle(net::join_with_relay(
+                &cfg,
+                id,
+                &code,
+                Box::new(hub.client()),
+            ))
+        };
+        let ids: Vec<Identity> = (0..4).map(|_| Identity::ephemeral()).collect();
+        let mut clients: Vec<Client> = ids[..3].iter().map(join).collect();
+        until("seated", || {
+            host.poll().unwrap();
+            for c in &mut clients {
+                c.poll().unwrap();
+            }
+            clients.iter().all(|c| c.id.is_some())
+        });
+        let seat = |c: &Client| c.id.unwrap();
+        // The window's own client sits in the first seat.
+        host.set_own_seat(seat(&clients[0]));
+        assert!(
+            !host.remove(seat(&clients[0]), true),
+            "never the host's own"
+        );
+        assert!(!host.remove(999, false), "nobody there");
+        host.take_seat_events();
+        // Removed and blocked.
+        let blocked = seat(&clients[1]);
+        assert!(host.remove(blocked, true));
+        let mut told = None;
+        until("the guest is told", || {
+            host.poll().unwrap();
+            if let Err(e) = clients[1].poll() {
+                told = Some(e.to_string());
+            }
+            told.is_some()
+        });
+        assert_eq!(told.as_deref(), Some(REMOVED));
+        until("the seat goes", || {
+            host.poll().unwrap();
+            host.riders() == 2
+        });
+        let events = host.take_seat_events();
+        assert_eq!(events.len(), 1, "one notice, not a removal and a leaving");
+        assert_eq!(events[0].change, SeatChange::Removed(true));
+        assert_eq!(events[0].id, blocked);
+        // Back with the same key: turned away, still told why.
+        let mut back = join(&ids[1]);
+        let mut refused = None;
+        until("turned away", || {
+            host.poll().unwrap();
+            if let Err(e) = back.poll() {
+                refused = Some(e.to_string());
+            }
+            refused.is_some()
+        });
+        assert!(back.id.is_none());
+        assert_eq!(refused.as_deref(), Some(REMOVED));
+        // Someone else still gets in.
+        let mut other = join(&ids[3]);
+        until("another guest gets in", || {
+            host.poll().unwrap();
+            other.poll().unwrap();
+            other.id.is_some()
+        });
+        // A plain removal: told the same, but may come back.
+        let removed = seat(&clients[2]);
+        assert!(host.remove(removed, false));
+        let mut gone = false;
+        until("removed", || {
+            host.poll().unwrap();
+            gone |= clients[2].poll().is_err();
+            gone
+        });
+        let mut again = join(&ids[2]);
+        until("back after a plain removal", || {
+            host.poll().unwrap();
+            again.poll().unwrap();
+            again.id.is_some()
+        });
+        assert_ne!(again.id, Some(removed), "as a new rider");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

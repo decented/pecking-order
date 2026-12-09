@@ -16,7 +16,9 @@ pub fn choice_cue(choice: Choice) -> Option<UiCue> {
         // Leaving or cancelling.
         Back | Home | Resume | LeaveFieldGuide | LeaveTraining | LeaveTargetPractice
         | CancelSceneLoad | CancelBinding | CancelBindingSwap | CancelSignIn | CancelPairing
-        | SkipFinale | TrainingSkip | SkipTrainingStep | Quit => UiCue::Back,
+        | SkipFinale | TrainingSkip | SkipTrainingStep | Quit | RemoveRider(_) | BlockRider(_) => {
+            UiCue::Back
+        }
         // Flipping an option or a transport control.
         Fullscreen | ReplayToggle | ReplaySpeed | ReplayCamera | ReplayPhoto | RideCamera
         | SteeringScheme | DriftBack | CourseLevel | CourseTwist | CoursePair
@@ -54,6 +56,7 @@ pub fn choice_cue(choice: Choice) -> Option<UiCue> {
         | Browse
         | QuickJoin
         | Room(_)
+        | Rejoin
         | Address
         | Settings
         | Account

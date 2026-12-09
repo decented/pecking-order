@@ -886,4 +886,165 @@ mod tests {
             "{mine} missing: {texts:?}"
         );
     }
+
+    /// A hosted lobby: the host (seat 1, signed in as Alex Rider) and two
+    /// guests, both removable.
+    fn hosted_lobby() -> (peck_session::LobbyStatus, AccountView) {
+        let rider = |id, character| peck_session::LobbyRider { id, character };
+        let lobby = peck_session::LobbyStatus {
+            arena: Default::default(),
+            riders: vec![rider(1, 0), rider(2, 3), rider(3, 5)],
+            seats: 4,
+            countdown: None,
+            mode: Default::default(),
+            bots: 0,
+            difficulty: 1,
+            round: 1,
+        };
+        let account = AccountView {
+            name: Some("Alex Rider".into()),
+            roster_names: std::collections::BTreeMap::from([
+                (1, "Alex Rider".into()),
+                (2, "Sam Jones".into()),
+                (3, "Lee Park".into()),
+            ]),
+            ..Default::default()
+        };
+        (lobby, account)
+    }
+
+    fn hosting(removable: &[u64], held: &[u64], news: Option<&str>, rejoin: Option<u64>) {
+        TEST_HOSTING.with(|h| {
+            *h.borrow_mut() = (
+                removable.to_vec(),
+                held.to_vec(),
+                news.map(str::to_owned),
+                rejoin,
+            )
+        });
+    }
+
+    /// The host's lobby offers Remove, and Remove and block, on every
+    /// guest's row, by the person's name; never on the host's own row.
+    #[test]
+    fn the_host_lobby_offers_remove_on_each_guest_row_only() {
+        let (lobby, account) = hosted_lobby();
+        let mut waiting = shot(Page::Waiting, account);
+        waiting.lobby = Some((&lobby, ""));
+        TEST_LOBBY_RIDER.with(|r| r.set(Some(1)));
+        hosting(&[2, 3], &[], Some("Sam Jones is back"), None);
+        let texts = page_texts(&context(), &mut waiting, None);
+        TEST_LOBBY_RIDER.with(|r| r.set(None));
+        hosting(&[], &[], None, None);
+        for name in ["Sam Jones", "Lee Park"] {
+            for action in ["Remove", "Remove and block"] {
+                let said = format!("{action} {name}");
+                assert!(texts.contains(&said), "{said} missing: {texts:?}");
+            }
+        }
+        assert!(
+            !texts
+                .iter()
+                .any(|t| t.contains("Remove Alex Rider")
+                    || t.contains("Remove and block Alex Rider")),
+            "the host's own row offers removal: {texts:?}"
+        );
+        assert!(texts.iter().any(|t| t == "Sam Jones is back"), "{texts:?}");
+    }
+
+    /// A guest's lobby offers no removal at all.
+    #[test]
+    fn a_guest_lobby_offers_no_remove() {
+        let (lobby, account) = hosted_lobby();
+        let mut waiting = shot(Page::Waiting, account);
+        waiting.lobby = Some((&lobby, ""));
+        waiting.lan_role = Some(LanRole::Guest);
+        TEST_LOBBY_RIDER.with(|r| r.set(Some(2)));
+        hosting(&[1, 3], &[], None, None);
+        let texts = page_texts(&context(), &mut waiting, None);
+        TEST_LOBBY_RIDER.with(|r| r.set(None));
+        hosting(&[], &[], None, None);
+        assert!(!texts.iter().any(|t| t.starts_with("Remove")), "{texts:?}");
+    }
+
+    /// Mid-match, the host's Pause page lists the guests with Remove and
+    /// Block, a held seat marked as dropped.
+    #[test]
+    fn the_host_pause_page_lists_riders_to_remove() {
+        let (frame, scores) = live();
+        let guests: Vec<u64> = scores
+            .iter()
+            .map(|e| e.id)
+            .filter(|&id| id != frame.id)
+            .take(2)
+            .collect();
+        let mut pause = shot(Page::Pause, AccountView::default());
+        pause.frame = Some(&frame);
+        pause.scores = &scores;
+        pause.lan_role = Some(LanRole::Host);
+        hosting(&guests, &guests[..1], None, None);
+        let texts = page_texts(&context(), &mut pause, None);
+        hosting(&[], &[], None, None);
+        assert_eq!(
+            texts
+                .iter()
+                .filter(|t| t.starts_with("Remove and block "))
+                .count(),
+            2,
+            "{texts:?}"
+        );
+        assert!(
+            texts.iter().any(|t| t.ends_with(", dropped, seat held")),
+            "{texts:?}"
+        );
+    }
+
+    /// After the link to a room dropped, the Join page offers Rejoin with
+    /// the seconds left; without one, it doesn't.
+    #[test]
+    fn the_join_page_offers_rejoin_after_a_drop() {
+        hosting(&[], &[], None, Some(42));
+        let texts = page_texts(
+            &context(),
+            &mut shot(Page::Join, AccountView::default()),
+            None,
+        );
+        hosting(&[], &[], None, None);
+        assert!(texts.iter().any(|t| t == "Rejoin"), "{texts:?}");
+        assert!(
+            texts.iter().any(|t| t.contains("Rejoin within a minute")),
+            "{texts:?}"
+        );
+        let texts = page_texts(
+            &context(),
+            &mut shot(Page::Join, AccountView::default()),
+            None,
+        );
+        assert!(!texts.iter().any(|t| t == "Rejoin"), "{texts:?}");
+    }
+
+    /// The host's lobby with Sam Jones's Remove pressed once, awaiting the
+    /// second press; and a guest's Join page offering Rejoin.
+    /// `PECK_CAPTURE_DIR=dir cargo test --release -p pecking-order capture_lobby_remove -- --ignored`
+    #[test]
+    #[ignore = "requires a GPU and PECK_CAPTURE_DIR"]
+    fn capture_lobby_remove() -> Result<(), Box<dyn std::error::Error>> {
+        let dir = std::path::PathBuf::from(std::env::var("PECK_CAPTURE_DIR")?);
+        std::fs::create_dir_all(&dir)?;
+        let (lobby, account) = hosted_lobby();
+        let mut waiting = shot(Page::Waiting, account);
+        waiting.lobby = Some((&lobby, ""));
+        TEST_LOBBY_RIDER.with(|r| r.set(Some(1)));
+        TEST_REMOVE_ARMED.with(|r| r.set(Some((2, false))));
+        hosting(&[2, 3], &[], Some("Lee Park is back"), None);
+        let lobby_shot = capture_menus(&mut [(dir.join("lobby-remove.png"), 1280, 720, waiting)]);
+        TEST_REMOVE_ARMED.with(|r| r.set(None));
+        TEST_LOBBY_RIDER.with(|r| r.set(None));
+        hosting(&[], &[], None, Some(42));
+        let join = shot(Page::Join, AccountView::default());
+        let join_shot = capture_menus(&mut [(dir.join("join-rejoin.png"), 1280, 720, join)]);
+        hosting(&[], &[], None, None);
+        lobby_shot?;
+        join_shot
+    }
 }
