@@ -30,7 +30,10 @@ mod run_hud;
 mod split_hud;
 pub use guest_sheet::{GuestSheet, paint_guest_sheets};
 pub use notify::{AUDIO_SECONDS, SystemNotices};
-pub use split_hud::{GuestHud, paint_guests, paint_in, paint_split_hint, split_parts};
+pub use split_hud::{
+    GuestHud, couch_note_fade, couch_note_line, paint_couch_note, paint_guests, paint_in,
+    paint_split_hint, split_parts,
+};
 mod service;
 mod stats;
 pub mod training;
@@ -10324,6 +10327,7 @@ fn paint_page_with(
                     rejoin,
                 },
             );
+            split_hud::test_couch_note(ui, shot.settings.accessibility.large_hud);
         },
     );
     TEST_ADDRESS.with(|a| *a.borrow_mut() = address);

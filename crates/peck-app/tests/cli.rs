@@ -74,3 +74,21 @@ fn the_readme_documents_what_goes_online_and_accessibility() {
         assert!(readme.contains(want), "the README never mentions {want}");
     }
 }
+
+/// Round 19: a launch argument the game can't use is one plain line on
+/// stderr (no Debug quotes) and exit status 2.
+#[test]
+fn a_bad_argument_prints_a_plain_error_and_exits_2() {
+    let dir = std::env::temp_dir().join(format!("peck-cli-bad-{}", std::process::id()));
+    let out = Command::new(env!("CARGO_BIN_EXE_pecking-order"))
+        .arg("--bogus")
+        .env("PECK_DATA_DIR", &dir)
+        .output()
+        .unwrap();
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(2), "{err}");
+    assert_eq!(
+        err.trim_end(),
+        "Error: Invalid launch arguments for --bogus. See --help."
+    );
+}
