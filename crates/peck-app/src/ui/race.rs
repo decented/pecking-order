@@ -47,8 +47,14 @@ pub(super) fn race_program(
         Rect::from_min_max(Pos2::ZERO, pos2(1., 1.)),
         Color32::WHITE,
     );
-    p.text(112., top + 8., 17., "THE COOP", carbon, true);
-    p.text(112., top + 27., 12., "SALT FLATS CIRCUIT", green, false);
+    // The crest's lockup sits between the crest and the rule under it: it
+    // holds two lines up to Largest text, its second a line height below
+    // the first.
+    held_at_largest(|| {
+        p.text(112., top + 8., 17., "THE COOP", carbon, true);
+        let below = top + 27. + p.line_grow(17., true);
+        p.text(112., below, 12., "SALT FLATS CIRCUIT", green, false);
+    });
     let line = |p: &Panel<'_>, y: f32, color: Color32, w: f32| {
         p.ui.painter().line_segment(
             [p.xy(40., y), p.xy(349., y)],

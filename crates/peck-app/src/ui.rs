@@ -1104,6 +1104,9 @@ thread_local! {
     /// A Controls footer button width for the menu audit's own test.
     pub(super) static TEST_CONTROLS_FOOTER: std::cell::Cell<Option<f32>> =
         const { std::cell::Cell::new(None) };
+    /// The Garage tab a capture opens on, in place of Progress.
+    pub(super) static TEST_GARAGE_SHELF: std::cell::RefCell<Option<GarageShelf>> =
+        const { std::cell::RefCell::new(None) };
 }
 
 /// The width of each of the Controls page's two footer buttons: together
@@ -1297,6 +1300,39 @@ pub struct Panel<'a> {
     origin: Pos2,
     scale: f32,
 }
+
+/// Draw a block of `height` panel units, laid out for the box at (`x`, `y`),
+/// `w` wide and `room` high: as it is where it fits, and in a scroll area
+/// filling that box where a larger menu text size makes it taller. Its bar
+/// stands in the 14 units to the right of the box.
+fn scrolled(
+    p: &mut Panel<'_>,
+    id: impl std::hash::Hash,
+    (x, y, w, room): (f32, f32, f32, f32),
+    height: f32,
+    draw: impl FnOnce(&mut Panel<'_>),
+) {
+    if height <= room + 0.5 {
+        draw(p);
+        return;
+    }
+    let scale = p.scale;
+    let view = p.rect(x, y, w + 14., room);
+    let mut child = p.ui.new_child(egui::UiBuilder::new().max_rect(view));
+    egui::ScrollArea::vertical()
+        .id_salt(id)
+        .max_height(view.height())
+        .auto_shrink([false, false])
+        .show(&mut child, |ui| {
+            let (space, _) = ui.allocate_exact_size(vec2(w, height) * scale, egui::Sense::hover());
+            let mut inner = Panel {
+                ui,
+                origin: space.min - vec2(x, y) * scale,
+                scale,
+            };
+            draw(&mut inner);
+        });
+}
 impl Panel<'_> {
     fn xy(&self, x: f32, y: f32) -> Pos2 {
         self.origin + vec2(x, y) * self.scale
@@ -1350,6 +1386,40 @@ impl Panel<'_> {
             );
         }
         galley
+    }
+    /// The height of a line of `size` text at the menu text size, in panel
+    /// units: the pitch that keeps the next line down clear of this one's
+    /// glyphs. Sizes of 40 and up stand still, as in [`Panel::text`].
+    fn line_h(&self, size: f32, display: bool) -> f32 {
+        let factor = if size >= 40. { 1. } else { fonts::factor() };
+        let family = if display {
+            FontFamily::Name("Display".into())
+        } else {
+            FontFamily::Proportional
+        };
+        let font = FontId::new(size * self.scale * factor, family);
+        self.ui.painter().fonts_mut(|f| f.row_height(&font)) / self.scale
+    }
+    /// How much taller [`Panel::line_h`] stands at the menu text size than at
+    /// the standard size: what a fixed row laid out for the standard size
+    /// moves down by to keep clear of a line above it.
+    fn line_grow(&self, size: f32, display: bool) -> f32 {
+        let factor = if size >= 40. { 1. } else { fonts::factor() };
+        let grown = self.line_h(size, display);
+        grown - grown / factor
+    }
+    /// How far below a line of `above` text (size, display face) a line of
+    /// `below` text starts, both at the menu text size, in panel units: the
+    /// lower line's tallest glyphs clear the upper line's descenders by a
+    /// point and a half.
+    fn line_below(&self, above: (f32, bool), below: (f32, bool)) -> f32 {
+        let (size, display) = below;
+        let top = self
+            .line_galley(0., size, "Hd", Color32::WHITE, display, Some(f32::INFINITY))
+            .mesh_bounds
+            .top()
+            / self.scale;
+        self.line_h(above.0, above.1) + 1.5 - top
     }
     fn text(&self, x: f32, y: f32, size: f32, text: &str, color: Color32, display: bool) {
         let galley = self.line_galley(x, size, text, color, display, None);
@@ -2913,7 +2983,7 @@ fn paint_page_body(ui: &mut Ui, m: Menu<'_>) -> Option<Choice> {
                     if m.lan_role != Some(LanRole::Host) {
                         let canvas = screen.width() / scale;
                         let w = (canvas - 520.).min(424.);
-                        let top = basics_top - 10. - progress::WEEK_HEIGHT;
+                        let top = basics_top - 10. - progress::week_height(&p);
                         progress::this_week(&p, canvas - w - 20., top, w, m.settings, m.now);
                     }
                     if m.lan_role == Some(LanRole::Host) {
@@ -3058,22 +3128,26 @@ fn paint_page_body(ui: &mut Ui, m: Menu<'_>) -> Option<Choice> {
                             if focus { INK } else { PAPER },
                             false,
                         );
-                        p.text_mid(
-                            236.,
-                            y + 10.5,
-                            17.,
-                            &if selected {
-                                "Listening…".to_owned()
-                            } else {
-                                format!(
-                                    "{}{}",
-                                    m.settings.bindings.label(i),
-                                    press_note(m.settings, i)
-                                )
-                            },
-                            if focus { INK } else { MINT },
-                            true,
-                        );
+                        // The binding, and after it in the body face its
+                        // note, whose brackets would stand taller than the
+                        // row in the display face.
+                        let ink = if focus { INK } else { MINT };
+                        let note = if selected {
+                            ""
+                        } else {
+                            press_note(m.settings, i)
+                        };
+                        let label = if selected {
+                            "Listening…".to_owned()
+                        } else {
+                            m.settings.bindings.label(i).to_string()
+                        };
+                        p.text_mid(236., y + 10.5, 17., &label, ink, true);
+                        if !note.is_empty() {
+                            let key_w =
+                                p.line_galley(236., 17., &label, ink, true, None).size().x / scale;
+                            p.text_mid(236. + key_w, y + 10.5, 13., note, ink, false);
+                        }
                         if m.binding.is_none() && response.clicked() {
                             fonts::set(page_factor);
                             return Some(Choice::Bind(i));
@@ -3440,14 +3514,18 @@ fn paint_page_body(ui: &mut Ui, m: Menu<'_>) -> Option<Choice> {
                         } else {
                             p.text(40., base + 151., 27., lobby.arena.title(), MINT, true);
                         }
-                        p.text(
-                            40.,
-                            base + 195.,
-                            37.,
-                            &format!("{} / {} riders", lobby.riders.len(), lobby.seats),
-                            PAPER,
-                            true,
-                        );
+                        // The count already stands large: it holds Largest
+                        // text at most, clear of the rules line under it.
+                        held_at_largest(|| {
+                            p.text(
+                                40.,
+                                base + 195.,
+                                37.,
+                                &format!("{} / {} riders", lobby.riders.len(), lobby.seats),
+                                PAPER,
+                                true,
+                            )
+                        });
                         if editing {
                             let s = &m.settings;
                             let label = arena::room_rules_label(
@@ -3602,14 +3680,20 @@ fn paint_page_body(ui: &mut Ui, m: Menu<'_>) -> Option<Choice> {
                     let seconds = |ticks| f64::from(ticks) / f64::from(peck_session::HZ);
                     let time = format!("{:.2} seconds", seconds(s.tick));
                     p.text(40., base + 170., 26., "ALL TARGETS CLEARED", MINT, true);
-                    p.text(40., base + 212., 39., &time, PAPER, true);
+                    // Each line keeps a line height under the one above at
+                    // the menu text size, and the buttons under them.
+                    let g1 = p.line_grow(26., true);
+                    let g2 = g1 + p.line_grow(39., true);
+                    let g3 = g2 + p.line_grow(17., false);
+                    let g4 = g3 + p.line_grow(17., true);
+                    p.text(40., base + 212. + g1, 39., &time, PAPER, true);
                     let unit = if m.range_shots == 1 {
                         "attack"
                     } else {
                         "attacks"
                     };
                     let attacks = format!("{} {unit}", m.range_shots);
-                    p.text(41., base + 261., 17., &attacks, PAPER, false);
+                    p.text(41., base + 261. + g2, 17., &attacks, PAPER, false);
                     let (comparison, color) = match m.previous_range_best {
                         0 => ("First personal best".into(), MINT),
                         previous if s.tick < previous => (
@@ -3619,9 +3703,9 @@ fn paint_page_body(ui: &mut Ui, m: Menu<'_>) -> Option<Choice> {
                         previous if s.tick == previous => ("Personal best matched".into(), MINT),
                         previous => (format!("Personal best {:.2} s", seconds(previous)), PAPER),
                     };
-                    p.text(41., base + 286., 17., &comparison, color, true);
+                    p.text(41., base + 286. + g3, 17., &comparison, color, true);
                     p.announce(
-                        p.rect(40., base + 170., bw, 139.),
+                        p.rect(40., base + 170., bw, 139. + g4),
                         egui::Id::new("range result"),
                         &format!("All targets cleared in {time}. {attacks}. {comparison}."),
                     );
@@ -3638,10 +3722,10 @@ fn paint_page_body(ui: &mut Ui, m: Menu<'_>) -> Option<Choice> {
                             m.settings.accessibility.reduce_motion,
                         );
                     }
-                    if p.primary_button(40., base + 322., bw, "Try again") {
+                    if p.primary_button(40., base + 322. + g4, bw, "Try again") {
                         return Some(Choice::TargetPractice);
                     }
-                    if p.button(40., base + 377., bw, "Courses", false) {
+                    if p.button(40., base + 377. + g4, bw, "Courses", false) {
                         return Some(Choice::LeaveTargetPractice);
                     }
                 }
@@ -3961,7 +4045,13 @@ fn paint_page_body(ui: &mut Ui, m: Menu<'_>) -> Option<Choice> {
                         .filter(|s| cake_hud::result(m.scores, s).is_some())
                         .map_or_else(Vec::new, |s| medal_items(m.kills, s.id));
                     // The medal list takes room above the buttons when there is one.
-                    let shift = if medals.is_empty() { 0. } else { 44. };
+                    let mut shift = if medals.is_empty() { 0. } else { 44. };
+                    // Each line of the result keeps a line height under the
+                    // one above at the menu text size; what follows them
+                    // moves down as far.
+                    let g1 = p.line_grow(18., false);
+                    let g2 = g1 + p.line_grow(35., true);
+                    let g3 = g2 + p.line_grow(19., false);
                     // The right column: standings, then the XP card, then
                     // free room the met card can take.
                     let right_x = screen.width() / scale - 339. + board_off;
@@ -3978,35 +4068,47 @@ fn paint_page_body(ui: &mut Ui, m: Menu<'_>) -> Option<Choice> {
                             false,
                         );
                         if let Some(team) = result.team {
-                            team_glyph(p.ui.painter(), p.xy(54., base + 194.), 26. * scale, team);
+                            team_glyph(
+                                p.ui.painter(),
+                                p.xy(54., base + 194. + g1),
+                                26. * scale,
+                                team,
+                            );
                             p.text(
                                 76.,
-                                base + 172.,
+                                base + 172. + g1,
                                 35.,
                                 &result.headline,
                                 team_ink(team),
                                 true,
                             );
                         } else {
-                            p.text(40., base + 172., 35., &result.headline, MINT, true);
+                            p.text(40., base + 172. + g1, 35., &result.headline, MINT, true);
                         }
-                        p.text(40., base + 222., 19., &result.placement, PAPER, false);
+                        p.text(40., base + 222. + g2, 19., &result.placement, PAPER, false);
                         if let Some(detail) = &result.detail {
-                            p.text(40., base + 252., 18., detail, PAPER, false);
+                            p.text(40., base + 252. + g3, 18., detail, PAPER, false);
                         }
                         // Furthest run: your longest run and flight, and
                         // time in the saddle.
                         let run_line = s.furthest.as_ref().map(run_hud::result_line);
                         let below_detail = if result.detail.is_some() {
-                            base + 280.
+                            base + 280. + g3 + p.line_grow(18., false)
                         } else {
-                            base + 254.
+                            base + 254. + g3
                         };
+                        shift +=
+                            below_detail - base - if result.detail.is_some() { 280. } else { 254. };
                         if let Some(line) = &run_line {
                             p.text(40., below_detail - 2., 15., line, MINT, false);
                         }
                         if !medals.is_empty() {
-                            let y = below_detail + if run_line.is_some() { 24. } else { 0. };
+                            let y = below_detail
+                                + if run_line.is_some() {
+                                    24. + p.line_grow(15., false)
+                                } else {
+                                    0.
+                                };
                             medal_list(&p, 40., y, bw, base + 334. + shift - y, &medals);
                         }
                         let medals = if medals.is_empty() {
@@ -4021,7 +4123,7 @@ fn paint_page_body(ui: &mut Ui, m: Menu<'_>) -> Option<Choice> {
                             .map(|text| format!(" {text}."))
                             .collect::<String>();
                         p.announce(
-                            p.rect(40., base + 138., bw, 136.),
+                            p.rect(40., base + 138., bw, 136. + g3),
                             egui::Id::new("match result"),
                             &format!(
                                 "{}. {}. {}. {}.{detail}{medals}",
@@ -4038,9 +4140,12 @@ fn paint_page_body(ui: &mut Ui, m: Menu<'_>) -> Option<Choice> {
                         } else {
                             0.
                         };
+                        // The board stands taller at a larger text size.
+                        let under = held_at_largest(|| board_drop(&p).1);
                         let capacity = (((h
                             - base
                             - 269.
+                            - under
                             - award_room
                             - if finishes_line(m.kills).is_some() {
                                 22.
@@ -4993,8 +5098,12 @@ fn controller_reference(
     p.ui.painter()
         .rect_filled(p.rect(x, y, width, 452.), 3., INK);
     p.text(x + 17., y + 11., 24., "GAMEPAD", MINT, true);
+    // The lines under the heading keep a line height apart at the menu text
+    // size; the bindings list under them gives up the room they take.
+    let line = 25. + p.line_grow(15., false);
+    let first = y + 46. + p.line_grow(24., true);
     p.text_in(
-        (x + 17., y + 46., width - 30.),
+        (x + 17., first, width - 30.),
         15.,
         if connected {
             "Controller connected"
@@ -5006,14 +5115,14 @@ fn controller_reference(
     );
     let (steer, aim) = settings.controller_sticks.names();
     p.text_in(
-        (x + 17., y + 71., width - 30.),
+        (x + 17., first + line, width - 30.),
         15.,
         &format!("{steer} steers · {aim} aims"),
         PAPER,
         false,
     );
     p.text_in(
-        (x + 17., y + 96., width - 30.),
+        (x + 17., first + 2. * line, width - 30.),
         15.,
         "Menu pauses · Right stick click changes camera",
         PAPER,
@@ -5044,14 +5153,16 @@ fn controller_reference(
         tint,
         (width - 34.) * p.scale,
     );
-    let hint_top = y + 150. - galley.size().y / p.scale - 3.;
+    let hint_h = galley.size().y / p.scale;
+    let hint_top = (y + 150. - hint_h - 3.).max(first + 2. * line + p.line_h(15., false) + 1.5);
     painter.galley(p.xy(x + 17., hint_top), galley, tint);
     p.announce(
-        p.rect(x + 17., hint_top, width - 34., y + 150. - hint_top),
+        p.rect(x + 17., hint_top, width - 34., hint_h + 3.),
         egui::Id::new("gamepad binding instructions"),
         hint,
     );
-    let bounds = p.rect(x + 16., y + 153., width - 32., 190.);
+    let list_top = (hint_top + hint_h + 3.).max(y + 153.);
+    let bounds = p.rect(x + 16., list_top, width - 32., y + 343. - list_top);
     let scale = p.scale;
     let mut chosen = None;
     let bindings = &settings.controller_bindings;
@@ -5782,6 +5893,14 @@ fn ping_cells(p: &Panel<'_>, left: f32, top: f32, rows: &[(f32, u64, Color32)]) 
         }
     }
 }
+/// How far a standings board's headings and its rows move down at the menu
+/// text size: a line height under the 24-point title, and the headings' own
+/// line height under them. The rows keep their 22 pitch, which holds the
+/// 15-point names up to Largest (the boards on Results are held there).
+fn board_drop(p: &Panel<'_>) -> (f32, f32) {
+    let head = p.line_grow(24., true);
+    (head, head + p.line_grow(12., false))
+}
 /// Width of the standings' rider column before the first score column.
 const NAME_WIDTH: f32 = 136.;
 
@@ -5804,20 +5923,37 @@ fn standings_board(
     let rows = scores.len().min(capacity);
     let own = scores.iter().position(|entry| entry.id == rider);
     let mut ping_rows = Vec::new();
-    p.ui.painter()
-        .rect_filled(p.rect(left, top, width, 58. + rows as f32 * 22.), 2., INK);
+    // The headings and rows sit a line height under the title.
+    let (head, under) = board_drop(p);
+    p.ui.painter().rect_filled(
+        p.rect(left, top, width, 58. + under + rows as f32 * 22.),
+        2.,
+        INK,
+    );
     p.text(left + 16., top + 9., 24., title, MINT, true);
     p.accessible_label(
         p.rect(left + 16., top + 9., 282., 25.),
         egui::Id::new(("standings title", title)),
         title,
     );
-    p.text(left + 18., top + 35., 12., "POS", PAPER, false);
-    p.text(left + 58., top + 35., 12., "RIDER", PAPER, false);
+    p.text(left + 18., top + 35. + head, 12., "POS", PAPER, false);
+    p.text(left + 58., top + 35. + head, 12., "RIDER", PAPER, false);
     let (scored, suffered) = score_columns();
     // Each heading keeps to its column, short of the ping's.
-    p.text_in((left + 200., top + 35., 46.), 12., scored, PAPER, false);
-    p.text_in((left + 250., top + 35., 50.), 12., suffered, PAPER, false);
+    p.text_in(
+        (left + 200., top + 35. + head, 46.),
+        12.,
+        scored,
+        PAPER,
+        false,
+    );
+    p.text_in(
+        (left + 250., top + 35. + head, 50.),
+        12.,
+        suffered,
+        PAPER,
+        false,
+    );
     for line in 0..rows {
         let index = if line + 1 == rows {
             own.filter(|index| *index >= rows).unwrap_or(line)
@@ -5825,7 +5961,7 @@ fn standings_board(
             line
         };
         let entry = scores[index];
-        let y = top + 50. + line as f32 * 22.;
+        let y = top + 50. + under + line as f32 * 22.;
         let ink = if entry.id == rider { MINT } else { PAPER };
         let name = race_name(scores, entry.id, usize::from(entry.rider));
         let position = scores.partition_point(|r| r.frags > entry.frags) + 1;
@@ -5855,9 +5991,9 @@ fn standings_board(
         ping_rows.push((y, entry.id, ink));
     }
     if pings {
-        ping_cells(p, left, top + 35., &ping_rows);
+        ping_cells(p, left, top + 35. + head, &ping_rows);
     }
-    top + 58. + rows as f32 * 22.
+    top + 58. + under + rows as f32 * 22.
 }
 /// The viewer's own match under the final standings: best streak, unseats
 /// and the rival who fragged them most. Returns the strip's bottom edge.
@@ -5954,7 +6090,11 @@ fn team_standings(
             lines.push((team, Some((index + 1, *members[index]))));
         }
     }
-    let height = 92. + lines.len() as f32 * 22.;
+    // The team score sits a line height under the title, the headings and
+    // rows under it.
+    let drop = p.line_grow(24., true);
+    let (head, under) = (drop + p.line_grow(22., true), board_drop(p).1 + drop);
+    let height = 92. + under + lines.len() as f32 * 22.;
     p.ui.painter()
         .rect_filled(p.rect(left, top, width, height), 2., INK);
     p.text(left + 16., top + 9., 24., title, MINT, true);
@@ -5963,20 +6103,32 @@ fn team_standings(
         egui::Id::new(("standings title", title)),
         title,
     );
-    team_score_line(p, left + 16., top + 40., 22., mint, copper);
+    team_score_line(p, left + 16., top + 40. + drop, 22., mint, copper);
     p.accessible_label(
-        p.rect(left + 16., top + 40., 282., 26.),
+        p.rect(left + 16., top + 40. + drop, 282., 26.),
         egui::Id::new(("standings teams", title)),
         &format!("Team score: Mint {mint}, Copper {copper}"),
     );
-    p.text(left + 18., top + 70., 12., "POS", PAPER, false);
-    p.text(left + 58., top + 70., 12., "RIDER", PAPER, false);
+    p.text(left + 18., top + 70. + head, 12., "POS", PAPER, false);
+    p.text(left + 58., top + 70. + head, 12., "RIDER", PAPER, false);
     let (scored, suffered) = score_columns();
     // Each heading keeps to its column, short of the ping's.
-    p.text_in((left + 200., top + 70., 46.), 12., scored, PAPER, false);
-    p.text_in((left + 250., top + 70., 50.), 12., suffered, PAPER, false);
+    p.text_in(
+        (left + 200., top + 70. + head, 46.),
+        12.,
+        scored,
+        PAPER,
+        false,
+    );
+    p.text_in(
+        (left + 250., top + 70. + head, 50.),
+        12.,
+        suffered,
+        PAPER,
+        false,
+    );
     for (line, (team, row)) in lines.iter().enumerate() {
-        let y = top + 86. + line as f32 * 22.;
+        let y = top + 86. + under + line as f32 * 22.;
         let Some((position, entry)) = row else {
             let members = scores.iter().filter(|e| e.team() == Some(*team)).count();
             let total = if *team == Team::Mint { mint } else { copper };
@@ -6040,7 +6192,7 @@ fn team_standings(
         ping_rows.push((y, entry.id, ink));
     }
     if pings {
-        ping_cells(p, left, top + 70., &ping_rows);
+        ping_cells(p, left, top + 70. + head, &ping_rows);
     }
     top + height
 }
@@ -6544,11 +6696,14 @@ fn combat_basics(
                 / p.scale
         })
         .fold(25f32, |room, title| room.max(title + 1.));
-    // Each tip takes 68, or what a larger menu text size needs.
+    // Each tip takes 68, or what a larger menu text size needs, its
+    // paragraph clear of the rule above the next.
     let rows = paragraphs
         .each_ref()
-        .map(|para| (title_room + para.size().y / p.scale + 2.).max(68.));
-    let h = 48. + rows.iter().sum::<f32>();
+        .map(|para| (title_room + para.size().y / p.scale + 6.).max(68.));
+    // The first tip's rule keeps a line height under the heading.
+    let head = 43. + p.line_grow(21., true);
+    let h = head + 5. + rows.iter().sum::<f32>();
     let x = canvas_width - w - 20.;
     let y = screen.height() / p.scale - h - 20.;
     painter.rect_filled(
@@ -6557,7 +6712,7 @@ fn combat_basics(
         Color32::from_rgba_unmultiplied(20, 30, 35, 240),
     );
     p.text(x + 16., y + 10., 21., "COMBAT BASICS", MINT, true);
-    let mut top = y + 43.;
+    let mut top = y + head;
     for ((tip, paragraph), row) in tips.into_iter().zip(paragraphs).zip(rows) {
         painter.line_segment(
             [p.xy(x + 16., top - 4.), p.xy(x + w - 16., top - 4.)],
@@ -10028,7 +10183,11 @@ fn capture_menus(
                 ctx.data_mut(|data| data.insert_temp(options::tab_id(), tab));
             }
         }
-        if shot.page == Page::Garage && !path.to_string_lossy().contains("garage-search") {
+        if let Some(shelf) = TEST_GARAGE_SHELF.with(|s| s.borrow().clone())
+            && shot.page == Page::Garage
+        {
+            ctx.data_mut(|data| data.insert_temp(egui::Id::new("garage-shelf"), shelf));
+        } else if shot.page == Page::Garage && !path.to_string_lossy().contains("garage-search") {
             // The garage opens on its Progress tab.
             ctx.data_mut(|data| {
                 data.insert_temp(

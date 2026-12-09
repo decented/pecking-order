@@ -118,6 +118,10 @@ pub(super) fn replay_library(
         );
     } else {
         let now = std::time::SystemTime::now();
+        // A row stands as tall as its title and the line under it at the
+        // menu text size.
+        let grow = (p.line_grow(22., true), p.line_grow(15., false));
+        let row_h = ROW_H + grow.0 + grow.1;
         let mut body = p.ui.new_child(egui::UiBuilder::new().max_rect(bounds));
         body.spacing_mut().item_spacing.y = 5. * scale;
         choice = egui::ScrollArea::vertical()
@@ -129,13 +133,13 @@ pub(super) fn replay_library(
             .max_height(bounds.height())
             .show_rows(
                 &mut body,
-                ROW_H * scale,
+                row_h * scale,
                 visible_entries.len(),
                 |ui, visible| {
                     let mut choice = None;
                     for row_index in visible {
                         let (index, entry) = visible_entries[row_index];
-                        if let Some(picked) = replay_row(ui, scale, now, index, entry) {
+                        if let Some(picked) = replay_row(ui, (scale, grow), now, index, entry) {
                             choice = Some(picked);
                         }
                     }
@@ -195,14 +199,15 @@ fn length(ticks: u32) -> String {
 /// press to watch; then Keep and Delete.
 fn replay_row(
     ui: &mut Ui,
-    scale: f32,
+    (scale, grow): (f32, (f32, f32)),
     now: std::time::SystemTime,
     index: usize,
     entry: &crate::viewer::SavedReplay,
 ) -> Option<Choice> {
-    let (row, _) = ui.allocate_exact_size(vec2(ROW_W, ROW_H) * scale, egui::Sense::hover());
+    let row_h = ROW_H + grow.0 + grow.1;
+    let (row, _) = ui.allocate_exact_size(vec2(ROW_W, row_h) * scale, egui::Sense::hover());
     let watch_w = ROW_W - KEEP_W - DELETE_W - 2. * GAP;
-    let watch = Rect::from_min_size(row.min, vec2(watch_w, ROW_H) * scale);
+    let watch = Rect::from_min_size(row.min, vec2(watch_w, row_h) * scale);
     let key = egui::Id::new(("saved replay", &entry.path));
     let response = ui.interact(watch, key.with("watch"), egui::Sense::click());
     note_hover(&response);
@@ -250,7 +255,11 @@ fn replay_row(
         foreground,
         watch.width() - 24. * scale,
     );
-    painter.galley(watch.min + vec2(12., 31.) * scale, detail, foreground);
+    painter.galley(
+        watch.min + vec2(12., 31. + grow.0) * scale,
+        detail,
+        foreground,
+    );
     let kept = entry.starred();
     accessible_button(
         &response,
@@ -265,7 +274,7 @@ fn replay_row(
         .on_hover_text(name)
         .clicked()
         .then_some(Choice::WatchRecording(index));
-    let button_top = row.top() + (ROW_H - 26.) * 0.5 * scale;
+    let button_top = row.top() + (row_h - 26.) * 0.5 * scale;
     let keep_rect = Rect::from_min_size(
         pos2(watch.right() + GAP * scale, button_top),
         vec2(KEEP_W, 26.) * scale,

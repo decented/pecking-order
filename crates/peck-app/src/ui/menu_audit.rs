@@ -2,8 +2,9 @@
 //! data, at 1280×720, 1080×648 and 660×440, at each menu text size; and
 //! Pause and the pages reached from it in player 1's part of a split
 //! screen. On each, every piece of text lies inside the control it labels,
-//! inside the panel it starts on, and on screen, no two controls overlap,
-//! and the buttons of one column share one label size.
+//! inside the panel it starts on, and on screen, no two pieces of text run
+//! into each other, no two controls overlap, and the buttons of one column
+//! share one label size.
 use super::*;
 use crate::ui::account::tests::{lobby, shot, social, social_open, view};
 use egui::accesskit::Role;
@@ -37,6 +38,10 @@ struct Text {
     ink: Rect,
     /// What it was clipped to.
     clip: Rect,
+    /// Each glyph's box, where it was painted.
+    glyphs: Vec<Rect>,
+    /// Its place in the paint order (shared with [`Drawn::panels`]).
+    order: usize,
 }
 
 /// One control as laid out.
@@ -52,14 +57,15 @@ struct Control {
 
 struct Drawn {
     texts: Vec<Text>,
-    /// The filled panels text sits on, as polygons.
-    panels: Vec<Vec<Pos2>>,
+    /// The filled panels text sits on, as polygons, each with its place in
+    /// the paint order.
+    panels: Vec<(usize, Vec<Pos2>)>,
     controls: Vec<Control>,
     /// Each button's label and the text painted for it.
     labels: Vec<(String, String)>,
 }
 
-fn flatten(clip: Rect, shape: &egui::Shape, out: &mut Vec<Text>) {
+fn flatten(clip: Rect, order: usize, shape: &egui::Shape, out: &mut Vec<Text>) {
     match shape {
         egui::Shape::Text(t) if t.angle == 0. && !t.galley.text().trim().is_empty() => {
             let size = t
@@ -70,38 +76,61 @@ fn flatten(clip: Rect, shape: &egui::Shape, out: &mut Vec<Text>) {
                 .map(|s| s.format.font_id.size)
                 .fold(0., f32::max);
             let ink = t.galley.mesh_bounds.translate(t.pos.to_vec2());
+            // A glyph is a quad of four vertices in its row's mesh.
+            let glyphs = t
+                .galley
+                .rows
+                .iter()
+                .flat_map(|row| {
+                    let at = t.pos.to_vec2() + row.pos.to_vec2();
+                    let visuals = &row.visuals;
+                    visuals.mesh.vertices[visuals.glyph_vertex_range.clone()]
+                        .chunks_exact(4)
+                        .map(move |quad| {
+                            quad.iter()
+                                .fold(Rect::NOTHING, |r, v| r.union(Rect::from_pos(v.pos)))
+                                .translate(at)
+                        })
+                })
+                .filter(|g| g.is_positive())
+                .collect();
             if ink.is_positive() {
                 out.push(Text {
                     text: t.galley.text().to_owned(),
                     size,
                     ink,
                     clip,
+                    glyphs,
+                    order,
                 });
             }
         }
-        egui::Shape::Vec(v) => v.iter().for_each(|s| flatten(clip, s, out)),
+        egui::Shape::Vec(v) => v.iter().for_each(|s| flatten(clip, order, s, out)),
         _ => {}
     }
 }
 
 /// The near-opaque filled rectangles and polygons in `shape`: the panels
 /// text is drawn on.
-fn panels(shape: &egui::Shape, out: &mut Vec<Vec<Pos2>>) {
+fn panels(order: usize, shape: &egui::Shape, out: &mut Vec<(usize, Vec<Pos2>)>) {
     let solid = |c: Color32| c.a() >= 200;
     match shape {
         egui::Shape::Rect(r) if solid(r.fill) && r.rect.is_positive() => {
             let r = r.rect;
-            out.push(vec![
-                r.left_top(),
-                r.right_top(),
-                r.right_bottom(),
-                r.left_bottom(),
-            ]);
+            out.push((
+                order,
+                vec![
+                    r.left_top(),
+                    r.right_top(),
+                    r.right_bottom(),
+                    r.left_bottom(),
+                ],
+            ));
         }
         egui::Shape::Path(p) if p.closed && solid(p.fill) && p.points.len() >= 3 => {
-            out.push(p.points.clone());
+            out.push((order, p.points.clone()));
         }
-        egui::Shape::Vec(v) => v.iter().for_each(|s| panels(s, out)),
+        egui::Shape::Vec(v) => v.iter().for_each(|s| panels(order, s, out)),
         _ => {}
     }
 }
@@ -172,6 +201,9 @@ fn draw(page: &mut Fixture, (w, h): (f32, f32)) -> Drawn {
     if let Some(tab) = page.tab {
         ctx.data_mut(|data| data.insert_temp(options::tab_id(), tab));
     }
+    if let Some(shelf) = &page.shelf {
+        ctx.data_mut(|data| data.insert_temp(egui::Id::new("garage-shelf"), shelf.clone()));
+    }
     if let Some(tab) = page.service_tab {
         ctx.data_mut(|data| data.insert_temp(service::tab_id(), tab));
     }
@@ -218,9 +250,10 @@ fn draw(page: &mut Fixture, (w, h): (f32, f32)) -> Drawn {
     TEST_REPLAYS.with(|r| *r.borrow_mut() = Default::default());
     let mut texts = Vec::new();
     let mut solid = Vec::new();
-    for clipped in &out.shapes {
-        flatten(clipped.clip_rect, &clipped.shape, &mut texts);
-        panels(&clipped.shape, &mut solid);
+    // The shapes come in paint order, layer by layer.
+    for (order, clipped) in out.shapes.iter().enumerate() {
+        flatten(clipped.clip_rect, order, &clipped.shape, &mut texts);
+        panels(order, &clipped.shape, &mut solid);
     }
     let update = out.platform_output.accesskit_update.expect("accesskit");
     let nodes: std::collections::HashMap<_, _> = update.nodes.into_iter().collect();
@@ -328,6 +361,8 @@ struct Fixture {
     pad: (bool, Option<usize>, Option<&'static str>),
     /// The monitors connected (Graphics shows a Monitor row for two or more).
     monitors: Vec<String>,
+    /// The Garage's tab, when not the council riders.
+    shelf: Option<GarageShelf>,
 }
 
 fn fixture(name: &str, page: Page, account: AccountView) -> Fixture {
@@ -339,6 +374,7 @@ fn fixture(name: &str, page: Page, account: AccountView) -> Fixture {
         library: false,
         pad: Default::default(),
         monitors: Vec::new(),
+        shelf: None,
     }
 }
 
@@ -421,6 +457,7 @@ fn pages() -> Vec<Fixture> {
             library: false,
             pad: Default::default(),
             monitors: Vec::new(),
+            shelf: None,
         },
         fixture("garage", Page::Garage, AccountView::default()),
         fixture("replays", Page::ReplayLibrary, AccountView::default()),
@@ -612,12 +649,82 @@ fn pages() -> Vec<Fixture> {
         f.shot.award = Some(course_report());
         out.push(f);
     }
+    // Every Garage tab, with a career behind it: Salt Flats won outright
+    // and Bronze in the second cup, a look saved, a reward worn, a title.
+    for (name, shelf) in [
+        (
+            "garage-ostrich",
+            GarageShelf {
+                mount: true,
+                ..Default::default()
+            },
+        ),
+        (
+            "garage-kit",
+            GarageShelf {
+                mount: true,
+                kit: true,
+                ..Default::default()
+            },
+        ),
+        (
+            "garage-saved-looks",
+            GarageShelf {
+                saved: true,
+                ..Default::default()
+            },
+        ),
+        (
+            "garage-rewards",
+            GarageShelf {
+                mount: true,
+                rewards: true,
+                reveal: 0b1001,
+                ..Default::default()
+            },
+        ),
+        (
+            "garage-progress",
+            GarageShelf {
+                progress: true,
+                ..Default::default()
+            },
+        ),
+    ] {
+        let mut f = fixture(name, Page::Garage, AccountView::default());
+        let settings = &mut f.shot.settings;
+        settings.cup.best = Some(999);
+        settings.ladder.later[0].best = Some(11);
+        let reward = &crate::cup::REWARDS[2];
+        let mut gear = peck_session::Appearance::unpack(settings.livery);
+        gear.coat_rgb = Some(reward.plumage);
+        gear.trim_rgb = Some(reward.tack);
+        settings.livery = gear.pack();
+        gear.rider = crate::garage::COUNCIL
+            .iter()
+            .enumerate()
+            .max_by_key(|(_, c)| c.name.len())
+            .map_or(0, |(i, _)| i);
+        settings.saved_looks[0] = Some(gear.pack());
+        settings.progress.xp = crate::progression::xp_for_level(17);
+        settings.progress.title = Some(1);
+        f.shelf = Some(shelf);
+        out.push(f);
+    }
     let mut results = fixture("results", Page::Results, signed());
     results.shot.frame = Some(finished);
     results.shot.scores = done_scores;
     results.shot.kills = kills;
     results.shot.lan_role = Some(LanRole::Host);
+    // Round 19: with the XP card under the standings.
+    let mut with_xp = fixture("results-xp", Page::Results, signed());
+    with_xp.shot.frame = Some(finished);
+    with_xp.shot.scores = done_scores;
+    with_xp.shot.kills = kills;
+    with_xp.shot.lan_role = Some(LanRole::Host);
+    with_xp.shot.award = Some(course_report());
     out.push(results);
+    out.push(with_xp);
     out
 }
 
@@ -668,9 +775,85 @@ pub(super) fn course_report() -> crate::progression::Report {
     )
 }
 
+/// Two glyph boxes must share more than this many pixels each way to
+/// touch: less is the antialiased fringe of an italic face leaning into the
+/// next galley on its line.
+const GLYPH_GIVE: f32 = 1.;
+/// The most square pixels two pieces of text's glyph boxes may share in
+/// all before they read as running into each other.
+const GLYPH_OVERLAP: f32 = 2.;
+
+/// Where two pieces of text run into each other: two painted galleys whose
+/// glyph boxes, as far as each shows inside its clip, share more than
+/// [`GLYPH_OVERLAP`] square pixels. Allowed, as drawn on purpose:
+/// - the same text stacked on itself (a drop shadow or an outline): the
+///   same words, ink of the same size, offset by no more than 3 px or a
+///   tenth of the font size;
+/// - text on its own plate: a solid panel painted after the one and before
+///   the other covers all of the overlap, so the later text hides the
+///   earlier (a badge, a popup, a chip drawn over a row).
+fn collisions(drawn: &Drawn) -> Vec<String> {
+    let mut out = Vec::new();
+    let shown: Vec<Vec<Rect>> = drawn
+        .texts
+        .iter()
+        .map(|t| {
+            t.glyphs
+                .iter()
+                .map(|g| g.intersect(t.clip))
+                .filter(|g| g.is_positive())
+                .collect()
+        })
+        .collect();
+    for (i, a) in drawn.texts.iter().enumerate() {
+        for (j, b) in drawn.texts.iter().enumerate().skip(i + 1) {
+            let both = a.ink.intersect(a.clip).intersect(b.ink.intersect(b.clip));
+            if !both.is_positive() {
+                continue;
+            }
+            let stacked = a.text == b.text
+                && (a.ink.size() - b.ink.size()).length() <= 1.
+                && (a.ink.center() - b.ink.center()).length() <= (0.1 * a.size).max(3.);
+            if stacked {
+                continue;
+            }
+            let (mut area, mut overlap) = (0., Rect::NOTHING);
+            for ga in shown[i].iter().filter(|g| g.intersects(both)) {
+                for gb in &shown[j] {
+                    let x = ga.intersect(*gb);
+                    if x.width() > GLYPH_GIVE && x.height() > GLYPH_GIVE {
+                        area += x.area();
+                        overlap = overlap.union(x);
+                    }
+                }
+            }
+            if area <= GLYPH_OVERLAP {
+                continue;
+            }
+            let (first, last) = (a.order.min(b.order), a.order.max(b.order));
+            let corners = [
+                overlap.left_top(),
+                overlap.right_top(),
+                overlap.right_bottom(),
+                overlap.left_bottom(),
+            ];
+            let on_a_plate = drawn.panels.iter().any(|(order, p)| {
+                *order > first && *order < last && corners.iter().all(|c| in_polygon(p, *c, 0.5))
+            });
+            if !on_a_plate {
+                out.push(format!(
+                    "\"{}\" runs into \"{}\" ({area:.0} px² of glyphs at {overlap:?}): {:?} and {:?}",
+                    a.text, b.text, a.ink, b.ink
+                ));
+            }
+        }
+    }
+    out
+}
+
 /// What is wrong with one drawn page, one line each.
 fn faults(drawn: &Drawn, screen: Rect) -> Vec<String> {
-    let mut out = Vec::new();
+    let mut out = collisions(drawn);
     // Every button shows its whole label, never one cut short.
     for (label, painted) in &drawn.labels {
         if label != painted {
@@ -695,6 +878,7 @@ fn faults(drawn: &Drawn, screen: Rect) -> Vec<String> {
         let mut under = drawn
             .panels
             .iter()
+            .map(|(_, p)| p)
             .filter(|p| in_polygon(p, start, 0.))
             .peekable();
         let corners = [
@@ -760,7 +944,10 @@ fn faults(drawn: &Drawn, screen: Rect) -> Vec<String> {
             if let Some(label) = drawn
                 .texts
                 .iter()
-                .filter(|t| buttons[j].rect.contains(t.ink.center()))
+                // (Text a scroll area clips away is not in it.)
+                .filter(|t| {
+                    buttons[j].rect.contains(t.ink.center()) && t.clip.contains(t.ink.center())
+                })
                 .max_by(|a, b| a.size.total_cmp(&b.size))
             {
                 sizes.push((label.size, &label.text));
@@ -893,6 +1080,75 @@ fn a_split_part_keeps_a_readable_menu_scale() {
     assert!(scale > 0.7, "{scale}");
 }
 
+/// Round 19: the overlap check. Two lines whose glyphs run into each other
+/// are caught; a drop shadow (the same text a pixel or two off), text on its
+/// own plate painted over the other, glyphs that only graze, and text a
+/// scroll area clips away are not.
+#[test]
+fn the_audit_catches_text_running_into_text() {
+    // A line of glyphs 10 wide and 16 high, 2 apart, at (x, y).
+    let line = |text: &str, (x, y): (f32, f32), order: usize| {
+        let glyphs: Vec<Rect> = (0..text.len())
+            .map(|i| Rect::from_min_size(pos2(x + i as f32 * 12., y), vec2(10., 16.)))
+            .collect();
+        Text {
+            text: text.into(),
+            size: 16.,
+            ink: glyphs.iter().fold(Rect::NOTHING, |r, g| r.union(*g)),
+            clip: Rect::EVERYTHING,
+            glyphs,
+            order,
+        }
+    };
+    let drawn = |texts: Vec<Text>, panels: Vec<(usize, Vec<Pos2>)>| Drawn {
+        texts,
+        panels,
+        controls: Vec::new(),
+        labels: Vec::new(),
+    };
+    let screen = Rect::from_min_size(Pos2::ZERO, vec2(400., 400.));
+    let collide = |d: &Drawn| faults(d, screen).iter().any(|f| f.contains("runs into"));
+    // A name over the line under it, 6 px into it.
+    let name = || line("Coop Marshal", (10., 10.), 1);
+    assert!(collide(&drawn(
+        vec![name(), line("Locked", (10., 20.), 2)],
+        Vec::new()
+    )));
+    // Clear of it, and only grazing it (a pixel's antialiased fringe).
+    for y in [27., 25.5] {
+        assert!(!collide(&drawn(
+            vec![name(), line("Locked", (10., y), 2)],
+            Vec::new()
+        )));
+    }
+    // A drop shadow: the same text 2 px down and right.
+    assert!(!collide(&drawn(
+        vec![name(), line("Coop Marshal", (12., 12.), 2)],
+        Vec::new()
+    )));
+    // A badge on its own plate, painted over the line.
+    let plate = Rect::from_min_size(pos2(8., 18.), vec2(80., 20.));
+    let corners = vec![
+        plate.left_top(),
+        plate.right_top(),
+        plate.right_bottom(),
+        plate.left_bottom(),
+    ];
+    assert!(!collide(&drawn(
+        vec![name(), line("NEW", (10., 20.), 3)],
+        vec![(2, corners.clone())]
+    )));
+    // The same plate under both is no excuse.
+    assert!(collide(&drawn(
+        vec![name(), line("NEW", (10., 20.), 3)],
+        vec![(0, corners)]
+    )));
+    // A row a scroll area clips away.
+    let mut hidden = line("Locked", (10., 20.), 2);
+    hidden.clip = Rect::from_min_size(pos2(0., 30.), vec2(400., 100.));
+    assert!(!collide(&drawn(vec![name(), hidden], Vec::new())));
+}
+
 /// The panel check: text running off the panel it starts on is caught.
 #[test]
 fn the_audit_catches_text_running_off_its_panel() {
@@ -903,8 +1159,10 @@ fn the_audit_catches_text_running_off_its_panel() {
             size: 16.,
             ink,
             clip: Rect::EVERYTHING,
+            glyphs: Vec::new(),
+            order: 1,
         }],
-        panels: vec![square.clone()],
+        panels: vec![(0, square.clone())],
         controls: Vec::new(),
         labels: Vec::new(),
     };
@@ -1477,6 +1735,80 @@ fn capture_round18_huge_text() -> Result<(), Box<dyn std::error::Error>> {
             TEST_PAD.with(|pad| pad.set(Default::default()));
             live_room("");
             result?;
+        }
+    }
+    Ok(())
+}
+
+/// Round 19: the pages whose lines ran into each other at the larger text
+/// sizes, at Largest and Huge, 1280x720 (and Pause's "This week" in the
+/// bottom half of a split screen): Results, Pause, Home, every Garage tab,
+/// the Cup, the arena pages, Controls, the replay library, a course's XP
+/// card, a guest's lobby and Account.
+/// `PECK_CAPTURE_DIR=dir cargo test --release -p pecking-order capture_round19_text_overlap -- --ignored`
+#[test]
+#[ignore = "requires a GPU and PECK_CAPTURE_DIR"]
+fn capture_round19_text_overlap() -> Result<(), Box<dyn std::error::Error>> {
+    let dir = std::path::PathBuf::from(std::env::var("PECK_CAPTURE_DIR")?);
+    std::fs::create_dir_all(&dir)?;
+    for name in [
+        "results",
+        "results-xp",
+        "pause-this-week",
+        "home",
+        "garage",
+        "garage-ostrich",
+        "garage-kit",
+        "garage-saved-looks",
+        "garage-rewards",
+        "garage-progress",
+        "cup",
+        "skirmish",
+        "host",
+        "controls-toggles",
+        "controls-pad-swapped",
+        "replays-library",
+        "range-xp",
+        "lobby-guest",
+        "account-signed-in",
+    ] {
+        for text in [TextSize::Largest, TextSize::Huge] {
+            let parts = if name == "pause-this-week" {
+                vec![((1280., 720.), (1280., 720.)), PARTS[0]]
+            } else {
+                vec![((1280., 720.), (1280., 720.))]
+            };
+            for (part, window) in parts {
+                let mut page = pages()
+                    .into_iter()
+                    .find(|p| p.name == name)
+                    .expect("a fixture");
+                page.shot.settings.accessibility.text_size = text;
+                live_room(name);
+                TEST_PAD.with(|pad| pad.set(page.pad));
+                TEST_GARAGE_SHELF.with(|s| *s.borrow_mut() = page.shelf.clone());
+                if page.library {
+                    TEST_REPLAYS
+                        .with(|r| *r.borrow_mut() = super::replay_library::tests::library());
+                }
+                let in_part = part != window;
+                if in_part {
+                    TEST_SPLIT_PART
+                        .with(|p| p.set(Some([0., 0., part.0 / window.0, part.1 / window.1])));
+                }
+                let file = dir.join(format!(
+                    "r19-{name}-{text:?}{}.png",
+                    if in_part { "-part" } else { "" }
+                ));
+                let result =
+                    capture_menus(&mut [(file, window.0 as u32, window.1 as u32, page.shot)]);
+                TEST_SPLIT_PART.with(|p| p.set(None));
+                TEST_PAD.with(|pad| pad.set(Default::default()));
+                TEST_GARAGE_SHELF.with(|s| *s.borrow_mut() = None);
+                TEST_REPLAYS.with(|r| *r.borrow_mut() = Default::default());
+                live_room("");
+                result?;
+            }
         }
     }
     Ok(())

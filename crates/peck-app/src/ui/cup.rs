@@ -8,13 +8,20 @@ pub(super) fn cup_card(p: &mut Panel<'_>, screen: Rect, base: f32, m: Menu<'_>) 
     let unseen = m.settings.rewards_unseen();
     p.ui.painter()
         .rect_filled(p.rect(0., 0., 415., screen.height() / p.scale), 0., PAPER);
+    // The programme's fixed head (the Cup tabs, its title lines and the
+    // three heat cards) holds Largest text at most: at Huge its two-line
+    // tabs and cards stand taller than their fixed rows.
+    let page_text = fonts::factor();
+    fonts::set(page_text.min(TextSize::Largest.factor()));
     for (i, short) in ["Salt Flats", "Red Rock", "Crown"].into_iter().enumerate() {
         let cup = m.settings.cup_at(i);
         let open = m.settings.cup_unlocked(i);
         let bounds = [28. + i as f32 * 122., base + 6., 113., 42.];
         let name = crate::cup::def(i).name;
         let chip_id = egui::Id::new(("cup tab", i));
-        let response = chip_response(p, bounds, chip_id, short, id == i);
+        // The chip's name over its tag, the pair centred in it.
+        let response = chip_response(p, bounds, chip_id, "", id == i);
+        let ink = if id == i { PAPER } else { INK };
         let held = cup.tier_count(crate::cup::def(i));
         let tag = if !open {
             "LOCKED".to_owned()
@@ -23,10 +30,25 @@ pub(super) fn cup_card(p: &mut Panel<'_>, screen: Rect, base: f32, m: Menu<'_>) 
         } else {
             "OPEN".to_owned()
         };
+        let name_ink = p
+            .line_galley(0., 19., short, ink, true, Some(f32::INFINITY))
+            .mesh_bounds;
+        let tag_ink = p
+            .line_galley(0., 11., &tag, ink, true, Some(f32::INFINITY))
+            .mesh_bounds;
+        let under = p.line_below((19., true), (11., true));
+        let pair = under + (tag_ink.bottom() - name_ink.top()) / p.scale;
+        let top = bounds[1] + (bounds[3] - pair) * 0.5 - name_ink.top() / p.scale;
+        p.text_in(
+            (bounds[0] + 9., top, bounds[2] - 14.),
+            19.,
+            short,
+            ink,
+            true,
+        );
         p.text(
             bounds[0] + 9.,
-            // A larger text size's tag rises to stay in its chip.
-            bounds[1] + 26. - 6. * (fonts::factor() - 1.),
+            top + under,
             11.,
             &tag,
             if !open {
@@ -127,8 +149,10 @@ pub(super) fn cup_card(p: &mut Panel<'_>, screen: Rect, base: f32, m: Menu<'_>) 
             false,
         );
     }
+    fonts::set(page_text);
     // The three colourways this cup can award.
-    p.text_in((28., base + 392., 375.), 13., "REWARDS", INK, true);
+    // The heading keeps short of the first swatch.
+    p.text_in((28., base + 392., 58.), 13., "REWARDS", INK, true);
     for tier in 0..3 {
         let index = id * 3 + tier;
         let reward = &crate::cup::REWARDS[index];

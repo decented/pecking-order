@@ -147,8 +147,16 @@ pub(super) fn xp_card(
             }
         });
     }
-    let listing = 100. + rows * ROW + 6.;
-    let capacity = (((room - listing - 8.) / LINE).floor().max(1.)) as usize;
+    // Each line keeps a line height under the one above at the menu text
+    // size: the level under the heading, the bar and its notes under the
+    // level, the breakdown under them, its rows and the callouts apart.
+    let g1 = p.line_grow(22., true);
+    let g2 = g1 + p.line_grow(20., true);
+    let g3 = g2 + p.line_grow(12., false);
+    let row = ROW + p.line_grow(13., false);
+    let line_pitch = LINE + p.line_grow(15., true);
+    let listing = 100. + g3 + rows * row + 6.;
+    let capacity = (((room - listing - 8.) / line_pitch).floor().max(1.)) as usize;
     let hidden = callouts.len().saturating_sub(capacity);
     if hidden > 0 {
         let keep = capacity.saturating_sub(1);
@@ -158,7 +166,7 @@ pub(super) fn xp_card(
     let height = if lines == 0 {
         listing + 4.
     } else {
-        listing + lines as f32 * LINE + 8.
+        listing + lines as f32 * line_pitch + 8.
     };
     let card = p.rect(left, top, CARD_WIDTH, height);
     p.ui.painter().rect_filled(card, 2., INK);
@@ -174,7 +182,7 @@ pub(super) fn xp_card(
         true,
     );
     let level_text = format!("LEVEL {level}");
-    p.text(x, top + 36., 20., &level_text, PAPER, true);
+    p.text(x, top + 36. + g1, 20., &level_text, PAPER, true);
     if is_prestige(level) {
         let width =
             p.ui.painter()
@@ -186,19 +194,19 @@ pub(super) fn xp_card(
                 .size()
                 .x
                 / p.scale;
-        star(p, p.xy(x + width + 14., top + 48.), 8., ORANGE);
+        star(p, p.xy(x + width + 14., top + 48. + g1), 8., ORANGE);
     }
     let title = progress.title_name().map_or("No title yet", |name| name);
     right(
         p,
         left + CARD_WIDTH - 16.,
-        top + 40.,
+        top + 40. + g1,
         15.,
         title,
         MINT,
         false,
     );
-    let track = p.rect(x, top + 64., wide, 10.);
+    let track = p.rect(x, top + 64. + g2, wide, 10.);
     bar(
         p,
         track,
@@ -223,11 +231,11 @@ pub(super) fn xp_card(
             format!("Level {}", level + 1),
         )
     };
-    p.text(x, top + 78., 12., &left_note, PAPER, false);
+    p.text(x, top + 78. + g2, 12., &left_note, PAPER, false);
     right(
         p,
         left + CARD_WIDTH - 16.,
-        top + 78.,
+        top + 78. + g2,
         12.,
         &right_note,
         PAPER,
@@ -236,20 +244,27 @@ pub(super) fn xp_card(
 
     for (i, (label, value)) in items.iter().enumerate() {
         let column = (i % 2) as f32;
-        let y = top + 100. + (i / 2) as f32 * ROW;
+        let y = top + 100. + g3 + (i / 2) as f32 * row;
         let cx = x + column * 150.;
-        p.text(cx, y, 13., label, PAPER, false);
         let (text, ink) = if *value < 0 {
             (format!("−{}", -value), ORANGE)
         } else {
             (format!("+{value}"), MINT)
         };
+        // The label keeps short of its value at the menu text size.
+        let value_w =
+            p.ui.painter()
+                .layout_no_wrap(text.clone(), fonts::proportional(13. * p.scale), ink)
+                .size()
+                .x
+                / p.scale;
+        p.text_in((cx, y, 134. - value_w - 6.), 13., label, PAPER, false);
         right(p, cx + 134., y, 13., &text, ink, false);
     }
 
     let mut y = top + listing;
     for callout in &callouts {
-        let line = p.rect(left + 8., y - 1., CARD_WIDTH - 16., LINE - 2.);
+        let line = p.rect(left + 8., y - 1., CARD_WIDTH - 16., line_pitch - 2.);
         let (ink, display) = match callout.kind {
             CalloutKind::LevelUp => {
                 p.ui.painter().rect_filled(line, 2., ORANGE);
@@ -285,7 +300,7 @@ pub(super) fn xp_card(
                 false,
             );
         }
-        y += LINE;
+        y += line_pitch;
     }
     if hidden > 0 {
         p.text(x, y, 12., &format!("+{hidden} more"), PAPER, false);
@@ -460,9 +475,24 @@ pub(super) fn challenges_panel(
     .clicked()
 }
 
-/// Rows the Pause page's "This week" block takes, and its height.
-pub(super) const WEEK_ROW: f32 = 31.;
-pub(super) const WEEK_HEIGHT: f32 = 38. + 3. * WEEK_ROW + 4.;
+/// A row of the Pause page's "This week" block at the standard text size.
+const WEEK_ROW: f32 = 31.;
+
+/// Where the Pause page's "This week" rows start under its title, and their
+/// pitch: the standard layout, grown by the title's and the names' scaled
+/// line heights.
+fn week_rows(p: &Panel<'_>) -> (f32, f32) {
+    (
+        38. + p.line_grow(21., true),
+        WEEK_ROW + p.line_grow(14., false),
+    )
+}
+
+/// The height of the Pause page's "This week" block at the menu text size.
+pub(super) fn week_height(p: &Panel<'_>) -> f32 {
+    let (first, row) = week_rows(p);
+    first + 3. * row + 4.
+}
 
 /// Pause: the week's three challenges, compact, with their progress bars.
 /// `width` wide at (`left`, `top`).
@@ -475,7 +505,8 @@ pub(super) fn this_week(
     now: u64,
 ) {
     let views = settings.progress.challenges(now);
-    let panel = p.rect(left, top, width, WEEK_HEIGHT);
+    let panel = p.rect(left, top, width, week_height(p));
+    let (first, row) = week_rows(p);
     p.ui.painter()
         .rect_filled(panel, 2., Color32::from_rgba_unmultiplied(20, 30, 35, 240));
     let x = left + 16.;
@@ -491,20 +522,21 @@ pub(super) fn this_week(
     );
     let mut spoken = format!("This week's challenges, {} days left.", xp::days_left(now));
     for (i, view) in views.iter().enumerate() {
-        let y = top + 38. + i as f32 * WEEK_ROW;
+        let y = top + first + i as f32 * row;
         let ink = if view.done { MINT } else { PAPER };
         let count = if view.done {
             "DONE".to_owned()
         } else {
             format!("{} / {}", view.progress, view.def.goal)
         };
-        let font = FontId::proportional(14. * p.scale);
+        // The name at the menu text size, as its count is.
+        let font = fonts::proportional(14. * p.scale);
         let galley = fitted(
             p.ui.painter(),
             view.def.name,
             &font,
             ink,
-            (width - 32. - 70.) * p.scale,
+            (width - 32. - 70. * fonts::factor()) * p.scale,
         );
         p.ui.painter().galley(p.xy(x, y), galley, ink);
         right(
@@ -518,7 +550,7 @@ pub(super) fn this_week(
         );
         bar(
             p,
-            p.rect(x, y + 20., width - 32., 5.),
+            p.rect(x, y + row - 11., width - 32., 5.),
             view.progress as f32 / view.def.goal as f32,
             Color32::from_gray(84),
             ink,
@@ -535,27 +567,32 @@ pub(super) fn this_week(
 }
 
 /// The garage's Progress tab: the level bar, the ten titles and the one worn.
+/// Each line keeps a line height under the one above at the menu text size;
+/// the titles scroll in their room when that makes them taller than it.
 pub(super) fn garage_tab(p: &mut Panel<'_>, base: f32, settings: &mut Settings) {
     let progress = &settings.progress;
     let level = progress.level();
     let (_, into, span) = level_progress(progress.xp);
     p.text(28., base + 141., 22., "Progress", INK, true);
+    // Everything under the heading moves down by its growth, then by the
+    // note's and the "Titles" heading's.
+    let drop = p.line_grow(22., true);
     let level_text = format!("LEVEL {level}");
-    p.text(28., base + 168., 40., &level_text, INK, true);
+    p.text(28., base + 168. + drop, 40., &level_text, INK, true);
     if is_prestige(level) {
-        star(p, p.xy(190., base + 192.), 13., ORANGE);
-        p.text(210., base + 183., 14., "PRESTIGE", INK, true);
+        star(p, p.xy(190., base + 192. + drop), 13., ORANGE);
+        p.text(210., base + 183. + drop, 14., "PRESTIGE", INK, true);
     }
     right(
         p,
         425.,
-        base + 178.,
+        base + 178. + drop,
         22.,
         progress.title_name().unwrap_or("No title yet"),
         INK,
         true,
     );
-    let track = p.rect(28., base + 222., 397., 14.);
+    let track = p.rect(28., base + 222. + drop, 397., 14.);
     bar(
         p,
         track,
@@ -579,18 +616,18 @@ pub(super) fn garage_tab(p: &mut Panel<'_>, base: f32, settings: &mut Settings) 
             level + 1
         )
     };
-    p.text(28., base + 242., 14., &note, INK, false);
+    p.text(28., base + 242. + drop, 14., &note, INK, false);
     right(
         p,
         425.,
-        base + 242.,
+        base + 242. + drop,
         14.,
         &format!("{} XP in all", number(progress.xp)),
         INK,
         false,
     );
     p.accessible_label(
-        p.rect(28., base + 168., 397., 100.),
+        p.rect(28., base + 168. + drop, 397., 100.),
         egui::Id::new("progress summary"),
         &format!(
             "Rider level {level}. Title worn: {}. {note}. {} XP in all.",
@@ -598,7 +635,8 @@ pub(super) fn garage_tab(p: &mut Panel<'_>, base: f32, settings: &mut Settings) 
             progress.xp
         ),
     );
-    p.text(28., base + 270., 18., "Titles", INK, true);
+    let drop = drop + p.line_grow(14., false);
+    p.text(28., base + 270. + drop, 18., "Titles", INK, true);
     // The hint keeps right of the heading: a larger text size gives back
     // its growth to fit.
     let heading = p.line_galley(28., 18., "Titles", INK, true, None).size().x / p.scale;
@@ -610,81 +648,99 @@ pub(super) fn garage_tab(p: &mut Panel<'_>, base: f32, settings: &mut Settings) 
         false,
         Some((425. - 28. - heading - 10.) * p.scale),
     );
-    p.ui.painter()
-        .galley(p.xy(425., base + 274.) - vec2(hint.size().x, 0.), hint, INK);
+    p.ui.painter().galley(
+        p.xy(425., base + 274. + drop) - vec2(hint.size().x, 0.),
+        hint,
+        INK,
+    );
+    // Each card: its name, and under it its level or lock, a line below.
+    let top = base + 298. + drop + p.line_grow(18., true);
+    let under = 1. + p.line_below((17., true), (11., false));
+    let card = (under + p.line_h(11., false)).max(33.);
+    let pitch = card + 3.;
     let open = titles_open(level);
     let worn = progress.worn_title();
     let chosen = progress.title.map(usize::from);
-    for (i, name) in TITLES.iter().enumerate() {
-        let (column, row) = (i / 5, i % 5);
-        let (x, y) = (28. + column as f32 * 202., base + 298. + row as f32 * 36.);
-        let rect = p.rect(x, y, 195., 33.);
-        let id = egui::Id::new(("title", i));
-        let unlocked = i < open;
-        let on = worn == Some(i);
-        let mut fill = Color32::TRANSPARENT;
-        let mut ink = Color32::from_gray(120);
-        let mut clicked = false;
-        if unlocked {
-            let response = p.ui.interact(rect, id, egui::Sense::click());
-            let label = if on {
-                format!(
-                    "Title {name}, worn{}",
-                    if chosen == Some(i) {
-                        ""
+    let mut picked = None;
+    let room = (base + 478. - top).max(pitch);
+    scrolled(
+        p,
+        "garage titles",
+        (28., top, 397., room),
+        5. * pitch - 3.,
+        |p| {
+            for (i, name) in TITLES.iter().enumerate() {
+                let (column, row) = (i / 5, i % 5);
+                let (x, y) = (28. + column as f32 * 202., top + row as f32 * pitch);
+                let rect = p.rect(x, y, 195., card);
+                let id = egui::Id::new(("title", i));
+                let unlocked = i < open;
+                let on = worn == Some(i);
+                let mut fill = Color32::TRANSPARENT;
+                let mut ink = Color32::from_gray(120);
+                if unlocked {
+                    let response = p.ui.interact(rect, id, egui::Sense::click());
+                    let label = if on {
+                        format!(
+                            "Title {name}, worn{}",
+                            if chosen == Some(i) {
+                                ""
+                            } else {
+                                ", highest unlocked"
+                            }
+                        )
                     } else {
-                        ", highest unlocked"
+                        format!("Wear title {name}")
+                    };
+                    accessible_button(&response, &label);
+                    let lit = response.hovered() || response.has_focus();
+                    fill = if on {
+                        INK
+                    } else if lit {
+                        Color32::WHITE
+                    } else {
+                        Color32::from_rgb(221, 209, 182)
+                    };
+                    ink = if on { PAPER } else { INK };
+                    if response.clicked() {
+                        picked = Some(i);
                     }
-                )
-            } else {
-                format!("Wear title {name}")
-            };
-            accessible_button(&response, &label);
-            let lit = response.hovered() || response.has_focus();
-            fill = if on {
-                INK
-            } else if lit {
-                Color32::WHITE
-            } else {
-                Color32::from_rgb(221, 209, 182)
-            };
-            ink = if on { PAPER } else { INK };
-            clicked = response.clicked();
-        } else {
-            p.accessible_label(
-                rect,
-                id,
-                &format!("{name}, locked. Reach level {}.", title_level(i)),
-            );
-            p.ui.painter().rect_stroke(
-                rect,
-                2.,
-                Stroke::new(p.scale, Color32::from_gray(165)),
-                egui::StrokeKind::Inside,
-            );
-        }
-        if fill != Color32::TRANSPARENT {
-            p.ui.painter().rect_filled(rect, 2., fill);
-        }
-        p.text(x + 8., y + 1., 17., name, ink, true);
-        p.text(
-            x + 8.,
-            y + 19.,
-            11.,
-            &if unlocked {
-                if on {
-                    "Worn".to_owned()
                 } else {
-                    format!("Level {}", title_level(i))
+                    p.accessible_label(
+                        rect,
+                        id,
+                        &format!("{name}, locked. Reach level {}.", title_level(i)),
+                    );
+                    p.ui.painter().rect_stroke(
+                        rect,
+                        2.,
+                        Stroke::new(p.scale, Color32::from_gray(165)),
+                        egui::StrokeKind::Inside,
+                    );
                 }
-            } else {
-                format!("Locked  ·  level {}", title_level(i))
-            },
-            ink,
-            false,
-        );
-        if clicked {
-            settings.progress.choose_title(i);
-        }
+                if fill != Color32::TRANSPARENT {
+                    p.ui.painter().rect_filled(rect, 2., fill);
+                }
+                p.text_in((x + 8., y + 1., 179.), 17., name, ink, true);
+                p.text_in(
+                    (x + 8., y + under, 179.),
+                    11.,
+                    &if unlocked {
+                        if on {
+                            "Worn".to_owned()
+                        } else {
+                            format!("Level {}", title_level(i))
+                        }
+                    } else {
+                        format!("Locked  ·  level {}", title_level(i))
+                    },
+                    ink,
+                    false,
+                );
+            }
+        },
+    );
+    if let Some(i) = picked {
+        settings.progress.choose_title(i);
     }
 }
