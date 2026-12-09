@@ -3474,7 +3474,7 @@ dependencies = [
 
 [[package]]
 name = "peck-core"
-version = "0.9.60"
+version = "0.9.61"
 dependencies = [
  "bincode",
  "fray-session",
@@ -3486,7 +3486,7 @@ dependencies = [
 
 [[package]]
 name = "peck-session"
-version = "0.9.60"
+version = "0.9.61"
 dependencies = [
  "bincode",
  "ctrlc",
@@ -3504,7 +3504,7 @@ dependencies = [
 
 [[package]]
 name = "pecking-order"
-version = "0.9.60"
+version = "0.9.61"
 dependencies = [
  "attohttpc",
  "base64 0.22.1",
