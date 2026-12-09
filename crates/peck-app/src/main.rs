@@ -5016,12 +5016,20 @@ impl GameApp {
             scene.view_shift = staged.as_ref().map_or(0., |shot| shot.shift * pan);
         }
         // Split-screen: each local player gets a part of the window while riding.
-        // A rider who joined mid-match has a part too, saying when they ride.
+        // A couch rider who joined an arena match under way has none till the
+        // next: player 1 keeps the window, with a chip saying who waits.
         let waiting = couch_waiting_in(&self.link, self.mode, &self.guests);
+        let seated: Vec<bool> = (2..2 + self.guests.len())
+            .map(|n| !waiting.contains(&n))
+            .collect();
         let guest_frames: Vec<Option<Snapshot>> = self
             .guests
             .iter()
-            .map(|g| {
+            .zip(&seated)
+            .map(|(g, &seated)| {
+                if !seated {
+                    return None;
+                }
                 let mut frame = g.frame()?;
                 // A couch rider on a course sees their own lane of it.
                 if let (Some(rider), Some(Link::Local(o))) = (g.local_id(), &self.link) {
@@ -5037,11 +5045,11 @@ impl GameApp {
             && staged.is_none()
             && venue.is_none()
             && couch_live
-            && (guest_frames.iter().any(Option::is_some) || !waiting.is_empty());
+            && guest_frames.iter().any(Option::is_some);
         let parts = if split {
-            ui::split_parts(1 + self.guests.len())
+            ui::split_parts(1 + seated.iter().filter(|&&s| s).count())
         } else {
-            vec![[0., 0., 1., 1.]]
+            vec![ui::FULL_PART]
         };
         d.viewport = parts[0];
         if draw_world && let Some(shot) = &staged {
@@ -5108,7 +5116,13 @@ impl GameApp {
         if split {
             d.draw_view();
             let wide = self.settings.ride_camera == ui::RideCamera::Wide;
-            for ((g, f), part) in self.guests.iter_mut().zip(&guest_frames).zip(&parts[1..]) {
+            let riding = self
+                .guests
+                .iter_mut()
+                .zip(&guest_frames)
+                .zip(&seated)
+                .filter_map(|(g, &seated)| seated.then_some(g));
+            for ((g, f), part) in riding.zip(&parts[1..]) {
                 let (Some(f), Some(scene)) = (f, &mut d.scene) else {
                     continue;
                 };
@@ -5237,9 +5251,9 @@ impl GameApp {
                 .iter_mut()
                 .zip(guest_frames)
                 .enumerate()
+                .filter(|(i, _)| seated[*i])
                 .map(|(i, (g, frame))| ui::GuestHud {
                     number: i + 2,
-                    waiting: waiting.contains(&(i + 2)),
                     wall_wedged: g.wall_wedged(
                         frame.as_ref().filter(|_| page == Page::Play),
                         grid_ticks == 0,
@@ -5272,14 +5286,19 @@ impl GameApp {
         } else {
             Vec::new()
         };
-        // Player 1's word on a rider who joined mid-match, for a few seconds.
-        let couch_note = self
-            .couch_note
-            .map(|at| at.elapsed().as_secs_f32())
-            .filter(|_| split && self.page == Page::Play && !waiting.is_empty())
-            .and_then(|age| {
-                let fade = ui::couch_note_fade(age, self.settings.accessibility.reduce_motion)?;
-                Some((ui::couch_note_line(&waiting), fade))
+        // Player 1's word on a rider who joined mid-match, for a few seconds,
+        // then a smaller chip until the next match seats them.
+        let couch_note =
+            (couch_live && self.page == Page::Play && !waiting.is_empty()).then(|| {
+                self.couch_note
+                    .map(|at| at.elapsed().as_secs_f32())
+                    .and_then(|age| {
+                        ui::couch_note_fade(age, self.settings.accessibility.reduce_motion)
+                    })
+                    .map_or(
+                        (ui::couch_chip_line(&waiting), ui::COUCH_CHIP_SIZE, 1.),
+                        |fade| (ui::couch_note_line(&waiting), ui::COUCH_NOTE_SIZE, fade),
+                    )
             });
         let lobby_players =
             (self.page == Page::Waiting && self.lan_door.is_some()).then(|| 1 + self.guests.len());
@@ -5470,17 +5489,17 @@ impl GameApp {
             );
             if split {
                 ui::paint_guests(u, &parts, &guest_huds, large_hud);
-                if let Some((line, fade)) = &couch_note {
-                    ui::paint_couch_note(u, parts[0], line, large_hud, *fade);
-                }
+            }
+            if let Some((line, size, fade)) = &couch_note {
+                ui::paint_couch_note(u, parts[0], line, *size, large_hud, *fade);
             }
             if let Some(players) = lobby_players {
                 ui::paint_split_hint(u, players);
             }
-            // A guest's controls sheet, in their part (in the lobby, the
-            // part they will ride in).
+            // A guest's controls sheet, in their part (in the lobby, or
+            // waiting for the next match, the part they will ride in).
             if self.guest_sheets.iter().any(Option::is_some) {
-                let sheet_parts = ui::split_parts(1 + self.guests.len());
+                let sheet_parts = ui::sheet_parts(self.guests.len(), &waiting);
                 ui::paint_guest_sheets(u, &sheet_parts, &mut self.guest_sheets, &mut self.settings);
             }
         });
@@ -6471,10 +6490,19 @@ fn run_desktop() -> Result<()> {
         // replays go first, never the movement course's best lap.
         let best_lap = app.settings.best_lap_recording.clone();
         let records = data_dir().join("records");
+        // Only the game holding the data folder sweeps empty recordings:
+        // another game open on it may be writing one.
+        let sole = first_instance();
         let _ = std::thread::Builder::new()
             .name("replay-trim".into())
             .spawn(move || {
                 let keep: Vec<&str> = best_lap.iter().map(String::as_str).collect();
+                if sole {
+                    let swept = replay_files::sweep_empty(&records, &keep);
+                    if swept > 0 {
+                        crate::diag!("replays: removed {swept} empty recordings");
+                    }
+                }
                 let removed = replay_files::trim(&records, &keep);
                 if removed > 0 {
                     crate::diag!("replays: trimmed {removed} old replays");

@@ -11,7 +11,7 @@ use serde::{Deserialize, Serialize};
 use std::{
     fs,
     path::{Path, PathBuf},
-    time::{SystemTime, UNIX_EPOCH},
+    time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
 /// The library keeps at most this many recordings…
@@ -194,6 +194,61 @@ pub fn remove_unreadable(folder: &Path, unreadable: &Unreadable) -> usize {
         .iter()
         .filter(|path| path.parent() == Some(folder) && !readable(path))
         .filter(|path| delete_recording(path).is_ok())
+        .count()
+}
+
+/// How old a recording with no header must be before the start-up sweep
+/// removes it: a match just started may not have flushed its first bytes.
+pub const EMPTY_AFTER: Duration = Duration::from_secs(10 * 60);
+
+/// Whether `recording` never got its header: empty (a session killed
+/// before its first write reached the disk), cut short of the 8-byte
+/// magic, or not starting with a recording's "PECKRE".
+fn headerless(recording: &Path) -> bool {
+    use std::io::Read;
+    let Ok(file) = fs::File::open(recording) else {
+        return false;
+    };
+    let mut magic = Vec::with_capacity(8);
+    if file.take(8).read_to_end(&mut magic).is_err() {
+        return false;
+    }
+    magic.len() < 8 || !magic.starts_with(b"PECKRE")
+}
+
+/// The start-up sweep: remove the recordings in `folder` that never got a
+/// header ([`headerless`]) and were last written over [`EMPTY_AFTER`] ago.
+/// Never one with a card beside it (a kept one's star lives there), nor
+/// one named in `keep`. Run it only while this game holds the data
+/// folder's instance lock, so no other game is writing here. Returns how
+/// many went.
+pub fn sweep_empty(folder: &Path, keep: &[&str]) -> usize {
+    sweep_empty_at(folder, keep, SystemTime::now(), EMPTY_AFTER)
+}
+
+pub fn sweep_empty_at(folder: &Path, keep: &[&str], now: SystemTime, after: Duration) -> usize {
+    let Ok(entries) = fs::read_dir(folder) else {
+        return 0;
+    };
+    entries
+        .flatten()
+        .filter(|entry| {
+            let path = entry.path();
+            // Not following links: only a regular file of its own.
+            let regular = entry.metadata().ok().filter(fs::Metadata::is_file);
+            path.extension().is_some_and(|ext| ext == "peck")
+                && path
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .is_some_and(|n| !keep.contains(&n))
+                && !sidecar(&path).exists()
+                && regular
+                    .and_then(|m| m.modified().ok())
+                    .and_then(|at| now.duration_since(at).ok())
+                    .is_some_and(|age| age >= after)
+                && headerless(&path)
+        })
+        .filter(|entry| fs::remove_file(entry.path()).is_ok())
         .count()
 }
 
@@ -521,6 +576,63 @@ mod tests {
         fs::write(dir.join("elsewhere.peck"), b"x").unwrap();
         assert_eq!(remove_unreadable(&records, &stale), 0);
         assert!(good.exists() && dir.join("elsewhere.peck").exists());
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// Round 20: killed sessions leave empty recordings. The start-up
+    /// sweep removes old ones with no header, and keeps fresh ones (a match
+    /// may be about to write), starred and card-backed ones, named ones,
+    /// real recordings however old, and anything not a recording.
+    #[test]
+    fn the_sweep_removes_old_empty_recordings_only() {
+        let dir = folder("sweep");
+        let records = dir.join("records");
+        let now = SystemTime::now();
+        let hour = 3600;
+        let ago = now.duration_since(UNIX_EPOCH).unwrap().as_secs() - hour;
+        let empty = |name: &str, bytes: &[u8], old: bool| {
+            let path = records.join(name);
+            fs::write(&path, bytes).unwrap();
+            if old {
+                aged(&path, ago);
+            }
+            path
+        };
+        let gone = [
+            empty("match-empty.peck", b"", true),
+            empty("match-short.peck", b"PECK", true),
+            empty("match-junk.peck", b"not a recording at all", true),
+        ];
+        let fresh = empty("match-fresh.peck", b"", false);
+        let starred = empty("match-starred.peck", b"", true);
+        fs::write(sidecar(&starred), br#"{"starred":true}"#).unwrap();
+        let carded = empty("match-carded.peck", b"", true);
+        fs::write(sidecar(&carded), b"{}").unwrap();
+        let named = empty("match-best-lap.peck", b"", true);
+        let other = empty("notes.txt", b"", true);
+        let real = record(&dir, "match-real.peck", Rules::default(), 10);
+        aged(&real, ago);
+        assert_eq!(
+            sweep_empty_at(&records, &["match-best-lap.peck"], now, EMPTY_AFTER),
+            3
+        );
+        for path in &gone {
+            assert!(!path.exists(), "{path:?} stayed");
+        }
+        for path in [&fresh, &starred, &carded, &named, &other, &real] {
+            assert!(path.exists(), "{path:?} went");
+        }
+        assert!(sidecar(&starred).exists() && sidecar(&carded).exists());
+        assert!(readable(&real));
+        // Once the fresh one is old too, it goes; a second sweep finds
+        // nothing more.
+        let later = now + EMPTY_AFTER + Duration::from_secs(1);
+        assert_eq!(
+            sweep_empty_at(&records, &["match-best-lap.peck"], later, EMPTY_AFTER),
+            1
+        );
+        assert!(!fresh.exists());
+        assert_eq!(sweep_empty(&records, &["match-best-lap.peck"]), 0);
         fs::remove_dir_all(dir).unwrap();
     }
 

@@ -32,12 +32,13 @@ pub struct GuestHud {
     pub calm: bool,
     /// Reduce motion: the frag word fades in place, with no pop.
     pub still: bool,
-    /// Joined an arena match under way: rides from the next one.
-    pub waiting: bool,
 }
 
 /// How long player 1's part says a couch rider joins the next match.
 pub const COUCH_NOTE_SECONDS: f32 = 8.;
+/// The couch note's text size, and the smaller chip's that follows it.
+pub const COUCH_NOTE_SIZE: f32 = 15.;
+pub const COUCH_CHIP_SIZE: f32 = 13.;
 
 /// Player 1's word on the couch riders `waiting` (their numbers) for the
 /// next match. ">" as on the menu buttons: the HUD font has no arrow.
@@ -51,6 +52,16 @@ pub fn couch_note_line(waiting: &[usize]) -> String {
                 names.join(" and ")
             )
         }
+    }
+}
+
+/// Player 1's chip on the couch riders `waiting` (their numbers), kept up
+/// after the note until the next match: they have no part till then.
+pub fn couch_chip_line(waiting: &[usize]) -> String {
+    let names: Vec<String> = waiting.iter().map(|n| format!("P{n}")).collect();
+    match waiting {
+        [_] => format!("{} waiting  ·  joins next match", names[0]),
+        _ => format!("{} waiting  ·  join next match", names.join(" and ")),
     }
 }
 
@@ -68,14 +79,27 @@ pub fn couch_note_fade(age: f32, reduce_motion: bool) -> Option<f32> {
     })
 }
 
-/// Player 1's note, `line`, in their `part` of the window: top centre,
-/// stepped below the HUD's panels and cards (and a notification chip).
-pub fn paint_couch_note(ui: &mut Ui, part: [f32; 4], line: &str, large: bool, fade: f32) {
+/// Player 1's note, `line`, in their `part` of the window (all of it while
+/// couch riders only wait), `size` points at most: top centre, stepped
+/// below the HUD's panels and cards (and a notification chip).
+pub fn paint_couch_note(
+    ui: &mut Ui,
+    part: [f32; 4],
+    line: &str,
+    size: f32,
+    large: bool,
+    fade: f32,
+) {
     let rect = part_rect(ui.max_rect(), part);
-    let scale = split_hud_scale(rect.size(), large);
+    // The whole window takes the riding HUD's own scale.
+    let scale = if part == FULL_PART {
+        base_interface_scale(rect.size(), large)
+    } else {
+        split_hud_scale(rect.size(), large)
+    };
     let painter = ui.painter_at(rect);
     let room = rect.width() - 40. * scale;
-    let mut size = 15.;
+    let mut size = size;
     let galley = loop {
         let galley =
             painter.layout_no_wrap(line.to_owned(), FontId::proportional(size * scale), PAPER);
@@ -148,6 +172,32 @@ pub fn paint_couch_note(ui: &mut Ui, part: [f32; 4], line: &str, large: bool, fa
     painter.galley(at, galley, PAPER.gamma_multiply(fade));
     #[cfg(test)]
     ctx.data_mut(|d| d.insert_temp(egui::Id::new("couch note"), plate));
+}
+
+/// The whole window as a part.
+pub const FULL_PART: [f32; 4] = [0., 0., 1., 1.];
+
+/// Where each couch guest's controls sheet draws, by slot (index 0 is
+/// player 1's part, unused): a riding guest's over their own part; a
+/// guest `waiting` for the next match (their numbers), who has no part
+/// while player 1 rides full screen, over the part they take next match.
+/// Not centred: there it would cover player 1's reticle, and the parts
+/// next match never overlap each other.
+pub fn sheet_parts(guests: usize, waiting: &[usize]) -> Vec<[f32; 4]> {
+    let riding = (2..2 + guests).filter(|n| !waiting.contains(n)).count();
+    let now = split_parts(1 + riding);
+    let next = split_parts(1 + guests);
+    let mut out = vec![now[0]];
+    let mut seat = 0;
+    for n in 2..2 + guests {
+        if waiting.contains(&n) {
+            out.push(next[n - 1]);
+        } else {
+            seat += 1;
+            out.push(now[seat]);
+        }
+    }
+    out
 }
 
 /// The parts of the window for `players` local players, as x, y, width and
@@ -747,7 +797,8 @@ fn guest_panels(p: &Panel<'_>, rect: Rect, hud: &GuestHud) {
 #[cfg(test)]
 thread_local! {
     /// Player 1's couch note for a test page drawn in a split part.
-    pub(super) static TEST_COUCH_NOTE: std::cell::RefCell<Option<String>> =
+    /// Its line and size; over the whole window with no split part.
+    pub(super) static TEST_COUCH_NOTE: std::cell::RefCell<Option<(String, f32)>> =
         const { std::cell::RefCell::new(None) };
 }
 
@@ -755,15 +806,17 @@ thread_local! {
 /// desktop draws it after the page.
 #[cfg(test)]
 pub(super) fn test_couch_note(ui: &mut Ui, large: bool) {
-    let line = TEST_COUCH_NOTE.with(|n| n.borrow().clone());
-    if let (Some(line), Some(part)) = (line, TEST_SPLIT_PART.with(std::cell::Cell::get)) {
-        paint_couch_note(ui, part, &line, large, 1.);
+    if let Some((line, size)) = TEST_COUCH_NOTE.with(|n| n.borrow().clone()) {
+        let part = TEST_SPLIT_PART
+            .with(std::cell::Cell::get)
+            .unwrap_or(FULL_PART);
+        paint_couch_note(ui, part, &line, size, large, 1.);
     }
 }
 
-/// A guest's part before their rider is in the game: joining a room, or
-/// joined mid-match and riding from the next. Start opens their controls
-/// sheet either way.
+/// A guest's part before their rider is in the game, joining a room.
+/// Start opens their controls sheet. (A couch rider who joined an arena
+/// match under way has no part till the next: player 1's chip says so.)
 fn waiting_plate(painter: &egui::Painter, rect: Rect, hud: &GuestHud, scale: f32) {
     painter.rect_filled(rect, 0., INK);
     let room = rect.width() - 32. * scale;
@@ -776,11 +829,7 @@ fn waiting_plate(painter: &egui::Painter, rect: Rect, hud: &GuestHud, scale: f32
         }
         size -= 1.;
     };
-    let headline = if hud.waiting {
-        format!("Player {} is in  ·  rides from the next match", hud.number)
-    } else {
-        format!("Player {} joining…", hud.number)
-    };
+    let headline = format!("Player {} joining…", hud.number);
     let top = fit(headline, 26., PAPER);
     let hint = fit("Start: your controls".to_owned(), 16., MINT);
     let gap = 10. * scale;
@@ -956,10 +1005,11 @@ mod tests {
         out
     }
 
-    /// Round 19: player 1's note on a couch rider waiting for the next
-    /// match sits in their part, on no other text of the riding HUD (nor a
-    /// challenge chip), at every text size, with and without Larger match
-    /// HUD, in two and four player splits.
+    /// Round 19, then 20: player 1's note on a couch rider waiting for the
+    /// next match, and the chip that follows it, sit in their part (the
+    /// whole window while every guest waits), on no other text of the
+    /// riding HUD (nor a challenge chip), at every text size, with and
+    /// without Larger match HUD, alone and in two and four player splits.
     #[test]
     fn player_ones_couch_note_lies_clear_of_the_hud() {
         let line = couch_note_line(&[2]);
@@ -971,65 +1021,108 @@ mod tests {
             couch_note_line(&[2, 3]),
             "Players 2 and 3 join next match  ·  Pause > Restart to start now"
         );
+        let chip = couch_chip_line(&[2]);
+        assert_eq!(chip, "P2 waiting  ·  joins next match");
+        assert_eq!(
+            couch_chip_line(&[3, 4]),
+            "P3 and P4 waiting  ·  join next match"
+        );
         let mut s = Settings::default();
-        for (window, players) in [((1280., 720.), 2), ((1080., 648.), 2), ((1280., 720.), 4)] {
+        for (window, players) in [
+            ((1280., 720.), 1),
+            ((1080., 648.), 1),
+            ((800., 600.), 1),
+            ((1280., 720.), 2),
+            ((1080., 648.), 2),
+            ((1280., 720.), 4),
+        ] {
             for text in [
                 TextSize::Standard,
                 TextSize::Large,
                 TextSize::Largest,
                 TextSize::Huge,
             ] {
-                for (large, chip) in [(false, false), (true, false), (false, true)] {
-                    s.accessibility.text_size = text;
-                    s.accessibility.large_hud = large;
-                    let part = split_parts(players)[0];
-                    let full = Rect::from_min_size(Pos2::ZERO, vec2(window.0, window.1));
-                    let rect = part_rect(full, part);
-                    TEST_SPLIT_PART.with(|p| p.set(Some(part)));
-                    TEST_COUCH_NOTE.with(|n| *n.borrow_mut() = Some(line.clone()));
-                    TEST_CHALLENGE.with(|c| {
-                        *c.borrow_mut() =
-                            chip.then(|| ("Take Revenge twice  ·  1 of 2".to_owned(), 1.))
-                    });
-                    let drawn = crate::ui::hud_audit::draw_sized(&s, window);
-                    TEST_SPLIT_PART.with(|p| p.set(None));
-                    TEST_COUCH_NOTE.with(|n| *n.borrow_mut() = None);
-                    TEST_CHALLENGE.with(|c| *c.borrow_mut() = None);
-                    let texts = inks(&drawn.shapes);
-                    let case = format!("{window:?} {players} {text:?} large {large} chip {chip}");
-                    let (_, note) = texts
-                        .iter()
-                        .find(|(t, _)| *t == line)
-                        .unwrap_or_else(|| panic!("{case}: no note"));
-                    assert!(
-                        rect.contains_rect(*note),
-                        "{case}: {note:?} out of {rect:?}"
-                    );
-                    for (other, ink) in texts.iter().filter(|(t, _)| *t != line) {
-                        let both = note.intersect(*ink);
-                        assert!(
-                            !(both.is_positive() && both.area() > 1.),
-                            "{case}: the note is on \"{other}\""
+                for (large, challenge) in [(false, false), (true, false), (false, true)] {
+                    for (line, size) in [
+                        (line.clone(), COUCH_NOTE_SIZE),
+                        (chip.clone(), COUCH_CHIP_SIZE),
+                    ] {
+                        s.accessibility.text_size = text;
+                        s.accessibility.large_hud = large;
+                        let part = split_parts(players)[0];
+                        let full = Rect::from_min_size(Pos2::ZERO, vec2(window.0, window.1));
+                        let rect = part_rect(full, part);
+                        TEST_SPLIT_PART.with(|p| p.set((players > 1).then_some(part)));
+                        TEST_COUCH_NOTE.with(|n| *n.borrow_mut() = Some((line.clone(), size)));
+                        TEST_CHALLENGE.with(|c| {
+                            *c.borrow_mut() =
+                                challenge.then(|| ("Take Revenge twice  ·  1 of 2".to_owned(), 1.))
+                        });
+                        let drawn = crate::ui::hud_audit::draw_sized(&s, window);
+                        TEST_SPLIT_PART.with(|p| p.set(None));
+                        TEST_COUCH_NOTE.with(|n| *n.borrow_mut() = None);
+                        TEST_CHALLENGE.with(|c| *c.borrow_mut() = None);
+                        let texts = inks(&drawn.shapes);
+                        let case = format!(
+                            "{window:?} {players} {text:?} large {large} challenge {challenge} {line}"
                         );
+                        let (_, note) = texts
+                            .iter()
+                            .find(|(t, _)| *t == line)
+                            .unwrap_or_else(|| panic!("{case}: no note"));
+                        assert!(
+                            rect.contains_rect(*note),
+                            "{case}: {note:?} out of {rect:?}"
+                        );
+                        for (other, ink) in texts.iter().filter(|(t, _)| *t != line) {
+                            let both = note.intersect(*ink);
+                            assert!(
+                                !(both.is_positive() && both.area() > 1.),
+                                "{case}: the note is on \"{other}\""
+                            );
+                        }
                     }
                 }
             }
         }
     }
 
-    /// Round 19: a guest's part before they ride: joining, or in and
-    /// riding from the next match. Both say Start opens their controls,
-    /// on lines that fit the part and keep off each other.
+    /// Round 20: a guest waiting for the next match has no part while
+    /// player 1 rides; their controls sheet draws where they ride next.
+    /// A riding guest's sheet stays on their own part.
     #[test]
-    fn a_waiting_guest_part_says_when_they_ride_and_how_to_open_controls() {
+    fn a_waiting_guests_sheet_draws_where_they_ride_next() {
+        // Player 2 waits alone: player 1 keeps the window, P2's sheet
+        // takes the lower half, clear of player 1's reticle.
+        assert_eq!(sheet_parts(1, &[2]), vec![FULL_PART, [0., 0.5, 1., 0.5]]);
+        // Nobody waits: the parts as split-screen draws them.
+        assert_eq!(sheet_parts(1, &[]), split_parts(2));
+        assert_eq!(sheet_parts(3, &[]), split_parts(4));
+        // P2 rides, P3 waits: P2 keeps the lower half, P3's sheet takes
+        // their quarter of next match.
+        assert_eq!(
+            sheet_parts(2, &[3]),
+            vec![[0., 0., 1., 0.5], [0., 0.5, 1., 0.5], [0., 0.5, 0.5, 0.5]]
+        );
+        // Two waiting: their sheets never overlap.
+        let both = sheet_parts(2, &[2, 3]);
+        assert_eq!(both[0], FULL_PART);
+        let rect = |[x, y, w, h]: [f32; 4]| Rect::from_min_size(pos2(x, y), vec2(w, h));
+        assert!(!rect(both[1]).intersects(rect(both[2]).shrink(0.001)));
+    }
+
+    /// Round 19: a guest's part before they ride, joining a room, says
+    /// Start opens their controls, on lines that fit the part and keep off
+    /// each other. (A couch rider waiting for the next match has no part.)
+    #[test]
+    fn a_joining_guest_part_says_how_to_open_controls() {
         let ctx = egui::Context::default();
         for size in [(540., 324.), (640., 360.), (1280., 360.)] {
-            for waiting in [true, false] {
+            {
                 let part = Rect::from_min_size(pos2(0., size.1), vec2(size.0, size.1));
                 let screen = Rect::from_min_size(Pos2::ZERO, vec2(size.0, size.1 * 2.));
                 let hud = GuestHud {
                     number: 2,
-                    waiting,
                     ..Default::default()
                 };
                 let scale = split_hud_scale(part.size(), false);
@@ -1042,11 +1135,7 @@ mod tests {
                 );
                 let texts = inks(&out.shapes);
                 let said: Vec<&str> = texts.iter().map(|(t, _)| t.as_str()).collect();
-                let headline = if waiting {
-                    "Player 2 is in  ·  rides from the next match"
-                } else {
-                    "Player 2 joining…"
-                };
+                let headline = "Player 2 joining…";
                 assert_eq!(said, [headline, "Start: your controls"], "{size:?}");
                 let (a, b) = (texts[0].1, texts[1].1);
                 assert!(part.contains_rect(a) && part.contains_rect(b), "{size:?}");

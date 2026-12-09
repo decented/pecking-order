@@ -33,8 +33,9 @@ mod split_hud;
 pub use guest_sheet::{GuestSheet, paint_guest_sheets};
 pub use notify::{AUDIO_SECONDS, SystemNotices};
 pub use split_hud::{
-    GuestHud, couch_note_fade, couch_note_line, paint_couch_note, paint_guests, paint_in,
-    paint_split_hint, split_parts,
+    COUCH_CHIP_SIZE, COUCH_NOTE_SIZE, FULL_PART, GuestHud, couch_chip_line, couch_note_fade,
+    couch_note_line, paint_couch_note, paint_guests, paint_in, paint_split_hint, sheet_parts,
+    split_parts,
 };
 mod service;
 mod stats;
