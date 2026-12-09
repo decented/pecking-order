@@ -318,7 +318,7 @@ pub(super) fn garage_menu(
             shelf.page = (shelf.page + 1) % pages;
         }
         if let Some(credit) = option_env!("PECK_COUNCIL_CREDIT") {
-            p.text(28., base + 475., 12., credit, INK, false);
+            p.text_in((28., base + 475., 397.), 12., credit, INK, false);
         }
     } else if shelf.kit {
         for (j, (label, choices, selected)) in [
