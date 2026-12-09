@@ -425,6 +425,8 @@ struct GameApp {
     rumble: rumble::Watch,
     /// Extra local players (split-screen), each a guest in the LAN room.
     guests: Vec<guest::Guest>,
+    /// Each couch guest's controls sheet, by slot, while open.
+    guest_sheets: [Option<ui::GuestSheet>; MAX_GUESTS],
     /// How this window reached its LAN room, so extra players can follow.
     lan_door: Option<guest::Door>,
     /// The room this window last joined as a guest, and the key it used.
@@ -647,6 +649,7 @@ impl GameApp {
             held_forward: false,
             rumble: Default::default(),
             guests: Vec::new(),
+            guest_sheets: Default::default(),
             lan_door: None,
             last_room: None,
             rejoin: None,
@@ -2918,19 +2921,34 @@ impl GameApp {
             join.push(id);
             pad.buttons.clear();
         }
+        for sheet in self.guest_sheets.iter_mut().skip(self.guests.len()) {
+            *sheet = None;
+        }
         for other in &pad.others {
             let pressed = |button| other.buttons.iter().any(|&(b, p)| b == button && p);
-            match self.guests.iter_mut().find(|g| g.pad == Some(other.id)) {
-                Some(guest) => {
+            let slot = self.guests.iter().position(|g| g.pad == Some(other.id));
+            match slot.map(|slot| (slot, &mut self.guests[slot])) {
+                // The guest's own controls sheet has their pad: Start opens it.
+                Some((slot, guest))
+                    if self.guest_sheets[slot].is_some() || pressed(Button::Start) =>
+                {
+                    let p1 = self.settings.pad_controls();
+                    let mine = &mut self.settings.guest_controls[slot];
+                    let fresh = self.guest_sheets[slot].is_none();
+                    let sheet = self.guest_sheets[slot].get_or_insert_with(|| {
+                        guest.release_pad();
+                        ui::GuestSheet::open()
+                    });
+                    // The Start that opened it doesn't also close it.
+                    if !fresh && !sheet.pad(&other.buttons, other.drive, mine, &p1) {
+                        self.guest_sheets[slot] = None;
+                    }
+                }
+                Some((slot, guest)) => {
                     if (lobby || (couch && self.page == Page::Pause)) && pressed(Button::East) {
                         leave.push(other.id);
                     } else {
-                        guest.read_pad(
-                            other,
-                            &self.settings.controller_bindings,
-                            practice,
-                            self.settings.accessibility.latches(),
-                        );
+                        guest.read_pad(other, self.settings.guest_pad(slot), practice);
                     }
                 }
                 None if (lobby || couch) && pressed(Button::North) => join.push(other.id),
@@ -3949,9 +3967,8 @@ impl GameApp {
             }
             let riding = self.riding_input();
             if riding && self.pad_look != glam::Vec2::ZERO {
-                let sensitivity = self.settings.controller_sensitivity;
-                let pitch_direction = if self.settings.invert_y { -1. } else { 1. };
-                let assist = self.settings.aim_assist;
+                let pad = self.settings.pad_controls();
+                let assist = pad.aim_assist;
                 let targets = self
                     .view()
                     .filter(|_| assist)
@@ -3961,14 +3978,11 @@ impl GameApp {
                     })
                     .unwrap_or_default();
                 let (mut yaw, mut pitch) = (self.yaw, self.pitch);
-                self.aim_assist.step(
+                pad.aim(
+                    &mut self.aim_assist,
                     self.pad_look,
-                    &mut yaw,
-                    &mut pitch,
+                    (&mut yaw, &mut pitch),
                     &targets,
-                    sensitivity,
-                    pitch_direction,
-                    assist,
                     DT,
                 );
                 (self.yaw, self.pitch) = (yaw, pitch);
@@ -4046,7 +4060,7 @@ impl GameApp {
                     };
                     // Couch riders' inputs go into the same step.
                     let qa = std::env::var_os("PECK_QA_GALLERY").is_some();
-                    for g in &mut self.guests {
+                    for (slot, g) in self.guests.iter_mut().enumerate() {
                         let Some(rider) = g.local_id() else {
                             continue;
                         };
@@ -4069,7 +4083,7 @@ impl GameApp {
                             );
                             g.send(input);
                         } else {
-                            g.tick(&self.settings, true, DT);
+                            g.tick(self.settings.guest_pad(slot), true, DT);
                         }
                         for bytes in g.take_outbox() {
                             o.queue(rider, bytes);
@@ -4180,8 +4194,8 @@ impl GameApp {
                     client.step(i);
                     // Player 1's pause menu or a lost window focus doesn't stop the others.
                     let guests_riding = matches!(self.page, Page::Play | Page::Pause);
-                    for g in &mut self.guests {
-                        g.tick(&self.settings, guests_riding, DT);
+                    for (slot, g) in self.guests.iter_mut().enumerate() {
+                        g.tick(self.settings.guest_pad(slot), guests_riding, DT);
                     }
                     if let Some(weapon) = client.view.take_fired_weapon()
                         && riding
@@ -4406,6 +4420,13 @@ impl GameApp {
             && let Err(e) = self.qa_couch_guest()
         {
             self.status = e.to_string();
+        }
+        // QA: PECK_QA_GUEST_SHEET=1 keeps player 2's controls sheet open.
+        if std::env::var_os("PECK_QA_GUEST_SHEET").is_some()
+            && !self.guests.is_empty()
+            && self.guest_sheets[0].is_none()
+        {
+            self.guest_sheets[0] = Some(ui::GuestSheet::open());
         }
         let notice_age = self.notify();
         let living = self.living_backdrop();
@@ -5060,7 +5081,7 @@ impl GameApp {
                 .map(|(i, (g, frame))| ui::GuestHud {
                     number: i + 2,
                     frame,
-                    use_key: self.settings.controller_bindings.label(6).unwrap_or("Use"),
+                    use_key: self.settings.guest_pad(i).bindings.label(6).unwrap_or("Use"),
                     cruise: g.cruising(),
                     scores: g
                         .client()
@@ -5263,6 +5284,12 @@ impl GameApp {
             }
             if let Some(players) = lobby_players {
                 ui::paint_split_hint(u, players);
+            }
+            // A guest's controls sheet, in their part (in the lobby, the
+            // part they will ride in).
+            if self.guest_sheets.iter().any(Option::is_some) {
+                let sheet_parts = ui::split_parts(1 + self.guests.len());
+                ui::paint_guest_sheets(u, &sheet_parts, &mut self.guest_sheets, &mut self.settings);
             }
         });
         // The pad keyboard's Paste: the clipboard goes into the field next frame.

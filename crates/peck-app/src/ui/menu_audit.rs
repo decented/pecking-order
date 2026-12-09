@@ -125,6 +125,12 @@ fn draw(page: &mut Fixture, (w, h): (f32, f32)) -> Drawn {
     version_help(&page.name);
     TEST_PAD.with(|pad| pad.set(page.pad));
     TEST_MONITORS.with(|m| *m.borrow_mut() = page.monitors.clone());
+    TEST_GUEST_SHEET.with(|s| {
+        *s.borrow_mut() = page
+            .name
+            .starts_with("guest-controls")
+            .then(guest_sheet::tests::audit_sheet)
+    });
     let blank = ctx.load_texture(
         "blank",
         egui::ColorImage::new([1, 1], vec![INK]),
@@ -142,6 +148,7 @@ fn draw(page: &mut Fixture, (w, h): (f32, f32)) -> Drawn {
     version_help("");
     TEST_PAD.with(|pad| pad.set(Default::default()));
     TEST_MONITORS.with(|m| m.borrow_mut().clear());
+    TEST_GUEST_SHEET.with(|s| *s.borrow_mut() = None);
     TEST_REPLAYS.with(|r| *r.borrow_mut() = Default::default());
     let mut texts = Vec::new();
     for clipped in &out.shapes {
@@ -618,11 +625,16 @@ fn faults(drawn: &Drawn, screen: Rect) -> Vec<String> {
 
 /// Every fault on every page at every size and menu text size.
 fn audit(pages: &mut [Fixture]) -> Vec<String> {
+    audit_at(pages, &SIZES)
+}
+
+/// Every fault on every page at each of `sizes` and every menu text size.
+fn audit_at(pages: &mut [Fixture], sizes: &[(f32, f32)]) -> Vec<String> {
     let mut out = Vec::new();
     for page in pages.iter_mut() {
         for text in TextSize::ALL {
             page.shot.settings.accessibility.text_size = text;
-            for size in SIZES {
+            for &size in sizes {
                 let screen = Rect::from_min_size(Pos2::ZERO, vec2(size.0, size.1));
                 let drawn = draw(page, size);
                 assert!(
@@ -675,6 +687,44 @@ fn every_menu_page_fits_at_every_size() {
         "{} faults:\n{}",
         faults.len(),
         faults.join("\n")
+    );
+}
+
+/// Round 18: a couch guest's "P2 controls" sheet, in a player's part of the
+/// window: half of 1280×720 and 1080×648 (two players), a quarter of each
+/// (three or four), and a quarter of the smallest window.
+#[test]
+fn the_guest_controls_sheet_fits_in_every_players_part() {
+    let mut sheet = vec![fixture(
+        "guest-controls-sheet",
+        Page::Pause,
+        AccountView::default(),
+    )];
+    let faults = audit_at(
+        &mut sheet,
+        &[
+            (1280., 360.),
+            (1080., 324.),
+            (640., 360.),
+            (540., 324.),
+            (330., 220.),
+        ],
+    );
+    assert!(
+        faults.is_empty(),
+        "{} faults:\n{}",
+        faults.len(),
+        faults.join("\n")
+    );
+    // It draws its title, the cursor row's controls and a pad button.
+    let drawn = draw(&mut sheet[0], (540., 324.));
+    for text in ["P2 controls", "Aim assist", "On"] {
+        assert!(drawn.texts.iter().any(|t| t.text == text), "no {text}");
+    }
+    assert!(
+        drawn.controls.iter().any(|c| c.label == "Aim assist: On"),
+        "{:?}",
+        drawn.controls.iter().map(|c| &c.label).collect::<Vec<_>>()
     );
 }
 
@@ -996,4 +1046,40 @@ fn capture_round17_menus() -> Result<(), Box<dyn std::error::Error>> {
         }
     }
     Ok(())
+}
+
+/// Round 18's "P2 controls" sheet as a player's part of the window draws
+/// it: a quarter of 1080×648 (the audit's 540×324), a quarter of 1280×720,
+/// and the bottom half of 1280×720, at the standard and largest text sizes.
+/// `PECK_CAPTURE_DIR=dir cargo test --release -p pecking-order capture_guest_controls_sheet -- --ignored`
+#[test]
+#[ignore = "requires a GPU and PECK_CAPTURE_DIR"]
+fn capture_guest_controls_sheet() -> Result<(), Box<dyn std::error::Error>> {
+    let dir = std::path::PathBuf::from(std::env::var("PECK_CAPTURE_DIR")?);
+    std::fs::create_dir_all(&dir)?;
+    let mut shots = Vec::new();
+    for (name, w, h, text) in [
+        (
+            "guest-sheet-540x324.png",
+            540u32,
+            324u32,
+            TextSize::Standard,
+        ),
+        ("guest-sheet-640x360.png", 640, 360, TextSize::Standard),
+        ("guest-sheet-1280x360.png", 1280, 360, TextSize::Standard),
+        (
+            "guest-sheet-540x324-largest.png",
+            540,
+            324,
+            TextSize::Largest,
+        ),
+    ] {
+        let mut s = shot(Page::Pause, AccountView::default());
+        s.settings.accessibility.text_size = text;
+        shots.push((dir.join(name), w, h, s));
+    }
+    TEST_GUEST_SHEET.with(|s| *s.borrow_mut() = Some(guest_sheet::tests::audit_sheet()));
+    let result = capture_menus(&mut shots);
+    TEST_GUEST_SHEET.with(|s| *s.borrow_mut() = None);
+    result
 }

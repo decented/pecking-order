@@ -213,25 +213,30 @@ impl Guest {
         Ok(())
     }
 
-    /// Take this pad's sticks and button changes for the frame.
-    pub fn read_pad(
-        &mut self,
-        pad: &gamepad::Other,
-        bindings: &gamepad::Bindings,
-        practice: bool,
-        latches: controls::Latches,
-    ) {
+    /// Take this pad's sticks and button changes for the frame, read with
+    /// this player's own controller settings.
+    pub fn read_pad(&mut self, pad: &gamepad::Other, mine: &controls::PadControls, practice: bool) {
         self.drive = pad.drive;
         self.look = pad.look;
+        let latches = mine.latches();
         for &(button, pressed) in &pad.buttons {
-            if let Some(action) = bindings.action(button, practice) {
+            if let Some(action) = mine.bindings.action(button, practice) {
                 self.controls.press(action, pressed, latches);
             }
         }
     }
 
-    /// Run one simulation tick: turn the look stick into aim and send input.
-    pub fn tick(&mut self, settings: &crate::ui::Settings, riding: bool, dt: f32) {
+    /// Let go of the sticks and every button, latches too: this player's
+    /// controls sheet has the pad.
+    pub fn release_pad(&mut self) {
+        self.drive = Vec2::ZERO;
+        self.look = Vec2::ZERO;
+        self.controls = Default::default();
+    }
+
+    /// Run one simulation tick: turn the look stick into aim, with this
+    /// player's own controller settings, and send input.
+    pub fn tick(&mut self, mine: &controls::PadControls, riding: bool, dt: f32) {
         let c = match &mut self.link {
             Link::Joined(c) => &mut c.view,
             Link::Local { view, .. } => view,
@@ -248,7 +253,7 @@ impl Guest {
             return;
         }
         if riding && self.look != Vec2::ZERO {
-            let targets = if settings.aim_assist {
+            let targets = if mine.aim_assist {
                 let scores: Vec<_> = c.scores.values().copied().collect();
                 c.latest
                     .as_ref()
@@ -257,14 +262,11 @@ impl Guest {
             } else {
                 Vec::new()
             };
-            self.assist.step(
+            mine.aim(
+                &mut self.assist,
                 self.look,
-                &mut self.yaw,
-                &mut self.pitch,
+                (&mut self.yaw, &mut self.pitch),
                 &targets,
-                settings.controller_sensitivity,
-                if settings.invert_y { -1. } else { 1. },
-                settings.aim_assist,
                 dt,
             );
         } else {
@@ -281,7 +283,7 @@ impl Guest {
                 self.controls
                     .observe(own.spawn_tick, own.hp <= 0 || own.kit.foot_ticks > 0);
             }
-            let latches = settings.accessibility.latches();
+            let latches = mine.latches();
             let drive = self.controls.cruise_stick(self.drive, latches);
             controls::ride_input(self.controls.next_tick(), drive, false, aim)
         } else {
@@ -295,8 +297,8 @@ impl Guest {
         let look = self.controls.held(crate::steering::LOOK_AROUND);
         let recentre = self.controls.held(crate::steering::RECENTRE);
         let input = self.steering.tick(
-            settings.steering,
-            settings.drift,
+            mine.steering,
+            mine.drift,
             own.as_ref(),
             look,
             recentre,
