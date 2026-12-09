@@ -246,12 +246,23 @@ pub struct Controls {
     pub seeking: bool,
     pub scrubbing: bool,
     pub fights: Vec<(u32, CombatMoment)>,
+    /// Killer's view is on: a knockout's lead-in follows the eliminator.
+    pub killer_view: bool,
+    /// The camera follows the eliminator now, in a knockout's lead-in.
+    pub following_killer: bool,
 }
 
+/// A fight is watched from this far before it: its lead-in, 3 s.
+pub const LEAD_IN: u32 = 3 * peck_session::HZ;
+
 impl Controls {
+    /// The fight Next or Previous goes to. Next skips a fight whose lead-in
+    /// has begun; Previous goes to the last fight already seen.
     pub fn adjacent_fight(&self, forward: bool) -> Option<u32> {
         if forward {
-            self.fights.iter().find(|(tick, _)| *tick > self.tick)
+            self.fights
+                .iter()
+                .find(|(tick, _)| tick.saturating_sub(LEAD_IN) > self.tick)
         } else {
             self.fights.iter().rev().find(|(tick, _)| *tick < self.tick)
         }
@@ -430,6 +441,9 @@ pub struct Viewer {
     pub export: Option<ClipExport>,
     track: Playback,
     followed: Option<u64>,
+    /// Killer's view: a knockout's lead-in follows whoever eliminated the
+    /// followed rider, then the camera comes back.
+    pub killer_view: bool,
     pub transport: Transport,
 }
 impl Viewer {
@@ -462,6 +476,7 @@ impl Viewer {
             shutter: false,
             export: None,
             followed: None,
+            killer_view: false,
             transport: Transport::Playing,
         })
     }
@@ -578,9 +593,11 @@ impl Viewer {
         }
         Ok(())
     }
+    /// Watch the fight at `tick` from its lead-in, 3 s before, playing.
     pub fn seek_fight(&mut self, tick: u32) -> Result<()> {
-        self.transport = Transport::Paused;
-        self.seek(tick)
+        self.photo = None;
+        self.transport = Transport::Playing;
+        self.seek(tick.saturating_sub(LEAD_IN))
     }
     fn restore_nearest(&mut self, target: u32) -> Result<()> {
         let index = self.checkpoints.lock().unwrap();
@@ -616,12 +633,12 @@ impl Viewer {
             .held_frame
             .as_ref()
             .map_or_else(|| self.tick(), |(s, _)| s.tick);
+        // The timeline marks the chosen rider's fights, even while the
+        // camera follows their eliminator.
+        let rider = self.chosen();
+        let following_killer = self.killer_in_lead_in().is_some();
+        let rider_number = self.rider_number();
         let index = self.checkpoints.lock().unwrap();
-        let rider = self
-            .held_frame
-            .as_ref()
-            .map(|(s, _)| s.id)
-            .or_else(|| self.current());
         Controls {
             state: self.transport,
             tick: self.seek_to.unwrap_or_else(|| self.tick()),
@@ -629,7 +646,7 @@ impl Viewer {
             interrupted: self.interrupted,
             verified_through: index.verified_through,
             next_match_finish: index.finishes.range(frame_tick..).next().copied(),
-            rider_number: self.rider_number(),
+            rider_number,
             half_speed: self.half_speed,
             chase: self.chase,
             photo: self.photo.is_some(),
@@ -644,6 +661,8 @@ impl Viewer {
                 .and_then(|id| index.fights.get(&id))
                 .map(|fights| fights.iter().map(|(&tick, &event)| (tick, event)).collect())
                 .unwrap_or_default(),
+            killer_view: self.killer_view,
+            following_killer,
         }
     }
     /// Frags and unseats up to the displayed frame, for the feed and medals.
@@ -732,15 +751,50 @@ impl Viewer {
         };
         Ok(())
     }
-    fn current(&self) -> Option<u64> {
+    /// The rider the viewer chose to follow: the recording's own rider
+    /// unless Next rider moved on.
+    fn chosen(&self) -> Option<u64> {
         let game = &self.track.game;
         self.followed
             .filter(|id| game.rider(*id).is_some())
             .or_else(|| self.track.rider.filter(|id| game.rider(*id).is_some()))
             .or_else(|| game.scores().next().map(|r| r.id))
     }
+    /// The rider the camera follows: the chosen one, or under Killer's view
+    /// in a knockout's lead-in, their eliminator.
+    fn current(&self) -> Option<u64> {
+        self.killer_in_lead_in().or_else(|| self.chosen())
+    }
+    /// The rider on screen, for a test.
+    #[cfg(test)]
+    pub fn followed_id(&self) -> Option<u64> {
+        self.current()
+    }
+    /// Under Killer's view, within the 3 s up to the chosen rider's next
+    /// knockout: who eliminated them, by the recording's kill records.
+    fn killer_in_lead_in(&self) -> Option<u64> {
+        if !self.killer_view {
+            return None;
+        }
+        let chosen = self.chosen()?;
+        let tick = self.tick();
+        let index = self.checkpoints.lock().unwrap();
+        let (&knockout, _) = index
+            .fights
+            .get(&chosen)?
+            .range(tick..=tick.saturating_add(LEAD_IN))
+            .find(|(_, moment)| moment.knocked_out)?;
+        let record = index
+            .kills
+            .records()
+            .iter()
+            .chain(self.track.game.kill_records())
+            .find(|r| r.victim == chosen && r.is_frag() && r.tick.abs_diff(knockout) <= 2)?;
+        let killer = record.killer;
+        (killer != chosen && self.track.game.rider(killer).is_some()).then_some(killer)
+    }
     pub fn next_rider(&mut self) {
-        if let Some(current) = self.current() {
+        if let Some(current) = self.chosen() {
             let mut seats = self.track.game.scores().map(|row| row.id);
             self.followed = seats
                 .find(|id| *id > current)
@@ -946,13 +1000,15 @@ mod tests {
         viewer.advance()?;
         let first = *events.first_key_value().unwrap().0;
         let second = *events.keys().nth(1).unwrap();
+        assert!(first >= LEAD_IN, "a fight after the first 3 s: {first}");
         assert_eq!(viewer.controls().adjacent_fight(true), Some(first));
+        // Round 20: a fight is watched from 3 s before it, playing.
         viewer.seek_fight(first)?;
         while viewer.controls().seeking {
             viewer.advance()?;
         }
-        assert_eq!(viewer.tick(), first);
-        assert!(viewer.transport == Transport::Paused);
+        assert_eq!(viewer.tick(), first - 180);
+        assert!(viewer.transport == Transport::Playing);
         assert_eq!(viewer.controls().adjacent_fight(false), None);
         assert_eq!(viewer.controls().adjacent_fight(true), Some(second));
         viewer.next_rider();
@@ -965,6 +1021,91 @@ mod tests {
             .map(|(&tick, &result)| (tick, result))
             .collect();
         assert_eq!(viewer.controls().fights, next_events);
+        drop(viewer);
+        drop(runner);
+        std::fs::remove_dir_all(dir)?;
+        Ok(())
+    }
+
+    /// Round 20: with Killer's view on, a knockout's 3 s lead-in follows the
+    /// rider who eliminated the chosen one, then the camera comes back; the
+    /// timeline keeps the chosen rider's fights. Off, it never leaves them.
+    #[test]
+    fn killers_view_follows_the_eliminator_through_the_lead_in() -> Result<()> {
+        let dir = std::env::temp_dir().join(format!("peck-killer-view-{}", std::process::id()));
+        let mut runner = Runner::new(
+            &dir,
+            Rules {
+                bots: 8,
+                ..Default::default()
+            },
+            19,
+        )?;
+        for _ in 0..1500 {
+            runner.step()?;
+        }
+        runner.flush()?;
+        let reader = Playback::open(&runner.path)?;
+        let mut first = Playback::open(&runner.path)?;
+        let index = Arc::new(Mutex::new(Checkpoints::new(first.mark()?)));
+        Checkpoints::build(reader, Arc::downgrade(&index))?;
+        let record = {
+            let index = index.lock().unwrap();
+            *index
+                .kills
+                .records()
+                .iter()
+                .find(|r| {
+                    r.is_frag()
+                        && r.killer != r.victim
+                        && r.tick >= LEAD_IN
+                        && index
+                            .fights
+                            .get(&r.victim)
+                            .and_then(|f| f.get(&r.tick))
+                            .is_some_and(|m| m.knocked_out)
+                })
+                .expect("a knockout by a rival")
+        };
+        let (victim, killer, knockout) = (record.victim, record.killer, record.tick);
+        let mut viewer = Viewer::open(&runner.path)?;
+        viewer.checkpoints = index;
+        viewer.followed = Some(victim);
+        viewer.killer_view = true;
+        viewer.advance()?;
+        assert_eq!(viewer.followed_id(), Some(victim));
+        viewer.seek_fight(knockout)?;
+        while viewer.controls().seeking {
+            viewer.advance()?;
+        }
+        assert_eq!(viewer.tick(), knockout - LEAD_IN);
+        assert!(viewer.transport == Transport::Playing);
+        // Through the lead-in, the eliminator's saddle.
+        let victim_fights = viewer.controls().fights;
+        while viewer.tick() <= knockout {
+            assert_eq!(viewer.followed_id(), Some(killer), "tick {}", viewer.tick());
+            assert_eq!(viewer.frame().map(|s| s.id), Some(killer));
+            let controls = viewer.controls();
+            assert!(controls.following_killer && controls.killer_view);
+            assert_eq!(controls.fights, victim_fights);
+            viewer.advance()?;
+        }
+        // After it, back to the chosen rider.
+        assert_eq!(viewer.tick(), knockout + 1);
+        assert_eq!(viewer.followed_id(), Some(victim));
+        assert!(!viewer.controls().following_killer);
+        for _ in 0..60 {
+            viewer.advance()?;
+            assert_eq!(viewer.followed_id(), Some(victim));
+        }
+        // Off: the lead-in stays with the chosen rider.
+        viewer.killer_view = false;
+        viewer.seek_fight(knockout)?;
+        while viewer.controls().seeking {
+            viewer.advance()?;
+        }
+        assert_eq!(viewer.tick(), knockout - LEAD_IN);
+        assert_eq!(viewer.followed_id(), Some(victim));
         drop(viewer);
         drop(runner);
         std::fs::remove_dir_all(dir)?;

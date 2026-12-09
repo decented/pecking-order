@@ -44,19 +44,14 @@ fn riding_hud(p: Panel<'_>, screen: Rect, scale: f32, m: Menu<'_>) -> Option<Cho
         );
         let recall = respawn_note.is_some();
         panel(&p, x, y, 300., if recall { 98. } else { 78. });
-        let weapon = s.own.hit_by.name();
-        let cause = match s
-            .own
-            .attacker_rider
-            .map(usize::from)
-            .filter(|&r| r < crate::garage::COUNCIL.len())
-        {
-            Some(rider) => match s.eliminated_by {
-                Some(id) => format!("{}  ·  {weapon}", race_name(m.scores, id, rider)),
-                None => format!("Rival {}  ·  {weapon}", crate::garage::COUNCIL[rider].name),
-            },
-            None => format!("Eliminated by {weapon}"),
-        };
+        let record = death_record(m.kills, s, &tally);
+        let cause = death_cause(s, record, m.scores);
+        // Kept for after the respawn, Tab and Pause: how you went down.
+        let recap = (!s.practice).then(|| {
+            let recap = recap_of(s, record, m.roster, &tally);
+            keep_death(p.ui.ctx(), 0, s, record, &cause, recap.clone(), &tally);
+            recap
+        });
         p.fit_text(x + 12., y + 7., 15., (&cause, ""), ORANGE, false, 276.);
         p.accessible_label(
             p.rect(x + 12., y + 7., 276., 20.),
@@ -89,18 +84,15 @@ fn riding_hud(p: Panel<'_>, screen: Rect, scale: f32, m: Menu<'_>) -> Option<Cho
         let panel_h = if recall { 98. } else { 78. };
         // How you went down, and what to try next: not once the match is
         // over, nor over the standings.
-        let card = if finish.is_none() && !s.practice && !m.scoreboard {
-            death_recap(
+        let card = match recap.as_ref().filter(|_| finish.is_none() && !m.scoreboard) {
+            Some(recap) => death_recap(
                 &p,
                 (x, y + panel_h + 6.),
-                s,
-                (m.kills, m.roster),
-                &tally,
+                recap,
                 0,
                 m.settings.accessibility.reading_factor(),
-            )
-        } else {
-            Rect::NOTHING
+            ),
+            None => Rect::NOTHING,
         };
         // Show who got you: a marker through walls with their health and range.
         if finish.is_none()
@@ -135,9 +127,16 @@ fn riding_hud(p: Panel<'_>, screen: Rect, scale: f32, m: Menu<'_>) -> Option<Cho
                 "MATCH STANDINGS",
                 true,
             );
+            // Left of the board: how you went down.
+            if let Some(last) = hurt::last_death(p.ui.ctx(), s, 0) {
+                let reading = m.settings.accessibility.reading_factor();
+                tab_last_death(&p, (w, 24.), &last, reading);
+            }
         }
         return None;
     }
+    // Back on the grid: the last death, for its compact card and Tab.
+    let last_death = hurt::last_death(p.ui.ctx(), s, 0);
     let low_health = low_health(s);
     if low_health {
         // A steady edge, not a flash: it stays with Reduce combat flashes.
@@ -734,6 +733,23 @@ fn riding_hud(p: Panel<'_>, screen: Rect, scale: f32, m: Menu<'_>) -> Option<Cho
                 false,
             );
         }
+    }
+    // Back on the grid: how you went down stays for 6 s under the map and
+    // feed, out of the centre lane, until you fire.
+    if let Some(last) = last_death.as_ref().filter(|_| !m.scoreboard && !s.practice)
+        && let Some(opacity) = last.card_opacity(s.tick)
+    {
+        let reading = m.settings.accessibility.reading_factor();
+        // Wider at a larger text size, never into the centre lane.
+        let width = (300. * reading).min(w * 0.5 - 120.);
+        let y = if upper_panel.is_finite() {
+            (upper_panel.bottom() - screen.top()) / scale + 8.
+        } else {
+            20.
+        };
+        let at = (w - 20. - width, y, width);
+        let card = after_death_card(&p, at, last, opacity, 0, reading);
+        upper_panel = upper_panel.union(card);
     }
     // From v45 under Nobody dies: a rival's loose bird is in honking range.
     let shoo = (s.twists.nobody_dies()
@@ -1412,6 +1428,12 @@ fn riding_hud(p: Panel<'_>, screen: Rect, scale: f32, m: Menu<'_>) -> Option<Cho
             "MATCH STANDINGS",
             true,
         );
+        // Last death left of the board, under the match panel and your
+        // name tag, until the next.
+        if let Some(last) = last_death.as_ref().filter(|_| !s.practice) {
+            let reading = m.settings.accessibility.reading_factor();
+            tab_last_death(&p, (w, 190.), last, reading);
+        }
         if m.lan_role == Some(LanRole::Host) && !m.removable.is_empty() {
             // The pointer rides the bird here: the rows' Remove and Block
             // wait on the Pause page.
@@ -1592,27 +1614,51 @@ pub(super) fn wall_wedge_notice(wedged: bool, back_key: &str) -> Option<String> 
     wedged.then(|| format!("{back_key} · Back off the wall"))
 }
 
-/// The death recap card under the "eliminated by" panel, its top left at
-/// `(x, y)`: the killer, their weapon, speed and range; your speed; the
-/// damage of the last 3 s by who dealt it; and one tip. `player` is the
-/// local player (0 the main one) it is for. Returns its rect.
-pub(super) fn death_recap(
-    p: &Panel<'_>,
-    (x, y): (f32, f32),
+/// The feed's record of the death frame `s` shows: the latest naming the
+/// rider, from about when they went down.
+pub(super) fn death_record<'k>(
+    kills: &'k [KillRecord],
     s: &Snapshot,
-    (kills, roster): (&[KillRecord], &[ScoreEntry]),
     tally: &hurt::Tally,
-    player: usize,
-    reading: f32,
-) -> Rect {
-    const W: f32 = 300.;
+) -> Option<&'k KillRecord> {
     let down = tally.down_at.unwrap_or(s.tick);
-    // The feed's record of this death: the latest naming you, from about
-    // when you went down.
-    let record = kills
+    kills
         .iter()
         .rev()
-        .find(|r| r.victim == s.id && r.tick <= s.tick && r.tick + 30 >= down);
+        .find(|r| r.victim == s.id && r.tick <= s.tick && r.tick + 30 >= down)
+}
+
+/// The "eliminated by" header's line: who, and the weapon in the recap
+/// card's words ([`hurt::death_weapon`]).
+pub(super) fn death_cause(
+    s: &Snapshot,
+    record: Option<&KillRecord>,
+    scores: &[ScoreEntry],
+) -> String {
+    let weapon = hurt::death_weapon(record, s.own.hit_by);
+    match s
+        .own
+        .attacker_rider
+        .map(usize::from)
+        .filter(|&r| r < crate::garage::COUNCIL.len())
+    {
+        Some(rider) => match s.eliminated_by {
+            Some(id) => format!("{}  ·  {weapon}", race_name(scores, id, rider)),
+            None => format!("Rival {}  ·  {weapon}", crate::garage::COUNCIL[rider].name),
+        },
+        None => format!("Eliminated by {weapon}"),
+    }
+}
+
+/// The death recap's lines for frame `s`, down: the killer, their weapon,
+/// speed and range; your speed; the damage of the last 3 s by who dealt it;
+/// and one tip.
+pub(super) fn recap_of(
+    s: &Snapshot,
+    record: Option<&KillRecord>,
+    roster: &[ScoreEntry],
+    tally: &hurt::Tally,
+) -> hurt::Recap {
     let council = &crate::garage::COUNCIL;
     let killer_character = record
         .map(|r| r.killer_rider)
@@ -1640,7 +1686,7 @@ pub(super) fn death_recap(
         (None, _) => "Splash or fall".to_owned(),
     };
     let sources = tally.sources();
-    let recap = hurt::recap(
+    hurt::recap(
         &killer,
         record,
         s.own.hit_by,
@@ -1648,7 +1694,47 @@ pub(super) fn death_recap(
         s.breakaway.is_some(),
         &sources,
         name,
+    )
+}
+
+/// Keep frame `s`'s death (the rider is down) as local player `player`'s
+/// last death, for the card after the respawn, Tab and Pause.
+pub(super) fn keep_death(
+    ctx: &egui::Context,
+    player: usize,
+    s: &Snapshot,
+    record: Option<&KillRecord>,
+    cause: &str,
+    recap: hurt::Recap,
+    tally: &hurt::Tally,
+) {
+    let tick = record.map(|r| r.tick).or(tally.down_at).unwrap_or(s.tick);
+    hurt::remember_death(
+        ctx,
+        player,
+        hurt::LastDeath {
+            id: s.id,
+            tick,
+            cause: cause.to_owned(),
+            recap,
+            respawn: None,
+            fired: false,
+        },
     );
+}
+
+/// The death recap card under the "eliminated by" panel, its top left at
+/// `(x, y)`: the killer, their weapon, speed and range; your speed; the
+/// damage of the last 3 s by who dealt it; and one tip. `player` is the
+/// local player (0 the main one) it is for. Returns its rect.
+pub(super) fn death_recap(
+    p: &Panel<'_>,
+    (x, y): (f32, f32),
+    recap: &hurt::Recap,
+    player: usize,
+    reading: f32,
+) -> Rect {
+    const W: f32 = 300.;
     // Larger match HUD sets this reading card at the menu text size: wider
     // about the panel's centre, and its lines further apart.
     let k = reading;
@@ -1686,6 +1772,122 @@ pub(super) fn death_recap(
     said.push(' ');
     said.push_str(recap.tip);
     p.accessible_label(rect, egui::Id::new(("death recap", player)), &said);
+    rect
+}
+
+/// "Last death" beside the Tab standings, in a view `w` panel units wide:
+/// its top at `top` in the left column, clear of the board (centred, 314
+/// wide) and the centre lane. At the menu text size under Larger match HUD,
+/// as the riding HUD's reading cards are.
+fn tab_last_death(
+    p: &Panel<'_>,
+    (w, top): (f32, f32),
+    last: &hurt::LastDeath,
+    reading: f32,
+) -> Rect {
+    let outer = fonts::factor();
+    fonts::set(reading);
+    let width = (314. * reading.max(1.)).min(w * 0.5 - 157. - 40.);
+    let id = egui::Id::new("tab last death");
+    let rect = last_death_panel(p, (20., top, width), last, id);
+    fonts::set(outer);
+    rect
+}
+
+/// The compact recap's height at reading factor `k`, in panel units.
+fn after_death_height(k: f32) -> f32 {
+    8. + 19. * k + 18. * k + 6.
+}
+
+/// The compact recap after a respawn, `w` wide with its top left at
+/// `(x, y)`: how you went down and the tip, at `opacity`. Returns its rect.
+pub(super) fn after_death_card(
+    p: &Panel<'_>,
+    (x, y, w): (f32, f32, f32),
+    last: &hurt::LastDeath,
+    opacity: f32,
+    player: usize,
+    reading: f32,
+) -> Rect {
+    let k = reading;
+    let outer = fonts::factor();
+    fonts::set(k);
+    let rect = p.rect(x, y, w, after_death_height(k));
+    HudLoad::panel(p.ui.ctx(), rect);
+    p.ui.painter().rect_filled(
+        rect,
+        2.,
+        Color32::from_rgba_unmultiplied(20, 30, 35, 224).gamma_multiply(opacity),
+    );
+    let inner = w - 24.;
+    let (how, tip) = (&last.recap.how, last.recap.tip);
+    let ink = |c: Color32| c.gamma_multiply(opacity);
+    p.fit_text(x + 12., y + 7., 14., (how, ""), ink(ORANGE), false, inner);
+    let at = y + 7. + 19. * k;
+    p.fit_text(x + 12., at, 13., (tip, ""), ink(MINT), false, inner);
+    fonts::set(outer);
+    let id = egui::Id::new(("last death card", player));
+    p.accessible_label(rect, id, &last.spoken());
+    rect
+}
+
+/// [`last_death_panel`]'s lines: how you went down, your speed, the tip.
+fn last_death_lines(last: &hurt::LastDeath) -> [(&str, Color32); 3] {
+    [
+        (&last.recap.how, ORANGE),
+        (&last.recap.you, PAPER),
+        (last.recap.tip, MINT),
+    ]
+}
+
+/// [`last_death_panel`]'s lines laid out `w` panel units wide, each
+/// wrapping onto more rows rather than cut.
+fn last_death_galleys(
+    p: &Panel<'_>,
+    last: &hurt::LastDeath,
+    w: f32,
+) -> Vec<std::sync::Arc<egui::Galley>> {
+    let font = fonts::proportional(14. * p.scale);
+    last_death_lines(last)
+        .into_iter()
+        .map(|(line, color)| {
+            p.ui.painter()
+                .layout(line.to_owned(), font.clone(), color, (w - 24.) * p.scale)
+        })
+        .collect()
+}
+
+/// [`last_death_panel`]'s height `w` wide at the current text size, in
+/// panel units.
+pub(super) fn last_death_panel_height(p: &Panel<'_>, last: &hurt::LastDeath, w: f32) -> f32 {
+    let rows: f32 = last_death_galleys(p, last, w)
+        .iter()
+        .map(|g| g.size().y / p.scale + 1.)
+        .sum();
+    7. + p.line_below((13., true), (14., false)) + rows + 6.
+}
+
+/// "Last death" on the Tab standings and Pause: the recap card's lines, `w`
+/// wide with its top left at `(x, y)`. Returns its rect.
+pub(super) fn last_death_panel(
+    p: &Panel<'_>,
+    (x, y, w): (f32, f32, f32),
+    last: &hurt::LastDeath,
+    id: egui::Id,
+) -> Rect {
+    let rect = p.rect(x, y, w, last_death_panel_height(p, last, w));
+    HudLoad::panel(p.ui.ctx(), rect);
+    p.ui.painter()
+        .rect_filled(rect, 2., Color32::from_rgba_unmultiplied(20, 30, 35, 224));
+    let mut at = y + 7.;
+    p.text_in((x + 12., at, w - 24.), 13., "LAST DEATH", MINT, true);
+    at += p.line_below((13., true), (14., false));
+    for galley in last_death_galleys(p, last, w) {
+        let h = galley.size().y / p.scale;
+        p.ui.painter().galley(p.xy(x + 12., at), galley, PAPER);
+        at += h + 1.;
+    }
+    p.accessible_label(rect, id, &last.spoken());
     rect
 }
 

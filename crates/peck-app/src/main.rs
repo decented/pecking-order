@@ -1152,6 +1152,7 @@ impl GameApp {
                 | Choice::Address
                 | Choice::QuickJoin
                 | Choice::Replay
+                | Choice::ReplayDeath(_)
                 | Choice::WatchRecording(_)
                 | Choice::OpenRecording
         ) && let Some(display) = &mut self.display
@@ -1676,7 +1677,7 @@ impl GameApp {
                     }
                 }
             }
-            Choice::Replay => {
+            Choice::Replay | Choice::ReplayDeath(_) => {
                 self.from_cup = self.mode == Choice::Heat && self.page == Page::Results;
                 if let Some(runner) = self.link.as_mut().and_then(Link::recorder) {
                     runner.flush()?;
@@ -1689,7 +1690,12 @@ impl GameApp {
                 if let Some(error) = error {
                     return Err(format!("This replay couldn’t be saved. {error}").into());
                 }
-                self.link = Some(Link::Playback(viewer::Viewer::open(path)?));
+                let mut viewer = viewer::Viewer::open(path)?;
+                if let Choice::ReplayDeath(tick) = opt {
+                    // How you died: from 3 s before, playing.
+                    viewer.seek_fight(tick)?;
+                }
+                self.link = Some(Link::Playback(viewer));
                 self.replay_from_library = false;
                 self.reset();
                 self.set_page(Page::Replay);
@@ -1923,6 +1929,11 @@ impl GameApp {
             Choice::ReplayNext => {
                 if let Some(Link::Playback(viewer)) = &mut self.link {
                     viewer.next_rider();
+                }
+            }
+            Choice::ReplayKillerView => {
+                if let Some(Link::Playback(viewer)) = &mut self.link {
+                    viewer.killer_view = !viewer.killer_view;
                 }
             }
             Choice::Bind(i) => {
