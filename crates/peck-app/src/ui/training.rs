@@ -974,7 +974,8 @@ mod tests {
     /// exactly what round 16 said, on keyboard and controller.
     #[test]
     fn with_every_action_held_the_words_are_round_16s() {
-        let golden = include_str!("training_hold_r16.txt");
+        // Line endings as written, whatever a checkout did to them.
+        let golden = include_str!("training_hold_r16.txt").replace("\r\n", "\n");
         for (i, (now, then)) in taught_on_hold().lines().zip(golden.lines()).enumerate() {
             assert_eq!(now, then, "line {}", i + 1);
         }
