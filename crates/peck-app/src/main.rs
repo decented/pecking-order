@@ -388,6 +388,10 @@ struct GameApp {
     pad_keys: Vec<ui::pad_keyboard::PadPress>,
     binding: Option<BindingEdit>,
     binding_note: Option<&'static str>,
+    /// The gamepad action waiting for a button on the Controls page.
+    pad_binding: Option<usize>,
+    /// What the last gamepad binding did.
+    pad_note: Option<String>,
     guide_return: Page,
     /// Where the service record goes back to.
     record_return: Page,
@@ -614,6 +618,8 @@ impl GameApp {
             pad_keys: Vec::new(),
             binding: None,
             binding_note: None,
+            pad_binding: None,
+            pad_note: None,
             guide_return: Page::Home,
             record_return: Page::Home,
             opening_from_settings: false,
@@ -850,6 +856,8 @@ impl GameApp {
         };
         self.binding = None;
         self.binding_note = None;
+        self.pad_binding = None;
+        self.pad_note = None;
         if page != Page::HostSelect {
             // "Host a public room" lists only the room set up from it.
             self.social.public.list_next = false;
@@ -1144,11 +1152,9 @@ impl GameApp {
                 }
             }
             Choice::Fullscreen => {
-                if let Some(display) = &self.display {
+                if let Some(display) = &mut self.display {
                     let enabled = display.window.fullscreen().is_none();
-                    display.window.set_fullscreen(enabled.then(|| {
-                        winit::window::Fullscreen::Borderless(display.window.current_monitor())
-                    }));
+                    display.set_display_mode(enabled, self.settings.monitor.as_deref());
                     self.settings.fullscreen = enabled;
                     self.save();
                 }
@@ -1830,6 +1836,16 @@ impl GameApp {
             Choice::Bind(i) => {
                 self.binding = Some(BindingEdit::Listening(i));
                 self.binding_note = None;
+                self.pad_binding = None;
+            }
+            Choice::PadBind(i) => {
+                self.pad_binding = Some(i);
+                self.pad_note = None;
+                self.binding = None;
+            }
+            Choice::CancelPadBinding => {
+                self.pad_binding = None;
+                self.pad_note = None;
             }
             Choice::BindMouse(i, button) => self.propose_binding(i, button.to_owned()),
             Choice::ClearBinding(i) => {
@@ -2554,6 +2570,7 @@ impl GameApp {
             Page::Controls if matches!(self.binding, Some(BindingEdit::Listening(_))) => {
                 Choice::CancelBinding
             }
+            Page::Controls if self.pad_binding.is_some() => Choice::CancelPadBinding,
             Page::Controls if matches!(self.binding, Some(BindingEdit::Conflict { .. })) => {
                 Choice::CancelBindingSwap
             }
@@ -2680,6 +2697,33 @@ impl GameApp {
         Ok(())
     }
 
+    /// A pad button pressed while the Controls page listens for `action`'s.
+    fn press_pad_binding(&mut self, action: usize, button: gilrs::Button) {
+        if !gamepad::BUTTONS.contains(&button) {
+            if button == gilrs::Button::Start {
+                self.pad_binding = None;
+                self.pad_note = Some("Cancelled.".into());
+            } else {
+                self.pad_note =
+                    Some("That button stays with the game. Try another, or Start.".into());
+            }
+            return;
+        }
+        let bindings = &mut self.settings.controller_bindings;
+        let moved = bindings.press(action, button);
+        let name = gamepad::button_name(button);
+        self.pad_note = Some(match moved {
+            Some(other) => format!(
+                "{} on {name}. {} moved to {}.",
+                controls::KEYS[action].0,
+                controls::KEYS[other].0,
+                bindings.label(other).unwrap_or("nothing")
+            ),
+            None => format!("{} on {name}.", controls::KEYS[action].0),
+        });
+        self.pad_binding = None;
+    }
+
     fn update_gamepad(&mut self) -> Result<()> {
         use gilrs::Button;
         let Some(gamepad) = &mut self.gamepad else {
@@ -2731,6 +2775,13 @@ impl GameApp {
                 continue;
             }
             if !pressed {
+                continue;
+            }
+            // The Controls page is listening for a button: it binds, and
+            // Start cancels. Nothing else sees the press.
+            if let Some(action) = self.pad_binding {
+                self.press_pad_binding(action, button);
+                self.request_redraw();
                 continue;
             }
             if self.finale.in_beat()
@@ -4327,6 +4378,7 @@ impl GameApp {
         let dt = (now - self.last).as_secs_f32().min(0.25);
         self.last = now;
         if let Some(display) = &mut self.display {
+            display.apply_display_mode(self.settings.fullscreen, self.settings.monitor.as_deref());
             display.apply_window_size(self.settings.output);
             if let Err(e) = display.load_scene(
                 self.settings.texture,
@@ -4748,6 +4800,12 @@ impl GameApp {
             .as_ref()
             .and_then(|r| r.seconds_left(Instant::now()));
         let Some(d) = &mut self.display else { return };
+        // The Graphics tab's Monitor row: asked for only while it can show.
+        let monitors = if self.page == Page::Advanced {
+            d.monitors()
+        } else {
+            Default::default()
+        };
         if let Some(scene) = &mut d.scene {
             scene.show_course_gates = !target_practice && !self.mode.is_course();
             scene.pace_marker = pace_marker;
@@ -5091,6 +5149,7 @@ impl GameApp {
                     world_visible: draw_world,
                     recommended_graphics: d.recommended_graphics,
                     display_cap: d.display_cap(),
+                    monitors: (&monitors.0, monitors.1),
                     audio_available: self.sound.is_some(),
                     textures_loading: d.textures_loading(),
                     grid_ticks: self.grid_ticks,
@@ -5129,6 +5188,8 @@ impl GameApp {
                     binding: self.binding,
                     binding_note: self.binding_note,
                     pad_connected: self.pad_connected,
+                    pad_binding: self.pad_binding,
+                    pad_note: self.pad_note.as_deref(),
                     pickup_label: pickup_label.as_deref(),
                     invite: self.host_invite.as_ref(),
                     room_code: hosted_online.and_then(|o| o.code.as_deref()),
@@ -5322,16 +5383,25 @@ impl ApplicationHandler<AccessibilityEvent> for GameApp {
                         let physical = requested_size.to_physical(monitor.scale_factor());
                         winit::dpi::Size::Physical(gpu::fit_window(physical, monitor.size()))
                     });
-            let attributes = Window::default_attributes()
+            // The chosen monitor, if it is still connected: fullscreen on
+            // it, or the window centred on it.
+            let monitor =
+                gpu::find_monitor(ev.available_monitors(), self.settings.monitor.as_deref());
+            let mut attributes = Window::default_attributes()
                 .with_title("Pecking Order")
                 .with_visible(false)
                 .with_fullscreen(
                     self.settings
                         .fullscreen
-                        .then_some(winit::window::Fullscreen::Borderless(None)),
+                        .then(|| winit::window::Fullscreen::Borderless(monitor.clone())),
                 )
                 .with_inner_size(inner_size)
                 .with_min_inner_size(winit::dpi::LogicalSize::new(660., 440.));
+            if let Some(m) = monitor.filter(|_| !self.settings.fullscreen) {
+                let size = gpu::fit_window(requested_size.to_physical(m.scale_factor()), m.size());
+                attributes =
+                    attributes.with_position(gpu::centred_on(m.position(), m.size(), size));
+            }
             #[cfg(target_os = "linux")]
             let attributes = winit::platform::x11::WindowAttributesExtX11::with_name(
                 attributes,

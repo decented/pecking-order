@@ -183,6 +183,9 @@ pub enum Choice {
     Accessibility,
     Controls,
     Bind(usize),
+    /// Listen for a gamepad button for this action (the Controls page).
+    PadBind(usize),
+    CancelPadBinding,
     BindMouse(usize, &'static str),
     ClearBinding(usize),
     CancelBinding,
@@ -540,6 +543,10 @@ pub struct Settings {
     pub ride_camera: RideCamera,
     pub best_splits: Option<[u32; 7]>,
     pub fullscreen: bool,
+    /// The monitor the game opens on (by name), when more than one is
+    /// connected and one was chosen in Graphics. `None`: where it opens.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub monitor: Option<String>,
     pub seen_opening: bool,
     #[serde(default)]
     pub hardware_preset: bool,
@@ -666,6 +673,7 @@ impl Default for Settings {
             ride_camera: RideCamera::default(),
             best_splits: None,
             fullscreen: false,
+            monitor: None,
             seen_opening: false,
             hardware_preset: true,
             outlines: true,
@@ -986,6 +994,88 @@ impl Settings {
             (!self.bindings.raw(i).is_empty()).then(|| self.bindings.label(i))
         }
     }
+    /// How the rider works `action` with these settings. The pad's stick
+    /// runs by how far it is pushed, so only Cruise changes Run forward there.
+    pub fn press(&self, action: usize) -> crate::controls::Press {
+        use crate::controls::{Press, RUN_FORWARD};
+        match self.accessibility.latches().press(action) {
+            Press::Toggle if action == RUN_FORWARD && self.controller_active => Press::Hold,
+            press => press,
+        }
+    }
+    /// The instruction for working `action` on `key`, from the hold, toggle
+    /// and Cruise settings: "Hold Q", "Tap Q (toggle)", or for Run forward
+    /// with Cruise "Tap W to cruise, S to stop".
+    pub fn verb(&self, action: usize, key: &str) -> String {
+        use crate::controls::{Press, RUN_BACKWARD};
+        match self.press(action) {
+            Press::Hold => format!("Hold {key}"),
+            Press::Toggle => format!("Tap {key} (toggle)"),
+            Press::Cruise if self.controller_active => {
+                format!("Push {key} all the way to cruise, pull back to stop")
+            }
+            Press::Cruise => format!("Tap {key} to cruise, {} to stop", self.key(RUN_BACKWARD)),
+        }
+    }
+    /// The instruction to keep `action` going: "Keep W held", "Keep W
+    /// toggled on", or "Keep cruising (S stops)".
+    pub fn keep(&self, action: usize, key: &str) -> String {
+        use crate::controls::{Press, RUN_BACKWARD};
+        match self.press(action) {
+            Press::Hold => format!("Keep {key} held"),
+            Press::Toggle => format!("Keep {key} toggled on"),
+            Press::Cruise if self.controller_active => "Keep cruising (pull back to stop)".into(),
+            Press::Cruise => format!("Keep cruising ({} stops)", self.key(RUN_BACKWARD)),
+        }
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// The Controls page's gamepad state in tests: connected, the action
+    /// listening for a button, and the last binding's note.
+    pub(super) static TEST_PAD: std::cell::Cell<(bool, Option<usize>, Option<&'static str>)> =
+        const { std::cell::Cell::new((false, None, None)) };
+    /// The monitors the Graphics tab is drawn with in tests.
+    pub(super) static TEST_MONITORS: std::cell::RefCell<Vec<String>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+    /// A Controls footer button width for the menu audit's own test.
+    pub(super) static TEST_CONTROLS_FOOTER: std::cell::Cell<Option<f32>> =
+        const { std::cell::Cell::new(None) };
+}
+
+/// The width of each of the Controls page's two footer buttons: together
+/// they reach to just short of the gamepad card (which starts at 509 or
+/// further right).
+fn controls_footer() -> f32 {
+    #[cfg(test)]
+    if let Some(width) = TEST_CONTROLS_FOOTER.with(std::cell::Cell::get) {
+        return width;
+    }
+    222.
+}
+
+/// What the Controls list adds after a binding that can hold or toggle:
+/// " (hold)", " (toggle)" or, for Run forward with Cruise, " (cruise)".
+fn press_note(settings: &Settings, action: usize) -> &'static str {
+    use crate::controls::{Press, TOGGLEABLE};
+    if !TOGGLEABLE.contains(&action) {
+        return "";
+    }
+    match settings.accessibility.latches().press(action) {
+        Press::Hold => " (hold)",
+        Press::Toggle => " (toggle)",
+        Press::Cruise => " (cruise)",
+    }
+}
+
+/// `text` with its first letter lower case, for a [`Settings::verb`] or
+/// [`Settings::keep`] in the middle of a sentence.
+pub fn lower_first(text: &str) -> String {
+    let mut chars = text.chars();
+    chars.next().map_or_else(String::new, |first| {
+        first.to_lowercase().chain(chars).collect()
+    })
 }
 /// What the riding HUD drew this frame: its panels (screen-fixed boxes) and
 /// its world labels (plates pinned to things in the arena). Counted so tests
@@ -1650,6 +1740,8 @@ pub struct Menu<'a> {
     pub recommended_graphics: GraphicsPreset,
     /// The frame limit that matches this display.
     pub display_cap: u16,
+    /// The connected monitors by name, and the one the window is on.
+    pub monitors: (&'a [String], Option<usize>),
     pub audio_available: bool,
     pub textures_loading: bool,
     pub grid_ticks: u16,
@@ -1672,6 +1764,10 @@ pub struct Menu<'a> {
     pub binding: Option<crate::controls::BindingEdit>,
     pub binding_note: Option<&'static str>,
     pub pad_connected: bool,
+    /// The gamepad action waiting for a button press, and what the last
+    /// press did.
+    pub pad_binding: Option<usize>,
+    pub pad_note: Option<&'a str>,
     pub pickup_label: Option<&'a str>,
     pub invite: Option<&'a (String, String)>,
     /// A hosted internet room's code, shown as two groups of three.
@@ -2580,65 +2676,82 @@ fn paint_page_body(ui: &mut Ui, m: Menu<'_>) -> Option<Choice> {
                         controls_top += 52.;
                     }
                     p.text(40., controls_top, 19., "RIDER CONTROLS", MINT, true);
-                    let keys = if m.settings.controller_active {
-                        let key = |action| m.settings.key(action);
-                        let (steer, aim) = m.settings.controller_sticks.names();
-                        [
-                            format!("{steer}  •  Steer     {aim}  •  Aim"),
-                            format!(
-                                "{}  •  Fire / charge     {}  •  Cycle weapon",
-                                key(crate::controls::PRIMARY_FIRE),
-                                key(8),
-                            ),
-                            format!("{}  •  Hop / flap     {}  •  Slide", key(4), key(5)),
-                            if practice {
-                                format!("{}  •  Training blast     {}  •  Retry", key(11), key(9))
-                            } else {
-                                format!("{}  •  Standings", key(15))
-                            },
-                            format!("{} / {} / {}  •  Equip weapon", key(12), key(13), key(14)),
-                            "F3  •  Diagnostics".into(),
-                        ]
-                    } else {
-                        [
-                            format!(
-                                "{} {} {} {}  •  {}",
-                                m.settings.key(0),
-                                m.settings.key(2),
-                                m.settings.key(1),
-                                m.settings.key(3),
-                                movement_label(m.frame.map_or(m.settings.twists, |s| s.twists))
-                            ),
-                            format!(
-                                "Mouse  •  Aim       {}  •  Fire / charge",
-                                m.settings.key(crate::controls::PRIMARY_FIRE)
-                            ),
-                            format!(
-                                "{}  •  Hop / flap       {}  •  Slide",
-                                m.settings.key(4),
-                                m.settings.key(5)
-                            ),
-                            if practice {
+                    // Peck, Use and Look are worded by their hold or toggle
+                    // setting ("Hold Q", "Tap Q (toggle)").
+                    let keys = {
+                        use crate::controls::{PECK, PRIMARY_FIRE};
+                        use crate::steering::LOOK_AROUND;
+                        let s = &*m.settings;
+                        let key = |action| s.key(action);
+                        let peck_use = format!(
+                            "{}  •  Peck / beak down       {}  •  Use",
+                            s.verb(PECK, key(PECK)),
+                            key(6)
+                        );
+                        let look = s.verb(LOOK_AROUND, key(LOOK_AROUND));
+                        if s.controller_active {
+                            let (steer, aim) = s.controller_sticks.names();
+                            [
+                                format!("{steer}  •  Steer     {aim}  •  Aim"),
                                 format!(
-                                    "{}  •  Training blast       {}  •  Retry course",
-                                    m.settings.key(11),
-                                    m.settings.key(9)
-                                )
-                            } else {
+                                    "{}  •  Fire / charge     {}  •  Cycle weapon",
+                                    key(PRIMARY_FIRE),
+                                    key(8),
+                                ),
+                                peck_use,
                                 format!(
-                                    "{}  •  Cycle weapon       {}  •  Standings",
-                                    m.settings.key(8),
-                                    m.settings.key(15)
-                                )
-                            },
-                            format!(
-                                "{} / {} / {}  •  Equip weapon",
-                                m.settings.key(12),
-                                m.settings.key(13),
-                                m.settings.key(14)
-                            ),
-                            "F3  •  Diagnostics".into(),
-                        ]
+                                    "{}  •  Hop / flap     {}  •  Slide     {look}  •  Look",
+                                    key(4),
+                                    key(5)
+                                ),
+                                if practice {
+                                    format!(
+                                        "{}  •  Training blast     {}  •  Retry     F3  •  Diagnostics",
+                                        key(11),
+                                        key(9)
+                                    )
+                                } else {
+                                    format!("{}  •  Standings     F3  •  Diagnostics", key(15))
+                                },
+                                format!("{} / {} / {}  •  Equip weapon", key(12), key(13), key(14)),
+                            ]
+                        } else {
+                            [
+                                format!(
+                                    "{} {} {} {}  •  {}",
+                                    key(0),
+                                    key(2),
+                                    key(1),
+                                    key(3),
+                                    movement_label(m.frame.map_or(s.twists, |s| s.twists))
+                                ),
+                                format!(
+                                    "Mouse  •  Aim       {}  •  Fire / charge",
+                                    key(PRIMARY_FIRE)
+                                ),
+                                peck_use,
+                                format!("{}  •  Hop / flap       {}  •  Slide", key(4), key(5)),
+                                if practice {
+                                    format!(
+                                        "{}  •  Training blast       {}  •  Retry course       F3  •  Diagnostics",
+                                        key(11),
+                                        key(9)
+                                    )
+                                } else {
+                                    format!(
+                                        "{}  •  Cycle weapon       {}  •  Standings       F3  •  Diagnostics",
+                                        key(8),
+                                        key(15)
+                                    )
+                                },
+                                format!(
+                                    "{} / {} / {}  •  Equip weapon       {look}  •  Look",
+                                    key(12),
+                                    key(13),
+                                    key(14)
+                                ),
+                            ]
+                        }
                     };
                     for (k, line) in keys.iter().enumerate() {
                         p.text(
@@ -2692,7 +2805,7 @@ fn paint_page_body(ui: &mut Ui, m: Menu<'_>) -> Option<Choice> {
                         base,
                         m.settings,
                         m.recommended_graphics,
-                        m.display_cap,
+                        (m.display_cap, m.monitors),
                         m.textures_loading,
                         m.audio_available,
                     ) {
@@ -2705,18 +2818,23 @@ fn paint_page_body(ui: &mut Ui, m: Menu<'_>) -> Option<Choice> {
                 Page::Controls => {
                     use crate::controls::{BindingEdit, KEYS};
                     let origin = p.origin;
-                    p.ui.scope(|ui| {
-                        if m.binding.is_some() {
-                            ui.disable();
-                        }
-                        controller_reference(
-                            &mut Panel { ui, origin, scale },
-                            screen,
-                            base,
-                            m.pad_connected,
-                            m.settings,
-                        );
-                    });
+                    let pad_choice =
+                        p.ui.scope(|ui| {
+                            if m.binding.is_some() {
+                                ui.disable();
+                            }
+                            controller_reference(
+                                &mut Panel { ui, origin, scale },
+                                screen,
+                                base,
+                                (m.pad_connected, m.pad_binding, m.pad_note),
+                                m.settings,
+                            )
+                        })
+                        .inner;
+                    if pad_choice.is_some() {
+                        return pad_choice;
+                    }
                     let listening = matches!(m.binding, Some(BindingEdit::Listening(_)));
                     let conflict = matches!(m.binding, Some(BindingEdit::Conflict { .. }));
                     let hint = m.binding_note.unwrap_or(if listening {
@@ -2741,7 +2859,7 @@ fn paint_page_body(ui: &mut Ui, m: Menu<'_>) -> Option<Choice> {
                         let response = p.ui.interact(
                             rect,
                             egui::Id::new(("binding", i)),
-                            if conflict || listening {
+                            if conflict || listening || m.pad_binding.is_some() {
                                 egui::Sense::hover()
                             } else {
                                 egui::Sense::click()
@@ -2754,7 +2872,11 @@ fn paint_page_body(ui: &mut Ui, m: Menu<'_>) -> Option<Choice> {
                                 egui::WidgetInfo::labeled(egui::WidgetType::Label, true, &label)
                             });
                         } else if m.binding.is_none() {
-                            let label = format!("{action}, {}", m.settings.bindings.label(i));
+                            let label = format!(
+                                "{action}, {}{}",
+                                m.settings.bindings.label(i),
+                                press_note(m.settings, i)
+                            );
                             accessible_button(&response, &label);
                         }
                         let focus = selected
@@ -2778,10 +2900,14 @@ fn paint_page_body(ui: &mut Ui, m: Menu<'_>) -> Option<Choice> {
                             236.,
                             y + 10.5,
                             17.,
-                            if selected {
-                                "Listening…"
+                            &if selected {
+                                "Listening…".to_owned()
                             } else {
-                                m.settings.bindings.label(i)
+                                format!(
+                                    "{}{}",
+                                    m.settings.bindings.label(i),
+                                    press_note(m.settings, i)
+                                )
                             },
                             if focus { INK } else { MINT },
                             true,
@@ -2798,10 +2924,14 @@ fn paint_page_body(ui: &mut Ui, m: Menu<'_>) -> Option<Choice> {
                             return Some(Choice::ClearBinding(i));
                         }
                     }
+                    // The footer's two buttons, as wide as the room before
+                    // the gamepad card allows, so no label is cut short.
+                    let footer = controls_footer();
+                    let second = 48. + footer;
                     if let Some(BindingEdit::Listening(action)) = m.binding {
-                        let cancel = p.button_response(40., base + 575., 151., "Cancel", true);
+                        let cancel = p.button_response(40., base + 575., footer, "Cancel", true);
                         let clear =
-                            p.button_response(199., base + 575., 187., "Clear binding", false);
+                            p.button_response(second, base + 575., footer, "Clear binding", false);
                         return if cancel.clicked() {
                             Some(Choice::CancelBinding)
                         } else if clear.clicked() {
@@ -2851,10 +2981,10 @@ fn paint_page_body(ui: &mut Ui, m: Menu<'_>) -> Option<Choice> {
                             None
                         };
                     }
-                    if p.button(40., base + 575., 151., "Back to settings", true) {
+                    if p.button(40., base + 575., footer, "Back to settings", true) {
                         return Some(Choice::Settings);
                     }
-                    if p.button(199., base + 575., 187., "Keyboard defaults", false) {
+                    if p.button(second, base + 575., footer, "Keyboard defaults", false) {
                         return Some(Choice::RestoreKeyboardDefaults);
                     }
                     return None;
@@ -4495,13 +4625,17 @@ fn motor_options(
     painter.galley(p.xy(x + 1., base + 541.), paragraph, PAPER);
 }
 
+/// The Controls page's gamepad card: the sticks, then a press-to-bind row
+/// per riding action, like the keyboard list. Select a row, then press the
+/// pad button for it; the action that had that button takes the old one.
+/// With no pad connected the rows show as a disabled preview.
 fn controller_reference(
     p: &mut Panel<'_>,
     screen: Rect,
     base: f32,
-    connected: bool,
+    (connected, listening, note): (bool, Option<usize>, Option<&str>),
     settings: &mut Settings,
-) {
+) -> Option<Choice> {
     let right = screen.width() / p.scale - 23.;
     let width = (right - 509.).min(377.);
     let x = right - width;
@@ -4538,57 +4672,125 @@ fn controller_reference(
         PAPER,
         false,
     );
-    p.text(
-        x + 17.,
-        y + 125.,
-        16.,
-        "Riding buttons · Reusing a button swaps its actions",
-        MINT,
-        true,
+    // What to do, or what the last press did.
+    let listening_for;
+    let (hint, tint) = match (listening, note) {
+        (Some(action), _) => {
+            listening_for = format!(
+                "Press a button for {}. Start cancels.",
+                crate::controls::KEYS[action].0
+            );
+            (listening_for.as_str(), ORANGE)
+        }
+        (None, Some(note)) => (note, MINT),
+        (None, None) if connected => (
+            "Select an action, then press its button. Reusing a button swaps them.",
+            MINT,
+        ),
+        (None, None) => ("Riding buttons", MINT),
+    };
+    let painter = p.ui.painter();
+    let galley = fit_layout(
+        &painter,
+        hint.to_owned(),
+        fonts::proportional(14. * p.scale),
+        tint,
+        (width - 34.) * p.scale,
+    );
+    let hint_top = y + 150. - galley.size().y / p.scale - 3.;
+    painter.galley(p.xy(x + 17., hint_top), galley, tint);
+    p.announce(
+        p.rect(x + 17., hint_top, width - 34., y + 150. - hint_top),
+        egui::Id::new("gamepad binding instructions"),
+        hint,
     );
     let bounds = p.rect(x + 16., y + 153., width - 32., 190.);
     let scale = p.scale;
-    let bindings = &mut settings.controller_bindings;
+    let mut chosen = None;
+    let bindings = &settings.controller_bindings;
     p.ui.scope_builder(egui::UiBuilder::new().max_rect(bounds), |ui| {
         egui::ScrollArea::vertical()
             .id_salt("controller bindings")
             .max_height(bounds.height())
             .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysVisible)
             .show(ui, |ui| {
-                egui::Grid::new("Riding buttons")
-                    .num_columns(2)
-                    .striped(true)
-                    .min_col_width(117. * scale)
-                    .spacing(vec2(13., 6.) * scale)
-                    .show(ui, |ui| {
-                        for action in crate::gamepad::ACTIONS {
-                            let current =
-                                bindings.button(action).expect("listed controller action");
-                            let mut selected = current;
-                            let name = |button| {
-                                egui::RichText::new(crate::gamepad::button_name(button))
-                                    .size(15. * scale)
-                            };
-                            let action_name = ui.label(
-                                egui::RichText::new(crate::controls::KEYS[action].0)
-                                    .size(15. * scale),
-                            );
-                            egui::ComboBox::from_id_salt(("gamepad action", action))
-                                .width(106. * scale)
-                                .selected_text(name(current))
-                                .show_ui(ui, |ui| {
-                                    for button in crate::gamepad::BUTTONS {
-                                        ui.selectable_value(&mut selected, button, name(button));
-                                    }
-                                })
-                                .response
-                                .labelled_by(action_name.id);
-                            if selected != current {
-                                bindings.assign(action, selected);
-                            }
-                            ui.end_row();
+                ui.spacing_mut().item_spacing.y = 0.;
+                let row_width = ui.available_width();
+                for (i, action) in crate::gamepad::ACTIONS.into_iter().enumerate() {
+                    let name = crate::controls::KEYS[action].0;
+                    let button = bindings.label(action).unwrap_or("Unbound");
+                    let selected = listening == Some(action);
+                    let sense = if connected && listening.is_none() {
+                        egui::Sense::click()
+                    } else {
+                        egui::Sense::hover()
+                    };
+                    let (rect, response) = ui
+                        .allocate_exact_size(vec2(row_width, 21. * scale * fonts::factor()), sense);
+                    if selected {
+                        let label = format!("Listening for {name}");
+                        response.widget_info(|| {
+                            egui::WidgetInfo::labeled(egui::WidgetType::Label, true, &label)
+                        });
+                    } else {
+                        accessible_button(&response, &format!("{name}, {button}"));
+                        if !connected {
+                            response
+                                .ctx
+                                .accesskit_node_builder(response.id, |node| node.set_disabled());
                         }
-                    });
+                    }
+                    let focus = selected
+                        || (connected
+                            && listening.is_none()
+                            && (response.has_focus() || response.hovered()));
+                    let painter = ui.painter();
+                    if focus {
+                        painter.rect_filled(rect, 2., MINT);
+                    } else if i % 2 == 0 {
+                        painter.rect_filled(rect, 0., Color32::from_rgb(42, 54, 58));
+                    }
+                    let dim = |c: Color32| if connected { c } else { c.gamma_multiply(0.55) };
+                    let (name_ink, key_ink) = if focus {
+                        (INK, INK)
+                    } else {
+                        (dim(PAPER), dim(MINT))
+                    };
+                    let mid = rect.center().y;
+                    let name_galley = painter.layout_no_wrap(
+                        name.to_owned(),
+                        fonts::proportional(15. * scale),
+                        name_ink,
+                    );
+                    painter.galley(
+                        pos2(rect.left() + 7. * scale, mid - name_galley.size().y * 0.5),
+                        name_galley,
+                        name_ink,
+                    );
+                    let key_galley = painter.layout_no_wrap(
+                        if selected {
+                            "Listening…".to_owned()
+                        } else {
+                            button.to_owned()
+                        },
+                        fonts::new(16. * scale, FontFamily::Name("Display".into())),
+                        key_ink,
+                    );
+                    painter.galley(
+                        pos2(
+                            rect.left() + rect.width() * 0.58,
+                            mid - key_galley.size().y * 0.5,
+                        ),
+                        key_galley,
+                        key_ink,
+                    );
+                    if selected {
+                        response.scroll_to_me(None);
+                    }
+                    if response.clicked() {
+                        chosen = Some(Choice::PadBind(action));
+                    }
+                }
             });
     });
     p.text(x + 17., y + 352., 16., "Stick aim sensitivity", MINT, true);
@@ -4603,8 +4805,12 @@ fn controller_reference(
         |v| format!("{v:.2}×"),
         &widgets::ON_INK,
     );
-    if p.button(x + 16., y + 408., 160., "Default buttons", false) {
-        *bindings = Default::default();
+    if listening.is_some() {
+        if p.button(x + 16., y + 408., 160., "Cancel", true) {
+            chosen = Some(Choice::CancelPadBinding);
+        }
+    } else if p.button(x + 16., y + 408., 160., "Default buttons", false) {
+        settings.controller_bindings = Default::default();
     }
     let assist = if settings.aim_assist {
         "Aim assist on"
@@ -4614,6 +4820,7 @@ fn controller_reference(
     if p.button(x + 184., y + 408., width - 200., assist, false) {
         settings.aim_assist = !settings.aim_assist;
     }
+    chosen
 }
 
 /// Every word the riding HUD uses, as the Field guide's "Reading the HUD"
@@ -5791,7 +5998,21 @@ fn combat_tips_for(settings: &Settings, twists: peck_session::Twists) -> [Combat
     let fire = settings.bound_key(crate::controls::PRIMARY_FIRE);
     let use_key = settings.bound_key(6);
     let joust = twists.joust_at(peck_session::VERSION);
+    let peck_toggles = settings.press(crate::controls::PECK) == crate::controls::Press::Toggle;
     let (peck_control, peck_detail) = if let Some(peck) = settings.bound_key(7)
+        && joust
+        && peck_toggles
+    {
+        (
+            settings.verb(crate::controls::PECK, peck),
+            if twists.nobody_dies() {
+                "Tap to lower the beak and peck a close rival, tap again to raise it. Beak down, ride through a rival at a trot or faster to joust them off."
+            } else {
+                "Tap to lower the beak and peck a close rival, tap again to raise it. Beak down, ride through a rival at a gallop to joust them: one blow, no shooting with the beak down."
+            }
+            .to_owned(),
+        )
+    } else if let Some(peck) = settings.bound_key(7)
         && joust
     {
         (
@@ -5832,13 +6053,19 @@ fn combat_tips_for(settings: &Settings, twists: peck_session::Twists) -> [Combat
                 },
                 detail: match settings.steering {
                     crate::steering::Scheme::LookToSteer => format!(
-                        "The bird runs where you look. Hold {} to look around without turning.",
-                        keys(crate::steering::LOOK_AROUND)
+                        "The bird runs where you look. {} to look around without turning.",
+                        settings.verb(
+                            crate::steering::LOOK_AROUND,
+                            &keys(crate::steering::LOOK_AROUND)
+                        )
                     ),
                     _ => format!(
-                        "The {} looks; hold {} to look freely, {} to recentre. Turns widen with speed.",
+                        "The {} looks; {} to look freely, {} to recentre. Turns widen with speed.",
                         if settings.controller_active { "right stick" } else { "mouse" },
-                        keys(crate::steering::LOOK_AROUND),
+                        lower_first(&settings.verb(
+                            crate::steering::LOOK_AROUND,
+                            &keys(crate::steering::LOOK_AROUND)
+                        )),
                         keys(crate::steering::RECENTRE)
                     ),
                 },
@@ -9493,6 +9720,11 @@ fn paint_page_with(
                     world_visible: true,
                     recommended_graphics: GraphicsPreset::Medium,
                     display_cap: 60,
+                    monitors: TEST_MONITORS.with(|m| {
+                        let names: &'static [String] =
+                            Box::leak(m.borrow().clone().into_boxed_slice());
+                        (names, (!names.is_empty()).then_some(0))
+                    }),
                     audio_available: true,
                     textures_loading: false,
                     grid_ticks: 0,
@@ -9514,7 +9746,9 @@ fn paint_page_with(
                     status: "",
                     binding: None,
                     binding_note: None,
-                    pad_connected: false,
+                    pad_connected: TEST_PAD.with(std::cell::Cell::get).0,
+                    pad_binding: TEST_PAD.with(std::cell::Cell::get).1,
+                    pad_note: TEST_PAD.with(std::cell::Cell::get).2,
                     pickup_label: None,
                     invite: None,
                     // An empty code: a LAN room.

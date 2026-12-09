@@ -53,6 +53,20 @@ thread_local! {
     /// Every menu button's label and arrow, as painted, for the layout tests.
     pub(super) static BUTTON_FACES: std::cell::RefCell<Vec<(String, Rect, Rect)>> =
         const { std::cell::RefCell::new(Vec::new()) };
+    /// Every button label and the text painted for it, for the menu audit:
+    /// the two differ when a label was cut short with an ellipsis.
+    pub(super) static PAINTED_LABELS: std::cell::RefCell<Vec<(String, String)>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// Note `label` as painted `galley`, for the menu audit.
+#[cfg(test)]
+fn note_painted(label: &str, galley: &egui::Galley) {
+    PAINTED_LABELS.with(|labels| {
+        labels
+            .borrow_mut()
+            .push((label.to_owned(), galley.text().to_owned()))
+    });
 }
 
 /// Paint a menu button's label and its ">" arrow in `rect`. A label too long
@@ -109,6 +123,8 @@ pub(super) fn column_button_face(
     }
     let at = pos2(left, rect.top() + (4. * k + (full - size) * 0.5) * scale);
     let label_rect = Rect::from_min_size(at, galley.size());
+    #[cfg(test)]
+    note_painted(label, &galley);
     painter.galley(at, galley, label_ink);
     painter.galley(arrow_at, arrow, arrow_ink);
     #[cfg(test)]
@@ -551,13 +567,16 @@ pub(super) fn row_button(
     let room = rect.width() - 14. * scale;
     let mut size = 17.;
     let mut galley = painter.layout_no_wrap(label.to_owned(), display(size * scale), ink);
-    while galley.size().x > room && size > 13. {
+    // A larger menu text size gives back its growth before the label is cut.
+    while galley.size().x > room && size > 13. / fonts::factor() {
         size -= 0.5;
         galley = painter.layout_no_wrap(label.to_owned(), display(size * scale), ink);
     }
     if galley.size().x > room {
         galley = fitted(painter, label, &display(size * scale), ink, room);
     }
+    #[cfg(test)]
+    note_painted(label, &galley);
     painter.galley(rect.center() - galley.size() * 0.5, galley, ink);
     response
 }
