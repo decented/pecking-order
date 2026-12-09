@@ -13,6 +13,8 @@ pub struct View {
     pub objective: Option<Objective>,
     /// What the completion card continues to: a Cup heat or a skirmish.
     pub after: Option<Choice>,
+    /// That skirmish is the Ride from Home: leaving training goes on to it.
+    pub ride: bool,
     /// The XP before and after a first finish, for the completion card.
     pub award: Option<(u32, u32)>,
 }
@@ -301,10 +303,25 @@ pub fn shows_offer(page: Page) -> bool {
     matches!(page, Page::Cup | Page::SkirmishSelect | Page::Home)
 }
 
-/// The offer before a first heat, skirmish or Ride, over a dimmed page.
-pub(super) fn offer(p: &mut Panel<'_>, screen: Rect) -> Option<Choice> {
+/// The offer before a first heat, skirmish or Ride, over the arena: the
+/// living backdrop where it runs, else the menus' arena art, dimmed only
+/// enough for the card to stand out.
+pub(super) fn offer(p: &mut Panel<'_>, screen: Rect, m: &Menu<'_>) -> Option<Choice> {
+    if !m.world_visible && m.page == Page::Home {
+        // Home paints its own art beside its card; the offer replaces both.
+        let aspect = screen.width() / screen.height();
+        let source = m.menu_art.aspect_ratio();
+        let half = vec2((aspect / source).min(1.), (source / aspect).min(1.)) * 0.5;
+        let centre = pos2(0.5, 0.5);
+        p.ui.painter().image(
+            m.menu_art.id(),
+            screen,
+            Rect::from_min_max(centre - half, centre + half),
+            Color32::from_gray(170),
+        );
+    }
     p.ui.painter()
-        .rect_filled(screen, 0., Color32::from_rgba_unmultiplied(8, 14, 16, 205));
+        .rect_filled(screen, 0., Color32::from_rgba_unmultiplied(8, 14, 16, 120));
     let w = screen.width() / p.scale;
     let h = screen.height() / p.scale;
     let (width, height) = (580., 340.);
@@ -314,9 +331,8 @@ pub(super) fn offer(p: &mut Panel<'_>, screen: Rect) -> Option<Choice> {
     p.ui.painter()
         .rect_filled(p.rect(x, y, width, 5.), 0., ORANGE);
     p.text(x + 28., y + 24., 50., "BASIC TRAINING", PAPER, true);
-    p.text(
-        x + 30.,
-        y + 82.,
+    p.text_in(
+        (x + 30., y + 82., width - 60.),
         18.,
         "Recommended for new riders   /   about 4 minutes",
         MINT,
@@ -344,6 +360,16 @@ pub(super) fn offer(p: &mut Panel<'_>, screen: Rect) -> Option<Choice> {
         chosen = Some(Choice::TrainingSkip);
     }
     chosen
+}
+
+/// The pause menu's way out of a session: one started from Ride's offer
+/// leaves into that Ride, the rest back where they came from.
+pub(super) fn leave_label(view: View) -> &'static str {
+    if view.after == Some(Choice::Bots) && view.ride {
+        "Leave training · Ride"
+    } else {
+        "Leave training"
+    }
 }
 
 /// The completion card, on the panel's left side over the finished arena.
@@ -382,6 +408,7 @@ pub(super) fn complete(p: &mut Panel<'_>, base: f32, view: View, bw: f32) -> Opt
     );
     let label = match view.after {
         Some(Choice::Heat) => "Start the Cup heat",
+        Some(Choice::Bots) if view.ride => "Start the Ride",
         Some(Choice::Bots) => "Start the skirmish",
         _ => "Enter the Cup programme",
     };
@@ -784,7 +811,98 @@ mod tests {
                 },
             ),
         ];
-        capture_menus(&mut shots)
+        capture_menus(&mut shots)?;
+        // Round 19: step 2 with the Rookie behind the rider, through the
+        // rider's own eyes: the ROOKIE edge marker and its distance.
+        let mut turned = frame.clone();
+        let rookie = crate::basic_training::rookie_marker(&turned).ok_or("a Rookie")?;
+        let away = (rookie - turned.own.pos).with_y(0.).normalize_or_zero();
+        turned.own.pitch = 0;
+        turned.own.yaw = (0..16)
+            .map(|i| (i * 4096 - 32768) as i16)
+            .min_by(|&a, &b| {
+                let along = |yaw: i16| {
+                    peck_session::Input {
+                        yaw,
+                        ..Default::default()
+                    }
+                    .direction()
+                    .with_y(0.)
+                    .dot(away)
+                };
+                along(a).total_cmp(&along(b))
+            })
+            .unwrap_or(0);
+        let objective = Objective {
+            step: Step::RunToFire,
+            phase: Phase::Main,
+            hint: None,
+            cleared: None,
+            can_skip: false,
+            marker: Some(rookie),
+            equip: None,
+            progress: None,
+        };
+        let capture = |name: &str, frame: &Snapshot| {
+            TEST_CAMERA.with(|c| c.set(Some(super::super::hud_audit::camera(frame, 1280. / 720.))));
+            let result = capture_menus(&mut [(
+                dir.join(name),
+                1280u32,
+                720u32,
+                MenuCapture {
+                    next_ride: None,
+                    replay_available: true,
+                    lan_role: None,
+                    account: AccountView::default(),
+                    relays: RelaysView::default(),
+                    lobby: None,
+                    page: Page::Play,
+                    frame: Some(frame),
+                    scores: &[],
+                    kills: &[],
+                    settings: Settings::default(),
+                    heat: false,
+                    award: None,
+                    xp_seconds: 0.,
+                    now: 0,
+                    training: View {
+                        active: true,
+                        objective: Some(objective),
+                        ..Default::default()
+                    },
+                },
+            )]);
+            TEST_CAMERA.with(|c| c.set(None));
+            result
+        };
+        capture("training-rookie-marker.png", &turned)?;
+        // Half turned: the Rookie off to one side.
+        turned.own.yaw = turned.own.yaw.wrapping_add(i16::MAX / 2 + 1);
+        capture("training-rookie-marker-side.png", &turned)
+    }
+
+    /// The pause menu names where leaving training goes: on to the Ride
+    /// when Ride's offer began it, else plain "Leave training".
+    #[test]
+    fn leaving_training_from_ride_says_it_goes_to_the_ride() {
+        let ride = View {
+            active: true,
+            after: Some(Choice::Bots),
+            ride: true,
+            ..Default::default()
+        };
+        assert_eq!(leave_label(ride), "Leave training · Ride");
+        let skirmish = View {
+            ride: false,
+            ..ride
+        };
+        assert_eq!(leave_label(skirmish), "Leave training");
+        let home = View {
+            active: true,
+            ride: true,
+            ..Default::default()
+        };
+        assert_eq!(leave_label(home), "Leave training");
     }
 
     /// Every training line and Combat basics tip for `settings`: on every

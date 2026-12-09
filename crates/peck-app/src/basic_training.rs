@@ -153,13 +153,25 @@ pub struct Objective {
     pub cleared: Option<(Step, u32)>,
     /// The pause menu offers to skip this step.
     pub can_skip: bool,
-    /// A world position to mark, such as the egg launcher's stand.
+    /// A world position to mark: the egg launcher's stand in step 3, the
+    /// Rookie in steps 2, 4 and 5 ([`Objective::marker_label`]).
     pub marker: Option<Vec3>,
     /// Step 3, once the launcher is collected: how to bring it into hand.
     pub equip: Option<Equip>,
     /// Step 1: metres ridden so far, of [`STEER_DISTANCE`]. Step 3 with the
     /// egg in hand: its charge, out of 100.
     pub progress: Option<u8>,
+}
+
+impl Objective {
+    /// What the HUD calls [`Objective::marker`].
+    pub fn marker_label(&self) -> &'static str {
+        if self.step == Step::Egg {
+            "WEAPON PAD"
+        } else {
+            "ROOKIE"
+        }
+    }
 }
 
 /// The parts of one snapshot that a step compares tick against tick.
@@ -211,6 +223,15 @@ pub fn pad_marker(s: &Snapshot) -> Option<Vec3> {
             a.distance_squared(s.own.pos)
                 .total_cmp(&b.distance_squared(s.own.pos))
         })
+}
+
+/// Where the Rookie is: the one other rider in the session, while it is
+/// alive. Steps 2, 4 and 5 point at it.
+pub fn rookie_marker(s: &Snapshot) -> Option<Vec3> {
+    s.others
+        .iter()
+        .find(|rider| rider.id != s.id && rider.hp > 0)
+        .map(|rider| peck_session::unpack(rider.xyz))
 }
 
 #[derive(Clone, Debug)]
@@ -422,9 +443,11 @@ impl Training {
                 .map(|(done, at)| (done, now.tick.saturating_sub(at)))
                 .filter(|(_, age)| *age <= CLEARED_TICKS),
             can_skip: age >= SKIP_TICKS,
-            marker: (step == Step::Egg && self.phase == Phase::Main)
-                .then(|| pad_marker(now))
-                .flatten(),
+            marker: match (step, self.phase) {
+                (Step::Egg, Phase::Main) => pad_marker(now),
+                (Step::RunToFire | Step::Joust | Step::Frag, _) => rookie_marker(now),
+                _ => None,
+            },
             equip,
             progress,
         })
@@ -656,6 +679,37 @@ mod tests {
         assert_eq!(t.observe(&egg_shot(111, 0), &[]), None);
         assert_eq!(t.objective(&frame(112)).unwrap().phase, Phase::Main);
         assert!(t.objective(&frame(112)).unwrap().marker.is_some());
+    }
+
+    /// Steps 2, 4 and 5 need the Rookie, so the objective marks it, named
+    /// ROOKIE; step 1 marks nothing and step 3 marks the egg launcher's pad.
+    #[test]
+    fn the_rookie_is_marked_in_the_steps_that_need_it() {
+        let rookie = Vec3::new(30., 0., -12.);
+        let with_rookie = |tick: u32| {
+            let mut s = frame(tick);
+            let mut rider = s.own;
+            rider.pos = rookie;
+            s.others = vec![peck_session::Remote::from_rider(2, rider, tick)];
+            s
+        };
+        let at_rookie = peck_session::unpack(peck_session::pack(rookie));
+        let steer = at(0).objective(&with_rookie(112)).unwrap();
+        assert_eq!(steer.step, Step::Steer);
+        assert_eq!(steer.marker, None);
+        let egg = at(2).objective(&with_rookie(112)).unwrap();
+        assert_eq!(egg.marker_label(), "WEAPON PAD");
+        assert_ne!(egg.marker, Some(at_rookie));
+        for (index, step) in [(1, Step::RunToFire), (3, Step::Joust), (4, Step::Frag)] {
+            let objective = at(index).objective(&with_rookie(112)).unwrap();
+            assert_eq!(objective.step, step);
+            assert_eq!(objective.marker, Some(at_rookie), "{step:?}");
+            assert_eq!(objective.marker_label(), "ROOKIE");
+        }
+        // A Rookie waiting to respawn has nowhere to point at.
+        let mut down = with_rookie(112);
+        down.others[0].hp = 0;
+        assert_eq!(at(4).objective(&down).unwrap().marker, None);
     }
 
     #[test]
@@ -895,7 +949,9 @@ mod tests {
                 stalled = 0;
             }
             let objective = t.objective(&s);
-            let fetching = objective.and_then(|o| o.marker);
+            let fetching = objective
+                .filter(|o| o.step == Step::Egg)
+                .and_then(|o| o.marker);
             let near = rookie.is_some_and(|r| r.pos.distance(s.own.pos) < 18.);
             let chase = if near {
                 rookie.map(|r| r.pos + r.vel * 0.3)

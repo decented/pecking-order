@@ -1396,8 +1396,18 @@ impl GameApp {
             Choice::LeaveTraining => {
                 let after = self.training_after.take();
                 self.training = None;
+                // Left mid-session from the Ride's offer: on to that Ride,
+                // which the pause button names. The finished card's Escape
+                // still goes Home; its Start button is the way on.
+                let ride = after == Some(Choice::Bots)
+                    && self.standard_ride
+                    && self.page != Page::TrainingDone;
+                if ride && let Some(runner) = self.link.as_mut().and_then(Link::recorder) {
+                    runner.flush()?;
+                }
                 self.choose(match after {
                     Some(Choice::Heat) => Choice::CupCard,
+                    Some(Choice::Bots) if ride => Choice::Bots,
                     Some(Choice::Bots) if self.standard_ride => Choice::Home,
                     Some(Choice::Bots) => Choice::SelectSkirmish,
                     _ => Choice::Home,
@@ -4807,6 +4817,7 @@ impl GameApp {
                 .filter(|_| training_active && matches!(self.page, Page::Play | Page::Pause))
                 .and_then(|s| self.training.as_ref()?.objective(s)),
             after: self.training_after,
+            ride: self.standard_ride,
             award: self.training_award,
         };
         let recording = self.link.as_ref().and_then(Link::recording);
@@ -5211,6 +5222,7 @@ impl GameApp {
                     matrix: g.view.matrix(),
                     camera_yaw: g.view.viewpoint().yaw,
                     calm: settings.accessibility.reduce_flashes,
+                    still: settings.accessibility.reduce_motion,
                 })
                 .collect()
         } else {
@@ -6733,6 +6745,33 @@ mod training_flow_tests {
         assert!(app.link.is_none());
         app.choose(Choice::Ride)?;
         assert!(app.offer_on_screen(), "one press again");
+        Ok(())
+    }
+
+    /// Training begun from Ride's offer and left from Pause goes on to the
+    /// Ride the player asked for, not Home. Begun from Home's Basic
+    /// training, leaving still goes Home.
+    #[test]
+    fn leaving_training_begun_from_ride_lands_in_the_ride() -> Result<()> {
+        let mut app = app();
+        app.set_page(Page::Home);
+        app.choose(Choice::Ride)?;
+        app.choose(Choice::TrainingBegin)?;
+        assert!(app.page == Page::Play && app.mode == Choice::BasicTraining);
+        app.go_back()?;
+        assert!(app.page == Page::Pause);
+        app.choose(Choice::LeaveTraining)?;
+        assert!(app.page == Page::Play, "in a match, not on {:?}", app.page);
+        assert!(app.mode == Choice::Bots && app.standard_ride);
+        assert!(app.training.is_none() && app.training_after.is_none());
+        assert_eq!(field(&app), ui::NEWCOMER_FIELD);
+
+        let mut app = self::app();
+        app.set_page(Page::Home);
+        app.choose(Choice::BasicTraining)?;
+        app.go_back()?;
+        app.choose(Choice::LeaveTraining)?;
+        assert!(app.page == Page::Home);
         Ok(())
     }
 
