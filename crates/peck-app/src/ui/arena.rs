@@ -217,21 +217,27 @@ pub(super) fn arena_menu(
                 egui::StrokeKind::Inside,
             );
         }
-        p.text(
-            41.,
-            y + 4.,
-            30.,
-            arena.title(),
-            if hot { PAPER } else { INK },
-            true,
-        );
-        p.text(
-            43.,
-            y + (4. + p.line_below((30., true), (16., false))).max(43.),
-            16.,
-            subtitle,
-            if hot { MINT } else { INK },
-            false,
+        // The title over its subtitle, the two centred in the card.
+        p.text_stack(
+            (y + 35., Some(70.)),
+            &[
+                (
+                    41.,
+                    30.,
+                    arena.title(),
+                    if hot { PAPER } else { INK },
+                    true,
+                    None,
+                ),
+                (
+                    43.,
+                    16.,
+                    subtitle,
+                    if hot { MINT } else { INK },
+                    false,
+                    None,
+                ),
+            ],
         );
     }
     fonts::set(page_factor);

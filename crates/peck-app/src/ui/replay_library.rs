@@ -221,6 +221,16 @@ fn replay_row(
     let painter = ui.painter().with_clip_rect(watch);
     painter.rect_filled(watch, 2., fill);
     let age = entry.age(now);
+    // The title over its detail line, the two centred in the row by their
+    // glyph boxes: `drop` moves both (and the age beside the title) down
+    // from where they stand at the row's top.
+    let title_font = fonts::new(22. * scale, FontFamily::Name("Display".into()));
+    let detail_font = fonts::proportional(15. * scale);
+    let block = (
+        3. * scale + widgets::glyph_box(&painter, &title_font).min,
+        (31. + grow.0) * scale + widgets::glyph_box(&painter, &detail_font).max,
+    );
+    let drop = watch.height() * 0.5 - (block.0 + block.1) * 0.5;
     let age_galley = painter.layout_no_wrap(
         age.clone(),
         fonts::proportional(15. * scale),
@@ -228,17 +238,21 @@ fn replay_row(
     );
     let age_at = pos2(
         watch.right() - 12. * scale - age_galley.size().x,
-        watch.top() + 8. * scale,
+        watch.top() + 8. * scale + drop,
     );
     let title_room = age_at.x - watch.left() - 24. * scale;
     let title = fitted(
         &painter,
         entry.arena.title(),
-        &fonts::new(22. * scale, FontFamily::Name("Display".into())),
+        &title_font,
         foreground,
         title_room,
     );
-    painter.galley(watch.min + vec2(12., 3.) * scale, title, foreground);
+    painter.galley(
+        watch.min + vec2(12. * scale, 3. * scale + drop),
+        title,
+        foreground,
+    );
     painter.galley(age_at, age_galley, if selected { MINT } else { INK });
     let mut line = entry.summary();
     if let Some(ticks) = entry.duration {
@@ -251,12 +265,12 @@ fn replay_row(
     let detail = fitted(
         &painter,
         &line,
-        &fonts::proportional(15. * scale),
+        &detail_font,
         foreground,
         watch.width() - 24. * scale,
     );
     painter.galley(
-        watch.min + vec2(12., 31. + grow.0) * scale,
+        watch.min + vec2(12. * scale, (31. + grow.0) * scale + drop),
         detail,
         foreground,
     );

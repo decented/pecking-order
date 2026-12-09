@@ -3,8 +3,10 @@
 //! Pause and the pages reached from it in player 1's part of a split
 //! screen. On each, every piece of text lies inside the control it labels,
 //! inside the panel it starts on, and on screen, no two pieces of text run
-//! into each other, no two controls overlap, and the buttons of one column
-//! share one label size.
+//! into each other, no two controls overlap, the buttons of one column
+//! share one label size, every control's label sits in its middle, clear
+//! of its top and foot (see [`label_faults`]), and the Results match card
+//! cuts none of its lines.
 use super::*;
 use crate::ui::account::tests::{lobby, shot, social, social_open, view};
 use egui::accesskit::Role;
@@ -42,6 +44,15 @@ struct Text {
     glyphs: Vec<Rect>,
     /// Its place in the paint order (shared with [`Drawn::panels`]).
     order: usize,
+    /// Its glyph box: across, where its ink is; up and down, each row's
+    /// tallest letters in its font, from the top of a capital to the foot
+    /// of a descender (measured on "HJgy"), whatever letters it uses. A
+    /// label is placed by this box, so "Main menu" and "Played with" sit
+    /// alike.
+    face: Rect,
+    /// Its font (the largest of its sections) and its rows' tops, for
+    /// [`Text::face`].
+    font: Option<(FontId, Vec<f32>)>,
 }
 
 /// One control as laid out.
@@ -63,6 +74,9 @@ struct Drawn {
     controls: Vec<Control>,
     /// Each button's label and the text painted for it.
     labels: Vec<(String, String)>,
+    /// Where pictures (textured meshes: portraits, art) are drawn, as
+    /// shown inside their clip.
+    pictures: Vec<Rect>,
 }
 
 fn flatten(clip: Rect, order: usize, shape: &egui::Shape, out: &mut Vec<Text>) {
@@ -94,6 +108,22 @@ fn flatten(clip: Rect, order: usize, shape: &egui::Shape, out: &mut Vec<Text>) {
                 })
                 .filter(|g| g.is_positive())
                 .collect();
+            let font = t
+                .galley
+                .job
+                .sections
+                .iter()
+                .map(|s| s.format.font_id.clone())
+                .max_by(|a, b| a.size.total_cmp(&b.size))
+                .map(|font| {
+                    let rows = t
+                        .galley
+                        .rows
+                        .iter()
+                        .map(|row| t.pos.y + row.pos.y)
+                        .collect();
+                    (font, rows)
+                });
             if ink.is_positive() {
                 out.push(Text {
                     text: t.galley.text().to_owned(),
@@ -102,10 +132,27 @@ fn flatten(clip: Rect, order: usize, shape: &egui::Shape, out: &mut Vec<Text>) {
                     clip,
                     glyphs,
                     order,
+                    face: ink,
+                    font,
                 });
             }
         }
         egui::Shape::Vec(v) => v.iter().for_each(|s| flatten(clip, order, s, out)),
+        _ => {}
+    }
+}
+
+/// Where `shape` draws a picture (a mesh with a texture other than the
+/// fonts'), inside `clip`.
+fn pictures(clip: Rect, shape: &egui::Shape, out: &mut Vec<Rect>) {
+    match shape {
+        egui::Shape::Mesh(m) if m.texture_id != egui::TextureId::default() => {
+            let r = m.calc_bounds().intersect(clip);
+            if r.is_positive() {
+                out.push(r);
+            }
+        }
+        egui::Shape::Vec(v) => v.iter().for_each(|s| pictures(clip, s, out)),
         _ => {}
     }
 }
@@ -236,6 +283,8 @@ fn draw(page: &mut Fixture, (w, h): (f32, f32)) -> Drawn {
     }
     version_help(&page.name);
     live_room(&page.name);
+    reconnect::TEST_RECONNECT.with(|r| r.set(reconnect_for(&page.name)));
+    super::TEST_VIEWER.with(|v| v.set(viewer_for(&page.name)));
     TEST_PAD.with(|pad| pad.set(page.pad));
     TEST_MONITORS.with(|m| *m.borrow_mut() = page.monitors.clone());
     TEST_GUEST_SHEET.with(|s| {
@@ -260,16 +309,29 @@ fn draw(page: &mut Fixture, (w, h): (f32, f32)) -> Drawn {
     TEST_ROOM_RULES.with(|r| r.set(None));
     version_help("");
     live_room("");
+    reconnect::TEST_RECONNECT.with(|r| r.set(None));
+    super::TEST_VIEWER.with(|v| v.set(None));
     TEST_PAD.with(|pad| pad.set(Default::default()));
     TEST_MONITORS.with(|m| m.borrow_mut().clear());
     TEST_GUEST_SHEET.with(|s| *s.borrow_mut() = None);
     TEST_REPLAYS.with(|r| *r.borrow_mut() = Default::default());
     let mut texts = Vec::new();
     let mut solid = Vec::new();
+    let mut art = Vec::new();
     // The shapes come in paint order, layer by layer.
     for (order, clipped) in out.shapes.iter().enumerate() {
         flatten(clipped.clip_rect, order, &clipped.shape, &mut texts);
         panels(order, &clipped.shape, &mut solid);
+        pictures(clipped.clip_rect, &clipped.shape, &mut art);
+    }
+    let painter = ctx.layer_painter(egui::LayerId::background());
+    for t in &mut texts {
+        if let Some((font, rows)) = t.font.take() {
+            let tall = widgets::glyph_box(&painter, &font);
+            let top = rows.iter().copied().fold(f32::MAX, f32::min);
+            let foot = rows.iter().copied().fold(f32::MIN, f32::max);
+            t.face = Rect::from_x_y_ranges(t.ink.x_range(), top + tall.min..=foot + tall.max);
+        }
     }
     let update = out.platform_output.accesskit_update.expect("accesskit");
     let nodes: std::collections::HashMap<_, _> = update.nodes.into_iter().collect();
@@ -295,6 +357,7 @@ fn draw(page: &mut Fixture, (w, h): (f32, f32)) -> Drawn {
         panels: solid,
         controls,
         labels,
+        pictures: art,
     }
 }
 
@@ -855,7 +918,79 @@ fn pages() -> Vec<Fixture> {
         f.shot.award = award;
         out.push(f);
     }
+    // Round 20: the Nemesis line and "Watch how you died" together.
+    out.push(nemesis_results("results-nemesis", done_scores, kills));
+    out.push(nemesis_results(
+        "results-nemesis-last-death",
+        done_scores,
+        kills,
+    ));
+    // Round 20: the reconnect card over a live match, a guest's (Leave)
+    // and a host's (Close room).
+    for (name, role) in [
+        ("play-reconnect-guest", LanRole::Guest),
+        ("play-reconnect-host", LanRole::Host),
+    ] {
+        let mut f = fixture(name, Page::Play, AccountView::default());
+        f.shot.frame = Some(live);
+        f.shot.scores = live_scores;
+        f.shot.lan_role = Some(role);
+        out.push(f);
+    }
+    // Round 20: the replay viewer's chips, Killer's view off and on.
+    for name in ["replay-viewer", "replay-viewer-killer"] {
+        let mut f = fixture(name, Page::Replay, AccountView::default());
+        f.shot.frame = Some(finished);
+        f.shot.scores = done_scores;
+        f.shot.kills = kills;
+        out.push(f);
+    }
     out
+}
+
+/// Round 20: the reconnect card a fixture shows, by its name.
+fn reconnect_for(name: &str) -> Option<reconnect::Reconnect> {
+    name.starts_with("play-reconnect")
+        .then(|| reconnect::Reconnect {
+            hosting: name.ends_with("-host"),
+            held: true,
+            seconds: 45,
+        })
+}
+
+/// Round 20: the replay viewer's controls a fixture shows, by its name:
+/// paused part way, Killer's view off or (following the eliminator) on.
+fn viewer_for(name: &str) -> Option<fn() -> crate::viewer::Controls> {
+    fn controls(killer: bool) -> crate::viewer::Controls {
+        crate::viewer::Controls {
+            state: crate::viewer::Transport::Paused,
+            tick: 3_600,
+            duration: Some(10_800),
+            interrupted: false,
+            verified_through: 10_800,
+            next_match_finish: None,
+            rider_number: Some(crate::viewer::RiderNumber {
+                index: 3,
+                count: 8,
+                shared_character: false,
+            }),
+            half_speed: false,
+            chase: true,
+            photo: false,
+            shutter: false,
+            exporting: None,
+            seeking: false,
+            scrubbing: false,
+            fights: Vec::new(),
+            killer_view: killer,
+            following_killer: killer,
+        }
+    }
+    match name {
+        "replay-viewer" => Some(|| controls(false)),
+        "replay-viewer-killer" => Some(|| controls(true)),
+        _ => None,
+    }
 }
 
 /// Round 20: the last death a fixture keeps, by its name, for the rider of
@@ -875,6 +1010,49 @@ pub(super) fn last_death_for(name: &str, frame: Option<&Snapshot>) -> Option<hur
         respawn: None,
         fired: false,
     })
+}
+
+/// Round 20: Results where a rival fragged the viewer twenty times more:
+/// the rider with the longest name in the council, so the Nemesis line is
+/// as long as a bot's can be.
+fn nemesis_results(
+    name: &'static str,
+    scores: &'static [ScoreEntry],
+    kills: &[KillRecord],
+) -> Fixture {
+    let (_, _, finished, ..) = matches();
+    let rival = scores
+        .iter()
+        .find(|e| e.id != finished.id)
+        .expect("a rival");
+    let longest = crate::garage::COUNCIL
+        .iter()
+        .enumerate()
+        .max_by_key(|(_, c)| c.name.chars().count())
+        .map_or(0, |(i, _)| i as u8);
+    let mut log = kills.to_vec();
+    // The rival rides the longest-named character all match.
+    for r in log.iter_mut().filter(|r| r.killer == rival.id) {
+        r.killer_rider = longest;
+    }
+    let last = log.last().copied().expect("a frag");
+    // More than any rival fragged them in the match itself.
+    for n in 1..=20 {
+        log.push(KillRecord {
+            seq: last.seq + n,
+            tick: last.tick + n,
+            killer: rival.id,
+            victim: finished.id,
+            killer_rider: longest,
+            flags: 0,
+            ..last
+        });
+    }
+    let mut f = fixture(name, Page::Results, AccountView::default());
+    f.shot.frame = Some(finished);
+    f.shot.scores = scores;
+    f.shot.kills = Box::leak(log.into_boxed_slice());
+    f
 }
 
 /// Every action that can toggle, set to.
@@ -1000,9 +1178,155 @@ fn collisions(drawn: &Drawn) -> Vec<String> {
     out
 }
 
+/// How the lines of the Results match card start.
+const MATCH_CARD: [&str; 4] = ["Best streak", "Unseats", "Nemesis", "Killed after a throw"];
+
+/// The clear space, in pixels, a control's label keeps from its top and
+/// its foot.
+pub(super) const LABEL_MARGIN: f32 = 2.;
+/// How far, in pixels, a control's label may sit off its middle, up or
+/// down.
+pub(super) const LABEL_CENTRE: f32 = 2.;
+
+/// The roles whose text is a label to sit in them: what a person presses
+/// or picks (buttons, check boxes and toggles, chips and radio rows, tabs,
+/// switches, drop-downs). Not sliders, spinners or text fields: their text
+/// is a value or what was typed, laid out by egui.
+fn labelled(role: Role) -> bool {
+    matches!(
+        role,
+        Role::Button
+            | Role::CheckBox
+            | Role::RadioButton
+            | Role::Tab
+            | Role::Switch
+            | Role::ComboBox
+    )
+}
+
+/// Round 20: where a control's label doesn't sit in it. This holds for
+/// every kind of control a person presses or picks ([`labelled`]): Panel
+/// buttons, flow and row buttons, chips, toggles, tiles, Home rows, and
+/// whatever a later page adds.
+///
+/// A control's labels are the pieces of text whose middle is in it and in
+/// no smaller control, shown whole (text a scroll area cuts is skipped, as
+/// is a control the scroll area shows only part of). Each is measured by
+/// its glyph box ([`Text::face`]: the font's capitals-to-descenders height,
+/// whatever letters it uses, so "Main menu" and "Played with" measure
+/// alike). The room a label has is the control, up and down, less any
+/// picture in it wholly above or below the labels (a tile's portrait over
+/// its name: the name is centred in the strip under it). Then:
+/// - inside: every label's glyph box stands in that room at least
+///   [`LABEL_MARGIN`] clear of its top and foot, and its ink stays inside
+///   the control;
+/// - centred: the labels together (the box round all of them, so a
+///   heading over a note is measured as one block, with an arrow or a
+///   badge beside it) are centred up and down in the room within
+///   [`LABEL_CENTRE`]; and where the labels share one line (an arrow, a
+///   count, a value beside the label), each is centred on its own as well.
+///
+/// A control with no text of its own (a swatch, a picture alone) has
+/// nothing to check.
+fn label_faults(drawn: &Drawn) -> Vec<String> {
+    let mut out = Vec::new();
+    let owner = |t: &Text| {
+        drawn
+            .controls
+            .iter()
+            .enumerate()
+            .filter(|(_, c)| c.rect.contains(t.ink.center()))
+            .min_by(|(_, a), (_, b)| a.full.area().total_cmp(&b.full.area()))
+            .map(|(i, _)| i)
+    };
+    let owners: Vec<Option<usize>> = drawn.texts.iter().map(owner).collect();
+    for (i, c) in drawn.controls.iter().enumerate() {
+        // Half shown in a scroll area: the rest is checked when it scrolls in.
+        if !labelled(c.role) || c.rect != c.full {
+            continue;
+        }
+        let labels: Vec<&Text> = drawn
+            .texts
+            .iter()
+            .zip(&owners)
+            .filter(|(t, o)| **o == Some(i) && t.clip.contains_rect(t.ink))
+            .map(|(t, _)| t)
+            .collect();
+        if labels.is_empty() {
+            continue;
+        }
+        let name = || format!("{:?} \"{}\" {:?}", c.role, c.label, c.full);
+        // Float rounding only.
+        let give = 0.01;
+        let block = labels.iter().fold(Rect::NOTHING, |r, t| r.union(t.face));
+        // The room: the control less a picture above or below the labels.
+        let mut room = c.full.y_range();
+        for pic in drawn.pictures.iter().filter(|p| p.intersects(c.full)) {
+            if pic.bottom() <= block.top() + give {
+                room.min = room.min.max(pic.bottom());
+            } else if pic.top() >= block.bottom() - give {
+                room.max = room.max.min(pic.top());
+            }
+        }
+        for t in &labels {
+            let (top, foot) = (t.face.top() - room.min, room.max - t.face.bottom());
+            if top < LABEL_MARGIN - give || foot < LABEL_MARGIN - give {
+                out.push(format!(
+                    "\"{}\" stands {top:.1} px from the top and {foot:.1} px from the foot of {}",
+                    t.text,
+                    name()
+                ));
+            }
+            if !c.full.expand(0.75).contains_rect(t.ink) {
+                out.push(format!(
+                    "\"{}\" inks outside {}: {:?}",
+                    t.text,
+                    name(),
+                    t.ink
+                ));
+            }
+        }
+        let off = |r: Rect| r.center().y - room.center();
+        if off(block).abs() > LABEL_CENTRE + give {
+            out.push(format!(
+                "the label {:?} sits {:+.1} px off the middle of {}",
+                labels.iter().map(|t| &t.text).collect::<Vec<_>>(),
+                off(block),
+                name()
+            ));
+        }
+        let one_line = labels.iter().all(|a| {
+            labels
+                .iter()
+                .all(|b| a.face.y_range().intersection(b.face.y_range()).span() > 0.)
+        });
+        if one_line && labels.len() > 1 {
+            for t in &labels {
+                if off(t.face).abs() > LABEL_CENTRE + give {
+                    out.push(format!(
+                        "\"{}\" sits {:+.1} px off the middle of {}",
+                        t.text,
+                        off(t.face),
+                        name()
+                    ));
+                }
+            }
+        }
+    }
+    out
+}
+
 /// What is wrong with one drawn page, one line each.
 fn faults(drawn: &Drawn, screen: Rect) -> Vec<String> {
     let mut out = collisions(drawn);
+    out.extend(label_faults(drawn));
+    // Round 20: the Results match card gives each stat, and the nemesis, a
+    // line of its own, so none is cut short.
+    for t in &drawn.texts {
+        if MATCH_CARD.iter().any(|head| t.text.starts_with(head)) && t.text.contains('…') {
+            out.push(format!("the match card's line is cut: \"{}\"", t.text));
+        }
+    }
     // Every button shows its whole label, never one cut short.
     for (label, painted) in &drawn.labels {
         if label != painted {
@@ -1240,13 +1564,16 @@ fn the_audit_catches_text_running_into_text() {
         let glyphs: Vec<Rect> = (0..text.len())
             .map(|i| Rect::from_min_size(pos2(x + i as f32 * 12., y), vec2(10., 16.)))
             .collect();
+        let ink = glyphs.iter().fold(Rect::NOTHING, |r, g| r.union(*g));
         Text {
             text: text.into(),
             size: 16.,
-            ink: glyphs.iter().fold(Rect::NOTHING, |r, g| r.union(*g)),
+            ink,
             clip: Rect::EVERYTHING,
             glyphs,
             order,
+            face: ink,
+            font: None,
         }
     };
     let drawn = |texts: Vec<Text>, panels: Vec<(usize, Vec<Pos2>)>| Drawn {
@@ -1254,6 +1581,7 @@ fn the_audit_catches_text_running_into_text() {
         panels,
         controls: Vec::new(),
         labels: Vec::new(),
+        pictures: Vec::new(),
     };
     let screen = Rect::from_min_size(Pos2::ZERO, vec2(400., 400.));
     let collide = |d: &Drawn| faults(d, screen).iter().any(|f| f.contains("runs into"));
@@ -1298,6 +1626,144 @@ fn the_audit_catches_text_running_into_text() {
     assert!(!collide(&drawn(vec![name(), hidden], Vec::new())));
 }
 
+/// Round 20: the label check. A label sitting on its button's foot, one
+/// pressed against its top, and an arrow out of line with its label are
+/// caught; a centred label, a heading over a note centred as one block,
+/// and "Main menu" and "Played with" placed by the same glyph box are not.
+#[test]
+fn the_audit_catches_a_label_off_the_middle_of_its_button() {
+    let button = Rect::from_min_size(pos2(10., 10.), vec2(200., 41.));
+    // A line of text whose glyph box is 30 high, its top at `y`, its ink
+    // `ink` of that (a label with no descenders inks less).
+    let text = |text: &str, x: f32, y: f32, ink: f32| {
+        let face = Rect::from_min_size(pos2(x, y), vec2(10. * text.len() as f32, 30.));
+        Text {
+            text: text.into(),
+            size: 24.,
+            ink: Rect::from_min_size(face.min, vec2(face.width(), ink)),
+            clip: Rect::EVERYTHING,
+            glyphs: Vec::new(),
+            order: 1,
+            face,
+            font: None,
+        }
+    };
+    let drawn = |texts: Vec<Text>| Drawn {
+        texts,
+        panels: Vec::new(),
+        controls: vec![Control {
+            role: Role::Button,
+            label: "Main menu".into(),
+            rect: button,
+            full: button,
+        }],
+        labels: Vec::new(),
+        pictures: Vec::new(),
+    };
+    let faults = |texts| label_faults(&drawn(texts));
+    // Centred: the glyph box from 15.5 to 45.5 in a button from 10 to 51.
+    assert!(faults(vec![text("Main menu", 20., 15.5, 24.)]).is_empty());
+    assert!(faults(vec![text("Played with", 20., 15.5, 30.)]).is_empty());
+    assert!(
+        faults(vec![
+            text("Main menu", 20., 15.5, 24.),
+            text(">", 180., 16., 24.)
+        ])
+        .is_empty()
+    );
+    // On the foot (round 20's Huge buttons), and pressed against the top.
+    for y in [20., 11.] {
+        let found = faults(vec![text("Main menu", 20., y, 24.)]);
+        assert!(
+            found
+                .iter()
+                .any(|f| f.contains("from the foot") || f.contains("off the middle")),
+            "{y}: {found:?}"
+        );
+    }
+    let low = faults(vec![text("Main menu", 20., 20., 24.)]);
+    assert!(
+        low.iter().any(|f| f.contains("1.0 px from the foot")),
+        "{low:?}"
+    );
+    // The arrow out of line with its label, the two centred together.
+    let apart = faults(vec![
+        text("Main menu", 20., 12.5, 24.),
+        text(">", 180., 18.5, 24.),
+    ]);
+    assert!(
+        apart.iter().any(|f| f.starts_with("\">\" sits")),
+        "{apart:?}"
+    );
+    // A heading over a note, centred as one block.
+    let mut note = text("Two riders waiting", 20., 33., 30.);
+    note.face = Rect::from_min_size(pos2(20., 33.), vec2(180., 16.));
+    note.ink = note.face;
+    let mut head = text("Join", 20., 10.5, 24.);
+    head.face = Rect::from_min_size(pos2(20., 12.), vec2(40., 20.));
+    head.ink = head.face;
+    assert!(faults(vec![head, note]).is_empty());
+    // Text cut by a scroll area is not checked.
+    let mut hidden = text("Main menu", 20., 40., 24.);
+    hidden.clip = Rect::from_min_size(Pos2::ZERO, vec2(400., 30.));
+    assert!(faults(vec![hidden]).is_empty());
+}
+
+/// Round 20: Results gives the nemesis a line of its own, and leaves out
+/// stats at zero: the longest council name shows whole, with the count,
+/// at every window size and text size.
+#[test]
+fn the_nemesis_shows_whole_at_every_text_size() {
+    let (_, _, finished, scores, kills) = matches();
+    let mut page = nemesis_results("results-nemesis", scores, kills);
+    let lines = super::match_lines(scores, page.shot.kills, finished.id);
+    let whole = &lines
+        .iter()
+        .find(|(head, ..)| head.starts_with("Nemesis "))
+        .expect("a nemesis")
+        .0;
+    let longest = crate::garage::COUNCIL
+        .iter()
+        .map(|c| c.name.as_str())
+        .max_by_key(|n| n.chars().count())
+        .expect("a council");
+    for text in TextSize::ALL {
+        page.shot.settings.accessibility.text_size = text;
+        for size in SIZES {
+            let drawn = draw(&mut page, size);
+            let line = drawn
+                .texts
+                .iter()
+                .find(|t| t.text.starts_with("Nemesis "))
+                .unwrap_or_else(|| panic!("no Nemesis line at {size:?} {text:?}"));
+            assert_eq!(&line.text, whole, "{size:?} {text:?}");
+            assert!(line.text.contains(longest), "{}", line.text);
+            assert!(
+                drawn
+                    .texts
+                    .iter()
+                    .any(|t| t.text.starts_with(" · fragged you ") && t.text.ends_with('×')),
+                "{size:?} {text:?}"
+            );
+            assert!(
+                !drawn
+                    .texts
+                    .iter()
+                    .any(|t| t.text.contains(" 0 ·") || t.text.ends_with(" 0")),
+                "a zero stat at {size:?} {text:?}"
+            );
+        }
+    }
+    // With nothing to say, no line at all.
+    let line = |kills: &[KillRecord]| super::match_lines(scores, kills, 1001);
+    assert!(line(&[]).is_empty());
+    let lines = line(kills);
+    assert!(
+        lines.iter().all(|(head, ..)| !head.contains("   ")),
+        "single spaces: {lines:?}"
+    );
+}
+
 /// The panel check: text running off the panel it starts on is caught.
 #[test]
 fn the_audit_catches_text_running_off_its_panel() {
@@ -1310,10 +1776,13 @@ fn the_audit_catches_text_running_off_its_panel() {
             clip: Rect::EVERYTHING,
             glyphs: Vec::new(),
             order: 1,
+            face: ink,
+            font: None,
         }],
         panels: vec![(0, square.clone())],
         controls: Vec::new(),
         labels: Vec::new(),
+        pictures: Vec::new(),
     };
     let screen = Rect::from_min_size(Pos2::ZERO, vec2(400., 400.));
     let inside = drawn(Rect::from_min_size(pos2(10., 10.), vec2(80., 16.)));
@@ -1986,6 +2455,156 @@ fn capture_round19_rewards() -> Result<(), Box<dyn std::error::Error>> {
         }
     }
     capture_menus(&mut shots)
+}
+
+/// Round 20: labels centred in their buttons, and the nemesis on a line of
+/// its own. Results (with Riders you met and a notice, with the XP card,
+/// and with a nemesis), Pause, Pause in a split part, Home and the Garage
+/// at Huge, 1280x720; and the nemesis's Results at every text size.
+/// `PECK_CAPTURE_DIR=dir cargo test --release -p pecking-order capture_round20_labels -- --ignored`
+#[test]
+#[ignore = "requires a GPU and PECK_CAPTURE_DIR"]
+fn capture_round20_labels() -> Result<(), Box<dyn std::error::Error>> {
+    let dir = std::path::PathBuf::from(std::env::var("PECK_CAPTURE_DIR")?);
+    std::fs::create_dir_all(&dir)?;
+    let mut runs: Vec<(&str, TextSize, bool)> = [
+        "results",
+        "results-xp",
+        "results-nemesis",
+        "pause",
+        "pause-lan-host",
+        "home",
+        "home-invite",
+        "garage",
+        "garage-progress",
+        "garage-rewards",
+        "controls-pad",
+        "skirmish",
+        "cup",
+        "courses-daily-board",
+    ]
+    .into_iter()
+    .map(|name| (name, TextSize::Huge, false))
+    .collect();
+    runs.push(("pause", TextSize::Huge, true));
+    for text in [TextSize::Standard, TextSize::Large, TextSize::Largest] {
+        runs.push(("results-nemesis", text, false));
+    }
+    for (name, text, in_part) in runs {
+        let mut page = pages()
+            .into_iter()
+            .find(|p| p.name == name)
+            .expect("a fixture");
+        page.shot.settings.accessibility.text_size = text;
+        live_room(name);
+        TEST_PAD.with(|pad| pad.set(page.pad));
+        // The Garage on its council riders (a capture opens it on Progress).
+        let shelf = page
+            .shelf
+            .clone()
+            .or_else(|| (name == "garage").then(GarageShelf::default));
+        TEST_GARAGE_SHELF.with(|s| *s.borrow_mut() = shelf);
+        if in_part {
+            TEST_SPLIT_PART.with(|p| p.set(Some([0., 0., 1., 0.5])));
+        }
+        let file = dir.join(format!(
+            "r20-{name}-{text:?}{}.png",
+            if in_part { "-part" } else { "" }
+        ));
+        let result = capture_menus(&mut [(file, 1280, 720, page.shot)]);
+        TEST_SPLIT_PART.with(|p| p.set(None));
+        TEST_PAD.with(|pad| pad.set(Default::default()));
+        TEST_GARAGE_SHELF.with(|s| *s.borrow_mut() = None);
+        live_room("");
+        result?;
+    }
+    Ok(())
+}
+
+/// Round 20, merged: the audit sees the reconnect card's button, the
+/// replay viewer's Killer's view chip and Results' "Watch how you died"
+/// beside the Nemesis line, so the label rule holds them too.
+#[test]
+fn the_audit_draws_round_20_controls() {
+    for (name, want) in [
+        ("play-reconnect-guest", &["Leave"][..]),
+        ("play-reconnect-host", &["Close room"][..]),
+        ("replay-viewer", &["Killer's view", "Photo mode   P"][..]),
+        ("replay-viewer-killer", &["Killer's view"][..]),
+        ("results-nemesis-last-death", &["Watch how you died"][..]),
+    ] {
+        let mut page = pages()
+            .into_iter()
+            .find(|p| p.name == name)
+            .expect("a fixture");
+        for text in [TextSize::Standard, TextSize::Huge] {
+            page.shot.settings.accessibility.text_size = text;
+            let drawn = draw(&mut page, (1280., 720.));
+            for label in want {
+                assert!(
+                    drawn
+                        .controls
+                        .iter()
+                        .any(|c| labelled(c.role) && c.label == *label),
+                    "{name} {text:?}: no {label:?} in {:?}",
+                    drawn.controls.iter().map(|c| &c.label).collect::<Vec<_>>()
+                );
+                assert!(
+                    drawn.texts.iter().any(|t| t.text == *label),
+                    "{name} {text:?}: {label:?} not drawn"
+                );
+            }
+            if name.starts_with("results-nemesis") {
+                assert!(
+                    drawn.texts.iter().any(|t| t.text.starts_with("Nemesis")),
+                    "{name} {text:?}: no Nemesis line"
+                );
+            }
+        }
+    }
+}
+
+/// Round 20, merged: Results with a death and a nemesis (and the XP
+/// card), Pause with Last death, the reconnect card (a guest's and a
+/// host's), the replay viewer with Killer's view, and the Garage, at
+/// Standard and Huge, 1280x720.
+/// `PECK_CAPTURE_DIR=dir cargo test --release -p pecking-order capture_round20_merged -- --ignored`
+#[test]
+#[ignore = "requires a GPU and PECK_CAPTURE_DIR"]
+fn capture_round20_merged() -> Result<(), Box<dyn std::error::Error>> {
+    let dir = std::path::PathBuf::from(std::env::var("PECK_CAPTURE_DIR")?);
+    std::fs::create_dir_all(&dir)?;
+    for name in [
+        "results-nemesis-last-death",
+        "results-xp-last-death",
+        "pause-last-death",
+        "pause-lan-host-last-death",
+        "play-reconnect-guest",
+        "play-reconnect-host",
+        "replay-viewer-killer",
+        "garage",
+    ] {
+        for text in [TextSize::Standard, TextSize::Huge] {
+            let mut page = pages()
+                .into_iter()
+                .find(|p| p.name == name)
+                .expect("a fixture");
+            page.shot.settings.accessibility.text_size = text;
+            live_room(name);
+            reconnect::TEST_RECONNECT.with(|r| r.set(reconnect_for(name)));
+            super::TEST_VIEWER.with(|v| v.set(viewer_for(name)));
+            let shelf = (name == "garage").then(GarageShelf::default);
+            TEST_GARAGE_SHELF.with(|s| *s.borrow_mut() = shelf);
+            let file = dir.join(format!("r20m-{name}-{text:?}.png"));
+            let result = capture_menus(&mut [(file, 1280, 720, page.shot)]);
+            TEST_GARAGE_SHELF.with(|s| *s.borrow_mut() = None);
+            reconnect::TEST_RECONNECT.with(|r| r.set(None));
+            super::TEST_VIEWER.with(|v| v.set(None));
+            live_room("");
+            result?;
+        }
+    }
+    Ok(())
 }
 
 /// Round 19: the pages whose lines ran into each other at the larger text

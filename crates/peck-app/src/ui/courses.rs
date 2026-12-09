@@ -224,15 +224,21 @@ pub(super) fn courses_menu(p: &mut Panel<'_>, screen: Rect, base: f32, m: &Menu)
             p.ui.painter()
                 .rect_filled(p.rect(inset, y, 5., 44.), 0., red);
         }
-        p.text_mid_in(
-            (inset + 16., y + 22., Some(list_w - 24.)),
+        p.text_level(
+            (inset + 16., y + 22., Some(list_w - 24.), Some(44.)),
             25.,
             course.name(),
             if on { stock } else { carbon },
             true,
         );
         if on && lit {
-            p.text(inset + list_w - 40., y + 12., 16., "Ride", stock, false);
+            p.text_level(
+                (inset + list_w - 40., y + 22., None, Some(44.)),
+                16.,
+                "Ride",
+                stock,
+                false,
+            );
         }
         if response.clicked() {
             selected = Some(Choice::PickCourse(i as u8));

@@ -162,9 +162,9 @@ pub(super) fn race_program(
                 );
             }
             let size = if x > 40. { right_size } else { left_size };
-            p.text(
-                x + 8.,
-                y + 3. + (HOME_LABEL - size) * 0.5,
+            // The label stands in the middle of its row by its glyph box.
+            p.text_level(
+                (x + 8., y + 20., None, Some(40.)),
                 size,
                 title,
                 if active { stock } else { carbon },
@@ -217,20 +217,25 @@ pub(super) fn race_program(
                 selected = Some(action);
             }
             if let Some(n) = count {
-                // Inside the row, so the count never leaves its button.
-                let centre = rect.right_top() + vec2(-16., 14.) * p.scale;
+                // Inside the row, so the count never leaves its button,
+                // level with its label: both stand on the row's middle.
+                let centre = pos2(rect.right() - 16. * p.scale, rect.center().y);
                 p.ui.painter().circle_filled(centre, 11. * p.scale, red);
-                p.ui.painter().text(
-                    centre,
-                    Align2::CENTER_CENTER,
+                let font = fonts::new(15. * p.scale, FontFamily::Name("Display".into()));
+                let count = p.ui.painter().layout_no_wrap(
                     if n > 9 {
                         "9+".to_owned()
                     } else {
                         n.to_string()
                     },
-                    fonts::new(15. * p.scale, FontFamily::Name("Display".into())),
+                    font.clone(),
                     stock,
                 );
+                let at = pos2(
+                    centre.x - count.size().x * 0.5,
+                    widgets::centred_top(p.ui.painter(), &font, rect),
+                );
+                p.ui.painter().galley(at, count, stock);
             }
         }
     }
