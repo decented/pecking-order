@@ -21,6 +21,7 @@ pub(super) fn advanced_options(
     base: f32,
     settings: &mut Settings,
     recommended: GraphicsPreset,
+    display_cap: u16,
     loading: bool,
     audio_available: bool,
 ) -> bool {
@@ -84,6 +85,11 @@ pub(super) fn advanced_options(
                     true,
                 ) {
                     recommended.apply(settings);
+                    settings.cap = display_cap;
+                }
+                if settings.cap == 0 {
+                    // Not matched to a display yet: show the one in use.
+                    settings.cap = display_cap;
                 }
                 let previous_output = settings.output;
                 let medium_scale = !settings.dynamic && GraphicsPreset::Medium.matches(settings);
@@ -110,6 +116,20 @@ pub(super) fn advanced_options(
                     fps,
                     look,
                 );
+                // The default mark: the display's own rate, paced by vsync.
+                let matching = settings.cap == display_cap;
+                if button(
+                    u,
+                    scale,
+                    &if matching {
+                        format!("Matches display ({display_cap} Hz)")
+                    } else {
+                        format!("Match display ({display_cap} Hz)")
+                    },
+                    !matching,
+                ) {
+                    settings.cap = display_cap;
+                }
                 slider(
                     u,
                     scale,

@@ -5,6 +5,8 @@ use std::collections::VecDeque;
 pub struct ClientView {
     pub latest: Option<Snapshot>,
     pub predicted: Option<Rider>,
+    /// The predicted rider one tick before `predicted`, for drawing between ticks.
+    before: Option<Rider>,
     pending: VecDeque<Input>,
     sequence: u32,
     motion: RiderPredictor,
@@ -136,6 +138,7 @@ impl ClientView {
         if self.pending.len() > 160 {
             self.pending.pop_front();
         }
+        self.before = self.predicted;
         if let (Some(r), Some(s)) = (&mut self.predicted, &self.latest)
             && r.hp > 0
             && s.outcome.is_none()
@@ -297,6 +300,10 @@ impl ClientView {
                 0.16
             };
         }
+        // Keep the drawn position continuous: the correction lives in `offset`.
+        if let (Some(old), Some(before)) = (self.predicted, self.before.as_mut()) {
+            before.pos += r.pos - old.pos;
+        }
         self.predicted = Some(r);
         self.history.push_back(s.clone());
         if self.history.len() > MAX_REWIND_TICKS as usize + 1 {
@@ -327,6 +334,41 @@ impl ClientView {
         if self.offset.length_squared() < 0.00001 {
             self.offset = Vec3::ZERO;
         }
+    }
+    /// Stop drawing between ticks until the next input is predicted: on a
+    /// tick that does not step this view, the rider holds still.
+    pub fn hold_own(&mut self) {
+        self.before = self.predicted;
+    }
+    /// Where to draw the own rider `alpha` of a tick after the previous
+    /// predicted tick (0 = previous, 1 = current). Rules, hit tests and the
+    /// HUD stay on whole ticks; this is for the camera and the rider's body.
+    /// A respawn, a mount or dismount, or a jump over 4 m is drawn at once.
+    pub fn own_position_at(&self, alpha: f32) -> Option<Vec3> {
+        Some(self.predicted?.pos + self.offset + self.own_shift_at(alpha))
+    }
+    /// How far the own rider drawn `alpha` of a tick after the previous tick
+    /// sits from the whole-tick frame's rider. Zero when the view holds still
+    /// or the step is one to draw at once.
+    pub fn own_shift_at(&self, alpha: f32) -> Vec3 {
+        match (self.before, self.predicted) {
+            (Some(b), Some(now))
+                if b.spawn_tick == now.spawn_tick
+                    && (b.hp > 0) == (now.hp > 0)
+                    && (b.dead > 0) == (now.dead > 0)
+                    && (b.kit.foot_ticks == 0) == (now.kit.foot_ticks == 0)
+                    && b.pos.distance_squared(now.pos) <= 16. =>
+            {
+                (b.pos - now.pos) * (1. - alpha.clamp(0., 1.))
+            }
+            _ => Vec3::ZERO,
+        }
+    }
+    /// The frame with the own rider drawn between ticks: see [`Self::own_position_at`].
+    pub fn frame_at(&self, alpha: f32) -> Option<Snapshot> {
+        let mut f = self.frame()?;
+        f.own.pos += self.own_shift_at(alpha);
+        Some(f)
     }
     pub fn frame(&self) -> Option<Snapshot> {
         let mut f = self.latest.clone()?;
@@ -763,5 +805,177 @@ mod final_standings_tests {
         assert_eq!((view.finished, view.scores.len()), (Some(1), 128));
         view.standings(&encode(&page(true, 2..=5)));
         assert_eq!(view.scores.len(), 128);
+    }
+}
+
+#[cfg(test)]
+mod between_ticks {
+    use super::*;
+
+    /// A view holding a live rider at `pos`, as after the first snapshot.
+    fn view_at(pos: Vec3) -> ClientView {
+        let mut s = crate::Exhibition::new().frame().unwrap();
+        s.tick = 20;
+        s.own = Rider::spawn(s.id, 0);
+        s.own.pos = pos;
+        s.others.clear();
+        let mut view = ClientView::default();
+        view.receive(&encode(&s));
+        view
+    }
+
+    /// One 60 Hz tick as the frame loop runs it: hold, then predict the next
+    /// rider (standing in for the movement rules, which `queue_input` runs).
+    fn tick(view: &mut ClientView, next: Rider) {
+        view.hold_own();
+        view.before = view.predicted;
+        view.predicted = Some(next);
+    }
+
+    /// Run the frame loop's accumulator over `frames` frame times and return
+    /// the drawn own position after each frame.
+    fn drawn(view: &mut ClientView, speed: f32, frames: impl Iterator<Item = f64>) -> Vec<Vec3> {
+        let mut accum = 0f64;
+        let mut out = Vec::new();
+        for dt in frames {
+            accum += dt;
+            while accum >= 1. / 60. {
+                accum -= 1. / 60.;
+                let mut r = view.predicted.unwrap();
+                r.pos.x += speed * DT;
+                tick(view, r);
+            }
+            out.push(view.frame_at((accum * 60.) as f32).unwrap().own.pos);
+        }
+        out
+    }
+
+    fn steps(positions: &[Vec3]) -> Vec<f32> {
+        positions.windows(2).map(|w| w[0].distance(w[1])).collect()
+    }
+
+    #[test]
+    fn a_gallop_moves_every_144_hz_frame_by_an_even_step() {
+        let mut view = view_at(Vec3::new(0., 1., 0.));
+        let positions = drawn(&mut view, 20., std::iter::repeat_n(1. / 144., 600));
+        let steps = steps(&positions[10..]);
+        assert!(
+            steps.iter().all(|&d| d > 0.),
+            "a frame repeated its position"
+        );
+        let mean = steps.iter().sum::<f32>() / steps.len() as f32;
+        let variance = steps.iter().map(|d| (d - mean).powi(2)).sum::<f32>() / steps.len() as f32;
+        let cv = variance.sqrt() / mean;
+        assert!(cv < 0.1, "per-frame displacement varies by {cv}");
+        assert!((mean - 20. / 144.).abs() < 0.005, "mean step {mean}");
+    }
+
+    #[test]
+    fn jittered_60_hz_frames_never_repeat_or_double_a_step() {
+        let mut view = view_at(Vec3::new(0., 1., 0.));
+        let mut seed = 0x2545_f491_u32;
+        let jitter = std::iter::repeat_with(move || {
+            seed ^= seed << 13;
+            seed ^= seed >> 17;
+            seed ^= seed << 5;
+            1. / 60. + (f64::from(seed % 2001) / 1000. - 1.) / 1000.
+        });
+        let positions = drawn(&mut view, 20., jitter.take(600));
+        let step = 20. * DT;
+        for (n, d) in steps(&positions[10..]).into_iter().enumerate() {
+            assert!(
+                d > 0.5 * step && d < 1.5 * step,
+                "frame {n} moved {d} m, a tick is {step} m"
+            );
+        }
+    }
+
+    #[test]
+    fn a_respawn_mount_or_long_jump_is_drawn_at_once() {
+        let start = Vec3::new(0., 1., 0.);
+        let moved = |view: &mut ClientView, change: &dyn Fn(&mut Rider)| {
+            let mut r = view.predicted.unwrap();
+            r.pos.x += 0.33;
+            change(&mut r);
+            tick(view, r);
+            view.frame_at(0.5).unwrap().own.pos
+        };
+        // An ordinary tick blends.
+        let mut view = view_at(start);
+        let halfway = moved(&mut view, &|_| {});
+        assert!((halfway.x - 0.165).abs() < 1e-4);
+        // A respawn: a new life, two metres away.
+        let mut view = view_at(start);
+        let p = moved(&mut view, &|r| {
+            r.spawn_tick += 1;
+            r.pos.z += 2.;
+        });
+        assert_eq!(p, view.predicted.unwrap().pos);
+        // Dying.
+        let mut view = view_at(start);
+        let p = moved(&mut view, &|r| r.hp = 0);
+        assert_eq!(p, view.predicted.unwrap().pos);
+        // Getting off the bird.
+        let mut view = view_at(start);
+        let p = moved(&mut view, &|r| r.kit.foot_ticks = 1);
+        assert_eq!(p, view.predicted.unwrap().pos);
+        // A jump over four metres in one tick.
+        let mut view = view_at(start);
+        let p = moved(&mut view, &|r| r.pos.x += 4.);
+        assert_eq!(p, view.predicted.unwrap().pos);
+        // A tick that doesn't step the view holds the rider still.
+        let mut view = view_at(start);
+        moved(&mut view, &|_| {});
+        view.hold_own();
+        assert_eq!(
+            view.frame_at(0.2).unwrap().own.pos,
+            view.frame_at(0.9).unwrap().own.pos
+        );
+    }
+
+    #[test]
+    fn predicted_input_moves_the_drawn_rider_smoothly_and_a_correction_keeps_it_still() {
+        let mut snapshot = crate::Exhibition::new().frame().unwrap();
+        snapshot.tick = 20;
+        snapshot.own = Rider::spawn_for(snapshot.arena.map, snapshot.id, 0);
+        snapshot.others.clear();
+        let mut view = ClientView::default();
+        view.receive(&encode(&snapshot));
+        let forward = Input {
+            forward: 1,
+            ..Input::default()
+        };
+        let mut accum = 0f64;
+        let mut last: Option<Vec3> = None;
+        for _ in 0..72 {
+            accum += 1. / 144.;
+            while accum >= 1. / 60. {
+                accum -= 1. / 60.;
+                view.hold_own();
+                view.packet(forward);
+            }
+            if view.before.is_none() {
+                continue; // Before the first predicted tick.
+            }
+            let alpha = (accum * 60.) as f32;
+            let p = view.frame_at(alpha).unwrap().own.pos;
+            let (b, now) = (view.before.unwrap().pos, view.predicted.unwrap().pos);
+            assert!(p.distance(b) + p.distance(now) <= b.distance(now) + 1e-4);
+            if let Some(last) = last {
+                assert!(p.distance(last) > 0., "the rider stood still for a frame");
+            }
+            last = Some(p);
+        }
+        // The authority places the rider 0.3 m aside: the drawn rider stays put
+        // and the correction eases out from there.
+        let alpha = (accum * 60.) as f32;
+        let drawn = view.frame_at(alpha).unwrap().own.pos;
+        snapshot.tick += 1;
+        snapshot.own = view.predicted.unwrap();
+        snapshot.own.pos.x += 0.3;
+        snapshot.own.ack = view.sequence;
+        view.receive(&encode(&snapshot));
+        let after = view.frame_at(alpha).unwrap().own.pos;
+        assert!(drawn.distance(after) < 1e-3, "{drawn} became {after}");
     }
 }
