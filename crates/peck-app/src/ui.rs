@@ -27,6 +27,7 @@ mod split_hud;
 pub use split_hud::{GuestHud, paint_guests, paint_in, paint_split_hint, split_parts};
 mod stats;
 pub mod training;
+mod widgets;
 use options::advanced_options;
 use play_hud::play_hud;
 use replay_hud::replay_hud;
@@ -531,6 +532,9 @@ pub struct Settings {
     /// While riding, a room invite or friend request shows a chip at the
     /// top of the screen and chimes. Off: they wait for Pause and the menus.
     pub alerts_in_play: bool,
+    /// The name a player who isn't signed in rides under, on this machine:
+    /// their name tag and the standings. Empty: the character's name.
+    pub rider_name: String,
 }
 impl Default for Settings {
     fn default() -> Self {
@@ -605,10 +609,16 @@ impl Default for Settings {
             ride_step: None,
             ride_lasts: 0,
             alerts_in_play: true,
+            rider_name: String::new(),
         }
     }
 }
 impl Settings {
+    /// The local rider name, cleaned, when one is set.
+    pub fn local_name(&self) -> Option<String> {
+        let name = crate::account::clean(&self.rider_name);
+        (!name.is_empty()).then_some(name)
+    }
     pub fn effects_volume(&self) -> f32 {
         self.master_volume.clamp(0., 1.) * self.volume.clamp(0., 1.)
     }
@@ -1134,25 +1144,19 @@ impl Panel<'_> {
             Color32::from_rgb(49, 64, 69)
         };
         self.ui.painter().rect_filled(r, 2., color);
-        self.text(
-            x + 13.,
-            y + 4. * k,
-            24. * k,
+        let label_ink = if hot || resp.hovered() || resp.has_focus() {
+            INK
+        } else {
+            PAPER
+        };
+        let arrow_ink = if hot || resp.hovered() { INK } else { PAPER };
+        widgets::button_face(
+            self.ui.painter(),
+            r,
+            self.scale,
+            k,
             label,
-            if hot || resp.hovered() || resp.has_focus() {
-                INK
-            } else {
-                PAPER
-            },
-            true,
-        );
-        self.text(
-            x + w - 26.,
-            y + 9. * k,
-            16. * k,
-            ">",
-            if hot || resp.hovered() { INK } else { PAPER },
-            false,
+            (label_ink, arrow_ink),
         );
         resp
     }
@@ -1689,7 +1693,7 @@ pub fn paint(ui: &mut Ui, m: Menu<'_>) -> Option<Choice> {
         in_play: m.settings.alerts_in_play,
         large_hud: m.settings.accessibility.large_hud,
     };
-    roster::set(&m.account.roster_names, m.seat_pings);
+    roster::set(&own_names(&m), m.seat_pings);
     // The riding HUD reports its panels afresh each frame it draws.
     HudLoad::reset(ui.ctx());
     let choice = paint_page_body(ui, m);
@@ -1699,6 +1703,25 @@ pub fn paint(ui: &mut Ui, m: Menu<'_>) -> Option<Choice> {
         notify::layer(ui, frame)
     };
     choice.or(notice)
+}
+
+/// The room roster's names, with this player's own local rider name on
+/// their seat when they aren't signed in (or their persona has no name).
+/// Shown on this machine only: nothing of it is sent to the room.
+fn own_names<'a>(m: &'a Menu<'_>) -> std::borrow::Cow<'a, std::collections::BTreeMap<u64, String>> {
+    let names = &m.account.roster_names;
+    let watching = m.page == Page::Replay || m.replay.is_some();
+    let own = m.frame.map(|s| s.id).or(m.lobby_rider);
+    match (own, m.settings.local_name()) {
+        (Some(id), Some(name))
+            if !watching && m.account.name.is_none() && !names.contains_key(&id) =>
+        {
+            let mut names = names.clone();
+            names.insert(id, name);
+            std::borrow::Cow::Owned(names)
+        }
+        _ => std::borrow::Cow::Borrowed(names),
+    }
 }
 
 fn paint_page_body(ui: &mut Ui, m: Menu<'_>) -> Option<Choice> {
@@ -2425,26 +2448,58 @@ fn paint_page_body(ui: &mut Ui, m: Menu<'_>) -> Option<Choice> {
                     if p.fullscreen_button(screen, m.settings) {
                         return Some(Choice::Fullscreen);
                     }
-                    let sliders = [
-                        ("Field of view", &mut m.settings.fov, 55., 105.),
-                        ("Mouse sensitivity", &mut m.settings.sensitivity, 0.2, 3.),
-                        ("Master volume", &mut m.settings.master_volume, 0., 1.),
-                    ];
-                    for (k, (name, value, min, max)) in sliders.into_iter().enumerate() {
-                        let y = base + 175. + k as f32 * 66.;
-                        p.text(40., y, 15., name, MINT, false);
-                        let slider = p.ui.put(
-                            p.rect(40., y + 21., 305., 25.),
-                            egui::Slider::new(value, min..=max),
-                        );
-                        accessible_name(slider, name);
-                    }
-                    p.text(40., base + 373., 15., "Skirmish bots", MINT, false);
-                    let bots = p.ui.put(
-                        p.rect(40., base + 394., 305., 25.),
-                        egui::Slider::new(&mut m.settings.bots, 1..=15),
+                    use widgets::{ON_INK, percent, slider_at};
+                    type Row<'a> = (
+                        &'a str,
+                        &'a mut f32,
+                        f32,
+                        f32,
+                        f64,
+                        Box<dyn Fn(f64) -> String>,
                     );
-                    accessible_name(bots, "Skirmish bots");
+                    let sliders: [Row<'_>; 3] = [
+                        (
+                            "Field of view",
+                            &mut m.settings.fov,
+                            55.,
+                            105.,
+                            1.,
+                            Box::new(|v| format!("{v:.0}°")),
+                        ),
+                        (
+                            "Mouse sensitivity",
+                            &mut m.settings.sensitivity,
+                            0.2,
+                            3.,
+                            0.05,
+                            Box::new(|v| format!("{v:.2}×")),
+                        ),
+                        (
+                            "Master volume",
+                            &mut m.settings.master_volume,
+                            0.,
+                            1.,
+                            0.01,
+                            Box::new(percent("Muted")),
+                        ),
+                    ];
+                    for (k, (name, value, min, max, step, format)) in
+                        sliders.into_iter().enumerate()
+                    {
+                        let y = base + 175. + k as f32 * 64.;
+                        slider_at(
+                            &mut p,
+                            [40., y, 305.],
+                            name,
+                            true,
+                            value,
+                            min..=max,
+                            step,
+                            format,
+                            &ON_INK,
+                        );
+                    }
+                    rider_name_field(&mut p, base + 367., m.settings, m.account);
                     if p.button(40., base + 426., 166., "Game options", false) {
                         return Some(Choice::Advanced);
                     }
@@ -2591,14 +2646,8 @@ fn paint_page_body(ui: &mut Ui, m: Menu<'_>) -> Option<Choice> {
                                 return Some(c);
                             }
                         } else {
-                            let bottom = room_roster(
-                                &p,
-                                screen,
-                                base,
-                                &lobby.riders,
-                                m.lobby_rider,
-                                &m.account.roster_names,
-                            );
+                            let bottom =
+                                room_roster(&p, screen, base, &lobby.riders, m.lobby_rider);
                             let left = screen.width() / p.scale - 304.;
                             let room = h - 14. - (bottom + 10.);
                             if let (_, Some(c)) =
@@ -3357,7 +3406,6 @@ fn room_roster(
     base: f32,
     riders: &[peck_session::LobbyRider],
     local: Option<u64>,
-    personas: &std::collections::BTreeMap<u64, String>,
 ) -> f32 {
     let left = screen.width() / p.scale - 304.;
     let shown = riders.len().min(16);
@@ -3375,9 +3423,10 @@ fn room_roster(
             .iter()
             .any(|other| other.id != id && other.character == entry.character);
         let rider = character_label(id, character, shared).into_owned();
-        // A signed-in rider whose My Signet attestation this host checked.
-        let rider = match personas.get(&id) {
-            Some(name) => format!("{} · {rider}", crate::account::clean(name)),
+        // A signed-in rider whose My Signet attestation this host checked,
+        // or this player under their own local rider name.
+        let rider = match roster::name(id) {
+            Some(name) => format!("{} · {rider}", crate::account::clean(&name)),
             None => rider,
         };
         p.accessible_label(
@@ -3451,26 +3500,60 @@ fn room_invite(p: &mut Panel<'_>, y: f32, width: f32, address: &str, invite: &st
     p.text(40., y + 47., 14., address, MINT, false);
 }
 
+/// The rider name of a player who isn't signed in: theirs to edit, kept in
+/// settings, shown on this machine only.
+fn rider_name_field(p: &mut Panel<'_>, y: f32, settings: &mut Settings, account: &AccountView) {
+    p.text(40., y, 15., "Rider name", MINT, false);
+    if account.name.is_some() {
+        p.text(
+            125.,
+            y + 1.,
+            13.,
+            "· your My Signet name shows while signed in",
+            PAPER,
+            false,
+        );
+    }
+    let field = p.ui.put(
+        p.rect(40., y + 20., 305., 30.),
+        egui::TextEdit::singleline(&mut settings.rider_name)
+            .char_limit(RIDER_NAME_LIMIT)
+            .font(FontId::proportional(17. * p.scale))
+            .background_color(widgets::SLATE)
+            .text_color(PAPER)
+            .margin(vec2(9., 5.) * p.scale)
+            .hint_text("Name your rider"),
+    );
+    accessible_name(field, "Rider name");
+}
+
+/// The longest local rider name, as long as a roster's.
+const RIDER_NAME_LIMIT: usize = 24;
+
 fn accessibility_menu(
     p: &mut Panel<'_>,
     screen: Rect,
     base: f32,
     options: &mut Accessibility,
 ) -> Option<Choice> {
+    let scale = p.scale;
     p.text(40., base + 151., 24., "Aiming reticle", MINT, true);
     p.ui.scope_builder(
         egui::UiBuilder::new().max_rect(p.rect(40., base + 191., 325., 42.)),
         |ui| {
-            ui.horizontal(|ui| {
-                for (value, title) in [
+            widgets::choices(
+                ui,
+                scale,
+                None,
+                &mut options.reticle,
+                &[
                     (ReticleStyle::Standard, "Standard"),
                     (ReticleStyle::Bold, "Bold"),
                     (ReticleStyle::Dot, "Dot"),
-                ] {
-                    let style = ui.selectable_value(&mut options.reticle, value, title);
-                    accessible_name(style, &format!("{title} aiming reticle"));
-                }
-            });
+                ],
+                |title| format!("{title} aiming reticle"),
+                &widgets::ON_INK,
+            );
         },
     );
     p.text(40., base + 266., 24., "Comfort", MINT, true);
@@ -3500,10 +3583,12 @@ fn accessibility_menu(
     .enumerate()
     {
         let y = base + 302. + index as f32 * 73.;
-        let toggle = p.ui.put(
-            p.rect(40., y, 330., 26.),
-            egui::Checkbox::new(enabled, egui::RichText::new(title).size(17. * p.scale)),
-        );
+        let toggle =
+            p.ui.scope_builder(
+                egui::UiBuilder::new().max_rect(p.rect(40., y, 330., 28.)),
+                |ui| widgets::toggle(ui, scale, enabled, title, true, &widgets::ON_INK),
+            )
+            .inner;
         toggle
             .ctx
             .accesskit_node_builder(toggle.id, |node| node.set_description(detail));
@@ -3514,7 +3599,7 @@ fn accessibility_menu(
             PAPER,
             327. * p.scale,
         );
-        painter.galley(p.xy(41., y + 27.), paragraph, PAPER);
+        painter.galley(p.xy(41., y + 29.), paragraph, PAPER);
     }
     let canvas = screen.width() / p.scale;
     let x = (canvas + 490.) * 0.5;
@@ -8216,6 +8301,8 @@ thread_local! {
     /// The room's seats and the guest's link, for a test of the riding HUD.
     static TEST_ROOM: std::cell::RefCell<(SeatPings, Option<LinkQuality>)> =
         std::cell::RefCell::new(Default::default());
+    /// This player's seat in the lobby, for a test of the Waiting page.
+    static TEST_LOBBY_RIDER: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
 }
 
 /// Render pages offscreen at each size and save them as PNG files.
@@ -8251,6 +8338,15 @@ fn capture_menus(
         if path.to_string_lossy().contains("house-rules") {
             // Captured with the house rules panel open.
             ctx.data_mut(|data| data.insert_temp(egui::Id::new(("house rules open", false)), true));
+        }
+        for (name, tab) in [
+            ("-audio", options::Tab::Audio),
+            ("-gameplay", options::Tab::Gameplay),
+            ("-house", options::Tab::HouseRules),
+        ] {
+            if shot.page == Page::Advanced && path.to_string_lossy().contains(name) {
+                ctx.data_mut(|data| data.insert_temp(options::tab_id(), tab));
+            }
         }
         if shot.page == Page::Garage {
             // The garage opens on its Progress tab.
@@ -8427,7 +8523,7 @@ fn paint_page_with(
                     relays: None,
                     lan_role: shot.lan_role.or(shot.lobby.map(|_| LanRole::Host)),
                     lobby: shot.lobby.map(|(lobby, _)| lobby),
-                    lobby_rider: None,
+                    lobby_rider: TEST_LOBBY_RIDER.with(std::cell::Cell::get),
                     searching: false,
                     debug: None,
                     heat: shot.heat,
@@ -8951,6 +9047,11 @@ fn capture_front_door() -> Result<(), Box<dyn std::error::Error>> {
         ("skirmish", Page::SkirmishSelect),
         ("host", Page::HostSelect),
         ("game-options", Page::Advanced),
+        ("game-options-audio", Page::Advanced),
+        ("game-options-gameplay", Page::Advanced),
+        ("game-options-house", Page::Advanced),
+        ("settings", Page::Settings),
+        ("accessibility", Page::Accessibility),
     ]
     .into_iter()
     .map(|(name, page)| {
@@ -8969,7 +9070,14 @@ fn capture_front_door() -> Result<(), Box<dyn std::error::Error>> {
                 frame: None,
                 scores: &[],
                 kills: &[],
-                settings: Settings::default(),
+                settings: Settings {
+                    rider_name: if name == "settings" {
+                        "Wren Tally".into()
+                    } else {
+                        String::new()
+                    },
+                    ..Settings::default()
+                },
                 heat: false,
                 award: None,
                 xp_seconds: 0.,
@@ -9001,6 +9109,46 @@ fn capture_front_door() -> Result<(), Box<dyn std::error::Error>> {
             scores: &[],
             kills: &[],
             settings: house,
+            heat: false,
+            award: None,
+            xp_seconds: 0.,
+            now: 0,
+            training: Default::default(),
+        },
+    )];
+    capture_menus(&mut shots)?;
+    // Paused in a Breakaway match: the half-width Steer and Drift buttons.
+    use peck_session::authority::*;
+    let mut game = peck_session::Game::new(
+        peck_session::Rules {
+            bots: 4,
+            seats: 8,
+            twists: peck_session::Twists::STANDARD,
+            ..Default::default()
+        },
+        5,
+    );
+    for tick in 1..=3 * peck_session::HZ {
+        game.tick(Time::at_tick(u64::from(tick), peck_session::HZ)?)?;
+    }
+    let scores: Vec<_> = game.scores().collect();
+    let frame = game.snapshot(scores[0].id).ok_or("no frame")?;
+    let mut shots = vec![(
+        dir.join("pause-breakaway.png"),
+        1280,
+        720,
+        MenuCapture {
+            next_ride: None,
+            replay_available: true,
+            lan_role: None,
+            account: AccountView::default(),
+            relays: RelaysView::default(),
+            lobby: None,
+            page: Page::Pause,
+            frame: Some(&frame),
+            scores: &scores,
+            kills: &[],
+            settings: Settings::default(),
             heat: false,
             award: None,
             xp_seconds: 0.,

@@ -1,4 +1,20 @@
 use super::*;
+use widgets::{ON_INK, button, choices, heading, paragraph, percent, rule, slider, toggle};
+
+/// The Game options page's tabs.
+#[derive(Clone, Copy, Default, PartialEq, Eq, Hash)]
+pub(super) enum Tab {
+    #[default]
+    Graphics,
+    Audio,
+    Gameplay,
+    HouseRules,
+}
+
+/// Where the open tab is kept between frames.
+pub(super) fn tab_id() -> egui::Id {
+    egui::Id::new("game options tab")
+}
 
 pub(super) fn advanced_options(
     p: &mut Panel<'_>,
@@ -8,89 +24,148 @@ pub(super) fn advanced_options(
     loading: bool,
     audio_available: bool,
 ) -> bool {
-    #[derive(Clone, Copy, Default, PartialEq, Eq, Hash)]
-    enum Tab {
-        #[default]
-        Graphics,
-        Audio,
-        Gameplay,
-        HouseRules,
-    }
-    let id = egui::Id::new("game options tab");
+    let id = tab_id();
     let mut tab =
         p.ui.data(|data| data.get_temp::<Tab>(id).unwrap_or_default());
     let mut reconnect = false;
     let rect = p.rect(40., base + 146., 354., 436.);
     let scale = p.scale;
+    let look = &ON_INK;
     let mut body = p.ui.new_child(egui::UiBuilder::new().max_rect(rect));
     body.spacing_mut().item_spacing = vec2(9., 9.) * scale;
-    body.style_mut().override_font_id = Some(FontId::proportional(16. * scale));
-    body.horizontal(|u| {
-        for (value, title) in [
+    choices(
+        &mut body,
+        scale,
+        None,
+        &mut tab,
+        &[
             (Tab::Graphics, "Graphics"),
             (Tab::Audio, "Audio"),
             (Tab::Gameplay, "Gameplay"),
             (Tab::HouseRules, "House rules"),
-        ] {
-            u.selectable_value(&mut tab, value, title);
-        }
-    });
-    body.separator();
+        ],
+        |title| format!("{title} options"),
+        look,
+    );
+    body.add_space(4. * scale);
 
+    // A label column wide enough for "Feathers / sparks".
+    let column = 128.;
     egui::ScrollArea::vertical()
         .id_salt(tab)
-        .max_height(rect.height() - 38. * scale)
+        .max_height(rect.height() - 47. * scale)
         .show(&mut body, |u| match tab {
             Tab::Graphics => {
-                u.label("Graphics quality");
-                u.horizontal(|u| {
-                    for preset in GraphicsPreset::ALL {
-                        let control = u.selectable_label(preset.matches(settings), preset.label());
-                        if control.clicked() {
-                            preset.apply(settings);
-                        }
-                        accessible_radio(
-                            control,
-                            &format!("{} graphics preset", preset.label()),
-                            preset.matches(settings),
-                        );
-                    }
-                });
-                if u.button(format!("Use recommended  ·  {}", recommended.label()))
-                    .clicked()
-                {
+                heading(u, scale, "Graphics quality");
+                let mut preset = GraphicsPreset::ALL
+                    .iter()
+                    .position(|preset| preset.matches(settings))
+                    .unwrap_or(usize::MAX);
+                let presets: Vec<(usize, &str)> = GraphicsPreset::ALL
+                    .iter()
+                    .enumerate()
+                    .map(|(i, preset)| (i, preset.label()))
+                    .collect();
+                if choices(
+                    u,
+                    scale,
+                    None,
+                    &mut preset,
+                    &presets,
+                    |label| format!("{label} graphics preset"),
+                    look,
+                ) {
+                    GraphicsPreset::ALL[preset].apply(settings);
+                }
+                if button(
+                    u,
+                    scale,
+                    &format!("Use recommended  ·  {}", recommended.label()),
+                    true,
+                ) {
                     recommended.apply(settings);
                 }
                 let previous_output = settings.output;
                 let medium_scale = !settings.dynamic && GraphicsPreset::Medium.matches(settings);
-                u.horizontal(|u| {
-                    u.label("Window size");
-                    for (value, label) in [(0, "Default"), (1, "720p"), (2, "1080p")] {
-                        let control = u.selectable_value(&mut settings.output, value, label);
-                        accessible_radio(
-                            control,
-                            &format!("Window size, {label}"),
-                            settings.output == value,
-                        );
-                    }
-                });
+                choices(
+                    u,
+                    scale,
+                    Some(("Window size", column)),
+                    &mut settings.output,
+                    &[(0, "Default"), (1, "720p"), (2, "1080p")],
+                    |label| format!("Window size, {label}"),
+                    look,
+                );
                 if previous_output != settings.output && medium_scale {
                     settings.scale = GraphicsPreset::Medium.detail_and_scale(settings.output).1;
                 }
-                u.add(egui::Slider::new(&mut settings.cap, 30..=240).text("Frame limit"));
-                u.add(
-                    egui::Slider::new(&mut settings.brightness, 0.7..=1.5)
-                        .text("Arena brightness")
-                        .fixed_decimals(2),
+                slider(
+                    u,
+                    scale,
+                    "Frame limit",
+                    true,
+                    &mut settings.cap,
+                    30..=240,
+                    1.,
+                    fps,
+                    look,
                 );
-                u.checkbox(&mut settings.dynamic, "Dynamic resolution");
+                slider(
+                    u,
+                    scale,
+                    "Arena brightness",
+                    true,
+                    &mut settings.brightness,
+                    0.7..=1.5,
+                    0.01,
+                    percent("0%"),
+                    look,
+                );
+                toggle(
+                    u,
+                    scale,
+                    &mut settings.dynamic,
+                    "Dynamic resolution",
+                    true,
+                    look,
+                );
                 if settings.dynamic {
-                    u.add(egui::Slider::new(&mut settings.minimum, 0.4..=1.).text("Minimum scale"));
-                    u.add(egui::Slider::new(&mut settings.target, 30..=144).text("Target FPS"));
+                    slider(
+                        u,
+                        scale,
+                        "Minimum scale",
+                        true,
+                        &mut settings.minimum,
+                        0.4..=1.,
+                        0.01,
+                        percent("0%"),
+                        look,
+                    );
+                    slider(
+                        u,
+                        scale,
+                        "Target FPS",
+                        true,
+                        &mut settings.target,
+                        30..=144,
+                        1.,
+                        fps,
+                        look,
+                    );
                 } else {
-                    u.add(egui::Slider::new(&mut settings.scale, 0.4..=1.).text("3D render scale"));
+                    slider(
+                        u,
+                        scale,
+                        "3D render scale",
+                        true,
+                        &mut settings.scale,
+                        0.4..=1.,
+                        0.01,
+                        percent("0%"),
+                        look,
+                    );
                 }
-                u.separator();
+                rule(u, scale);
                 for (value, label, name) in [
                     (&mut settings.texture, "Texture detail", "Texture detail"),
                     (
@@ -109,41 +184,55 @@ pub(super) fn advanced_options(
                         "Feathers and sparks",
                     ),
                 ] {
-                    u.horizontal(|u| {
-                        u.label(label);
-                        for (index, (short, quality)) in
-                            [("Low", "Low"), ("Med", "Medium"), ("High", "High")]
-                                .into_iter()
-                                .enumerate()
-                        {
-                            let control = u.selectable_value(value, index as u8, short);
-                            accessible_radio(
-                                control,
-                                &format!("{name}, {quality}"),
-                                *value == index as u8,
-                            );
-                        }
-                    });
+                    choices(
+                        u,
+                        scale,
+                        Some((label, column)),
+                        value,
+                        &[(0, "Low"), (1, "Med"), (2, "High")],
+                        |short| {
+                            let quality = if short == "Med" { "Medium" } else { short };
+                            format!("{name}, {quality}")
+                        },
+                        look,
+                    );
                 }
-                u.checkbox(&mut settings.antialias, "Smooth 3D edges");
-                u.checkbox(&mut settings.outlines, "Ink outlines");
+                toggle(
+                    u,
+                    scale,
+                    &mut settings.antialias,
+                    "Smooth 3D edges",
+                    true,
+                    look,
+                );
+                toggle(u, scale, &mut settings.outlines, "Ink outlines", true, look);
             }
             Tab::Audio => {
                 if !audio_available {
-                    u.label("No audio output available.");
+                    paragraph(u, scale, "No audio output available.", ORANGE);
                 }
-                reconnect = u.button("Reconnect audio output").clicked();
-                u.separator();
-                for (value, label) in [
-                    (&mut settings.master_volume, "Master volume"),
-                    (&mut settings.volume, "Sound effects"),
-                    (&mut settings.music, "Music"),
-                    (&mut settings.ambience, "Wind / crowd"),
-                    (&mut settings.voice, "Race calls"),
+                reconnect = button(u, scale, "Reconnect audio output", true);
+                rule(u, scale);
+                for (value, label, zero) in [
+                    (&mut settings.master_volume, "Master volume", "Muted"),
+                    (&mut settings.volume, "Sound effects", "Off"),
+                    (&mut settings.music, "Music", "Off"),
+                    (&mut settings.ambience, "Wind / crowd", "Off"),
+                    (&mut settings.voice, "Race calls", "Off"),
                 ] {
-                    u.add(egui::Slider::new(value, 0.0..=1.).text(label));
+                    slider(
+                        u,
+                        scale,
+                        label,
+                        true,
+                        value,
+                        0.0..=1.,
+                        0.01,
+                        percent(zero),
+                        look,
+                    );
                 }
-                if u.button("Restore default mix").clicked() {
+                if button(u, scale, "Restore default mix", true) {
                     let defaults = Settings::default();
                     settings.master_volume = defaults.master_volume;
                     settings.volume = defaults.volume;
@@ -152,37 +241,60 @@ pub(super) fn advanced_options(
                     settings.voice = defaults.voice;
                 }
             }
-            Tab::HouseRules => house_rules(u, settings),
+            Tab::HouseRules => house_rules(u, scale, settings),
             Tab::Gameplay => {
-                u.add(egui::Slider::new(&mut settings.shake, 0.0..=1.).text("Camera shake"));
-                u.checkbox(&mut settings.invert_y, "Invert vertical aim");
-                u.checkbox(&mut settings.speed_fov, "Widen field of view at speed");
-                u.checkbox(
+                slider(
+                    u,
+                    scale,
+                    "Camera shake",
+                    true,
+                    &mut settings.shake,
+                    0.0..=1.,
+                    0.01,
+                    percent("Off"),
+                    look,
+                );
+                toggle(
+                    u,
+                    scale,
+                    &mut settings.invert_y,
+                    "Invert vertical aim",
+                    true,
+                    look,
+                );
+                toggle(
+                    u,
+                    scale,
+                    &mut settings.speed_fov,
+                    "Widen field of view at speed",
+                    true,
+                    look,
+                );
+                toggle(
+                    u,
+                    scale,
                     &mut settings.show_practice_pace,
                     "Show personal best pace marker",
+                    true,
+                    look,
                 );
-                u.checkbox(
+                toggle(
+                    u,
+                    scale,
                     &mut settings.alerts_in_play,
                     "Invite pop-ups and chime while riding",
+                    true,
+                    look,
                 );
-                u.separator();
-                u.label("Skirmish bot difficulty");
-                u.horizontal(|u| {
-                    for (value, label) in ["Rookie", "Club", "Pro"].into_iter().enumerate() {
-                        let control =
-                            u.selectable_value(&mut settings.difficulty, value as u8, label);
-                        accessible_radio(
-                            control,
-                            &format!("Skirmish bot difficulty, {label}"),
-                            settings.difficulty == value as u8,
-                        );
-                    }
-                });
-                u.separator();
-                u.label("Controller sticks");
-                u.checkbox(
+                rule(u, scale);
+                heading(u, scale, "Controller sticks");
+                toggle(
+                    u,
+                    scale,
                     &mut settings.controller_sticks.swapped,
                     "Swap steering and aim sticks",
+                    true,
+                    look,
                 );
                 for (value, label) in [
                     (
@@ -191,40 +303,34 @@ pub(super) fn advanced_options(
                     ),
                     (&mut settings.controller_sticks.aim_deadzone, "Aim deadzone"),
                 ] {
-                    u.add(
-                        egui::Slider::new(value, 0.0..=0.5)
-                            .text(label)
-                            .custom_formatter(|v, _| format!("{:.0}%", v * 100.))
-                            .custom_parser(|s| {
-                                s.trim()
-                                    .trim_end_matches('%')
-                                    .parse::<f64>()
-                                    .ok()
-                                    .map(|v| v / 100.)
-                            }),
+                    slider(
+                        u,
+                        scale,
+                        label,
+                        true,
+                        value,
+                        0.0..=0.5,
+                        0.01,
+                        percent("None"),
+                        look,
                     )
                     .on_hover_text("Raise the deadzone if the stick drifts when released.");
                 }
-                u.add(
-                    egui::Slider::new(&mut settings.controller_sticks.rumble, 0.0..=1.0)
-                        .text("Rumble")
-                        .custom_formatter(|v, _| {
-                            if v <= 0. {
-                                "Off".into()
-                            } else {
-                                format!("{:.0}%", v * 100.)
-                            }
-                        })
-                        .custom_parser(|s| {
-                            let s = s.trim();
-                            if s.eq_ignore_ascii_case("off") {
-                                return Some(0.);
-                            }
-                            s.trim_end_matches('%').parse::<f64>().ok().map(|v| v / 100.)
-                        }),
+                slider(
+                    u,
+                    scale,
+                    "Rumble",
+                    true,
+                    &mut settings.controller_sticks.rumble,
+                    0.0..=1.0,
+                    0.01,
+                    percent("Off"),
+                    look,
                 )
-                .on_hover_text("Controller vibration for hits, falls, shots and scores. Slide to 0 to turn it off.");
-                if u.button("Restore default controller settings").clicked() {
+                .on_hover_text(
+                    "Controller vibration for hits, falls, shots and scores. Slide to 0 to turn it off.",
+                );
+                if button(u, scale, "Restore default controller settings", true) {
                     settings.controller_sticks = Default::default();
                 }
             }
@@ -240,54 +346,65 @@ pub(super) fn advanced_options(
     reconnect
 }
 
+/// Frames a second, as a limit or a target.
+fn fps(v: f64) -> String {
+    format!("{v:.0} fps")
+}
+
 /// The house rules tab: the experiments for skirmishes and hosted rooms,
 /// off by default. Ride on Home always plays the standard rules.
-fn house_rules(u: &mut egui::Ui, settings: &mut Settings) {
+fn house_rules(u: &mut egui::Ui, scale: f32, settings: &mut Settings) {
     use peck_session::{Mode, Twists};
+    let look = &ON_INK;
     let (title, line) = super::arena::rules_summary(settings, false);
-    u.label(egui::RichText::new(title).strong());
-    u.label(line);
-    u.label(
+    heading(u, scale, &title);
+    paragraph(u, scale, &line, PAPER);
+    paragraph(
+        u,
+        scale,
         "Speed kills is the standard: Breakaway with kills. These experiments \
          change Arena skirmish and the rooms you host; Ride on Home always plays \
          the standard.",
+        PAPER,
     );
-    u.separator();
-    u.label("Arena skirmish");
-    u.horizontal(|u| {
-        for (mode, label) in [
+    rule(u, scale);
+    paragraph(u, scale, "Arena skirmish", MINT);
+    choices(
+        u,
+        scale,
+        None,
+        &mut settings.skirmish_mode,
+        &[
             (Mode::FreeForAll, "Free-for-all"),
             (Mode::Teams, "Team Frag"),
             (Mode::Cake, "King of the Cake"),
-        ] {
-            let control = u.selectable_value(&mut settings.skirmish_mode, mode, label);
-            accessible_radio(
-                control,
-                &format!("Skirmish mode, {label}"),
-                settings.skirmish_mode == mode,
-            );
-        }
-    });
-    u.label("Hosted rooms");
-    u.horizontal(|u| {
-        for (mode, label) in [
+        ],
+        |label| format!("Skirmish mode, {label}"),
+        look,
+    );
+    paragraph(u, scale, "Hosted rooms", MINT);
+    choices(
+        u,
+        scale,
+        None,
+        &mut settings.lan_mode,
+        &[
             (Mode::FreeForAll, "Free-for-all"),
             (Mode::Teams, "Team Frag"),
-        ] {
-            let control = u.selectable_value(&mut settings.lan_mode, mode, label);
-            accessible_radio(
-                control,
-                &format!("Hosted room mode, {label}"),
-                settings.lan_mode == mode,
-            );
-        }
-    });
-    u.separator();
+        ],
+        |label| format!("Hosted room mode, {label}"),
+        look,
+    );
+    rule(u, scale);
     let mut twists = settings.twists;
     let mut breakaway = twists.breakaway();
-    if u.checkbox(
+    if toggle(
+        u,
+        scale,
         &mut breakaway,
         "Breakaway: run to fire, gadgets and the EMP",
+        true,
+        look,
     )
     .changed()
     {
@@ -299,21 +416,26 @@ fn house_rules(u: &mut egui::Ui, settings: &mut Settings) {
     // The joust under kills (v58): in the standard, a house rule off.
     // Nobody dies always has it.
     let mut joust = twists.joust() || twists.nobody_dies();
-    if u.add_enabled(
+    if toggle(
+        u,
+        scale,
+        &mut joust,
+        "The joust: hold Peck to lower the beak; at a gallop it kills",
         !twists.nobody_dies(),
-        egui::Checkbox::new(
-            &mut joust,
-            "The joust: hold Peck to lower the beak; at a gallop it kills",
-        ),
+        look,
     )
     .changed()
     {
         twists = twists.with(Twists::JOUST, joust);
     }
     let mut nobody_dies = twists.nobody_dies();
-    if u.checkbox(
+    if toggle(
+        u,
+        scale,
         &mut nobody_dies,
         "Nobody dies: knock-offs score, nobody is killed",
+        true,
+        look,
     )
     .changed()
     {
@@ -327,9 +449,13 @@ fn house_rules(u: &mut egui::Ui, settings: &mut Settings) {
         };
     }
     let mut furthest = twists.furthest_run();
-    if u.checkbox(
+    if toggle(
+        u,
+        scale,
         &mut furthest,
         "Furthest run: score metres (needs Nobody dies)",
+        true,
+        look,
     )
     .changed()
     {
@@ -338,9 +464,13 @@ fn house_rules(u: &mut egui::Ui, settings: &mut Settings) {
             .with(Twists::NOBODY_DIES, furthest || twists.nobody_dies());
     }
     let mut saddle = twists.any_saddle();
-    if u.checkbox(
+    if toggle(
+        u,
+        scale,
         &mut saddle,
         "Any saddle: take any loose bird (needs Nobody dies)",
+        true,
+        look,
     )
     .changed()
     {
@@ -349,9 +479,13 @@ fn house_rules(u: &mut egui::Ui, settings: &mut Settings) {
             .with(Twists::NOBODY_DIES, saddle || twists.nobody_dies());
     }
     let mut bunting = twists.bunting();
-    if u.checkbox(
+    if toggle(
+        u,
+        scale,
         &mut bunting,
         "Bunting: string lines across the lane (needs Nobody dies, no Breakaway)",
+        true,
+        look,
     )
     .changed()
     {
@@ -364,13 +498,13 @@ fn house_rules(u: &mut egui::Ui, settings: &mut Settings) {
         };
     }
     settings.twists = twists;
-    u.separator();
-    if u.add_enabled(
+    rule(u, scale);
+    if button(
+        u,
+        scale,
+        "Back to standard  ·  Speed kills",
         settings.house_rules(false) || settings.house_rules(true),
-        egui::Button::new("Back to standard  ·  Speed kills"),
-    )
-    .clicked()
-    {
+    ) {
         settings.standard_rules();
     }
 }
