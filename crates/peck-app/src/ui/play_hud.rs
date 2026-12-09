@@ -736,6 +736,7 @@ fn riding_hud(p: Panel<'_>, screen: Rect, scale: f32, m: Menu<'_>) -> Option<Cho
     }
     // Back on the grid: how you went down stays for 6 s under the map and
     // feed, out of the centre lane, until you fire.
+    let mut recap_card = false;
     if let Some(last) = last_death.as_ref().filter(|_| !m.scoreboard && !s.practice)
         && let Some(opacity) = last.card_opacity(s.tick)
     {
@@ -750,6 +751,7 @@ fn riding_hud(p: Panel<'_>, screen: Rect, scale: f32, m: Menu<'_>) -> Option<Cho
         let at = (w - 20. - width, y, width);
         let card = after_death_card(&p, at, last, opacity, 0, reading);
         upper_panel = upper_panel.union(card);
+        recap_card = true;
     }
     // From v45 under Nobody dies: a rival's loose bird is in honking range.
     let shoo = (s.twists.nobody_dies()
@@ -1024,9 +1026,16 @@ fn riding_hud(p: Panel<'_>, screen: Rect, scale: f32, m: Menu<'_>) -> Option<Cho
     };
     let mut slots = Rect::NOTHING;
     let mut remount = Rect::NOTHING;
+    // A newcomer never sees more than seven panels: while the death recap's
+    // card is up after a respawn, the weapon slots step aside. They are the
+    // least needed then: the respawn left them empty but for the primary,
+    // and the equipment panel still names the weapon in hand and its ammo.
+    let slots_aside = recap_card && m.settings.newcomer();
     if !s.practice && s.own.hp > 0 {
-        slots = loadout_strip(&p, w - 20., h - 144., kit, primary, m.settings);
-        HudLoad::panel(p.ui.ctx(), slots);
+        if !slots_aside {
+            slots = loadout_strip(&p, w - 20., h - 144., kit, primary, m.settings);
+            HudLoad::panel(p.ui.ctx(), slots);
+        }
         if kit.foot_ticks > 0 && s.version >= 19 {
             let close = companion.is_some_and(|bird| bird.in_reach);
             let recovering = kit.recovering_on_foot();
