@@ -3388,6 +3388,7 @@ version = "0.9.58"
 dependencies = [
  "bytemuck",
  "character-render",
+ "cpal",
  "decented-signet",
  "egui",
  "egui-wgpu",

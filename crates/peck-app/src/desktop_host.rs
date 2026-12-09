@@ -103,11 +103,14 @@ impl DesktopHost {
                 );
                 match table.admit(id, &who, "", crate::account::unix_now()) {
                     Ok(_) => {
-                        eprintln!("passes: let a rider in with pass {}", crate::passes::id_hex(id));
+                        crate::diag!(
+                            "passes: let a rider in with pass {}",
+                            crate::passes::id_hex(id)
+                        );
                         true
                     }
                     Err(r) => {
-                        eprintln!(
+                        crate::diag!(
                             "passes: turned a rider away ({}) at pass {}",
                             r.code(),
                             crate::passes::id_hex(id)
@@ -259,7 +262,7 @@ fn drive(
             }
             Ok(Command::KeepPass(id, secret)) => {
                 if host.send_keep_pass(id, &secret) {
-                    eprintln!("passes: sent rider {id} a pass back");
+                    crate::diag!("passes: sent rider {id} a pass back");
                 }
             }
             Ok(Command::Rematch(seed)) => {
@@ -346,7 +349,10 @@ fn hold_passes(
             Ok(_) => {
                 held.insert(id);
             }
-            Err(e) => eprintln!("passes: couldn't hold pass {}: {e}", crate::passes::id_hex(id)),
+            Err(e) => crate::diag!(
+                "passes: couldn't hold pass {}: {e}",
+                crate::passes::id_hex(id)
+            ),
         }
     }
     for id in remove {

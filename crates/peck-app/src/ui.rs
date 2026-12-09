@@ -24,6 +24,7 @@ mod progress;
 mod replay_hud;
 mod run_hud;
 mod split_hud;
+pub use notify::{AUDIO_SECONDS, SystemNotices};
 pub use split_hud::{GuestHud, paint_guests, paint_in, paint_split_hint, split_parts};
 mod stats;
 pub mod training;
@@ -56,7 +57,7 @@ pub use roster::{LinkQuality, LossWindow, SeatPings};
 const PICKUP_MARKER_HEIGHT: f32 = 1.65;
 /// How long a leave or restart button waits for its second press.
 const CONFIRM_SECONDS: f64 = 3.;
-#[derive(Clone, Copy, PartialEq)]
+#[derive(Clone, Copy, PartialEq, Debug)]
 pub enum Page {
     Lap,
     TargetResults,
@@ -151,6 +152,10 @@ pub enum Choice {
     /// Ride the course chosen on the Courses page.
     RideCourse,
     ReconnectAudio,
+    /// The crash notice: show the folder with the crash report.
+    OpenCrashFolder,
+    /// The crash notice has been read.
+    DismissCrash,
     Garage,
     Advanced,
     Accessibility,
@@ -355,6 +360,14 @@ impl GraphicsPreset {
         if self == Self::UltraLow {
             settings.dynamic = false;
         }
+    }
+
+    /// The preset the settings match, or "Custom".
+    pub fn name_of(settings: &Settings) -> &'static str {
+        Self::ALL
+            .into_iter()
+            .find(|preset| preset.matches(settings))
+            .map_or("Custom", Self::label)
     }
 
     fn matches(self, settings: &Settings) -> bool {
@@ -1491,6 +1504,8 @@ pub struct Menu<'a> {
     pub seat_pings: &'a SeatPings,
     /// A guest's own link to the host, for the connection glyph.
     pub link_quality: Option<LinkQuality>,
+    /// The game's own notices: the last session crashed, sound moved.
+    pub system: SystemNotices<'a>,
 }
 impl Menu<'_> {
     /// Rows that carry each rider's team: the live standings, or the replay roster.
@@ -1692,6 +1707,7 @@ pub fn paint(ui: &mut Ui, m: Menu<'_>) -> Option<Choice> {
         account: m.account,
         in_play: m.settings.alerts_in_play,
         large_hud: m.settings.accessibility.large_hud,
+        system: m.system,
     };
     roster::set(&own_names(&m), m.seat_pings);
     // The riding HUD reports its panels afresh each frame it draws.
@@ -8303,6 +8319,9 @@ thread_local! {
         std::cell::RefCell::new(Default::default());
     /// This player's seat in the lobby, for a test of the Waiting page.
     static TEST_LOBBY_RIDER: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
+    /// The game's own notices for a test: crashed, the audio notice and its age.
+    static TEST_SYSTEM: std::cell::RefCell<(bool, Option<String>, f32)> =
+        const { std::cell::RefCell::new((false, None, 0.)) };
 }
 
 /// Render pages offscreen at each size and save them as PNG files.
@@ -8471,6 +8490,7 @@ fn paint_page_with(
         (String::new(), String::new(), String::new(), String::new());
     let camera = TEST_CAMERA.with(std::cell::Cell::get);
     let (seat_pings, link_quality) = TEST_ROOM.with(|r| r.borrow().clone());
+    let system = TEST_SYSTEM.with(|s| s.borrow().clone());
     ctx.run_ui(
         egui::RawInput {
             screen_rect: Some(screen),
@@ -8556,6 +8576,10 @@ fn paint_page_with(
                     bunker_input: &mut bunker_input,
                     seat_pings: &seat_pings,
                     link_quality,
+                    system: SystemNotices {
+                        crashed: system.0,
+                        audio: system.1.as_deref().map(|text| (text, system.2)),
+                    },
                 },
             );
         },

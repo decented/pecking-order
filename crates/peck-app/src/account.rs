@@ -185,7 +185,7 @@ fn signet_config(dir: &Path, relays: &[String], signin_relays: &[String]) -> Sig
 
 fn load_identity(dir: &Path) -> Identity {
     Identity::load_or_create(dir).unwrap_or_else(|e| {
-        eprintln!("identity: {e}; using a throwaway key");
+        crate::diag!("identity: {e}; using a throwaway key");
         Identity::ephemeral()
     })
 }
@@ -450,7 +450,7 @@ impl Account {
             }
         }
         for ev in events {
-            eprintln!("sign-in: {}", event_kind(&ev));
+            crate::diag!("sign-in: {}", event_kind(&ev));
             match ev {
                 SignInEvent::AwaitingApproval => self.stage = SignInStage::Approve,
                 SignInEvent::Connected { .. } | SignInEvent::AwaitingSignature => {
@@ -535,7 +535,7 @@ impl Account {
         if let Err(e) = std::fs::remove_file(&key)
             && e.kind() != std::io::ErrorKind::NotFound
         {
-            eprintln!("could not retire the install key: {e}");
+            crate::diag!("could not retire the install key: {e}");
         }
         self.identity = load_identity(&self.data_dir);
         let keys = self.identity.keys().clone();
@@ -630,21 +630,21 @@ impl Account {
         for ev in events {
             match ev {
                 PairingEvent::AwaitingApproval => {
-                    eprintln!("contacts pairing: awaiting approval");
+                    crate::diag!("contacts pairing: awaiting approval");
                     self.pair = PairStage::Waiting;
                 }
                 PairingEvent::VerificationCode { code } => {
-                    eprintln!("contacts pairing: verification code (not logged)");
+                    crate::diag!("contacts pairing: verification code (not logged)");
                     self.pair = PairStage::Code(code);
                 }
                 PairingEvent::Paired { sync } => {
-                    eprintln!("contacts pairing: paired");
+                    crate::diag!("contacts pairing: paired");
                     self.pairing = None;
                     self.pair = PairStage::Idle;
                     self.notice = Some(sync_text(&sync));
                 }
                 PairingEvent::Failed { reason } => {
-                    eprintln!("contacts pairing: failed");
+                    crate::diag!("contacts pairing: failed");
                     self.pairing = None;
                     self.pair = PairStage::Failed(reason);
                 }
@@ -1061,7 +1061,7 @@ impl Account {
                 name
             };
             if let Err(e) = book.record(att, &runtime, &name, &peer.inbox_relays, now) {
-                eprintln!("played-with: not recorded ({e:?})");
+                crate::diag!("played-with: not recorded ({e:?})");
             }
         }
     }

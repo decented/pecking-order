@@ -74,6 +74,8 @@ pub fn choice_cue(choice: Choice) -> Option<UiCue> {
         | RelayRestore
         | RelayCheck
         | DismissInvite(_)
+        | OpenCrashFolder
+        | DismissCrash
         | Friends
         | ShareFriendLink
         | OpenFriendLink
@@ -232,6 +234,8 @@ mod tests {
             SetDrift(0),
             RideCourse,
             ReconnectAudio,
+            OpenCrashFolder,
+            DismissCrash,
             Garage,
             Advanced,
             Accessibility,

@@ -4,6 +4,7 @@ mod added_me;
 mod aim_assist;
 mod autopilot;
 mod assets;
+mod audio_follow;
 mod basic_training;
 mod benchmark;
 mod clip_export;
@@ -11,6 +12,7 @@ mod clip_export;
 mod combat_capture;
 mod composite;
 mod controls;
+mod crash;
 mod cup;
 mod desktop_host;
 mod equipment;
@@ -428,6 +430,16 @@ struct GameApp {
     social: social::Social,
     /// QA: `PECK_INPUT_SCRIPT` drives player 1 and takes pictures on events.
     script: Option<autopilot::Script>,
+    /// Sound follows the output device (see `audio_follow`).
+    audio_follow: audio_follow::Follow<sound::Sound>,
+    /// "Audio moved to …", and when it came (seconds on `notice_clock`).
+    audio_notice: Option<(String, f32)>,
+    /// The last session crashed: its report, until the notice is dismissed.
+    crash_notice: Option<PathBuf>,
+    /// When the graphics device was last rebuilt after a fault.
+    gpu_restarted: Option<Instant>,
+    /// The status line last kept for a crash report.
+    status_kept: String,
 }
 impl GameApp {
     fn new() -> Self {
@@ -591,6 +603,124 @@ impl GameApp {
             played_recorded: false,
             social: social::Social::open(&data_dir()),
             script,
+            audio_follow: Default::default(),
+            audio_notice: None,
+            crash_notice: crash::unclean_exit(&data_dir()),
+            gpu_restarted: None,
+            status_kept: String::new(),
+        }
+    }
+    /// Sound follows the output device: reopen it on a stream error, a new
+    /// default device, or a device where there was none, with a quiet notice.
+    fn follow_audio(&mut self) {
+        let now = self.notice_clock.elapsed().as_secs_f64();
+        let riding = self.page == Page::Play;
+        let mut probe = || {
+            use cpal::traits::{DeviceTrait, HostTrait};
+            cpal::default_host()
+                .default_output_device()
+                .map(|d| d.name().unwrap_or_default())
+        };
+        let moved = self.audio_follow.step(
+            now,
+            riding,
+            &mut self.sound,
+            &mut probe,
+            &mut sound::Sound::open,
+        );
+        if let Some(moved) = moved {
+            let notice = moved.notice();
+            crate::diag!("audio: {notice}");
+            self.audio_notice = Some((notice, now as f32));
+            self.request_redraw();
+        }
+    }
+    /// What a crash report says about where the game is: the page, the kind
+    /// of link (never its code or pass), the graphics settings, and the
+    /// status line when it changes.
+    fn keep_crash_context(&mut self) {
+        let link = match &self.link {
+            None => "none",
+            Some(Link::Local(_)) => "local",
+            Some(Link::Playback(_)) => "replay",
+            Some(Link::Lan { host: Some(h), .. }) if h.online.is_some() => "internet room, hosting",
+            Some(Link::Lan { host: Some(_), .. }) => "LAN room, hosting",
+            Some(Link::Lan { .. }) => "room, guest",
+            Some(Link::Exhibition(_)) => "exhibition",
+            Some(Link::Search(_)) => "room search",
+        };
+        crash::set_place(&format!("{:?}", self.page), link);
+        let s = &self.settings;
+        crash::set_graphics(format!(
+            "{} · texture {} · shadows {} · effects {} · detail {} · scale {:.2}{} · antialias {} · cap {}",
+            ui::GraphicsPreset::name_of(s),
+            s.texture,
+            s.shadows,
+            s.effects,
+            s.detail,
+            s.scale,
+            if s.dynamic { " dynamic" } else { "" },
+            s.antialias,
+            s.cap
+        ));
+        if self.status != self.status_kept {
+            self.status_kept.clone_from(&self.status);
+            if !self.status.is_empty() {
+                crash::keep(&format!("status: {}", self.status));
+            }
+        }
+    }
+    /// The graphics device was lost, or reported an error nothing caught:
+    /// write the report, then offer Restart (a new device, the match carries
+    /// on) or Quit.
+    fn gpu_fault(&mut self, ev: &ActiveEventLoop, fault: String) {
+        crate::diag!("graphics: {fault}");
+        let backtrace = std::backtrace::Backtrace::force_capture().to_string();
+        let written = crash::write(&data_dir(), "graphics device", &fault, &backtrace);
+        let file = match &written {
+            Ok(path) => format!("A report was saved to\n{}", path.display()),
+            Err(e) => format!("The report couldn’t be saved: {e}"),
+        };
+        // A second fault soon after a restart: restarting didn't help.
+        let again = self
+            .gpu_restarted
+            .is_some_and(|at| at.elapsed() < std::time::Duration::from_secs(60));
+        let restart = crash::ask_restart(
+            "Pecking Order: the graphics device was reset",
+            &format!(
+                "The graphics device was reset or stopped responding.\n\nRestart the graphics to carry on, or quit.\n\n{file}"
+            ),
+        )
+        .unwrap_or(!again);
+        if !restart {
+            self.save();
+            self.exit = true;
+            ev.exit();
+            return;
+        }
+        let Some(old) = self.display.take() else {
+            return;
+        };
+        let window = old.window.clone();
+        // The old device and surface go before the new ones are made.
+        drop(old);
+        match gpu::Display::new(window, &mut self.settings) {
+            Ok(mut d) => {
+                if let Some(proxy) = self.accessibility_events.clone() {
+                    d.state.init_accesskit(ev, &d.window, proxy);
+                }
+                self.display = Some(d);
+                self.gpu_restarted = Some(Instant::now());
+                self.status =
+                    "The graphics device was reset. The game restarted its graphics.".into();
+                self.request_redraw();
+            }
+            Err(e) => {
+                crate::diag!("graphics: couldn’t restart ({e})");
+                self.status = format!("The graphics couldn’t restart. {e}");
+                self.save();
+                ev.exit();
+            }
         }
     }
     fn set_page(&mut self, page: Page) {
@@ -1431,9 +1561,24 @@ impl GameApp {
                 self.camera_notice_until = self.animation_clock + 1.4;
                 self.save();
             }
+            Choice::OpenCrashFolder => {
+                if let Err(e) = crash::open_folder(&data_dir()) {
+                    self.status = format!(
+                        "Couldn’t open the folder. The crash report is in {}. {e}",
+                        data_dir().display()
+                    );
+                }
+                self.crash_notice = None;
+                crash::mark_clean_exit(&data_dir());
+            }
+            Choice::DismissCrash => {
+                self.crash_notice = None;
+                crash::mark_clean_exit(&data_dir());
+            }
             Choice::ReconnectAudio => {
-                drop(self.sound.take());
-                self.sound = sound::Sound::open();
+                let now = self.notice_clock.elapsed().as_secs_f64();
+                self.audio_follow
+                    .reconnect(now, &mut self.sound, &mut sound::Sound::open);
                 self.status = if let Some(sound) = &self.sound {
                     sound.ui(sound_cues::UiCue::Confirm, self.settings.effects_volume());
                     "Audio output reconnected.".into()
@@ -2551,7 +2696,7 @@ impl GameApp {
     /// looked for on this network first, then (when this player may go
     /// online) on the relays: see [`keeps::Search`].
     fn join_keep(&mut self, host_key: [u8; 32], secret: [u8; 32]) -> Result<()> {
-        eprintln!("keeps: joining {}", keeps::describe(&host_key));
+        crate::diag!("keeps: joining {}", keeps::describe(&host_key));
         // Split-screen players can't follow: a pass is for one player.
         self.lan_door = None;
         self.played_recorded = false;
@@ -2648,7 +2793,10 @@ impl GameApp {
                 .any(|k| k.keys() == Some((host_key, secret)));
             match keeps::record_join(&data_dir(), &host_key, &secret, keep.as_deref(), account::unix_now()) {
                 Ok(_) => {
-                    eprintln!("keeps: saved {} from its pass back", keeps::describe(&host_key));
+                    crate::diag!(
+                        "keeps: saved {} from its pass back",
+                        keeps::describe(&host_key)
+                    );
                     self.social.keeps = keeps::load(&data_dir());
                     if !known {
                         // A signed-out host has no name, only a key: say what it is.
@@ -2658,7 +2806,7 @@ impl GameApp {
                         });
                     }
                 }
-                Err(e) => eprintln!("keeps: couldn't save {}: {e}", keeps::describe(&host_key)),
+                Err(e) => crate::diag!("keeps: couldn't save {}: {e}", keeps::describe(&host_key)),
             }
         }
     }
@@ -2697,7 +2845,7 @@ impl GameApp {
             {
                 Ok(Some(secret)) => h.send_keep_pass(id, secret),
                 Ok(None) => {}
-                Err(e) => eprintln!("passes: no pass back for rider {id}: {e}"),
+                Err(e) => crate::diag!("passes: no pass back for rider {id}: {e}"),
             }
         }
     }
@@ -2724,8 +2872,8 @@ impl GameApp {
             name.as_deref(),
             account::unix_now(),
         ) {
-            Ok(_) => eprintln!("keeps: saved {}", keeps::describe(&host_key)),
-            Err(e) => eprintln!("keeps: couldn't save {}: {e}", keeps::describe(&host_key)),
+            Ok(_) => crate::diag!("keeps: saved {}", keeps::describe(&host_key)),
+            Err(e) => crate::diag!("keeps: couldn't save {}: {e}", keeps::describe(&host_key)),
         }
     }
     /// A link another launch handed over, or one that waited for a match to end.
@@ -3533,6 +3681,8 @@ impl GameApp {
         if self.riding_input() || !matches!(self.link, Some(Link::Local(_))) {
             self.animation_clock += dt;
         }
+        self.follow_audio();
+        self.keep_crash_context();
         if let Err(e) = self.update_gamepad() {
             self.status = e.to_string();
         }
@@ -4152,6 +4302,15 @@ impl GameApp {
                 None
             }
         };
+        let audio_age = self.notice_clock.elapsed().as_secs_f32();
+        let system = ui::SystemNotices {
+            crashed: self.crash_notice.is_some(),
+            audio: self
+                .audio_notice
+                .as_ref()
+                .map(|(text, at)| (text.as_str(), audio_age - at))
+                .filter(|(_, age)| *age < ui::AUDIO_SECONDS),
+        };
         let mut choice = None;
         let output = d.ctx.run_ui(raw, |u| {
             choice = ui::paint_in(
@@ -4256,6 +4415,7 @@ impl GameApp {
                     bunker_input: &mut self.bunker_input,
                     seat_pings: &seat_pings,
                     link_quality,
+                    system,
                 },
             );
             if split {
@@ -4349,7 +4509,7 @@ impl GameApp {
                 Err(error) => format!("Couldn’t save the photo. {error}"),
             };
             if self.script.is_some() {
-                eprintln!("PECK_INPUT_SCRIPT: {}", self.status);
+                crate::diag!("PECK_INPUT_SCRIPT: {}", self.status);
             }
         }
         if self.script.as_ref().is_some_and(autopilot::Script::done) {
@@ -4397,7 +4557,7 @@ impl ApplicationHandler<AccessibilityEvent> for GameApp {
         })();
         match init {
             Ok(mut d) => {
-                if let Some(proxy) = self.accessibility_events.take() {
+                if let Some(proxy) = self.accessibility_events.clone() {
                     d.state.init_accesskit(ev, &d.window, proxy);
                 }
                 d.window.set_visible(true);
@@ -4769,6 +4929,10 @@ impl ApplicationHandler<AccessibilityEvent> for GameApp {
         }
     }
     fn about_to_wait(&mut self, ev: &ActiveEventLoop) {
+        if let Some(fault) = crash::take_gpu_fault() {
+            self.gpu_fault(ev, fault);
+            return;
+        }
         if let Some(d) = &self.display {
             let still_menu = self.still_menu();
             let cap = if d.scene.is_none() {
@@ -4814,19 +4978,26 @@ impl ApplicationHandler<AccessibilityEvent> for GameApp {
         }
     }
     fn exiting(&mut self, _: &ActiveEventLoop) {
+        self.save_unsaved();
+        if let Some(runner) = self.link.as_mut().and_then(Link::recorder)
+            && let Err(error) = runner.flush()
+        {
+            crate::diag!("Couldn’t finish writing the recording. {error}");
+        }
+        crash::mark_clean_exit(&data_dir());
+    }
+}
+impl GameApp {
+    /// The settings pages save on leaving them: save what they changed.
+    fn save_unsaved(&mut self) {
         if matches!(
             self.page,
             Page::Settings | Page::Advanced | Page::Accessibility | Page::Controls | Page::Garage
         ) {
             self.save();
             if !self.profile_warning.is_empty() {
-                eprintln!("{}", self.profile_warning);
+                crate::diag!("{}", self.profile_warning);
             }
-        }
-        if let Some(runner) = self.link.as_mut().and_then(Link::recorder)
-            && let Err(error) = runner.flush()
-        {
-            eprintln!("Couldn’t finish writing the recording. {error}");
         }
     }
 }
@@ -4847,6 +5018,8 @@ fn photo_path() -> std::path::PathBuf {
 }
 
 fn main() -> Result<()> {
+    // A panic anywhere writes crash-<time>.txt to the data folder.
+    crash::install(data_dir(), true);
     let mut launch = std::env::args_os().skip(1);
     if launch.next().is_some_and(|arg| arg == "--replay") {
         if launch.next().is_none() || launch.next().is_some() {
@@ -5054,13 +5227,23 @@ fn run_desktop() -> Result<()> {
         events.set_control_flow(ControlFlow::Poll);
         let mut app = GameApp::new();
         app.accessibility_events = Some(events.create_proxy());
-        events.run_app(&mut app)?;
+        // The panic hook has written the report and shown the dialog; what
+        // the settings pages changed is saved before the game closes.
+        let run =
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| events.run_app(&mut app)));
+        let run = match run {
+            Ok(run) => run,
+            Err(panic) => {
+                app.save_unsaved();
+                std::panic::resume_unwind(panic);
+            }
+        };
+        run?;
         if app.display.is_none() {
             return Err(app.status.into());
         }
         Ok(())
     })();
-    #[cfg(any(windows, target_os = "linux"))]
     if let Err(error) = &result {
         show_startup_error(&format!(
             "The game could not open its window or graphics device. Launch it from a desktop session with an up-to-date graphics driver.\n\n{error}"
@@ -5069,47 +5252,8 @@ fn run_desktop() -> Result<()> {
     result
 }
 
-#[cfg(target_os = "linux")]
 fn show_startup_error(error: &str) {
-    use std::io::IsTerminal;
-
-    if std::io::stderr().is_terminal()
-        || ["DISPLAY", "WAYLAND_DISPLAY"]
-            .into_iter()
-            .all(|name| std::env::var_os(name).is_none_or(|value| value.is_empty()))
-    {
-        return;
-    }
-    let _ = std::process::Command::new("zenity")
-        .args([
-            "--error",
-            "--title=Pecking Order could not start",
-            "--width=500",
-            "--no-markup",
-        ])
-        .arg(format!("--text={error}"))
-        .status();
-}
-
-#[cfg(windows)]
-fn show_startup_error(error: &str) {
-    use windows_sys::Win32::UI::WindowsAndMessaging::{MB_ICONERROR, MB_OK, MessageBoxW};
-
-    let caption: Vec<u16> = "Pecking Order could not start\0".encode_utf16().collect();
-    let body: Vec<u16> = error
-        .encode_utf16()
-        .filter(|&unit| unit != 0)
-        .chain([0])
-        .collect();
-    // Both strings remain valid and NUL-terminated until the dialog closes.
-    unsafe {
-        MessageBoxW(
-            std::ptr::null_mut(),
-            body.as_ptr(),
-            caption.as_ptr(),
-            MB_OK | MB_ICONERROR,
-        );
-    }
+    crash::show_error("Pecking Order could not start", error);
 }
 
 #[cfg(test)]
