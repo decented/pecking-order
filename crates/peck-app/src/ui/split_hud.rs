@@ -2,8 +2,8 @@
 //! drawn over an extra player's view.
 
 use super::play_hud::{
-    FragStyle, death_recap, frag_moment, joust_warning, lower_the_beak, speed_gauge,
-    wall_wedge_notice,
+    CentreCue, FragStyle, death_recap, frag_moment, frag_showing, joust_side, joust_warning,
+    lane_holder, lower_the_beak, side_slot, speed_gauge, wall_wedge_notice,
 };
 use super::*;
 use egui::Vec2;
@@ -621,13 +621,29 @@ fn guest_panels(p: &Panel<'_>, rect: Rect, hud: &GuestHud) {
     let ring = egui::Stroke::new(2. * scale, PAPER);
     painter.circle_stroke(centre, 9. * scale, ring);
     painter.circle_filled(centre, 1.8 * scale, PAPER);
-    // A plate under the sight: what to do about the joust or the wall.
-    let plate = |offset: f32, line: String, fill: Color32, ink: Color32, face: FontId| {
+    // The lane round the sight, as on the main HUD: a frag over the joust
+    // over a pickup's prompt (round 20).
+    let beak = !thrown && (s.couched || lower_the_beak(s));
+    let lane = lane_holder([
+        (s.gallery.is_none() && frag_showing(s, false)).then_some(CentreCue::Frag),
+        beak.then_some(CentreCue::Joust),
+        Some(CentreCue::Pickup),
+    ]);
+    // Under a frag the joust's plate moves beside the sight.
+    let beside = (lane == Some(CentreCue::Frag)).then(|| joust_side(s, hud.camera_yaw));
+    // A plate under the sight (or `side` of it): what to do about the joust
+    // or the wall.
+    let plate = |offset: f32,
+                 side: Option<f32>,
+                 line: String,
+                 (fill, ink): (Color32, Color32),
+                 face: FontId| {
         let text = painter.layout_no_wrap(line, face, ink);
-        let back = Rect::from_center_size(
-            centre + vec2(0., offset * scale),
-            text.size() + vec2(14., 5.) * scale,
-        );
+        let size = text.size() + vec2(14., 5.) * scale;
+        let back = match side {
+            Some(side) => side_slot(rect, centre, size, side, scale),
+            None => Rect::from_center_size(centre + vec2(0., offset * scale), size),
+        };
         let back = back.translate(rect.shrink(4. * scale).clamp(back.center()) - back.center());
         painter.rect_filled(back, 3., fill);
         painter.galley(back.center() - text.size() * 0.5, text, ink);
@@ -635,30 +651,30 @@ fn guest_panels(p: &Panel<'_>, rect: Rect, hud: &GuestHud) {
     if thrown {
         plate(
             60.,
+            None,
             "THROWN · run back and jump into the saddle".to_owned(),
-            INK.gamma_multiply(0.7),
-            ORANGE,
+            (INK.gamma_multiply(0.7), ORANGE),
             font(18.),
         );
     } else if s.couched {
         plate(
             44.,
+            beside,
             "BEAK DOWN".to_owned(),
-            run_hud::CROWN_GOLD,
-            INK,
+            (run_hud::CROWN_GOLD, INK),
             display(15.),
         );
-    } else if lower_the_beak(s) {
+    } else if beak {
         plate(
             44.,
+            beside,
             format!("{}  ·  Lower the beak", hud.peck_verb),
-            INK.gamma_multiply(0.7),
-            PAPER,
+            (INK.gamma_multiply(0.7), PAPER),
             font(13.),
         );
     }
     if let Some(cue) = wall_wedge_notice(hud.wall_wedged, "Stick back") {
-        plate(96., cue, INK.gamma_multiply(0.7), ORANGE, font(15.));
+        plate(96., None, cue, (INK.gamma_multiply(0.7), ORANGE), font(15.));
     }
     // Breakaway: the laser's level, the gadget, the EMP and the crates.
     let aim = peck_session::Input {
@@ -675,7 +691,7 @@ fn guest_panels(p: &Panel<'_>, rect: Rect, hud: &GuestHud) {
         None,
         s,
         aim,
-        hud.use_key,
+        (hud.use_key, lane == Some(CentreCue::Pickup)),
         super::breakaway_hud::crate_labels(s, false),
     );
     // The joust: a gold arc on the side a lowered beak comes from.

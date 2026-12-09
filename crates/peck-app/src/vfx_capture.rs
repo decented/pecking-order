@@ -570,6 +570,102 @@ fn hdr_bloom_keeps_calm_frames_and_widens_laser_halos() -> Result<()> {
     Ok(())
 }
 
+/// Round 20: your own Laser Eyes at a gallop and at the redline, fired at
+/// the aim point. The bloom lifts the frame round the sight (a disc of the
+/// HUD's keep-out, 48 px at 1280x720) by no more than a gentle wash, so the
+/// sight and its ring word stay readable; Reduced combat flashes runs no
+/// bloom at all. Saves `vfx-after-own-beam-{gallop,redline}.png`.
+#[test]
+#[ignore = "requires a GPU"]
+fn own_laser_bloom_spares_the_sight() -> Result<()> {
+    let mut rig = Rig::new()?;
+    let low = Settings::default();
+    let high = Settings {
+        effects: 2,
+        texture: 2,
+        shadows: 2,
+        detail: 2,
+        antialias: true,
+        ..Settings::default()
+    };
+    // The mean lift of the 8-bit frame inside the sight's disc, and the
+    // share of its pixels lifted past 60/255.
+    let lift = |calm: &[u8], shot: &[u8]| {
+        let (cx, cy, r) = (W as f32 * 0.5, H as f32 * 0.5, 48_f32);
+        let (mut sum, mut washed, mut n) = (0u64, 0u32, 0u32);
+        for y in (cy - r) as u32..(cy + r) as u32 {
+            for x in (cx - r) as u32..(cx + r) as u32 {
+                if (x as f32 + 0.5 - cx).hypot(y as f32 + 0.5 - cy) > r {
+                    continue;
+                }
+                let i = ((y * W + x) * 4) as usize;
+                let up: u32 = (0..3)
+                    .map(|c| u32::from(shot[i + c].saturating_sub(calm[i + c])))
+                    .sum();
+                sum += u64::from(up);
+                washed += u32::from(up / 3 > 60);
+                n += 1;
+            }
+        }
+        (
+            sum as f64 / f64::from(n * 3),
+            f64::from(washed) / f64::from(n),
+        )
+    };
+    for (band, speed) in [("gallop", 22.), ("redline", 30.)] {
+        for (tier, settings) in [("Low", &low), ("High", &high)] {
+            let mut calm = arena();
+            calm.others.clear();
+            calm.own.vel = Vec3::Z * speed;
+            let (still, _, _) = rig.after(&calm, settings)?;
+            let mut own = calm.clone();
+            own.own.shot = own.tick;
+            own.own.kit.last_weapon = Weapon::Laser;
+            let aim = Input {
+                yaw: own.own.yaw,
+                pitch: own.own.pitch,
+                ..Default::default()
+            }
+            .direction();
+            own.own.beam = own.own.eye() + aim * 25.;
+            crate::scene::combat_fx::TEST_FULL_OWN_GLOW.with(|g| g.set(true));
+            let full = rig.after(&own, settings);
+            crate::scene::combat_fx::TEST_FULL_OWN_GLOW.with(|g| g.set(false));
+            let (full, _, _) = full?;
+            let (full_mean, full_share) = lift(&still, &full);
+            let (fired, _, bloomed) = rig.after(&own, settings)?;
+            let (mean, share) = lift(&still, &fired);
+            println!(
+                "own beam {band} {tier}: sight disc lift {mean:.1}/255, {:.0}% washed, bloom ran: {bloomed} \
+                 (at a rival's full glow {full_mean:.1}/255, {:.0}%)",
+                share * 100.,
+                full_share * 100.
+            );
+            assert!(bloomed, "{band} {tier}: the own beam blooms");
+            assert!(mean < full_mean, "{band} {tier}: toned down for the firer");
+            assert!(
+                mean <= OWN_BEAM_SIGHT_LIFT && share <= 0.35,
+                "{band} {tier}: the bloom washes the sight: {mean:.1}/255, {:.0}%",
+                share * 100.
+            );
+            if tier == "Low" {
+                save(&format!("own-beam-{band}"), fired)?;
+            }
+            let mut calm_settings = settings.clone();
+            calm_settings.accessibility.reduce_flashes = true;
+            let (_, _, bloomed) = rig.after(&own, &calm_settings)?;
+            assert!(
+                !bloomed,
+                "{band} {tier}: Reduced combat flashes keeps it out of bloom"
+            );
+        }
+    }
+    Ok(())
+}
+
+/// The most the own beam may lift the sight's disc, mean per channel.
+const OWN_BEAM_SIGHT_LIFT: f64 = 64.;
+
 /// Same-view review frames of the Coop stands, its crowd and a rival's laser on each preset.
 #[test]
 #[ignore = "requires a GPU"]

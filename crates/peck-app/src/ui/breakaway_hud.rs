@@ -134,6 +134,9 @@ pub(super) fn edge_marker(
     EdgeMarker { plate, arrow }
 }
 
+/// With `prompt` false a higher cue holds the lane under the sight, and the
+/// gadget's prompt waits.
+#[allow(clippy::too_many_arguments)]
 pub(super) fn breakaway_hud(
     p: &Panel<'_>,
     screen: Rect,
@@ -142,6 +145,7 @@ pub(super) fn breakaway_hud(
     project: &dyn Fn(glam::Vec3) -> Option<Pos2>,
     s: &peck_session::Snapshot,
     m: &Menu<'_>,
+    prompt: bool,
 ) {
     overlay(
         p.ui.painter(),
@@ -151,7 +155,7 @@ pub(super) fn breakaway_hud(
         Some(project),
         s,
         m.aim,
-        m.settings.key(6),
+        (m.settings.key(6), prompt),
         crate_labels(s, m.settings.newcomer()),
     );
 }
@@ -167,7 +171,8 @@ pub(super) fn crate_labels(s: &peck_session::Snapshot, newcomer: bool) -> usize 
 }
 
 /// The Breakaway HUD inside `screen`, for the main player or a split-screen
-/// guest. Without `project`, crates show as arrows at the edge.
+/// guest. Without `project`, crates show as arrows at the edge. The gadget's
+/// prompt, under the sight, shows only while `prompt` (the lane is free).
 #[allow(clippy::too_many_arguments)]
 pub(super) fn overlay(
     painter: &egui::Painter,
@@ -177,7 +182,7 @@ pub(super) fn overlay(
     project: Option<&dyn Fn(glam::Vec3) -> Option<Pos2>>,
     s: &peck_session::Snapshot,
     aim: glam::Vec3,
-    use_key: &str,
+    (use_key, prompt): (&str, bool),
     crate_labels: usize,
 ) {
     let Some(b) = s.breakaway else {
@@ -377,7 +382,7 @@ pub(super) fn overlay(
     } else {
         0.
     };
-    if shown > 0. {
+    if shown > 0. && prompt {
         let mut faded = painter.clone();
         faded.multiply_opacity(shown);
         let painter = &faded;

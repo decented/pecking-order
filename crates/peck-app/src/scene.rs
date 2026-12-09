@@ -4,7 +4,7 @@ mod cake_capture;
 #[path = "cake_mesh.rs"]
 mod cake_mesh;
 #[path = "combat_fx.rs"]
-mod combat_fx;
+pub(crate) mod combat_fx;
 #[path = "impact.rs"]
 mod impact;
 #[cfg(test)]
@@ -2403,7 +2403,7 @@ impl Scene {
                 riding_view = Some((rotation, livery));
                 mount.asset.palette_from(&nodes, &mut first_person_pose);
                 if let Some(shot) = local_shot {
-                    shot.eyes(
+                    shot.seen_by_firer().eyes(
                         &mut rays,
                         &mut flashes,
                         mount

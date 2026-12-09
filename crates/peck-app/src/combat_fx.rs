@@ -119,7 +119,21 @@ pub(super) struct Shot {
     /// The shooter's speed band: the beam runs hotter and whiter with it.
     band: SpeedBand,
     fired: u32,
+    /// Seen from the firer's own saddle: the glow is toned down a little.
+    firer: bool,
 }
+
+/// How much of the beam's glow the firer sees of their own Laser Eyes
+/// (round 20). The beam runs from under the view to the aim point, so at
+/// full glow its bloom washes over the sight; rivals see it at full glow.
+const FIRER_GLOW: f32 = 0.6;
+
+#[cfg(test)]
+thread_local! {
+    /// Draws the firer's own beam at a rival's full glow, to compare.
+    pub(crate) static TEST_FULL_OWN_GLOW: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
 impl Shot {
     pub fn recent(weapon: Weapon, end: Vec3, fired: u32, now: u32, speed: f32) -> Option<Self> {
         let age = now.checked_sub(fired)?;
@@ -136,7 +150,23 @@ impl Shot {
             heat: laser_power(speed),
             band: SpeedBand::of(speed),
             fired,
+            firer: false,
         })
+    }
+    /// The shot as its firer sees it, from their own saddle.
+    pub fn seen_by_firer(self) -> Self {
+        Self {
+            firer: true,
+            ..self
+        }
+    }
+    /// The glow factor for this view of the shot.
+    fn view_glow(self) -> f32 {
+        #[cfg(test)]
+        if TEST_FULL_OWN_GLOW.with(std::cell::Cell::get) {
+            return 1.;
+        }
+        if self.firer { FIRER_GLOW } else { 1. }
     }
     /// Twin eye lasers with a white-hot core, a halo that widens and brightens with
     /// laser power, flares at the eyes and the far end, then a brief cooling afterglow.
@@ -146,6 +176,9 @@ impl Shot {
         }
         let heat = self.heat;
         let phase = self.age as f32 * 1.9 + (self.fired % 17) as f32;
+        // The firer's own beam: its halo and flares a little softer, so the
+        // bloom doesn't wash over the sight. Still above 1.0: still blooms.
+        let soft = self.view_glow();
         if self.age < LASER_LIVE {
             let flicker =
                 1. + 0.10 * (1. + heat) * (self.age as f32 * 2.7 + self.fired as f32).sin();
@@ -158,7 +191,7 @@ impl Shot {
                         0.040 + 0.035 * heat,
                         self.power,
                     )
-                    .glow((2.4 + 2.2 * heat) * flicker)
+                    .glow((2.4 + 2.2 * heat) * flicker * soft)
                     .beam(3., 4.5 + 2. * heat, phase),
                 );
             }
@@ -168,7 +201,7 @@ impl Shot {
                     flashes.push(Flash::flare(
                         eye,
                         [1., 0.34, 0.16],
-                        2.6 + 1.6 * heat,
+                        (2.6 + 1.6 * heat) * soft,
                         0.045 + 0.030 * heat,
                         strength,
                     ));
@@ -179,8 +212,8 @@ impl Shot {
                 flashes.push(Flash::flare(
                     self.end,
                     [1., 0.42, 0.18],
-                    3. + 2.5 * heat,
-                    0.20 + 0.16 * heat + 0.10 * t,
+                    (3. + 2.5 * heat) * soft,
+                    (0.20 + 0.16 * heat + 0.10 * t) * soft.sqrt(),
                     (1. - t).powf(1.5),
                 ));
                 let toward = (eyes[0] - self.end).normalize_or_zero();
@@ -207,7 +240,7 @@ impl Shot {
                         (0.040 + 0.035 * heat) * (1. - 0.45 * t),
                         0.75 * fade,
                     )
-                    .glow(1.2 + 0.8 * heat)
+                    .glow((1.2 + 0.8 * heat) * soft)
                     .beam(4., 3.5 + heat, phase),
                 );
             }
