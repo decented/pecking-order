@@ -47,6 +47,7 @@ pub struct Guest {
     pitch: f32,
     aligned: bool,
     spawn_tick: u32,
+    last_seen: crate::LastSeen,
     controls: controls::RideControls,
     drive: Vec2,
     look: Vec2,
@@ -95,6 +96,7 @@ impl Guest {
             pitch: 0.,
             aligned: false,
             spawn_tick: 0,
+            last_seen: Default::default(),
             controls: Default::default(),
             drive: Vec2::ZERO,
             look: Vec2::ZERO,
@@ -155,6 +157,7 @@ impl Guest {
             *view = ClientView::default();
             outbox.clear();
             self.aligned = false;
+            self.last_seen = Default::default();
         }
     }
 
@@ -241,6 +244,7 @@ impl Guest {
             c,
             &mut self.aligned,
             &mut self.spawn_tick,
+            &mut self.last_seen,
             &mut self.yaw,
             &mut self.pitch,
         );
@@ -317,6 +321,7 @@ impl Guest {
             c,
             &mut self.aligned,
             &mut self.spawn_tick,
+            &mut self.last_seen,
             &mut self.yaw,
             &mut self.pitch,
         );
@@ -342,16 +347,24 @@ impl Guest {
     }
 }
 
-/// Face the way a new life starts, as the main player does.
-fn align(c: &ClientView, aligned: &mut bool, spawn_tick: &mut u32, yaw: &mut f32, pitch: &mut f32) {
+/// Face the way a new life or a new run starts, as the main player does.
+fn align(
+    c: &ClientView,
+    aligned: &mut bool,
+    spawn_tick: &mut u32,
+    last_seen: &mut crate::LastSeen,
+    yaw: &mut f32,
+    pitch: &mut f32,
+) {
     let Some(frame) = c.latest.as_ref() else {
         return;
     };
     let rider = frame.own;
+    let remounted = last_seen.remounted(frame);
     if *aligned && rider.spawn_tick == *spawn_tick {
         return;
     }
-    if *aligned && crate::remounted(frame) {
+    if *aligned && remounted {
         *spawn_tick = rider.spawn_tick;
         return;
     }

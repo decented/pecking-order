@@ -83,9 +83,33 @@ const GRID_TICKS: u16 = 3 * HZ as u16;
 
 /// Under Nobody dies, getting back on your bird restarts the shield, which
 /// looks like a new life. It isn't one, so the view must not turn.
-pub(crate) fn remounted(frame: &Snapshot) -> bool {
-    frame.twists.nobody_dies() && frame.own.kit.foot_ticks == 0 && frame.own.hp > 0
+///
+/// A course shows as Nobody dies too, and a run restarted there (Retry, a
+/// couch rider joining) starts a new life in the saddle as well, so a new
+/// spawn alone can't tell them apart: a remount is only one where the last
+/// frame had the rider on foot, close by.
+#[derive(Clone, Copy, Default)]
+pub(crate) struct LastSeen(Option<(bool, Vec3)>);
+
+impl LastSeen {
+    /// Note `frame`'s rider, and say whether it has just got back on its
+    /// bird where it was on foot.
+    pub(crate) fn remounted(&mut self, frame: &Snapshot) -> bool {
+        let rider = &frame.own;
+        let alive = rider.hp > 0;
+        let before = self
+            .0
+            .replace((alive && rider.kit.foot_ticks > 0, rider.pos));
+        frame.twists.nobody_dies()
+            && alive
+            && rider.kit.foot_ticks == 0
+            && before.is_some_and(|(afoot, at)| afoot && at.distance(rider.pos) < REMOUNT_REACH)
+    }
 }
+
+/// How far a rider's mount can carry them as they get back on; a restarted
+/// run puts them farther away than this, at the start.
+const REMOUNT_REACH: f32 = 6.;
 
 /// Our rider, predicted where we can, in a Breakaway match: the steering
 /// schemes in [`steering`] work from its line and speed.
@@ -448,6 +472,7 @@ struct GameApp {
     exit: bool,
     aligned: bool,
     spawn_tick: u32,
+    last_seen: LastSeen,
     cup_peak: f32,
     cup_rewards: u16,
     /// Fastest ground speed this match, from the rider's own snapshots.
@@ -664,6 +689,7 @@ impl GameApp {
             exit: false,
             aligned: false,
             spawn_tick: 0,
+            last_seen: LastSeen::default(),
             cup_peak: 0.,
             cup_rewards: 0,
             match_peak: 0.,
@@ -2442,6 +2468,7 @@ impl GameApp {
         self.accum = 0.;
         self.aligned = false;
         self.spawn_tick = 0;
+        self.last_seen = LastSeen::default();
         self.match_peak = 0.;
         self.xp_report = None;
         self.xp_shown = None;
@@ -3082,25 +3109,27 @@ impl GameApp {
             return;
         };
         let rider = frame.own;
-        if self.aligned && rider.spawn_tick == self.spawn_tick {
-            return;
-        }
-        if !self.aligned && !frame.practice {
-            frame.arena.map.preload_return_routes();
-        }
-        if self.aligned && remounted(frame) {
-            // Back in the saddle: keep looking where you were looking.
-            self.spawn_tick = rider.spawn_tick;
-            return;
-        }
-        let (yaw, pitch) = if self.aligned {
-            (respawn_yaw(frame), 0.)
+        let mut last_seen = self.last_seen;
+        let remounted = last_seen.remounted(frame);
+        let new_life = !self.aligned || rider.spawn_tick != self.spawn_tick;
+        let (yaw, pitch) = if new_life && !(self.aligned && remounted) {
+            if !self.aligned && !frame.practice {
+                frame.arena.map.preload_return_routes();
+            }
+            if self.aligned {
+                (respawn_yaw(frame), 0.)
+            } else {
+                (
+                    f32::from(rider.yaw) / 10430.378,
+                    f32::from(rider.pitch) / 20860.75,
+                )
+            }
         } else {
-            (
-                f32::from(rider.yaw) / 10430.378,
-                f32::from(rider.pitch) / 20860.75,
-            )
+            // The same life, or back in the saddle: keep looking where
+            // you were looking.
+            (self.yaw, self.pitch)
         };
+        self.last_seen = last_seen;
         self.yaw = yaw;
         self.pitch = pitch;
         self.spawn_tick = rider.spawn_tick;
@@ -6156,6 +6185,9 @@ fn run_desktop() -> Result<()> {
 fn show_startup_error(error: &str) {
     crash::show_error("Pecking Order could not start", error);
 }
+
+#[cfg(test)]
+mod couch_tests;
 
 #[cfg(test)]
 mod binding_edit_tests {
