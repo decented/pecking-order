@@ -1167,4 +1167,111 @@ mod tests {
             let _ = std::fs::remove_dir_all(&d);
         }
     }
+
+    /// The board on a real relay (rust-nostr's relay builder on 127.0.0.1),
+    /// through the game's websocket client: publish a best → a friend's look
+    /// finds it, ghost and all → a better run replaces it on the relay (one
+    /// event per rider per day) → turning the board off leaves nothing.
+    #[test]
+    fn the_board_round_trips_on_a_real_relay() {
+        use decented_signet::relay::{WsConnector, fetch_unless_refused};
+        let (_relay, url) = crate::relay_test::local_relay::start(&[]);
+        let net = Net {
+            connector: Arc::new(WsConnector),
+            relays: vec![url.clone()],
+            timeout: Duration::from_secs(8),
+        };
+        let now = account_now();
+        let day = today();
+        let (alex_persona, alex_runtime) = (Keys::generate(), Keys::generate());
+        let sam_runtime = Keys::generate();
+        let att = decented_signet::attestation::unsigned_attestation(
+            crate::account::APP_ID,
+            &alex_persona.public_key(),
+            &alex_runtime.public_key(),
+            now,
+        )
+        .sign_with_keys(&alex_persona)
+        .unwrap()
+        .as_json();
+        let alex_known = vec![Known {
+            runtime: alex_runtime.public_key(),
+            persona: alex_persona.public_key(),
+            attestation: att,
+        }];
+        let (d1, d2) = (dir("real-alex"), dir("real-sam"));
+        let mut alex = Board::open(&d1, Some(&alex_persona.public_key().to_hex()));
+        let mut sam = Board::open(&d2, Some(&Keys::generate().public_key().to_hex()));
+        alex.set_on(true, &alex_runtime, &net, now);
+        sam.set_on(true, &sam_runtime, &net, now);
+        // Alex's time and ghost go out; the relay says OK.
+        alex.publish(day, &run(800, 88.), &alex_runtime, &net, now);
+        until("the relay took Alex's time", || {
+            alex.poll(now, Vec::new, &alex_runtime, &net);
+            alex.publish.is_none() && alex.unsent.is_none()
+        });
+        // Sam's look finds it, checked against Alex's attestation.
+        sam.look(day, &d2, &net);
+        until("Sam's look found Alex", || {
+            sam.poll(now, || alex_known.clone(), &sam_runtime, &net);
+            sam.entries(day).len() == 1
+        });
+        let e = &sam.entries(day)[0];
+        assert_eq!((e.persona, e.score), (alex_persona.public_key(), 800));
+        assert!(e.ghost.is_some(), "the ghost came through the relay");
+        // A better run replaces it: the relay keeps one event for the day.
+        alex.publish(day, &run(950, 84.), &alex_runtime, &net, now);
+        until("the relay took the better time", || {
+            alex.poll(now, Vec::new, &alex_runtime, &net);
+            alex.publish.is_none() && alex.unsent.is_none()
+        });
+        let held = |net: &Net| {
+            let relay = net.connector.connect(&net.relays);
+            let filter = Filter::new()
+                .kind(Kind::Custom(KIND))
+                .author(alex_runtime.public_key());
+            Task::spawn(async move {
+                fetch_unless_refused(relay.as_ref(), vec![filter], Duration::from_secs(8)).await
+            })
+            .wait(Duration::from_secs(20))
+            .unwrap()
+        };
+        let report = held(&net);
+        assert!(report.reached());
+        assert_eq!(report.events.len(), 1, "replaced, not added to");
+        assert_eq!(first_tag(&report.events[0], "score"), Some("950"));
+        sam.look_again();
+        sam.look(day, &d2, &net);
+        until("Sam sees the better time", || {
+            sam.poll(now, || alex_known.clone(), &sam_runtime, &net);
+            sam.entries(day).first().is_some_and(|e| e.score == 950)
+        });
+        // Off: withdrawn and deleted; the relay keeps no time of Alex's.
+        alex.set_on(false, &alex_runtime, &net, now);
+        until("taken back", || {
+            alex.poll(now, Vec::new, &alex_runtime, &net);
+            alex.note
+                .as_deref()
+                .is_some_and(|n| n.contains("taken back"))
+        });
+        let report = held(&net);
+        assert!(report.reached());
+        assert!(
+            report
+                .events
+                .iter()
+                .all(|e| e.content.is_empty() && first_tag(e, "score").is_none()),
+            "{:?}",
+            report.events
+        );
+        sam.look_again();
+        sam.look(day, &d2, &net);
+        until("Alex gone from Sam's board", || {
+            sam.poll(now, || alex_known.clone(), &sam_runtime, &net);
+            sam.fetch.is_none() && sam.entries(day).is_empty()
+        });
+        for d in [d1, d2] {
+            let _ = std::fs::remove_dir_all(&d);
+        }
+    }
 }

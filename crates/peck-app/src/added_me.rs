@@ -326,6 +326,53 @@ mod tests {
         assert_eq!(check(&real, &[anon], APP, &me, &ROOM, t), None);
     }
 
+    /// The statement through a real relay (rust-nostr's relay builder on
+    /// 127.0.0.1) and the game's websocket client: the game passes it
+    /// through the host, not a relay, but an ephemeral kind 20420 sent to a
+    /// listening rider arrives intact and still checks.
+    #[test]
+    fn a_statement_survives_a_real_relay() {
+        use decented_signet::relay::{Connector, RelayMsg, Task, WsConnector};
+        use nostr::Filter;
+        use std::time::Duration;
+        let (_relay, url) = crate::relay_test::local_relay::start(&[]);
+        let (sam, alex) = (Rider::new(), Rider::new());
+        let me = alex.persona.public_key();
+        let t = now();
+        let text = statement(&sam.runtime, APP, &me, &ROOM, t).unwrap();
+        let ev = Event::from_json(&text).unwrap();
+        let relay = WsConnector.connect(&[url]);
+        let filter = Filter::new().kind(Kind::Custom(ADDED_YOU_KIND)).pubkey(me);
+        let got = Task::spawn(async move {
+            let mut sub = relay.subscribe(vec![filter]);
+            // Stored events first (none: it is ephemeral), then live.
+            while let Some(m) = sub.recv().await {
+                if matches!(m, RelayMsg::Eose) {
+                    break;
+                }
+            }
+            let sent = relay.publish_acked(&ev).wait(Duration::from_secs(8)).await;
+            if !sent.succeeded() {
+                return None;
+            }
+            loop {
+                match tokio::time::timeout(Duration::from_secs(8), sub.recv()).await {
+                    Ok(Some(RelayMsg::Event(e))) => return Some(e.as_json()),
+                    Ok(Some(RelayMsg::Eose)) => {}
+                    _ => return None,
+                }
+            }
+        })
+        .wait(Duration::from_secs(30))
+        .flatten()
+        .expect("the statement came back");
+        assert_eq!(got, text);
+        assert_eq!(
+            check(&got, &[sam.shown(t)], APP, &me, &ROOM, t),
+            Some(sam.persona.public_key())
+        );
+    }
+
     #[test]
     fn kept_per_persona_privately_and_capped() {
         let d = std::env::temp_dir().join(format!("peck-added-me-{}", std::process::id()));

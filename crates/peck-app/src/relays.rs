@@ -14,11 +14,21 @@
 //! "Check" opens a websocket to each relay and asks it one small question
 //! (a REQ that it should answer with EOSE), so a dot says whether the relay
 //! really answers, not just whether its host resolves.
+//!
+//! "Test relays" goes further, and only when pressed: it sends one
+//! short-lived throwaway event of each kind the game uses to each relay and
+//! reads it back ([`crate::relay_test`]). What it finds is saved, shown on
+//! each row, and public rooms and the daily board skip a relay that refuses
+//! their kind.
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
+
+use crate::relay_test::{RelayReport, test_all};
+use decented_signet::relay::{Connector, Task};
+use peck_session::{KindResult, KindVerdict};
 
 pub use peck_session::RELAY_FILE;
 /// The sign-in list's file in the data folder.
@@ -93,6 +103,10 @@ pub struct Relays {
     pub notice: Option<(String, bool)>,
     /// Bumped on every change, so the account knows to re-open on the new lists.
     pub generation: u64,
+    /// What the last "Test relays" found, as saved.
+    tested: Vec<KindResult>,
+    /// A "Test relays" under way.
+    testing: Option<Task<Vec<RelayReport>>>,
 }
 
 impl Relays {
@@ -107,6 +121,8 @@ impl Relays {
             tab: Which::Game,
             notice: None,
             generation: 0,
+            tested: peck_session::load_relay_tests(dir),
+            testing: None,
         }
     }
 
@@ -259,12 +275,99 @@ impl Relays {
         }
     }
 
+    /// "Test relays": send each relay in the list a throwaway event of every
+    /// kind the game uses and read it back. Only ever on the player's press;
+    /// unit tests never go online.
+    pub fn test_relays(&mut self, which: Which) {
+        if cfg!(test) {
+            return;
+        }
+        self.test_with(which, Arc::new(decented_signet::relay::WsConnector));
+    }
+
+    /// [`Relays::test_relays`] through `connector`.
+    pub fn test_with(&mut self, which: Which, connector: Arc<dyn Connector>) {
+        let urls = self.list(which).to_vec();
+        if self.testing.is_some() || urls.is_empty() {
+            return;
+        }
+        self.notice = None;
+        self.testing = Some(test_all(connector, urls, crate::account::unix_now()));
+    }
+
+    /// A test is under way.
+    pub fn testing(&self) -> bool {
+        self.testing.is_some()
+    }
+
+    /// Take in a finished test: save it, and say what it found.
+    pub fn poll_tests(&mut self) {
+        let Some(reports) = self.testing.as_ref().and_then(Task::poll) else {
+            return;
+        };
+        self.testing = None;
+        let records: Vec<KindResult> = reports.iter().flat_map(RelayReport::records).collect();
+        if let Err(e) = peck_session::save_relay_tests(&self.dir, &records) {
+            self.notice = Some((format!("Tested, but couldn't save the results: {e}"), true));
+            self.tested
+                .retain(|r| !records.iter().any(|n| same_relay(&n.url, &r.url)));
+            self.tested.extend(records);
+            return;
+        }
+        self.tested = peck_session::load_relay_tests(&self.dir);
+        self.notice = Some(test_notice(&reports));
+    }
+
+    /// The kinds `url` carried at its last test, newest first per kind.
+    pub fn tested(&self, url: &str) -> Vec<(u16, KindVerdict)> {
+        let now = crate::account::unix_now();
+        let mut out: Vec<(u16, KindVerdict, u64)> = Vec::new();
+        for r in self
+            .tested
+            .iter()
+            .filter(|r| same_relay(&r.url, url) && r.at + peck_session::TEST_FRESH > now)
+        {
+            match out.iter_mut().find(|(k, _, _)| *k == r.kind) {
+                Some(o) if o.2 <= r.at => *o = (r.kind, r.verdict, r.at),
+                Some(_) => {}
+                None => out.push((r.kind, r.verdict, r.at)),
+            }
+        }
+        out.into_iter().map(|(k, v, _)| (k, v)).collect()
+    }
+
     /// Some check is still running.
     pub fn checking(&self) -> bool {
         self.probes
             .lock()
             .is_ok_and(|p| p.values().any(|v| *v == Probe::Checking))
     }
+}
+
+/// What a finished test says on the page.
+fn test_notice(reports: &[RelayReport]) -> (String, bool) {
+    let n = reports.len();
+    let relays = |n: usize| if n == 1 { "relay" } else { "relays" };
+    let down = reports.iter().filter(|r| !r.reached).count();
+    let picky = reports
+        .iter()
+        .filter(|r| r.reached && r.kinds.iter().any(|(_, v)| v.refuses()))
+        .count();
+    let mut text = format!("Tested {n} {}.", relays(n));
+    if picky == 0 && down == 0 {
+        text.push_str(" Each carries every kind of message the game sends.");
+        return (text, false);
+    }
+    if picky > 0 {
+        text.push_str(&format!(
+            " {picky} {} turned some kinds away (marked in the list); public rooms and the daily board skip a relay that refuses theirs.",
+            relays(picky)
+        ));
+    }
+    if down > 0 {
+        text.push_str(&format!(" {down} couldn't be reached."));
+    }
+    (text, true)
 }
 
 /// The sign-in list: `signin-relays.txt`, else the defaults. A file holding no

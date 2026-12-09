@@ -260,6 +260,8 @@ pub enum Choice {
     RelayMove(usize, bool),
     RelayRestore,
     RelayCheck,
+    /// Send each relay a throwaway event of every kind the game uses.
+    RelayTest,
     DismissInvite(usize),
     /// The Friends page.
     Friends,

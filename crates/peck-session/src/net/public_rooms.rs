@@ -43,7 +43,8 @@
 //! **Wire.** Nothing here touches the game link: no new message goes between
 //! a host and a rider, and the rules VERSION is unchanged. A listing goes only
 //! to the relays this player already uses (relays.txt, `PECK_RELAYS` or the
-//! defaults), with Fray's fallback relays off. Nothing here logs a key.
+//! defaults), less any the player's last relay test found refusing kind
+//! 30912, with Fray's fallback relays off. Nothing here logs a key.
 
 use super::*;
 use fray_net::relay::{MultiRelay, RendezvousRelay, TagFilter};
@@ -301,11 +302,12 @@ fn read(ev: &Event, now: u64) -> Option<((nostr::PublicKey, String), u64, u64, H
 }
 
 /// The relays this player uses, with Fray's own fallback off: a listing goes
-/// only where the player said.
+/// only where the player said, less any relay the player's last relay test
+/// found refusing listings ([`relays_for`]).
 fn configured(path: &Path) -> Box<dyn RendezvousRelay> {
     Box::new(MultiRelay::start_in(
         fray_relays::RelayPool::global(),
-        relays(path),
+        relays_for(path, KIND),
         false,
     ))
 }
@@ -620,6 +622,15 @@ mod tests {
 
     /// An internet room on an in-memory relay, open, with its code.
     fn room(hub: &FakeRelayHub, tag: &str, rules: Rules) -> (Host, net::NetConfig, PathBuf) {
+        room_on(Box::new(hub.client()), tag, rules)
+    }
+
+    /// An internet room whose rendezvous runs on `relay`, open, with its code.
+    fn room_on(
+        relay: Box<dyn RendezvousRelay>,
+        tag: &str,
+        rules: Rules,
+    ) -> (Host, net::NetConfig, PathBuf) {
         let dir = std::env::temp_dir().join(format!("peck-public-{tag}-{}", std::process::id()));
         let humans = rules.seats.saturating_sub(rules.bots).max(2);
         let mut cfg = online_config(&dir, humans, false);
@@ -632,7 +643,7 @@ mod tests {
                 name: rules.map.title().into(),
                 max_players: humans,
             },
-            Some(Box::new(hub.client())),
+            Some(relay),
         );
         let runner = Runner::new_optional(&dir, rules, 7).unwrap();
         let mut host = Host::with_handle(rules, runner, handle, true);
@@ -644,11 +655,20 @@ mod tests {
     }
 
     fn seat(host: &mut Host, cfg: &net::NetConfig, hub: &FakeRelayHub, code: &str) -> Client {
+        seat_on(host, cfg, Box::new(hub.client()), code)
+    }
+
+    fn seat_on(
+        host: &mut Host,
+        cfg: &net::NetConfig,
+        relay: Box<dyn RendezvousRelay>,
+        code: &str,
+    ) -> Client {
         let mut client = Client::from_handle(net::join_with_relay(
             cfg,
             &net::Identity::ephemeral(),
             code,
-            Box::new(hub.client()),
+            relay,
         ));
         wait("no seat by the listed code", || {
             host.poll().unwrap();
@@ -966,5 +986,174 @@ mod tests {
         drop(lister);
         drop(host);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Public rooms on a real relay: rust-nostr's relay builder serving
+    /// websockets on 127.0.0.1, reached through the game's own relay client
+    /// (Fray's `MultiRelay`), not the in-memory hub. It applies the real
+    /// rules: addressable replacement, NIP-09 deletion by address, NIP-40
+    /// (an already expired event is refused).
+    mod real_relay {
+        use super::*;
+        use nostr_relay_builder::{LocalRelay, RelayBuilder};
+        use std::sync::{Arc, OnceLock};
+
+        fn runtime() -> &'static tokio::runtime::Runtime {
+            static RT: OnceLock<tokio::runtime::Runtime> = OnceLock::new();
+            RT.get_or_init(|| {
+                tokio::runtime::Builder::new_multi_thread()
+                    .worker_threads(2)
+                    .enable_all()
+                    .build()
+                    .unwrap()
+            })
+        }
+
+        /// A relay on 127.0.0.1 and its `ws://` address. It stops when dropped.
+        fn local_relay() -> (LocalRelay, String) {
+            runtime().block_on(async {
+                let relay = LocalRelay::new(RelayBuilder::default());
+                relay.run().await.unwrap();
+                let url = relay.url().await.to_string();
+                (relay, url)
+            })
+        }
+
+        /// The game's relay client on `url`, on a pool of its own.
+        fn client(url: &str) -> Box<dyn RendezvousRelay> {
+            Box::new(MultiRelay::start_in(
+                Arc::new(fray_relays::RelayPool::new()),
+                vec![url.to_owned()],
+                false,
+            ))
+        }
+
+        fn unix() -> u64 {
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_secs()
+        }
+
+        /// Every listing the relay holds now, as a fresh subscriber reads it:
+        /// waits until `done` likes what came, then a moment for stragglers.
+        fn stored(url: &str, what: &str, done: impl Fn(&[Event]) -> bool) -> Vec<Event> {
+            let relay = client(url);
+            relay.subscribe(TagFilter::one(KIND, 't', TOPIC)).unwrap();
+            let mut got: Vec<Event> = Vec::new();
+            let deadline = Instant::now() + Duration::from_secs(10);
+            let mut settled: Option<Instant> = None;
+            loop {
+                while let Some(ev) = relay.try_recv() {
+                    if !got.iter().any(|e| e.id == ev.id) {
+                        got.push(ev);
+                    }
+                }
+                if done(&got) {
+                    let at = *settled.get_or_insert_with(Instant::now);
+                    if at.elapsed() > Duration::from_millis(600) {
+                        return got;
+                    }
+                } else {
+                    settled = None;
+                }
+                assert!(Instant::now() < deadline, "{what}: held {got:?}");
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        }
+
+        /// The flow end to end on a real relay: list → a fresh joiner finds it
+        /// → joins by its code → the listing is replaced, not added to → the
+        /// room closes → the relay holds nothing and the row is gone.
+        #[test]
+        fn a_listed_room_lists_joins_and_goes_on_a_real_relay() {
+            let (_relay, url) = local_relay();
+            let rules = Rules {
+                twists: Twists::STANDARD,
+                ..Default::default()
+            };
+            let (mut host, cfg, dir) = room_on(client(&url), "real", rules);
+            let code = host.room_code().unwrap().to_owned();
+            let _own = seat_on(&mut host, &cfg, client(&url), &code);
+            let mut lister = Lister::new(client(&url));
+            let start = Instant::now();
+            let t0 = unix();
+            lister.tick(start, t0, host.public_ad().as_ref());
+            assert_eq!(lister.state(), Listed::Listed);
+            // Stored: a browser opened after the listing went out still gets it.
+            stored(&url, "the listing reached the relay", |e| e.len() == 1);
+            let mut browser = Browser::new(client(&url));
+            wait("the listing never reached a fresh browser", || {
+                browser.poll(unix());
+                browser.rooms(unix()).len() == 1
+            });
+            let listed = browser.quick_play(unix()).unwrap();
+            assert_eq!(listed.ad.code, code);
+            assert_eq!(listed.ad.row(), "The Coop · 1/16 · Speed kills");
+            // Joined by the listed code, through the same real relay.
+            let _rider = seat_on(&mut host, &cfg, client(&url), &listed.ad.code);
+            assert_eq!(host.riders(), 2);
+            // The changed listing replaces the old one on the relay.
+            lister.tick(start + CHANGE_GAP, t0 + 1, host.public_ad().as_ref());
+            let held = stored(&url, "the listing was replaced", |e| {
+                e.iter().any(|e| e.created_at.as_secs() == t0 + 1)
+            });
+            assert_eq!(held.len(), 1, "one listing per room: {held:?}");
+            wait("the live browser never saw 2/16", || {
+                browser.poll(unix());
+                browser
+                    .rooms(unix())
+                    .first()
+                    .is_some_and(|r| r.ad.riders == 2)
+            });
+            // The room closes: a closed listing and a deletion by address.
+            drop(lister);
+            wait("the closed room stayed on the live browser", || {
+                browser.poll(unix());
+                browser.rooms(unix()).is_empty()
+            });
+            let held = stored(&url, "the relay deleted the listing", |e| e.is_empty());
+            assert!(held.is_empty(), "the relay still holds {held:?}");
+            let mut late = Browser::new(client(&url));
+            std::thread::sleep(Duration::from_millis(500));
+            late.poll(unix());
+            assert!(late.rooms(unix()).is_empty(), "a late browser sees nothing");
+            drop(host);
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+
+        /// NIP-40 on a real relay: an already expired listing is refused,
+        /// and one that runs out while the relay still holds it is not shown.
+        #[test]
+        fn expired_listings_never_show_on_a_real_relay() {
+            let (_relay, url) = local_relay();
+            let relay = client(&url);
+            let keys = Keys::generate();
+            let now = unix();
+            // Ran out ten seconds ago: the relay refuses it.
+            let old = ad_event(&keys, "old", &ad(1, 16, "KMTRWX"), now - LIFETIME - 10).unwrap();
+            relay.publish(&old).unwrap();
+            // Runs out in four seconds.
+            let soon = ad_event(&keys, "soon", &ad(1, 16, "KMTRWY"), now - LIFETIME + 4).unwrap();
+            relay.publish(&soon).unwrap();
+            let held = stored(&url, "the short-lived listing was stored", |e| {
+                !e.is_empty()
+            });
+            let ds: Vec<&str> = held.iter().filter_map(|e| e.tags.identifier()).collect();
+            assert_eq!(ds, ["soon"], "the expired one was refused");
+            let mut browser = Browser::new(client(&url));
+            wait("the short-lived listing", || {
+                browser.poll(unix());
+                browser.rooms(unix()).len() == 1
+            });
+            std::thread::sleep(Duration::from_secs(5));
+            // Whatever the relay still holds, a browser opened now shows none.
+            let mut late = Browser::new(client(&url));
+            std::thread::sleep(Duration::from_millis(500));
+            late.poll(unix());
+            assert!(late.rooms(unix()).is_empty());
+            browser.poll(unix());
+            assert!(browser.rooms(unix()).is_empty());
+        }
     }
 }

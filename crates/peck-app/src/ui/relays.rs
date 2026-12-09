@@ -1,6 +1,7 @@
 //! Settings → Relays: the game's Nostr relays and the ones Sign in with My
 //! Signet looks on first. Each list on the right, with a dot per relay from
-//! the last check; adding, checking and restoring on the left.
+//! the last check and what its last relay test found; adding, checking,
+//! testing and restoring on the left.
 
 use super::*;
 use crate::relays::{Probe, Which};
@@ -10,6 +11,8 @@ use crate::relays::{Probe, Which};
 pub struct RelayRowView {
     pub url: String,
     pub probe: Option<Probe>,
+    /// The last relay test's verdict per kind (empty: never tested).
+    pub tested: Vec<(u16, peck_session::KindVerdict)>,
 }
 
 /// What the Relays page shows this frame.
@@ -21,6 +24,8 @@ pub struct RelaysView {
     /// `PECK_RELAYS` chooses this list this run.
     pub locked: bool,
     pub checking: bool,
+    /// "Test relays" is under way.
+    pub testing: bool,
     /// The last action's line, and whether it went wrong.
     pub notice: Option<(String, bool)>,
     /// The other list's length, for its tab label.
@@ -35,6 +40,7 @@ impl Default for RelaysView {
             is_default: true,
             locked: false,
             checking: false,
+            testing: false,
             notice: None,
             other_len: 0,
         }
@@ -55,11 +61,13 @@ impl RelaysView {
                 .map(|url| RelayRowView {
                     url: url.clone(),
                     probe: r.probe(url),
+                    tested: r.tested(url),
                 })
                 .collect(),
             is_default: r.is_default(r.tab),
             locked: r.locked(r.tab),
             checking: r.checking(),
+            testing: r.testing(),
             notice: r.notice.clone(),
             other_len: r.list(other).len(),
         }
@@ -233,6 +241,25 @@ pub(super) fn relays_menu(
     if !r.locked && !r.is_default && p.confirm_button(220., y, 171., "Defaults", "Again: restore") {
         return Some(Choice::RelayRestore);
     }
+    y += 50.;
+    let test = if r.testing {
+        "Testing…"
+    } else {
+        "Test relays"
+    };
+    if p.button(40., y, 171., test, false) && !r.testing && !r.rows.is_empty() {
+        return Some(Choice::RelayTest);
+    }
+    y += 48.;
+    super::account::para(
+        p,
+        40.,
+        y,
+        400.,
+        13.,
+        "Test relays sends each relay one throwaway message of every kind the game uses (a new key, nothing about you, gone in 5 minutes) and reads it back. Public rooms and the daily board then skip a relay that refuses theirs.",
+        PAPER,
+    );
     if p.button(40., base + 570., bw, "Back", false) {
         return Some(Choice::Back);
     }
@@ -282,6 +309,7 @@ fn relay_list(p: &mut Panel<'_>, screen: Rect, base: f32, r: &RelaysView) -> Opt
         .show(&mut child, |u| {
             for (i, row) in r.rows.iter().enumerate() {
                 let (color, words) = status(row.probe.as_ref());
+                let tested = crate::relay_test::summary(&row.tested);
                 u.horizontal(|u| {
                     u.set_min_height(30. * scale);
                     let (dot, _) =
@@ -329,6 +357,21 @@ fn relay_list(p: &mut Panel<'_>, screen: Rect, base: f32, r: &RelaysView) -> Opt
                         chosen = Some(Choice::RelayRemove(i));
                     }
                 });
+                if let Some((words, bad)) = &tested {
+                    u.horizontal(|u| {
+                        u.add_space(18. * scale);
+                        u.set_width(width * scale - 40. * scale);
+                        u.add(
+                            egui::Label::new(
+                                egui::RichText::new(format!("Test: {words}"))
+                                    .size(12. * scale)
+                                    .color(if *bad { ORANGE } else { GREY }),
+                            )
+                            .truncate(),
+                        )
+                        .on_hover_text(crate::relay_test::detail(&row.tested));
+                    });
+                }
             }
         });
     super::account::para(
@@ -348,6 +391,31 @@ mod tests {
     use super::*;
     use crate::ui::account::tests::{buttons, shot};
 
+    /// A test result for row `i`: every kind works, sign-in lost, not
+    /// reached, rooms refused, never tested.
+    fn tested(i: usize) -> Vec<(u16, peck_session::KindVerdict)> {
+        use peck_session::KindVerdict::*;
+        let every = |v| {
+            crate::relay_test::KINDS
+                .iter()
+                .map(|t| (t.kind, v))
+                .collect::<Vec<_>>()
+        };
+        match i {
+            0 => every(Works),
+            1 => every(Works)
+                .into_iter()
+                .map(|(k, v)| (k, if k == 24133 { Lost } else { v }))
+                .collect(),
+            2 => every(NoAnswer),
+            3 => every(Works)
+                .into_iter()
+                .map(|(k, v)| (k, if k == 30912 { Refused } else { v }))
+                .collect(),
+            _ => Vec::new(),
+        }
+    }
+
     fn rows(which: Which) -> Vec<RelayRowView> {
         let probes = [
             Some(Probe::Answered(142)),
@@ -361,7 +429,12 @@ mod tests {
             .defaults()
             .into_iter()
             .zip(probes)
-            .map(|(url, probe)| RelayRowView { url, probe })
+            .enumerate()
+            .map(|(i, (url, probe))| RelayRowView {
+                url,
+                probe,
+                tested: tested(i),
+            })
             .collect()
     }
 
@@ -389,6 +462,7 @@ mod tests {
             "Sign-in (3)",
             "Add",
             "Check all",
+            "Test relays",
             "Back",
             "Move relay.damus.io down",
             "Remove nos.lol",
@@ -440,6 +514,23 @@ mod tests {
         std::fs::create_dir_all(&dir)?;
         let pages = [
             ("relays-game", view(Which::Game)),
+            (
+                "relays-tested",
+                RelaysView {
+                    notice: Some((
+                        "Tested 6 relays. 2 relays turned some kinds away (marked in the list); public rooms and the daily board skip a relay that refuses theirs. 1 couldn't be reached.".into(),
+                        true,
+                    )),
+                    ..view(Which::Game)
+                },
+            ),
+            (
+                "relays-testing",
+                RelaysView {
+                    testing: true,
+                    ..view(Which::Game)
+                },
+            ),
             (
                 "relays-signin",
                 RelaysView {

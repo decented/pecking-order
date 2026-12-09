@@ -13,10 +13,15 @@ use std::{
 mod held;
 mod keep_net;
 pub mod public_rooms;
+mod relay_tests;
 mod room_rules;
 mod seats;
 pub use held::{REMOVED, SEAT_HOLD, SeatChange, SeatEvent};
 pub use keep_net::{NoRelay, Probe, Probed, Seen, pass_days, utc_day};
+pub use relay_tests::{
+    KindResult, KindVerdict, TEST_FILE, TEST_FRESH, load_relay_tests, parse_relay_tests,
+    relays_for, save_relay_tests, skip_refusing, skip_refusing_in,
+};
 pub use room_rules::{RoomRules, RulesRefused};
 pub use seats::{MAX_SEATS_SHARED, SeatLink};
 const HELLO: &[u8] = &[b'P', b'E', b'C', b'K', VERSION, b'J', b'O', b'I', b'N'];
