@@ -1095,9 +1095,18 @@ mod tests {
             assert_eq!(host.riders(), 2);
             // The changed listing replaces the old one on the relay.
             lister.tick(start + CHANGE_GAP, t0 + 1, host.public_ad().as_ref());
-            let held = stored(&url, "the listing was replaced", |e| {
-                e.iter().any(|e| e.created_at.as_secs() == t0 + 1)
-            });
+            // The relay drops the older listing as it stores the newer one,
+            // but not always before a read lands: wait for the settled state.
+            let deadline = Instant::now() + Duration::from_secs(10);
+            let held = loop {
+                // A fresh read each time: one subscription keeps what it saw.
+                let held = stored(&url, "the listing was replaced", |e| {
+                    e.iter().any(|e| e.created_at.as_secs() == t0 + 1)
+                });
+                if held.len() == 1 || Instant::now() > deadline {
+                    break held;
+                }
+            };
             assert_eq!(held.len(), 1, "one listing per room: {held:?}");
             wait("the live browser never saw 2/16", || {
                 browser.poll(unix());
