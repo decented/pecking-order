@@ -1,0 +1,21 @@
+Package: pecking-order
+Architecture: amd64
+Version: 0.9.61
+Priority: optional
+Section: games
+Maintainer: Pecking Order Project <maintainers@localhost>
+Depends: libc6 (>= 2.39), libgcc-s1, libasound2t64 | libasound2, libudev1, libxkbcommon0, libvulkan1 | libegl1, libwayland-client0, libx11-6, libx11-xcb1, libxcursor1, libxi6, libxkbcommon-x11-0
+Filename: pool/main/pecking-order_0.9.61_amd64.deb
+Size: 50628454
+MD5sum: cc752d7822f893e7e654bf9cec1641a1
+SHA1: 9898ac0dbbfe75c468bbd9a0fb9030499c87cf10
+SHA256: 35764dc9bb6f5dbe0e9a556ae9b4ce08a4f646b6e4910cb4bf82f4eacaa2774b
+SHA512: 3cc94762f35dc151909d20f8d55c6ddff74da2036fe56cc60de2a05bda1ddea99f7188b2b673564655bf3cbf806174e1784eba768238aea9fd861d3f7b9d1b6f
+Homepage: https://github.com/decented/pecking-order
+Description: Mounted momentum arena shooter
+ Ride a racing ostrich through three arenas where speed is power: the faster
+ your bird runs, the harder its laser hits. Spar against bots, ride the solo
+ courses and the Gorge Run, share one screen with up to four players, or play
+ over a LAN and in internet rooms joined by code. Optional My Signet sign-in
+ adds friends, invites and passes back to your room.
+

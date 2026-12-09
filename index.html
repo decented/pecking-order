@@ -1,0 +1,11 @@
+<!DOCTYPE html>
+<html lang="en"><meta charset="utf-8"><title>Pecking Order apt repository</title>
+<body style="font-family:sans-serif;max-width:46em;margin:2em auto;line-height:1.5">
+<h1>Pecking Order apt repository</h1>
+<p>On Debian, Ubuntu or Linux Mint (64-bit), run this once. After that, new
+versions of Pecking Order arrive through your normal software updates.</p>
+<pre style="background:#eee;padding:1em;white-space:pre-wrap">curl -fsSL https://decented.github.io/pecking-order/apt/pecking-order.gpg | sudo tee /usr/share/keyrings/pecking-order.gpg > /dev/null
+echo "deb [arch=amd64 signed-by=/usr/share/keyrings/pecking-order.gpg] https://decented.github.io/pecking-order/apt stable main" | sudo tee /etc/apt/sources.list.d/pecking-order.list
+sudo apt update && sudo apt install pecking-order</pre>
+<p><a href="https://github.com/decented/pecking-order">Source and other downloads</a></p>
+</body></html>
