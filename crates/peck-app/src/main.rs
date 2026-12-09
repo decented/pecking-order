@@ -6022,6 +6022,10 @@ fn main() -> Result<()> {
             return Err(format!("Invalid launch arguments for {option}. See --help.").into());
         }
     }
+    // Every window holds the lock if it's free, whatever it was launched
+    // with (a --skirmish or --ride launch too), so a later plain launch
+    // finds it and raises it rather than opening a second game.
+    let _ = first_instance();
     run_desktop()
 }
 
