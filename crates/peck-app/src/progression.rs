@@ -34,7 +34,9 @@
 //! early levels take 3 to 4 matches and level 30 about 8.
 //!
 //! Every 5 levels unlocks one of ten rider titles ([`TITLES`]). Level 50 also
-//! earns a prestige badge.
+//! earns a prestige badge. Every level from 2 to 50 pays a reward: the
+//! levels between titles pay colourways, rider plates and stage lights
+//! ([`crate::level_rewards`]).
 //!
 //! # Weekly challenges
 //!
@@ -734,6 +736,9 @@ pub struct Report {
     pub xp_after: u32,
     /// Titles unlocked by this match, as indices into [`TITLES`].
     pub new_titles: Vec<usize>,
+    /// Every level reward this match crossed, titles among them, lowest
+    /// level first.
+    pub new_rewards: Vec<crate::level_rewards::LevelReward>,
     pub notes: Vec<ChallengeNote>,
 }
 impl Report {
@@ -820,6 +825,12 @@ pub struct Progress {
     /// The last UTC day the Daily gorge paid its first clear, plus one
     /// (0: never).
     pub daily_paid: u64,
+    /// The rider plate chosen, an index into
+    /// [`crate::level_rewards::PLATES`]. `None`: the plain card.
+    pub plate: Option<u8>,
+    /// The garage stage light chosen, an index into
+    /// [`crate::level_rewards::LIGHTS`]. `None`: paddock daylight.
+    pub light: Option<u8>,
 }
 
 /// One active challenge with its progress.
@@ -904,6 +915,42 @@ impl Progress {
         }
         self.title = (self.title.map(usize::from) != Some(index)).then_some(index as u8);
     }
+    /// The rider plate worn, if one is chosen and open at this level.
+    pub fn worn_plate(&self) -> Option<usize> {
+        use crate::level_rewards::{Kind, PLATES, open};
+        self.plate
+            .map(usize::from)
+            .filter(|&i| i < PLATES.len() && open(Kind::Plate, i, self.level()))
+    }
+    /// The stage light chosen, if one is and it is open at this level.
+    pub fn worn_light(&self) -> Option<usize> {
+        use crate::level_rewards::{Kind, LIGHTS, open};
+        self.light
+            .map(usize::from)
+            .filter(|&i| i < LIGHTS.len() && open(Kind::Light, i, self.level()))
+    }
+    /// Use plate `index` (`None`: the plain card). Locked plates are refused.
+    pub fn choose_plate(&mut self, index: Option<usize>) {
+        use crate::level_rewards::{Kind, PLATES, open};
+        match index {
+            None => self.plate = None,
+            Some(i) if i < PLATES.len() && open(Kind::Plate, i, self.level()) => {
+                self.plate = Some(i as u8)
+            }
+            Some(_) => {}
+        }
+    }
+    /// Use stage light `index` (`None`: daylight). Locked lights are refused.
+    pub fn choose_light(&mut self, index: Option<usize>) {
+        use crate::level_rewards::{Kind, LIGHTS, open};
+        match index {
+            None => self.light = None,
+            Some(i) if i < LIGHTS.len() && open(Kind::Light, i, self.level()) => {
+                self.light = Some(i as u8)
+            }
+            Some(_) => {}
+        }
+    }
 
     /// The week's challenges as they would stand if the match so far
     /// (`s`, usually [`MatchSummary::live`]) were awarded now. Nothing is
@@ -926,6 +973,7 @@ impl Progress {
             .saturating_add(breakdown.total())
             .saturating_add(challenge_xp);
         let new_titles = (titles_open(level_of(xp_before))..titles_open(self.level())).collect();
+        let new_rewards = crate::level_rewards::crossed(level_of(xp_before), self.level());
         Report {
             breakdown,
             course: None,
@@ -933,6 +981,7 @@ impl Progress {
             xp_before,
             xp_after: self.xp,
             new_titles,
+            new_rewards,
             notes,
         }
     }
@@ -975,6 +1024,7 @@ impl Progress {
             .saturating_add(b.total())
             .saturating_add(challenge_xp);
         let new_titles = (titles_open(level_of(xp_before))..titles_open(self.level())).collect();
+        let new_rewards = crate::level_rewards::crossed(level_of(xp_before), self.level());
         Report {
             breakdown: Breakdown::default(),
             course: Some(b),
@@ -982,6 +1032,7 @@ impl Progress {
             xp_before,
             xp_after: self.xp,
             new_titles,
+            new_rewards,
             notes,
         }
     }

@@ -30,6 +30,7 @@ mod ghost;
 mod gpu;
 mod guest;
 mod keeps;
+mod level_rewards;
 #[cfg(test)]
 mod menu_art;
 mod passes;
@@ -865,6 +866,7 @@ impl GameApp {
         }
         if self.page == Page::Garage && page != Page::Garage {
             self.settings.inspection = ui::Inspection::Full;
+            self.settings.end_preview();
         }
         if changed && let Some(d) = &self.display {
             egui::Popup::close_all(&d.ctx);

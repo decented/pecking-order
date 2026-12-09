@@ -589,6 +589,11 @@ pub struct Settings {
     pub inspection: Inspection,
     #[serde(skip)]
     pub stride_preview: u8,
+    /// The garage's try-on: a locked reward shown on the turntable (or, for
+    /// a plate, on the try-on card), never saved and never sent. Cleared on
+    /// leaving the Rewards tab or the garage.
+    #[serde(skip)]
+    pub try_on: Option<crate::level_rewards::TryOn>,
     pub texture: u8,
     pub shadows: u8,
     pub detail: u8,
@@ -720,6 +725,7 @@ impl Default for Settings {
             inspection: Inspection::Full,
             saved_looks: [None; 3],
             stride_preview: 0,
+            try_on: None,
             texture: 0,
             shadows: 0,
             detail: 0,
@@ -847,6 +853,39 @@ impl Settings {
         } else {
             0
         }
+    }
+    /// The livery on the garage turntable: the rider's own, in a tried-on
+    /// colourway's plumage and tack if one is on try.
+    pub fn turntable_livery(&self) -> u64 {
+        use crate::level_rewards::TryOn;
+        let colours = match self.try_on {
+            Some(TryOn::Cup(i)) => crate::cup::REWARDS.get(i),
+            Some(TryOn::Colourway(i)) => crate::level_rewards::COLOURWAYS.get(i),
+            _ => None,
+        };
+        colours.map_or(self.livery, |c| {
+            peck_session::Appearance {
+                coat_rgb: Some(c.plumage),
+                trim_rgb: Some(c.tack),
+                ..peck_session::Appearance::unpack(self.livery)
+            }
+            .pack()
+        })
+    }
+    /// The light on the garage turntable: a tried-on stage light, else the
+    /// one chosen, else paddock daylight.
+    pub fn stage_light(&self) -> &'static crate::level_rewards::Light {
+        use crate::level_rewards::{DAYLIGHT, LIGHTS, TryOn};
+        match self.try_on {
+            Some(TryOn::Light(i)) => Some(i),
+            _ => self.progress.worn_light(),
+        }
+        .and_then(|i| LIGHTS.get(i))
+        .unwrap_or(&DAYLIGHT)
+    }
+    /// Put away whatever the garage has on try.
+    pub fn end_preview(&mut self) {
+        self.try_on = None;
     }
     pub fn rewards_earned(&self) -> u16 {
         crate::cup::earned(self.cups())
@@ -5477,6 +5516,10 @@ struct GarageShelf {
     progress: bool,
     /// Rewards to flag as new during this visit to the Rewards tab.
     reveal: u16,
+    /// The Rewards tab's shelf: Cup colourways, level colourways, plates or
+    /// stage lights, and its page.
+    reward_shelf: garage::RewardShelf,
+    reward_page: usize,
     hex: [String; 2],
     page: usize,
     search: String,
@@ -10028,7 +10071,23 @@ fn capture_menus(
                 ctx.data_mut(|data| data.insert_temp(options::tab_id(), tab));
             }
         }
-        if shot.page == Page::Garage && !path.to_string_lossy().contains("garage-search") {
+        let file = path
+            .file_stem()
+            .map_or(String::new(), |f| f.to_string_lossy().into_owned());
+        if let Some(shelf) = menu_audit::reward_shelf(&file) {
+            // Round 19: a Rewards shelf.
+            ctx.data_mut(|data| {
+                data.insert_temp(
+                    egui::Id::new("garage-shelf"),
+                    GarageShelf {
+                        rewards: true,
+                        mount: true,
+                        reward_shelf: shelf,
+                        ..Default::default()
+                    },
+                )
+            });
+        } else if shot.page == Page::Garage && !path.to_string_lossy().contains("garage-search") {
             // The garage opens on its Progress tab.
             ctx.data_mut(|data| {
                 data.insert_temp(

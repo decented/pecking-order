@@ -2585,7 +2585,7 @@ impl Scene {
                 2.28,
                 0,
                 [0., 6., 18.][usize::from(settings.stride_preview.min(2))],
-                settings.livery,
+                settings.turntable_livery(),
                 if settings.stride_preview == 0 {
                     ("Paddock", clock)
                 } else {
@@ -2598,8 +2598,8 @@ impl Scene {
                 crate::ui::Inspection::Full => (Vec3::Y * 1.13, 4.85, 39.),
                 crate::ui::Inspection::Rider => (Vec3::Y * 2.12, 2.75, 36.),
                 crate::ui::Inspection::Bird => {
-                    let mount =
-                        &self.mounts[peck_session::Appearance::unpack(settings.livery).breed];
+                    let mount = &self.mounts
+                        [peck_session::Appearance::unpack(settings.turntable_livery()).breed];
                     let turn = Mat4::from_rotation_y(
                         std::f32::consts::PI - 3.20 - settings.inspection_angle,
                     );
@@ -2973,10 +2973,12 @@ impl Scene {
         view.amb_sky = [0.63, 0.68, 0.77];
         view.amb_ground = [0.44, 0.36, 0.32];
         if self.paddock {
+            // The garage's stage light (a level reward), daylight by default.
+            let light = settings.stage_light();
             view.sun_dir = Vec3::new(0.18, 0.65, 0.74).normalize();
-            view.sun_color = [1.43, 1.28, 1.12];
-            view.amb_sky = [0.48, 0.55, 0.65];
-            view.amb_ground = [0.39, 0.32, 0.28];
+            view.sun_color = light.sun;
+            view.amb_sky = light.sky;
+            view.amb_ground = light.ground;
         } else {
             // The character pass expects linear fog colour before gamma encoding.
             view.fog_color = [0.90_f32, 0.76, 0.60].map(|channel| channel.powf(2.2));
