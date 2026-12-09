@@ -320,6 +320,8 @@ struct GameApp {
     gallery_heard: Option<(u16, u16, u8)>,
     pad_connected: bool,
     pad_navigation: Vec<egui::Event>,
+    /// Pad presses for the on-screen keyboard, for the next frame.
+    pad_keys: Vec<ui::pad_keyboard::PadPress>,
     binding: Option<BindingEdit>,
     binding_note: Option<&'static str>,
     guide_return: Page,
@@ -524,6 +526,7 @@ impl GameApp {
             gallery_heard: None,
             pad_connected: false,
             pad_navigation: Vec::new(),
+            pad_keys: Vec::new(),
             binding: None,
             binding_note: None,
             guide_return: Page::Home,
@@ -2322,6 +2325,7 @@ impl GameApp {
         self.pad_drive = glam::Vec2::ZERO;
         self.pad_look = glam::Vec2::ZERO;
         self.pad_navigation.clear();
+        self.pad_keys.clear();
     }
 
     /// Rumble the pad for the local rider's hits, falls and shots. Only in a
@@ -2424,6 +2428,32 @@ impl GameApp {
                 self.finale.skip();
                 continue;
             }
+            // The on-screen keyboard takes the pad while it is open, and A
+            // on a text field opens it.
+            let (keyboard, typing) = self.display.as_ref().map_or((false, false), |d| {
+                (
+                    ui::pad_keyboard::is_open(&d.ctx),
+                    d.ctx.egui_wants_keyboard_input(),
+                )
+            });
+            if keyboard || (typing && button == Button::South) {
+                use ui::pad_keyboard::PadPress;
+                let press = match button {
+                    Button::DPadUp => Some(PadPress::Up),
+                    Button::DPadDown => Some(PadPress::Down),
+                    Button::DPadLeft => Some(PadPress::Left),
+                    Button::DPadRight => Some(PadPress::Right),
+                    Button::South => Some(PadPress::A),
+                    Button::East => Some(PadPress::B),
+                    Button::West => Some(PadPress::X),
+                    Button::North => Some(PadPress::Y),
+                    Button::Start => Some(PadPress::Start),
+                    _ => None,
+                };
+                self.pad_keys.extend(press);
+                self.request_redraw();
+                continue;
+            }
             if button == Button::East || (button == Button::Start && self.page == Page::Pause) {
                 self.go_back()?;
                 continue;
@@ -2514,7 +2544,12 @@ impl GameApp {
         let practice = self.mode == Choice::Practice;
         let mut join = Vec::new();
         let mut leave = Vec::new();
+        let keyboard = self
+            .display
+            .as_ref()
+            .is_some_and(|d| ui::pad_keyboard::is_open(&d.ctx));
         if lobby
+            && !keyboard
             && let Some(id) = main_pad
             && pad.buttons.iter().any(|&(b, p)| b == Button::North && p)
         {
@@ -4348,6 +4383,7 @@ impl GameApp {
             ui::arrow_focus(&d.ctx, &mut raw.events);
         }
         raw.events.append(&mut self.pad_navigation);
+        ui::pad_keyboard::feed(&d.ctx, self.pad_keys.drain(..));
         let guest_huds: Vec<ui::GuestHud> = if split {
             self.guests
                 .iter()
@@ -4538,6 +4574,13 @@ impl GameApp {
                 ui::paint_split_hint(u, players);
             }
         });
+        // The pad keyboard's Paste: the clipboard goes into the field next frame.
+        if ui::pad_keyboard::take_paste(&d.ctx) {
+            if let Some(text) = d.state.clipboard_text() {
+                self.pad_navigation.push(egui::Event::Paste(text));
+            }
+            d.window.request_redraw();
+        }
         // Hover, focus, toggles and slider detents: one throttled cue a frame.
         let hovered = d.ctx.data_mut(|data| {
             let id = egui::Id::new(ui::HOVERED);

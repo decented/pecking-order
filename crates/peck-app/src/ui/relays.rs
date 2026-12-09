@@ -209,7 +209,9 @@ pub(super) fn relays_menu(
             p.rect(40., y, 260., 34.),
             egui::TextEdit::singleline(input).hint_text("wss://relay.example.com"),
         );
-        let entered = field.lost_focus() && p.ui.input(|i| i.key_pressed(egui::Key::Enter));
+        let done =
+            pad_keyboard::attach(p, &field, input, pad_keyboard::Field::link("RELAY ADDRESS"));
+        let entered = done || field.lost_focus() && p.ui.input(|i| i.key_pressed(egui::Key::Enter));
         accessible_name(field, "Relay address");
         if p.button(308., y, 83., "Add", false) || (entered && !input.trim().is_empty()) {
             return Some(Choice::RelayAdd);

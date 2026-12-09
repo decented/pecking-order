@@ -141,12 +141,15 @@ pub struct SocialView {
 
 /// A small button inside a list row.
 fn row_button(u: &mut egui::Ui, scale: f32, w: f32, label: &str, name: &str) -> bool {
-    let b = u.add_sized(
-        vec2(w, 26.) * scale,
-        egui::Button::new(egui::RichText::new(label).size(14. * scale)),
-    );
-    accessible_name(b.clone(), &format!("{label} {name}"));
-    b.clicked()
+    widgets::row_button(
+        u,
+        scale,
+        Some(w),
+        label,
+        &format!("{label} {name}"),
+        (true, false),
+    )
+    .clicked()
 }
 
 /// The grey of a row that has nothing open.
@@ -156,13 +159,15 @@ const DIM: Color32 = Color32::from_rgb(150, 160, 160);
 /// (or the answer is old), off for a Keep known not to be hosting.
 fn keep_join(u: &mut egui::Ui, scale: f32, k: &KeepRow) -> bool {
     let label = if k.open || !k.joinable { "Join" } else { "Try" };
-    let b = u.add_enabled(
-        k.joinable,
-        egui::Button::new(egui::RichText::new(label).size(14. * scale))
-            .min_size(vec2(70., 26.) * scale),
-    );
-    accessible_name(b.clone(), &format!("{label} {}", k.name));
-    b.clicked()
+    widgets::row_button(
+        u,
+        scale,
+        Some(70.),
+        label,
+        &format!("{label} {}", k.name),
+        (k.joinable, k.open),
+    )
+    .clicked()
 }
 
 /// A button that asks to be pressed again before it acts.
@@ -173,12 +178,12 @@ fn row_confirm(u: &mut egui::Ui, scale: f32, w: f32, id: egui::Id, label: &str, 
         .data(|d| d.get_temp::<f64>(id))
         .is_some_and(|at| now - at < 3.);
     let text = if armed { "Again" } else { label };
-    let b = u.add_sized(
-        vec2(w, 26.) * scale,
-        egui::Button::new(egui::RichText::new(text).size(14. * scale)),
-    );
     let said = if armed { format!("Again: {label} {name}") } else { format!("{label} {name}") };
-    accessible_name(b.clone(), &said);
+    let b = widgets::row_button(u, scale, Some(w), text, &said, (true, armed));
+    if armed {
+        u.ctx()
+            .request_repaint_after(std::time::Duration::from_millis(250));
+    }
     if b.clicked() {
         if armed {
             u.ctx().data_mut(|d| d.remove::<f64>(id));
@@ -311,8 +316,9 @@ pub(super) fn friends_menu(
         p.rect(40., y + 22., 297., 32.),
         egui::TextEdit::singleline(paste).hint_text("Paste it here"),
     );
+    let done = pad_keyboard::attach(p, &field, paste, pad_keyboard::Field::link("FRIEND LINK"));
     accessible_name(field, "Friend link");
-    if p.button(345., y + 22., 90., "Open", false) && !paste.trim().is_empty() {
+    if (p.button(345., y + 22., 90., "Open", false) || done) && !paste.trim().is_empty() {
         return Some(Choice::OpenFriendLink);
     }
     y += 66.;
@@ -667,8 +673,9 @@ pub(super) fn keeps_menu(
         p.rect(40., y + 22., 297., 32.),
         egui::TextEdit::singleline(paste).hint_text("pecking-order://keep/…"),
     );
+    let done = pad_keyboard::attach(p, &field, paste, pad_keyboard::Field::link("PASS LINK"));
     accessible_name(field, "Pass link");
-    if p.button(345., y + 22., 90., "Join", true) && !paste.trim().is_empty() {
+    if (p.button(345., y + 22., 90., "Join", true) || done) && !paste.trim().is_empty() {
         return Some(Choice::Address);
     }
     y += 70.;

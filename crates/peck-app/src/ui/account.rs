@@ -129,8 +129,14 @@ fn bunker_field(p: &mut Panel<'_>, y: f32, bunker: &mut String) -> Option<Choice
             .password(true)
             .hint_text("Paste it from your signer"),
     );
+    let done = pad_keyboard::attach(
+        p,
+        &field,
+        bunker,
+        pad_keyboard::Field::secret("BUNKER LINK"),
+    );
     accessible_name(field.clone(), "Bunker link");
-    let enter = field.lost_focus() && p.ui.input(|i| i.key_pressed(egui::Key::Enter));
+    let enter = done || field.lost_focus() && p.ui.input(|i| i.key_pressed(egui::Key::Enter));
     let go = p.button(335., y + 22., 112., "Sign in", false);
     ((go || enter) && !bunker.trim().is_empty()).then_some(Choice::SignInBunker)
 }
@@ -528,11 +534,14 @@ fn contact_list(
                     });
                     if invite.is_some() {
                         if c.may_invite && c.played {
-                            let b = u.add_sized(
-                                vec2(100., 26.) * scale,
-                                egui::Button::new(egui::RichText::new("Invite").size(15. * scale)),
+                            let b = widgets::row_button(
+                                u,
+                                scale,
+                                Some(100.),
+                                "Invite",
+                                &format!("Invite {}", c.name),
+                                (true, false),
                             );
-                            accessible_name(b.clone(), &format!("Invite {}", c.name));
                             if b.clicked() {
                                 chosen = Some(Choice::InviteContact(i));
                             }
@@ -569,7 +578,7 @@ pub(in crate::ui) mod tests {
     use super::*;
     use egui::accesskit::Role;
 
-    fn view() -> AccountView {
+    pub(in crate::ui) fn view() -> AccountView {
         AccountView {
             name: Some("Alex Rider".into()),
             attested: true,
@@ -599,7 +608,7 @@ pub(in crate::ui) mod tests {
         }
     }
 
-    fn lobby() -> peck_session::LobbyStatus {
+    pub(in crate::ui) fn lobby() -> peck_session::LobbyStatus {
         peck_session::LobbyStatus {
             arena: Default::default(),
             riders: vec![
@@ -788,7 +797,7 @@ pub(in crate::ui) mod tests {
         assert!(b.iter().any(|l| l == "My Signet"), "{b:?}");
     }
 
-    fn social() -> crate::ui::SocialView {
+    pub(in crate::ui) fn social() -> crate::ui::SocialView {
         use crate::ui::{FriendRow, KeepRow, MetRow, PlayedRow, PlayedStatus};
         crate::ui::SocialView {
             played: vec![
@@ -902,7 +911,7 @@ pub(in crate::ui) mod tests {
 
     /// [`social`] once the presence looks have answered: Sam's Keep open,
     /// Lee's not hosting, Kit's answer old, and Dee's room on this network.
-    fn social_open() -> crate::ui::SocialView {
+    pub(in crate::ui) fn social_open() -> crate::ui::SocialView {
         let keep = |index: usize, name: &str, status: &str, open: bool, joinable: bool| KeepRow {
             index,
             name: name.into(),

@@ -110,6 +110,34 @@ pub(super) fn race_program(
         None => "My Signet".to_owned(),
     };
     let row_step = if m.status.is_empty() { 48. } else { 42. };
+    // Each column's labels share one size: the largest at which every one
+    // of them fits its row, as measured.
+    let half_rows = [
+        "Arena skirmish",
+        "Courses",
+        "Rider garage",
+        "Host a match",
+        "Settings",
+    ];
+    let right_rows = [
+        "Replays",
+        "Field guide",
+        "Basic training",
+        account_label.as_str(),
+        "Join a match",
+    ];
+    let full_rows = [cup_label.as_str(), "Quit"];
+    let fit = |titles: &[&str], room: f32| home_label_size(p, titles, room);
+    let left_size =
+        fit(&half_rows, 171. - LABEL_ROOM).min(fit(&full_rows, 309. - LABEL_ROOM - 30.));
+    // The account's row also holds its waiting count.
+    let badge = if notify::waiting(m.account) > 0 {
+        28.
+    } else {
+        0.
+    };
+    let right_size = fit(&right_rows, 129. - LABEL_ROOM)
+        .min(fit(&[account_label.as_str()], 129. - LABEL_ROOM - badge));
     for (i, (label, choice)) in entries.into_iter().enumerate() {
         let y = base + 305. + i as f32 * row_step;
         let row = |x: f32, w: f32, title: &str, said: &str, primary: bool| {
@@ -127,14 +155,11 @@ pub(super) fn race_program(
                     Stroke::new(p.scale, rule),
                 );
             }
+            let size = if x > 40. { right_size } else { left_size };
             p.text(
                 x + 8.,
-                y + if w < 140. && title.len() > 11 { 5. } else { 3. },
-                if w < 140. && title.len() > 11 {
-                    19.
-                } else {
-                    24.
-                },
+                y + 3. + (HOME_LABEL - size) * 0.5,
+                size,
                 title,
                 if active { stock } else { carbon },
                 true,
@@ -186,8 +211,9 @@ pub(super) fn race_program(
                 selected = Some(action);
             }
             if let Some(n) = count {
-                let centre = rect.right_top() + vec2(-14., 2.) * p.scale;
-                p.ui.painter().circle_filled(centre, 12. * p.scale, red);
+                // Inside the row, so the count never leaves its button.
+                let centre = rect.right_top() + vec2(-16., 14.) * p.scale;
+                p.ui.painter().circle_filled(centre, 11. * p.scale, red);
                 p.ui.painter().text(
                     centre,
                     Align2::CENTER_CENTER,
@@ -219,4 +245,30 @@ pub(super) fn race_program(
         p.announce(bounds, egui::Id::new("programme status"), m.status);
     }
     selected
+}
+
+/// The Home rows' label size, when it fits.
+const HOME_LABEL: f32 = 24.;
+/// A Home row's label inset and the clear space at its right end.
+const LABEL_ROOM: f32 = 16.;
+
+/// The largest label size, up to [`HOME_LABEL`], at which every one of
+/// `titles` fits in `room` (panel units), as the display face measures them.
+fn home_label_size(p: &Panel<'_>, titles: &[&str], room: f32) -> f32 {
+    let painter = p.ui.painter();
+    let width = |title: &str, size: f32| {
+        painter
+            .layout_no_wrap(
+                title.to_owned(),
+                FontId::new(size * p.scale, FontFamily::Name("Display".into())),
+                INK,
+            )
+            .size()
+            .x
+    };
+    let mut size = HOME_LABEL;
+    while size > 15. && titles.iter().any(|t| width(t, size) > room * p.scale) {
+        size -= 0.5;
+    }
+    size
 }
