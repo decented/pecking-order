@@ -416,7 +416,7 @@ pub(super) fn scroll_hints<R>(ui: &Ui, scale: f32, out: &egui::scroll_area::Scro
             centre + vec2(12., 0.) * scale,
             Align2::LEFT_CENTER,
             "More",
-            FontId::proportional(12. * scale),
+            fonts::proportional(12. * scale),
             MINT,
         );
     }

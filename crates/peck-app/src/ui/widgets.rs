@@ -82,22 +82,25 @@ pub(super) fn column_button_face(
     label: &str,
     (label_ink, arrow_ink): (Color32, Color32),
 ) -> (Rect, Rect, f32) {
-    let arrow_font = FontId::proportional(16. * k * scale);
+    let arrow_font = fonts::proportional(16. * k * scale);
     let arrow = painter.layout_no_wrap(">".to_owned(), arrow_font, arrow_ink);
     let arrow_at = pos2(rect.right() - 26. * scale, rect.top() + 9. * k * scale);
     let arrow_rect = Rect::from_min_size(arrow_at, arrow.size());
     let left = rect.left() + 13. * scale;
     let room = (arrow_rect.left() - ARROW_GAP * scale - left).max(scale);
-    let display = |size: f32| FontId::new(size * scale, FontFamily::Name("Display".into()));
+    let display = |size: f32| fonts::new(size * scale, FontFamily::Name("Display".into()));
     let full = 24. * k;
+    // A larger menu text size may give back its growth before the label
+    // shrinks below the standard's own limit.
+    let floor = full * 0.8 / fonts::factor();
     let mut size = full;
     let mut galley = painter.layout_no_wrap(label.to_owned(), display(size), label_ink);
-    while galley.size().x > room && size > full * 0.8 {
+    while galley.size().x > room && size > floor {
         size -= 0.5 * k;
         galley = painter.layout_no_wrap(label.to_owned(), display(size), label_ink);
     }
     let own = size;
-    if let Some(cap) = cap.filter(|&cap| cap < size && cap >= full * 0.8) {
+    if let Some(cap) = cap.filter(|&cap| cap < size && cap >= floor) {
         size = cap;
         galley = painter.layout_no_wrap(label.to_owned(), display(size), label_ink);
     }
@@ -118,7 +121,7 @@ pub(super) fn column_button_face(
 }
 
 fn display(size: f32) -> FontId {
-    FontId::new(size, FontFamily::Name("Display".into()))
+    fonts::new(size, FontFamily::Name("Display".into()))
 }
 
 /// A slider in the game's look: the setting's name above (unless
@@ -204,7 +207,7 @@ pub(super) fn slider<N: egui::emath::Numeric>(
             rect.left_top(),
             Align2::LEFT_TOP,
             name,
-            FontId::proportional(15. * scale),
+            fonts::proportional(15. * scale),
             look.label,
         );
     }
@@ -212,7 +215,11 @@ pub(super) fn slider<N: egui::emath::Numeric>(
         pos2(rect.right() - 3. * scale, row_top + 14. * scale),
         Align2::RIGHT_CENTER,
         &text,
-        display(if show_name { 21. } else { 18. } * scale),
+        // The value sits in the track's row: it grows only a little.
+        FontId::new(
+            if show_name { 21. } else { 18. } * scale * fonts::factor().min(1.08),
+            FontFamily::Name("Display".into()),
+        ),
         look.value,
     );
     painter.rect_filled(track, 3. * scale, look.track);
@@ -305,9 +312,10 @@ pub(super) fn toggle(
     } else {
         look.value.gamma_multiply(0.45)
     };
-    let galley = ui.painter().layout(
+    let galley = fit_layout(
+        ui.painter(),
         label.to_owned(),
-        FontId::proportional(16. * scale),
+        fonts::proportional(16. * scale),
         ink,
         width - 34. * scale,
     );
@@ -384,13 +392,23 @@ pub(super) fn choices<T: PartialEq + Copy>(
     );
     let mut left = rect.left();
     if let Some((text, width)) = label {
-        ui.painter().text(
-            pos2(left, rect.center().y),
-            Align2::LEFT_CENTER,
-            text,
-            FontId::proportional(15. * scale),
-            look.label,
-        );
+        // A larger menu text size gives back its growth before the label
+        // would reach the chips.
+        let mut factor = fonts::factor();
+        let layout = |factor: f32| {
+            ui.painter().layout_no_wrap(
+                text.to_owned(),
+                FontId::proportional(15. * scale * factor),
+                look.label,
+            )
+        };
+        let mut galley = layout(factor);
+        while factor > 1. && galley.size().x > (width - 6.) * scale {
+            factor = (factor - 0.03).max(1.);
+            galley = layout(factor);
+        }
+        let at = pos2(left, rect.center().y - galley.size().y * 0.5);
+        ui.painter().galley(at, galley, look.label);
         left += width * scale;
     }
     let (gap, pad) = (6. * scale, 18. * scale);
@@ -407,7 +425,8 @@ pub(super) fn choices<T: PartialEq + Copy>(
             })
             .collect()
     };
-    let mut size = 20.;
+    // Chips grow a little with the menu text size, no taller than they are.
+    let mut size = 20f32.min(22. / fonts::factor());
     let total = |w: &[f32]| w.iter().sum::<f32>() + gap * (w.len() as f32 - 1.);
     while size > 13. && total(&widths(size)) > room {
         size -= 0.5;
@@ -555,9 +574,10 @@ pub(super) fn heading(ui: &mut Ui, scale: f32, text: &str) {
 
 /// A wrapped line of plain text.
 pub(super) fn paragraph(ui: &mut Ui, scale: f32, text: &str, color: Color32) {
-    let galley = ui.painter().layout(
+    let galley = fit_layout(
+        ui.painter(),
         text.to_owned(),
-        FontId::proportional(15. * scale),
+        fonts::proportional(15. * scale),
         color,
         ui.available_width(),
     );

@@ -9,7 +9,7 @@ fn mode_selector(p: &mut Panel<'_>, y: f32, settings: &mut Settings) {
     ];
     // Size the three chips to their labels across the panel.
     let (left, room, gap, pad) = (28., 335., 6., 18.);
-    let font = |size: f32| FontId::new(size * p.scale, FontFamily::Name("Display".into()));
+    let font = |size: f32| fonts::new(size * p.scale, FontFamily::Name("Display".into()));
     let widths = |size: f32| {
         MODES.map(|(_, label)| {
             p.ui.painter()
@@ -435,13 +435,21 @@ fn rules_line(p: &mut Panel<'_>, y: f32, hosting: bool, settings: &Settings) {
         },
         true,
     );
+    // One line where it fits (a larger menu text size gives back its
+    // growth first); a long house-rules list wraps as before.
+    let one = p.line_galley(28., 13., &line, INK, false, Some(330. * p.scale));
     let painter = p.ui.painter();
-    let galley = painter.layout(
-        line.clone(),
-        FontId::proportional(13. * p.scale),
-        INK,
-        330. * p.scale,
-    );
+    let galley = if one.size().x <= 330. * p.scale {
+        one
+    } else {
+        fit_layout(
+            &painter,
+            line.clone(),
+            fonts::proportional(13. * p.scale),
+            INK,
+            330. * p.scale,
+        )
+    };
     painter.galley(p.xy(28., y + 26.), galley, INK);
     p.accessible_label(
         p.rect(28., y, 336., 40.),
@@ -497,18 +505,22 @@ fn house_rules_panel(p: &mut Panel<'_>, base: f32, hosting: bool, settings: &mut
         // The selector spans the panel from x 28; inset its card a little.
         mode_selector(p, base + 212., settings);
     }
-    p.text(41., base + 282., 15., "Twists", INK, true);
+    // The Twists label and the Joust chip share a row, centred on one line,
+    // the chip squared over the twist row's third column (Breakaway).
+    let row = [40., base + 302., 312., 34.];
+    let [joust_x, joust_w] = twist_columns(row)[2];
+    p.text_mid(41., base + 286., 15., "Twists", INK, true);
     // The joust under kills (v58): on in the standard, a house rule off.
     // Nobody dies always has it, so the chip shows on and stands still.
     let jousting = settings.twists.joust() || settings.twists.nobody_dies();
-    if chip(p, [262., base + 277., 90., 22.], "Joust", jousting)
+    if chip(p, [joust_x, base + 274., joust_w, 24.], "Joust", jousting)
         && !settings.twists.nobody_dies()
     {
         settings.twists = settings
             .twists
             .with(peck_session::Twists::JOUST, !settings.twists.joust());
     }
-    twist_switch(p, [40., base + 302., 312., 34.], hosting, settings);
+    twist_switch(p, row, hosting, settings);
     let twists = settings.twists;
     let note = if twists.bunting() {
         "Bunting needs Nobody dies and stands in for Breakaway."
@@ -533,16 +545,26 @@ fn house_rules_panel(p: &mut Panel<'_>, base: f32, hosting: bool, settings: &mut
     }
 }
 
+/// The twist row's three chips, as (left, width), 6 apart.
+fn twist_columns([x, _, width, _]: [f32; 4]) -> [[f32; 2]; 3] {
+    let first = (width - 12.) * 0.35;
+    let second = (width - 12.) * 0.31;
+    let third = width - 12. - first - second;
+    [
+        [x, first],
+        [x + first + 6., second],
+        [x + first + second + 12., third],
+    ]
+}
+
 /// The twists in the house rules panel, shared by the skirmish and host
 /// pages. The first chip picks the scoring: kills, Nobody dies (knock-offs),
 /// or Furthest run (metres, free-for-all only). Any saddle and Bunting need
 /// Nobody dies and so turn it on.
 fn twist_switch(p: &mut Panel<'_>, bounds: [f32; 4], hosting: bool, settings: &mut Settings) {
     use peck_session::Twists;
-    let [x, y, width, height] = bounds;
-    let first = (width - 12.) * 0.35;
-    let second = (width - 12.) * 0.31;
-    let third = width - 12. - first - second;
+    let [x, y, _, height] = bounds;
+    let [[_, first], [_, second], [_, third]] = twist_columns(bounds);
     // Furthest run scores a free-for-all only.
     let mode = if hosting {
         settings.lan_mode

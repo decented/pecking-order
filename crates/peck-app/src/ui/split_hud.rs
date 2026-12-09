@@ -11,6 +11,8 @@ pub struct GuestHud {
     pub scores: Vec<peck_session::ScoreEntry>,
     /// What the guest's controller calls Use, for the Breakaway gadget.
     pub use_key: &'static str,
+    /// This player's Run forward is latched (a toggle or Cruise).
+    pub cruise: bool,
 }
 
 /// The parts of the window for `players` local players, as x, y, width and
@@ -210,7 +212,11 @@ fn guest_hud(p: &egui::Painter, rect: Rect, hud: &GuestHud, scale: f32) {
         pos2(rect.left() + pad, bottom),
         Align2::LEFT_BOTTOM,
         15.,
-        &format!("{:.0} m/s", s.own.speed()),
+        &if hud.cruise && s.own.kit.foot_ticks == 0 {
+            format!("{:.0} m/s · CRUISE", s.own.speed())
+        } else {
+            format!("{:.0} m/s", s.own.speed())
+        },
         PAPER,
     );
     // Bottom right: weapon, score and place.

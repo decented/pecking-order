@@ -2604,7 +2604,11 @@ impl GameApp {
                     if action == 9 && pressed {
                         self.reset_training_aim();
                     }
-                    self.pad_controls.set(action, pressed);
+                    let latches = self.settings.accessibility.latches();
+                    if action == controls::RUN_BACKWARD && pressed {
+                        self.controls.brake();
+                    }
+                    self.pad_controls.press(action, pressed, latches);
                 }
                 continue;
             }
@@ -2752,7 +2756,12 @@ impl GameApp {
                     if (lobby || (couch && self.page == Page::Pause)) && pressed(Button::East) {
                         leave.push(other.id);
                     } else {
-                        guest.read_pad(other, &self.settings.controller_bindings, practice);
+                        guest.read_pad(
+                            other,
+                            &self.settings.controller_bindings,
+                            practice,
+                            self.settings.accessibility.latches(),
+                        );
                     }
                 }
                 None if (lobby || couch) && pressed(Button::North) => join.push(other.id),
@@ -2861,7 +2870,11 @@ impl GameApp {
             if action == 9 && pressed {
                 self.reset_training_aim();
             }
-            self.controls.set(action, pressed);
+            let latches = self.settings.accessibility.latches();
+            if action == controls::RUN_BACKWARD && pressed {
+                self.pad_controls.brake();
+            }
+            self.controls.press(action, pressed, latches);
         }
     }
     fn tick_input(&mut self) -> Input {
@@ -2869,12 +2882,20 @@ impl GameApp {
             self.held_forward = false;
             return self.aim();
         }
+        if let Some(own) = self.view().and_then(|v| v.latest.as_ref()).map(|s| s.own) {
+            // A death, an unseat or a course retry lets go of toggles and Cruise.
+            let down = own.hp <= 0 || own.kit.foot_ticks > 0;
+            self.controls.observe(own.spawn_tick, down);
+            self.pad_controls.observe(own.spawn_tick, down);
+        }
         let actions = self.controls.next_tick() | self.pad_controls.next_tick();
+        let latches = self.settings.accessibility.latches();
+        let drive = self.pad_controls.cruise_stick(self.pad_drive, latches);
         // The cake carrier fires only the starter: predict what the authority allows.
         let carrying = matches!(&self.link, Some(Link::Local(o))
             if o.runner.game.cake_carrier().is_some()
                 && o.runner.game.cake_carrier() == o.view.latest.as_ref().map(|s| s.id));
-        let input = controls::ride_input(actions, self.pad_drive, carrying, self.aim());
+        let input = controls::ride_input(actions, drive, carrying, self.aim());
         self.held_forward = input.forward > 0;
         input
     }
@@ -4784,6 +4805,7 @@ impl GameApp {
                     number: i + 2,
                     frame,
                     use_key: self.settings.controller_bindings.label(6).unwrap_or("Use"),
+                    cruise: g.cruising(),
                     scores: g
                         .client()
                         .map(|c| c.view.scores.values().copied().collect())
@@ -4952,6 +4974,7 @@ impl GameApp {
                     },
                     replay_available,
                     scoreboard: self.controls.held(15) || self.pad_controls.held(15),
+                    cruise: self.controls.cruising() || self.pad_controls.cruising(),
                     address: &mut self.address,
                     settings: &mut self.settings,
                     account: &account_view,

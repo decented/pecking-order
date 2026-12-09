@@ -65,7 +65,8 @@ pub(super) fn daily_board_card(p: &mut Panel<'_>, bounds: [f32; 4], m: &Menu) ->
         return selected;
     }
     // Two columns of rows when one won't hold them.
-    let row_h = 27.;
+    // Rows grow with the menu text size so a name never spills out.
+    let row_h = 27. + 15. * (super::fonts::factor() - 1.);
     let per_column = (((h - 24.) / row_h).floor() as usize).max(1);
     let columns = if board.rows.len() > per_column { 2 } else { 1 };
     let col_w = (w - 12. * (columns - 1) as f32) / columns as f32;

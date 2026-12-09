@@ -127,7 +127,7 @@ pub(super) fn replay_library(
                             row.min + vec2(12., 3.) * scale,
                             Align2::LEFT_TOP,
                             entry.arena.title(),
-                            FontId::new(22. * scale, FontFamily::Name("Display".into())),
+                            fonts::new(22. * scale, FontFamily::Name("Display".into())),
                             foreground,
                         );
                         let age = entry.age(now);
@@ -135,7 +135,7 @@ pub(super) fn replay_library(
                             row.right_top() + vec2(-12., 8.) * scale,
                             Align2::RIGHT_TOP,
                             &age,
-                            FontId::proportional(15. * scale),
+                            fonts::proportional(15. * scale),
                             if selected { MINT } else { INK },
                         );
                         let name = entry.path.file_stem().unwrap_or_default().to_string_lossy();
@@ -171,7 +171,7 @@ pub(super) fn replay_library(
                             row.min + vec2(12., 31.) * scale,
                             Align2::LEFT_TOP,
                             format!("{}{duration}{status}", entry.kind.label()),
-                            FontId::proportional(15. * scale),
+                            fonts::proportional(15. * scale),
                             foreground,
                         );
                         if response.on_hover_text(name).clicked() {
@@ -185,9 +185,10 @@ pub(super) fn replay_library(
     }
     if !m.status.is_empty() {
         let bounds = p.rect(302., base + 577., 354., 56.);
-        let message = p.ui.painter().layout(
+        let message = fit_layout(
+            p.ui.painter(),
             m.status.to_owned(),
-            FontId::proportional(15. * p.scale),
+            fonts::proportional(15. * p.scale),
             INK,
             bounds.width(),
         );
