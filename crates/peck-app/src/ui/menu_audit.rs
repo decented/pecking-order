@@ -2363,7 +2363,12 @@ fn capture_round20_labels() -> Result<(), Box<dyn std::error::Error>> {
         page.shot.settings.accessibility.text_size = text;
         live_room(name);
         TEST_PAD.with(|pad| pad.set(page.pad));
-        TEST_GARAGE_SHELF.with(|s| *s.borrow_mut() = page.shelf.clone());
+        // The Garage on its council riders (a capture opens it on Progress).
+        let shelf = page
+            .shelf
+            .clone()
+            .or_else(|| (name == "garage").then(GarageShelf::default));
+        TEST_GARAGE_SHELF.with(|s| *s.borrow_mut() = shelf);
         if in_part {
             TEST_SPLIT_PART.with(|p| p.set(Some([0., 0., 1., 0.5])));
         }
