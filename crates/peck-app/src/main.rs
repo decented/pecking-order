@@ -33,6 +33,7 @@ mod pickups;
 mod practice_pace;
 mod presence;
 mod profile;
+mod public;
 mod progression;
 mod relays;
 mod rider_cues;
@@ -621,6 +622,10 @@ impl GameApp {
         };
         self.binding = None;
         self.binding_note = None;
+        if page != Page::HostSelect {
+            // "Host a public room" lists only the room set up from it.
+            self.social.public.list_next = false;
+        }
         if changed && presence_page(page) && !presence_page(self.page) {
             // Their rows say whose Keep is open: the list as saved now.
             self.social.keeps = keeps::load(&data_dir());
@@ -1173,7 +1178,7 @@ impl GameApp {
                 self.invite_picker = false;
                 self.played_recorded = false;
                 self.social.new_room();
-                let host = DesktopHost::open_as(
+                let mut host = DesktopHost::open_as(
                     &data_dir(),
                     Rules {
                         map: self.settings.map,
@@ -1188,6 +1193,10 @@ impl GameApp {
                     self.account.identity_for_play(),
                     Some(self.social.passes.clone()),
                 )?;
+                // "Host a public room" from Quick play: list it at once.
+                if std::mem::take(&mut self.social.public.list_next) {
+                    host.list_publicly(true);
+                }
                 self.link = Some(Link::Lan {
                     host: Some(Box::new(host)),
                     client: None,
@@ -1868,6 +1877,12 @@ impl GameApp {
                     }
                 }
                 self.social.keeps = keeps::load(&data_dir());
+            }
+            Choice::PublicRoom(_)
+            | Choice::QuickPlay
+            | Choice::HostPublic
+            | Choice::ListPublicly(_) => {
+                return self.choose_public(opt);
             }
             Choice::NewGuestPass | Choice::LobbyGuestPass => {
                 match self.social.passes.new_guest(
@@ -2609,6 +2624,43 @@ impl GameApp {
             }
         }
     }
+    /// Public rooms: join a listed room (by its code, as any code is
+    /// joined), Quick play, and the host's "List publicly".
+    fn choose_public(&mut self, opt: Choice) -> Result<()> {
+        let unix = account::unix_now();
+        match opt {
+            Choice::PublicRoom(i) => {
+                self.address = self
+                    .social
+                    .public
+                    .code(Some(i), unix)
+                    .ok_or("That room is no longer listed")?;
+                self.choose_quietly(Choice::Address)
+            }
+            Choice::QuickPlay => match self.social.public.code(None, unix) {
+                Some(code) => {
+                    self.address = code;
+                    self.choose_quietly(Choice::Address)
+                }
+                None => self.choose_quietly(Choice::HostPublic),
+            },
+            Choice::HostPublic => {
+                self.settings.lan_online = true;
+                self.social.public.list_next = true;
+                self.choose_quietly(Choice::SelectHost)
+            }
+            Choice::ListPublicly(on) => {
+                if let Some(Link::Lan {
+                    host: Some(host), ..
+                }) = &mut self.link
+                {
+                    host.list_publicly(on);
+                }
+                Ok(())
+            }
+            _ => Ok(()),
+        }
+    }
     /// Whose Keep is open now: looked for while Join a match, My Keeps or
     /// Friends is open, and stopped as soon as none is.
     fn drive_presence(&mut self) {
@@ -3079,6 +3131,10 @@ impl GameApp {
         }
         self.drive_keep_search()?;
         self.drive_presence();
+        let listing = self.page == Page::Join && self.account.online_allowed();
+        self.social
+            .public
+            .tick(listing, Instant::now(), account::unix_now());
         self.open_forwarded_link();
         if self.page == Page::Waiting && self.view().is_some_and(|v| v.latest.is_some()) {
             self.set_page(Page::Play);
@@ -4127,6 +4183,14 @@ impl GameApp {
             &self.social,
             hosted_online.and_then(|o| o.code.as_deref()),
             self.settings.give_return_passes,
+        );
+        account_view.social.public = self.social.public.view(
+            account::unix_now(),
+            self.account.online_allowed(),
+            match &self.link {
+                Some(Link::Lan { host: Some(h), .. }) if h.online.is_some() => Some(h.listed),
+                _ => None,
+            },
         );
         account_view.notice_age = notice_age;
         let relays_view = ui::RelaysView::of(&self.relays);

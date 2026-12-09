@@ -53,6 +53,8 @@ pub struct Social {
     /// When the riders in the room were last looked at for that; `None`
     /// looks again at once (a friend was just added).
     pub added_at: Option<Instant>,
+    /// Public rooms: Join a match's list, and Quick play.
+    pub public: crate::public::Public,
 }
 
 impl Social {
@@ -77,6 +79,7 @@ impl Social {
             pending_link: None,
             told: Default::default(),
             added_at: None,
+            public: crate::public::Public::new(dir),
         }
     }
 
@@ -328,6 +331,8 @@ pub fn view(
         keep_notice: s.keep_notice.clone(),
         keep_saved: s.keep_saved.clone(),
         give_back: a_give_back,
+        // Filled in by the window: see `crate::public`.
+        public: Default::default(),
     }
 }
 

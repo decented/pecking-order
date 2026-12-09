@@ -1,3 +1,4 @@
+use peck_session::public_rooms::{Listed, Lister};
 use peck_session::{HZ, Host, InviteId, PeerPersona, Result, Rules};
 use std::collections::BTreeMap;
 use std::{
@@ -35,6 +36,8 @@ enum Update {
     AddedYou(String),
     /// The pass that let each seated rider in, by rider id.
     Admitted(BTreeMap<u64, InviteId>),
+    /// Whether the room is listed publicly now.
+    Listed(Listed),
 }
 
 /// What the window asks of the authority thread.
@@ -48,6 +51,8 @@ enum Command {
     KeepPass(u64, [u8; 32]),
     /// The window's own client sits in this seat.
     OwnSeat(u64),
+    /// List the room publicly, or stop.
+    ListPublicly(bool),
 }
 
 pub struct DesktopHost {
@@ -71,6 +76,8 @@ pub struct DesktopHost {
     pub admitted: BTreeMap<u64, InviteId>,
     /// The seat of the window's own client, once told to the room.
     own_seat: Option<u64>,
+    /// The room's public listing (off until the host turns it on).
+    pub listed: Listed,
 }
 
 impl DesktopHost {
@@ -143,6 +150,7 @@ impl DesktopHost {
             added_you: Vec::new(),
             admitted: BTreeMap::new(),
             own_seat: None,
+            listed: Listed::Off,
         })
     }
 
@@ -199,6 +207,18 @@ impl DesktopHost {
         }
     }
 
+    /// List this internet room publicly (see `peck_session::public_rooms`),
+    /// or take the listing down.
+    pub fn list_publicly(&mut self, on: bool) {
+        if self.online.is_some()
+            && let Some(start) = &self.start
+            && start.try_send(Command::ListPublicly(on)).is_ok()
+        {
+            // Shown at once; the room's own answer follows.
+            self.listed = if on { Listed::Waiting } else { Listed::Off };
+        }
+    }
+
     pub fn poll(&mut self) -> Result<()> {
         loop {
             match self.updates.try_recv() {
@@ -217,6 +237,7 @@ impl DesktopHost {
                     }
                 }
                 Ok(Update::Admitted(admitted)) => self.admitted = admitted,
+                Ok(Update::Listed(listed)) => self.listed = listed,
                 Err(mpsc::TryRecvError::Empty) => return Ok(()),
                 Err(mpsc::TryRecvError::Disconnected) => return Err("The LAN host stopped.".into()),
             }
@@ -250,10 +271,12 @@ fn drive(
     let mut relays_checked = Instant::now();
     let mut recording_failed = host.runner.recording_error().is_some();
     let mut personas = BTreeMap::new();
+    let mut public = Public::default();
     loop {
         match commands.recv_timeout(next.saturating_duration_since(Instant::now())) {
             Ok(Command::StartGrid) => host.start_grid(),
             Ok(Command::OwnSeat(id)) => host.set_own_seat(id),
+            Ok(Command::ListPublicly(on)) => public.switch(on, directory, updates),
             Ok(Command::AddedYou(to, statement)) => {
                 host.send_added_you(to, &statement);
             }
@@ -317,6 +340,7 @@ fn drive(
                         hold_passes(host, passes, &mut held, changed);
                     }
                 }
+                public.tick(host, updates);
                 host.step()?;
                 if !recording_failed && let Some(error) = host.runner.recording_error() {
                     recording_failed = true;
@@ -327,6 +351,51 @@ fn drive(
                     next = Instant::now();
                 }
             }
+        }
+    }
+}
+
+/// The room's public listing, on the authority thread. Dropped with the
+/// thread, which takes the listing down.
+#[derive(Default)]
+struct Public {
+    lister: Option<Lister>,
+    at: Option<Instant>,
+    told: Option<Listed>,
+}
+
+impl Public {
+    fn switch(&mut self, on: bool, directory: &Path, updates: &mpsc::Sender<Update>) {
+        match (on, self.lister.is_some()) {
+            (true, false) => self.lister = Some(Lister::on_relays(directory)),
+            // Dropping it retracts the listing.
+            (false, true) => self.lister = None,
+            _ => {}
+        }
+        self.at = None;
+        if !on {
+            self.told = Some(Listed::Off);
+            let _ = updates.send(Update::Listed(Listed::Off));
+        }
+    }
+
+    /// Four times a second: keep the listing in step with the room.
+    fn tick(&mut self, host: &Host, updates: &mpsc::Sender<Update>) {
+        let Some(lister) = &mut self.lister else {
+            return;
+        };
+        let now = Instant::now();
+        if self
+            .at
+            .is_some_and(|at| now.duration_since(at) < Duration::from_millis(250))
+        {
+            return;
+        }
+        self.at = Some(now);
+        lister.tick(now, crate::account::unix_now(), host.public_ad().as_ref());
+        if self.told != Some(lister.state()) {
+            self.told = Some(lister.state());
+            let _ = updates.send(Update::Listed(lister.state()));
         }
     }
 }

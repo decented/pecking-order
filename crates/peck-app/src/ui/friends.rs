@@ -135,6 +135,8 @@ pub struct SocialView {
     pub keep_saved: Option<String>,
     /// Riders get a pass back to this Keep after a match.
     pub give_back: bool,
+    /// Public rooms, and this room's listing.
+    pub public: super::PublicView,
 }
 
 /// A small button inside a list row.
@@ -196,17 +198,32 @@ fn list_card(
     title: &str,
     empty: &str,
     rows: usize,
+    row: impl FnMut(&mut egui::Ui, usize, f32) -> Option<Choice>,
+) -> Option<Choice> {
+    list_card_high(p, screen, base, 420., title, empty, rows, row)
+}
+
+/// [`list_card`] `height` high.
+#[allow(clippy::too_many_arguments)]
+fn list_card_high(
+    p: &mut Panel<'_>,
+    screen: Rect,
+    base: f32,
+    height: f32,
+    title: &str,
+    empty: &str,
+    rows: usize,
     mut row: impl FnMut(&mut egui::Ui, usize, f32) -> Option<Choice>,
 ) -> Option<Choice> {
     let left = screen.width() / p.scale - 420.;
     p.ui.painter()
-        .rect_filled(p.rect(left, base + 146., 396., 420.), 3., INK);
+        .rect_filled(p.rect(left, base + 146., 396., height), 3., INK);
     p.text(left + 15., base + 155., 21., title, MINT, true);
     if rows == 0 {
         para(p, left + 15., base + 190., 366., 15., empty, PAPER);
         return None;
     }
-    let list = p.rect(left + 10., base + 188., 380., 370.);
+    let list = p.rect(left + 10., base + 188., 380., height - 50.);
     let scale = p.scale;
     let mut chosen = None;
     let mut child = p.ui.new_child(egui::UiBuilder::new().max_rect(list));
@@ -829,10 +846,12 @@ pub(super) fn friends_rooms(
     } else {
         "None of your Keeps has a room open right now. Looked again every 20 seconds while this page is open."
     };
-    list_card(
+    // Public rooms take the lower part of the column.
+    list_card_high(
         p,
         screen,
         base,
+        super::public_rooms::FRIENDS_CARD,
         "FRIENDS' ROOMS",
         empty,
         s.rooms.len(),
