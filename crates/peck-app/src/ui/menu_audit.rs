@@ -1,7 +1,8 @@
 //! A fit audit of the menu pages as drawn: every page, with representative
-//! data, at 1280×720, 1080×648 and 660×440. On each, every piece of text
-//! lies inside the control it labels and on screen, no two controls
-//! overlap, and the buttons of one column share one label size.
+//! data, at 1280×720, 1080×648 and 660×440, at each menu text size. On
+//! each, every piece of text lies inside the control it labels and on
+//! screen, no two controls overlap, and the buttons of one column share one
+//! label size.
 use super::*;
 use crate::ui::account::tests::{lobby, shot, social, social_open, view};
 use egui::accesskit::Role;
@@ -371,24 +372,55 @@ fn faults(drawn: &Drawn, screen: Rect) -> Vec<String> {
     out
 }
 
-/// Every fault on every page at every size.
+/// Every fault on every page at every size and menu text size.
 fn audit(pages: &mut [Fixture]) -> Vec<String> {
     let mut out = Vec::new();
     for page in pages.iter_mut() {
-        for size in SIZES {
-            let screen = Rect::from_min_size(Pos2::ZERO, vec2(size.0, size.1));
-            let drawn = draw(page, size);
-            assert!(
-                !drawn.controls.is_empty(),
-                "{} at {size:?} drew no controls",
-                page.name
-            );
-            for fault in faults(&drawn, screen) {
-                out.push(format!("{} at {}x{}: {fault}", page.name, size.0, size.1));
+        for text in TextSize::ALL {
+            page.shot.settings.accessibility.text_size = text;
+            for size in SIZES {
+                let screen = Rect::from_min_size(Pos2::ZERO, vec2(size.0, size.1));
+                let drawn = draw(page, size);
+                assert!(
+                    !drawn.controls.is_empty(),
+                    "{} at {size:?} drew no controls",
+                    page.name
+                );
+                for fault in faults(&drawn, screen) {
+                    out.push(format!(
+                        "{} at {}x{}, {text:?} text: {fault}",
+                        page.name, size.0, size.1
+                    ));
+                }
             }
         }
+        page.shot.settings.accessibility.text_size = TextSize::Standard;
     }
     out
+}
+
+#[test]
+fn larger_menu_text_draws_larger_and_leaves_the_hud_alone() {
+    let mut settings = fixture("settings", Page::Settings, AccountView::default());
+    let size_of = |f: &mut Fixture, text| {
+        f.shot.settings.accessibility.text_size = text;
+        draw(f, (1280., 720.))
+            .texts
+            .iter()
+            .find(|t| t.text == "Rider name")
+            .expect("Rider name")
+            .size
+    };
+    let standard = size_of(&mut settings, TextSize::Standard);
+    let largest = size_of(&mut settings, TextSize::Largest);
+    assert!(largest > standard * 1.2, "{standard} → {largest}");
+    let (live, scores, ..) = matches();
+    let hud = |text| {
+        let mut s = Settings::default();
+        s.accessibility.text_size = text;
+        crate::ui::hud_audit::draw_with(live, scores, &[], &s, Default::default()).texts
+    };
+    assert_eq!(hud(TextSize::Standard), hud(TextSize::Largest));
 }
 
 #[test]

@@ -419,6 +419,49 @@ pub struct Accessibility {
     pub reduce_flashes: bool,
     pub directional_captions: bool,
     pub large_hud: bool,
+    /// A bit per entry in [`KEYS`] for the actions set to toggle, not hold
+    /// (only [`crate::controls::TOGGLEABLE`] count).
+    pub toggles: u32,
+    /// Cruise: a tap of Run forward keeps running until Run backward.
+    pub cruise: bool,
+    /// The menu pages' text size (the riding HUD has Larger match HUD).
+    pub text_size: TextSize,
+}
+
+impl Accessibility {
+    /// The hold-or-toggle choices the ride controls apply.
+    pub fn latches(&self) -> crate::controls::Latches {
+        let toggleable = crate::controls::TOGGLEABLE
+            .iter()
+            .fold(0, |mask, &index| mask | (1 << index));
+        crate::controls::Latches {
+            toggles: self.toggles & toggleable,
+            cruise: self.cruise,
+        }
+    }
+    fn toggles(&self, index: usize) -> bool {
+        self.toggles & (1 << index) != 0
+    }
+}
+
+/// The menu text size steps.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub enum TextSize {
+    #[default]
+    Standard,
+    Large,
+    Largest,
+}
+
+impl TextSize {
+    pub const ALL: [TextSize; 3] = [TextSize::Standard, TextSize::Large, TextSize::Largest];
+    pub fn factor(self) -> f32 {
+        match self {
+            TextSize::Standard => 1.,
+            TextSize::Large => 1.12,
+            TextSize::Largest => 1.25,
+        }
+    }
 }
 
 fn camera_notice(
@@ -1048,36 +1091,64 @@ impl Panel<'_> {
             node.set_live(egui::accesskit::Live::Polite)
         });
     }
-    fn text(&self, x: f32, y: f32, size: f32, text: &str, color: Color32, display: bool) {
-        self.ui.painter().text(
-            self.xy(x, y),
-            Align2::LEFT_TOP,
-            text,
-            FontId::new(
-                size * self.scale,
-                if display {
-                    FontFamily::Name("Display".into())
-                } else {
-                    FontFamily::Proportional
-                },
-            ),
-            color,
-        );
-    }
-    /// [`Panel::text`] with its glyphs centred on `mid` (panel units), for a
-    /// row too short to leave the face's line spacing around it.
-    fn text_mid(&self, x: f32, mid: f32, size: f32, text: &str, color: Color32, display: bool) {
+    /// A line of text at the menu text size, a little smaller again (never
+    /// below the standard size) if the larger size would run past `room`
+    /// pixels, or by default the screen's right edge.
+    fn line_galley(
+        &self,
+        x: f32,
+        size: f32,
+        text: &str,
+        color: Color32,
+        display: bool,
+        room: Option<f32>,
+    ) -> std::sync::Arc<egui::Galley> {
         let family = if display {
             FontFamily::Name("Display".into())
         } else {
             FontFamily::Proportional
         };
         let painter = self.ui.painter();
-        let galley = painter.layout_no_wrap(
+        let room = room.unwrap_or_else(|| self.ui.max_rect().right() - self.xy(x, 0.).x - 4.);
+        // Page titles are large already: they stand still.
+        let mut factor = if size >= 40. { 1. } else { fonts::factor() };
+        let mut galley = painter.layout_no_wrap(
             text.to_owned(),
-            FontId::new(size * self.scale, family),
+            FontId::new(size * self.scale * factor, family.clone()),
             color,
         );
+        while factor > 1. && galley.size().x > room {
+            factor = (factor - 0.03).max(1.);
+            galley = painter.layout_no_wrap(
+                text.to_owned(),
+                FontId::new(size * self.scale * factor, family.clone()),
+                color,
+            );
+        }
+        galley
+    }
+    fn text(&self, x: f32, y: f32, size: f32, text: &str, color: Color32, display: bool) {
+        let galley = self.line_galley(x, size, text, color, display, None);
+        self.ui.painter().galley(self.xy(x, y), galley, color);
+    }
+    /// [`Panel::text`] within `width` panel units where it can: a larger
+    /// menu text size gives back its growth to fit.
+    fn text_in(
+        &self,
+        (x, y, width): (f32, f32, f32),
+        size: f32,
+        text: &str,
+        color: Color32,
+        display: bool,
+    ) {
+        let galley = self.line_galley(x, size, text, color, display, Some(width * self.scale));
+        self.ui.painter().galley(self.xy(x, y), galley, color);
+    }
+    /// [`Panel::text`] with its glyphs centred on `mid` (panel units), for a
+    /// row too short to leave the face's line spacing around it.
+    fn text_mid(&self, x: f32, mid: f32, size: f32, text: &str, color: Color32, display: bool) {
+        let painter = self.ui.painter();
+        let galley = self.line_galley(x, size, text, color, display, None);
         let at = pos2(
             self.xy(x, 0.).x,
             self.xy(0., mid).y - galley.mesh_bounds.center().y,
@@ -1097,7 +1168,7 @@ impl Panel<'_> {
         display: bool,
         width: f32,
     ) {
-        let font = FontId::new(
+        let font = fonts::new(
             size * self.scale,
             if display {
                 FontFamily::Name("Display".into())
@@ -1584,6 +1655,8 @@ pub struct Menu<'a> {
     pub replay_available: bool,
     pub replay: Option<crate::viewer::Controls>,
     pub scoreboard: bool,
+    /// Run forward is latched (a toggle or Cruise): the gauge says CRUISE.
+    pub cruise: bool,
     pub scores: &'a [peck_session::ScoreEntry],
     /// Frags and unseats known this match, in sequence order.
     pub kills: &'a [KillRecord],
@@ -1807,7 +1880,82 @@ mod wording {
     }
 }
 
+/// Menu fonts at the rider's menu text size (Accessibility). The riding
+/// HUD and the replay viewer draw at 1: they have Larger match HUD.
+mod fonts {
+    use egui::{FontFamily, FontId};
+    use std::cell::Cell;
+    thread_local! {
+        static FACTOR: Cell<f32> = const { Cell::new(1.) };
+    }
+    /// This frame's factor; [`super::paint`] sets it and puts it back.
+    pub fn set(factor: f32) {
+        FACTOR.with(|f| f.set(factor));
+    }
+    pub fn factor() -> f32 {
+        FACTOR.with(Cell::get)
+    }
+    pub fn new(size: f32, family: FontFamily) -> FontId {
+        FontId::new(size * factor(), family)
+    }
+    pub fn proportional(size: f32) -> FontId {
+        new(size, FontFamily::Proportional)
+    }
+}
+
+/// A wrapped paragraph in `font` (a [`fonts`] font, at the menu text size).
+/// A larger size gives back its growth until the paragraph takes no more
+/// lines than at the standard size, and stands no more than half a line
+/// taller, so the pages' fixed rows keep their text.
+fn fit_layout(
+    painter: &egui::Painter,
+    text: String,
+    font: FontId,
+    color: Color32,
+    wrap: f32,
+) -> std::sync::Arc<egui::Galley> {
+    let factor = fonts::factor();
+    let galley = painter.layout(text.clone(), font.clone(), color, wrap);
+    if factor <= 1. {
+        return galley;
+    }
+    let standard = font.size / factor;
+    let lines = |g: &egui::Galley| g.rows.len();
+    let before = painter.layout(
+        text.clone(),
+        FontId::new(standard, font.family.clone()),
+        color,
+        wrap,
+    );
+    // No more lines, and no taller than half a standard line more: a long
+    // paragraph grows less than a label.
+    let (want, tallest) = (lines(&before), before.size().y + standard * 0.5);
+    let mut galley = galley;
+    let mut grow = factor;
+    while grow > 1. && (lines(&galley) > want || galley.size().y > tallest) {
+        grow = (grow - 0.03).max(1.);
+        galley = painter.layout(
+            text.clone(),
+            FontId::new(standard * grow, font.family.clone()),
+            color,
+            wrap,
+        );
+    }
+    galley
+}
+
 pub fn paint(ui: &mut Ui, m: Menu<'_>) -> Option<Choice> {
+    fonts::set(if matches!(m.page, Page::Play | Page::Replay) {
+        1.
+    } else {
+        m.settings.accessibility.text_size.factor()
+    });
+    let choice = paint_menu(ui, m);
+    fonts::set(1.);
+    choice
+}
+
+fn paint_menu(ui: &mut Ui, m: Menu<'_>) -> Option<Choice> {
     // A shutter frame is the photo: nothing over it.
     let photo = m.page == Page::Replay && m.replay.as_ref().is_some_and(|r| r.photo && r.shutter);
     let frame = notify::Frame {
@@ -1997,7 +2145,7 @@ fn paint_page_body(ui: &mut Ui, m: Menu<'_>) -> Option<Choice> {
                     pos2(centre.x, centre.y + top * scale),
                     Align2::CENTER_TOP,
                     label,
-                    FontId::new(size * scale, FontFamily::Name("Display".into())),
+                    fonts::new(size * scale, FontFamily::Name("Display".into())),
                     colour,
                 );
             };
@@ -3491,9 +3639,10 @@ fn paint_page_body(ui: &mut Ui, m: Menu<'_>) -> Option<Choice> {
             (p.rect(38., h - 65., width - 70., 58.), 13., MINT)
         };
         let painter = p.ui.painter().with_clip_rect(r);
-        let message = painter.layout(
+        let message = fit_layout(
+            &painter,
             m.status.to_owned(),
-            FontId::proportional(size * scale),
+            fonts::proportional(size * scale),
             color,
             r.width(),
         );
@@ -3516,12 +3665,12 @@ fn finale_banner(p: &Panel<'_>, screen: Rect, overlay: &crate::finale::Overlay) 
     ));
     let big = painter.layout_no_wrap(
         title.clone(),
-        FontId::new(46. * p.scale, FontFamily::Name("Display".into())),
+        fonts::new(46. * p.scale, FontFamily::Name("Display".into())),
         PAPER.gamma_multiply(alpha),
     );
     let small = painter.layout_no_wrap(
         subtitle.clone(),
-        FontId::proportional(18. * p.scale),
+        fonts::proportional(18. * p.scale),
         MINT.gamma_multiply(alpha),
     );
     let pad = vec2(26., 12.) * p.scale;
@@ -3653,7 +3802,7 @@ fn test_remove_armed(id: u64, block: bool) -> bool {
 /// centred at (`x`, `y`), read out as it changes.
 fn room_news_plate(p: &Panel<'_>, x: f32, y: f32, news: &str) {
     let painter = p.ui.painter();
-    let label = painter.layout_no_wrap(news.to_owned(), FontId::proportional(15. * p.scale), PAPER);
+    let label = painter.layout_no_wrap(news.to_owned(), fonts::proportional(15. * p.scale), PAPER);
     let bounds = Rect::from_center_size(p.xy(x, y), label.size());
     let plate = bounds.expand2(vec2(10., 4.) * p.scale);
     painter.rect_filled(plate, 3., INK);
@@ -3852,7 +4001,7 @@ fn rider_name_field(p: &mut Panel<'_>, y: f32, settings: &mut Settings, account:
         p.rect(40., y + 20., 305., 30.),
         egui::TextEdit::singleline(&mut settings.rider_name)
             .char_limit(RIDER_NAME_LIMIT)
-            .font(FontId::proportional(17. * p.scale))
+            .font(fonts::proportional(17. * p.scale))
             .background_color(widgets::SLATE)
             .text_color(PAPER)
             .margin(vec2(9., 5.) * p.scale)
@@ -3897,7 +4046,7 @@ fn accessibility_menu(
         },
     );
     p.text(40., base + 266., 24., "Comfort", MINT, true);
-    for (index, (enabled, title, detail)) in [
+    let comfort = [
         (
             &mut options.reduce_motion,
             "Reduce camera motion",
@@ -3918,29 +4067,49 @@ fn accessibility_menu(
             "Larger match HUD",
             "Enlarges the speed, health, equipment and race information while riding.",
         ),
-    ]
-    .into_iter()
-    .enumerate()
-    {
-        let y = base + 302. + index as f32 * 73.;
-        let toggle =
-            p.ui.scope_builder(
-                egui::UiBuilder::new().max_rect(p.rect(40., y, 330., 28.)),
-                |ui| widgets::toggle(ui, scale, enabled, title, true, &widgets::ON_INK),
-            )
-            .inner;
-        toggle
-            .ctx
-            .accesskit_node_builder(toggle.id, |node| node.set_description(detail));
-        let painter = p.ui.painter();
-        let paragraph = painter.layout(
-            detail.into(),
-            FontId::proportional(17. * p.scale),
-            PAPER,
-            327. * p.scale,
-        );
-        painter.galley(p.xy(41., y + 29.), paragraph, PAPER);
-    }
+    ];
+    // 73 a row; a larger menu text size takes what it needs, and the list
+    // scrolls above the Back button when it no longer fits.
+    let list = p.rect(36., base + 302., 344., 296.);
+    p.ui.scope_builder(egui::UiBuilder::new().max_rect(list), |ui| {
+        egui::ScrollArea::vertical()
+            .id_salt("comfort options")
+            .max_height(list.height())
+            .auto_shrink([false, false])
+            .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::VisibleWhenNeeded)
+            .show(ui, |ui| {
+                ui.spacing_mut().item_spacing = vec2(0., 0.);
+                for (enabled, title, detail) in comfort {
+                    let top = ui.cursor().top();
+                    // Inset 4 so the focus ring isn't clipped.
+                    let toggle = ui
+                        .horizontal(|ui| {
+                            ui.add_space(4. * scale);
+                            ui.allocate_ui(vec2(330., 28.) * scale, |ui| {
+                                widgets::toggle(ui, scale, enabled, title, true, &widgets::ON_INK)
+                            })
+                            .inner
+                        })
+                        .inner;
+                    toggle
+                        .ctx
+                        .accesskit_node_builder(toggle.id, |node| node.set_description(detail));
+                    let paragraph = fit_layout(
+                        ui.painter(),
+                        detail.into(),
+                        fonts::proportional(17. * scale),
+                        PAPER,
+                        327. * scale,
+                    );
+                    let at = pos2(ui.max_rect().left() + 5. * scale, top + 29. * scale);
+                    let used = 29. * scale + paragraph.size().y;
+                    ui.painter().galley(at, paragraph, PAPER);
+                    let row = (73. * scale).max(used + 3. * scale);
+                    let left = ui.cursor().top() - top;
+                    ui.allocate_space(vec2(334. * scale, (row - left).max(0.)));
+                }
+            });
+    });
     let canvas = screen.width() / p.scale;
     let x = (canvas + 490.) * 0.5;
     let painter = p.ui.painter();
@@ -3975,12 +4144,110 @@ fn accessibility_menu(
             p.xy(left + (i as f32 + 0.5) * preview_width, top + 111.),
             Align2::CENTER_CENTER,
             label,
-            FontId::proportional(16. * p.scale),
+            fonts::proportional(16. * p.scale),
             PAPER,
         );
     }
+    motor_options(p, left, 2. * preview_width, base, options);
     p.button(40., base + 606., 297., "Back to settings", true)
         .then_some(Choice::Settings)
+}
+
+/// The Accessibility page's right column: the menu text size beside the
+/// reticle's heading, then under its preview hold or toggle for each
+/// sustained action, and Cruise.
+fn motor_options(
+    p: &mut Panel<'_>,
+    card_x: f32,
+    card_w: f32,
+    base: f32,
+    options: &mut Accessibility,
+) {
+    let scale = p.scale;
+    // Ink cards as wide as the reticle preview, so the column reads over
+    // the backdrop; their contents inset 10.
+    for (top, height) in [(150., 42.), (329., 282.)] {
+        p.ui.painter()
+            .rect_filled(p.rect(card_x, base + top, card_w, height), 3., INK);
+    }
+    let (x, width) = (card_x + 10., card_w - 20.);
+    p.ui.scope_builder(
+        egui::UiBuilder::new().max_rect(p.rect(x, base + 156., width, 30.)),
+        |ui| {
+            widgets::choices(
+                ui,
+                scale,
+                Some(("Menu text", 84.)),
+                &mut options.text_size,
+                &[
+                    (TextSize::Standard, "Standard"),
+                    (TextSize::Large, "Large"),
+                    (TextSize::Largest, "Largest"),
+                ],
+                |title| format!("{title} menu text"),
+                &widgets::ON_INK,
+            );
+        },
+    );
+    p.text(x, base + 335., 24., "Hold or toggle", MINT, true);
+    for (row, (index, name)) in [
+        (crate::controls::RUN_FORWARD, "Run forward"),
+        (crate::controls::PRIMARY_FIRE, "Fire / charge"),
+        (crate::controls::PECK, "Peck"),
+        (crate::steering::LOOK_AROUND, "Look around"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let mut toggled = options.toggles(index);
+        p.ui.scope_builder(
+            egui::UiBuilder::new().max_rect(p.rect(x, base + 369. + row as f32 * 33., width, 30.)),
+            |ui| {
+                widgets::choices(
+                    ui,
+                    scale,
+                    Some((name, 126.)),
+                    &mut toggled,
+                    &[(false, "Hold"), (true, "Toggle")],
+                    |title| format!("{name}: {title}"),
+                    &widgets::ON_INK,
+                );
+            },
+        );
+        if toggled {
+            options.toggles |= 1 << index;
+        } else {
+            options.toggles &= !(1 << index);
+        }
+    }
+    let detail = "Tap Run forward, or push the steering stick all the way, to keep running until Run backward.";
+    let cruise =
+        p.ui.scope_builder(
+            egui::UiBuilder::new().max_rect(p.rect(x, base + 512., width, 28.)),
+            |ui| {
+                widgets::toggle(
+                    ui,
+                    scale,
+                    &mut options.cruise,
+                    "Cruise",
+                    true,
+                    &widgets::ON_INK,
+                )
+            },
+        )
+        .inner;
+    cruise
+        .ctx
+        .accesskit_node_builder(cruise.id, |node| node.set_description(detail));
+    let painter = p.ui.painter();
+    let paragraph = fit_layout(
+        &painter,
+        detail.into(),
+        fonts::proportional(15. * p.scale),
+        PAPER,
+        width * p.scale,
+    );
+    painter.galley(p.xy(x + 1., base + 541.), paragraph, PAPER);
 }
 
 fn controller_reference(
@@ -4109,7 +4376,7 @@ fn controller_reference(
 pub const HUD_GLOSSARY: &[(&str, &str)] = &[
     (
         "WALK · TROT · GALLOP · REDLINE",
-        "Your speed band, on the speed gauge and in your bird's eyes. Below a trot nothing fires: RUN TO FIRE. The faster the band, the harder your hits, and the gauge's DMG is what a hit lands now. SLIDING and CROUCHED show instead while you slide or crouch.",
+        "Your speed band, on the speed gauge and in your bird's eyes. Below a trot nothing fires: RUN TO FIRE. The faster the band, the harder your hits, and the gauge's DMG is what a hit lands now. SLIDING and CROUCHED show instead while you slide or crouch; CRUISE while Run forward is latched.",
     ),
     (
         "LASER EYES",
@@ -4282,9 +4549,10 @@ fn field_guide(p: &mut Panel<'_>, screen: Rect, base: f32, settings: &Settings) 
                 &format!("{binding}. {detail}"),
             );
             let paragraph = |value: &str, size: f32, colour| {
-                painter.layout(
+                fit_layout(
+                    &painter,
                     value.to_owned(),
-                    FontId::proportional(size * p.scale),
+                    fonts::proportional(size * p.scale),
                     colour,
                     (card_width - 30.) * p.scale,
                 )
@@ -4299,9 +4567,8 @@ fn field_guide(p: &mut Panel<'_>, screen: Rect, base: f32, settings: &Settings) 
             );
         }
     }
-    p.text(
-        inset,
-        base + 485.,
+    p.text_in(
+        (inset, base + 485., width - 78.),
         19.,
         "Learn to ride in Basic training, then try the movement course, the firing range and the gorges in Courses.",
         carbon,
@@ -4344,15 +4611,17 @@ fn hud_glossary(
         let col = usize::from(y[1] < y[0]);
         let left = inset + col as f32 * (column + 24.);
         let painter = p.ui.painter();
-        let label = painter.layout(
+        let label = fit_layout(
+            &painter,
             (*term).to_owned(),
-            FontId::new(14. * p.scale, FontFamily::Name("Display".into())),
+            fonts::new(14. * p.scale, FontFamily::Name("Display".into())),
             red,
             column * p.scale,
         );
-        let body = painter.layout(
+        let body = fit_layout(
+            &painter,
             (*detail).to_owned(),
-            FontId::proportional(12.5 * p.scale),
+            fonts::proportional(12.5 * p.scale),
             carbon,
             column * p.scale,
         );
@@ -4438,7 +4707,7 @@ fn chip_response(
     // otherwise run past an edge.
     let ink = if active { PAPER } else { INK };
     let painter = p.ui.painter();
-    let font = |size: f32| FontId::new(size * p.scale, FontFamily::Name("Display".into()));
+    let font = |size: f32| fonts::new(size * p.scale, FontFamily::Name("Display".into()));
     let mut size = 19.;
     let mut galley = painter.layout_no_wrap(label.to_owned(), font(size), ink);
     let fits = |g: &egui::Galley| {
@@ -4972,7 +5241,7 @@ fn world_marker(
         } else {
             format!("{guide}   {distance:.0} m")
         },
-        FontId::new(15. * p.scale, FontFamily::Name("Display".into())),
+        fonts::new(15. * p.scale, FontFamily::Name("Display".into())),
         PAPER,
     );
     let offset = target - m.viewpoint.position;
@@ -5025,7 +5294,7 @@ fn world_marker(
             pos2(center.x, plate.bottom() - 2. * p.scale),
             Align2::CENTER_BOTTOM,
             "TURN BACK",
-            FontId::new(12. * p.scale, FontFamily::Name("Display".into())),
+            fonts::new(12. * p.scale, FontFamily::Name("Display".into())),
             tint.gamma_multiply(cue),
         );
     }
@@ -5398,18 +5667,32 @@ fn combat_basics(
 ) {
     let canvas_width = screen.width() / p.scale;
     let w = (canvas_width - 520.).min(424.);
-    let h = 252.;
+    let painter = p.ui.painter();
+    let tips = pause_tips(settings, playing);
+    let paragraphs = tips.each_ref().map(|tip| {
+        fit_layout(
+            &painter,
+            tip.detail.clone(),
+            fonts::proportional(16. * p.scale),
+            PAPER,
+            (w - 32.) * p.scale,
+        )
+    });
+    // Each tip takes 68, or what a larger menu text size needs.
+    let rows = paragraphs
+        .each_ref()
+        .map(|para| (25. + para.size().y / p.scale + 2.).max(68.));
+    let h = 48. + rows.iter().sum::<f32>();
     let x = canvas_width - w - 20.;
     let y = screen.height() / p.scale - h - 20.;
-    let painter = p.ui.painter();
     painter.rect_filled(
         p.rect(x, y, w, h),
         2.,
         Color32::from_rgba_unmultiplied(20, 30, 35, 240),
     );
     p.text(x + 16., y + 10., 21., "COMBAT BASICS", MINT, true);
-    for (i, tip) in pause_tips(settings, playing).into_iter().enumerate() {
-        let top = y + 43. + i as f32 * 68.;
+    let mut top = y + 43.;
+    for ((tip, paragraph), row) in tips.into_iter().zip(paragraphs).zip(rows) {
         painter.line_segment(
             [p.xy(x + 16., top - 4.), p.xy(x + w - 16., top - 4.)],
             Stroke::new(p.scale, Color32::from_gray(78)),
@@ -5419,16 +5702,11 @@ fn combat_basics(
             p.xy(x + w - 16., top + 2.),
             Align2::RIGHT_TOP,
             tip.control,
-            FontId::proportional(16. * p.scale),
+            fonts::proportional(16. * p.scale),
             MINT,
         );
-        let paragraph = painter.layout(
-            tip.detail,
-            FontId::proportional(16. * p.scale),
-            PAPER,
-            (w - 32.) * p.scale,
-        );
         painter.galley(p.xy(x + 16., top + 25.), paragraph, PAPER);
+        top += row;
     }
 }
 
@@ -5566,7 +5844,7 @@ fn mark_targets(
         );
         let label = p.ui.painter().layout_no_wrap(
             name,
-            FontId::proportional((12. * p.scale).max(10.)),
+            fonts::proportional((12. * p.scale).max(10.)),
             PAPER,
         );
         let pad = 4. * p.scale;
@@ -5808,12 +6086,12 @@ fn loadout_strip(
         };
         let key = painter.layout_no_wrap(
             settings.key(12 + index).to_owned(),
-            FontId::proportional(13. * p.scale),
+            fonts::proportional(13. * p.scale),
             ink,
         );
         let label = painter.layout_no_wrap(
             name.to_owned(),
-            FontId::new(16. * p.scale, FontFamily::Name("Display".into())),
+            fonts::new(16. * p.scale, FontFamily::Name("Display".into())),
             ink,
         );
         let width = (key.size().x + label.size().x + 25. * p.scale).max(76. * p.scale);
@@ -6090,7 +6368,7 @@ fn circuit_map(
     }
     if let Some(guide) = recovery {
         let caption = guide.caption(s.own.pos);
-        let text = painter.layout_no_wrap(caption, FontId::proportional(13. * p.scale), MINT);
+        let text = painter.layout_no_wrap(caption, fonts::proportional(13. * p.scale), MINT);
         let plate = Rect::from_min_size(
             map.right_bottom() + vec2(3. * p.scale - text.size().x - 12. * p.scale, 6. * p.scale),
             text.size() + vec2(12., 5.) * p.scale,
@@ -6247,7 +6525,7 @@ fn map_pickup_key(p: &Panel<'_>, corner: Pos2) -> Rect {
             at + vec2(9., 0.) * p.scale,
             Align2::LEFT_CENTER,
             label,
-            FontId::proportional(15. * p.scale),
+            fonts::proportional(15. * p.scale),
             PAPER,
         );
     }
@@ -6310,7 +6588,7 @@ fn team_glyph(painter: &egui::Painter, center: Pos2, size: f32, team: Team) {
 /// Returns the right edge in panel units.
 fn team_score_line(p: &Panel<'_>, x: f32, y: f32, size: f32, mint: i32, copper: i32) -> f32 {
     let painter = p.ui.painter();
-    let font = FontId::new(size * p.scale, FontFamily::Name("Display".into()));
+    let font = fonts::new(size * p.scale, FontFamily::Name("Display".into()));
     let glyph = size * 0.62;
     team_glyph(
         painter,
@@ -6565,8 +6843,8 @@ fn kill_feed(
     );
     let painter = p.ui.painter();
     painter.rect_filled(bounds, 2., Color32::from_rgba_unmultiplied(20, 30, 35, 224));
-    let font = FontId::proportional(px(13., 11.));
-    let tag_font = FontId::new(px(10., 8.5), FontFamily::Name("Display".into()));
+    let font = fonts::proportional(px(13., 11.));
+    let tag_font = fonts::new(px(10., 8.5), FontFamily::Name("Display".into()));
     let gap = px(5., 4.);
     let glyph = px(13., 11.);
     for (i, r) in rows.iter().enumerate() {
@@ -6801,7 +7079,7 @@ fn banner_box(
 ) -> Rect {
     let painter = p.ui.painter();
     let px = |size: f32, floor: f32| (size * p.scale).max(floor);
-    let text = painter.layout_no_wrap(label.clone(), FontId::proportional(px(14., 11.5)), ink);
+    let text = painter.layout_no_wrap(label.clone(), fonts::proportional(px(14., 11.5)), ink);
     let size = vec2(text.size().x + px(22., 16.), px(22., 18.)).max(vec2(87., 22.) * p.scale);
     let mut bounds = Rect::from_center_size(center, size);
     painter.rect_filled(bounds, 2., INK);
@@ -6810,7 +7088,7 @@ fn banner_box(
         let line = medals.join("  ·  ");
         let medal = painter.layout_no_wrap(
             line,
-            FontId::new(px(13., 11.), FontFamily::Name("Display".into())),
+            fonts::new(px(13., 11.), FontFamily::Name("Display".into())),
             INK,
         );
         let size = medal.size() + vec2(px(14., 10.), px(5., 4.));
@@ -6866,7 +7144,7 @@ fn medal_list(p: &Panel<'_>, x: f32, y: f32, width: f32, height: f32, items: &[S
         p.xy(x, y),
         Align2::LEFT_TOP,
         "FRAG MEDALS",
-        FontId::new((13. * p.scale).max(10.), FontFamily::Name("Display".into())),
+        fonts::new((13. * p.scale).max(10.), FontFamily::Name("Display".into())),
         MINT,
     );
     let area = p.rect(x, y + 18., width, height - 18.);
@@ -6874,7 +7152,7 @@ fn medal_list(p: &Panel<'_>, x: f32, y: f32, width: f32, height: f32, items: &[S
     let separator = "  ·  ";
     let mut size = (15. * p.scale).max(12.);
     loop {
-        let font = FontId::proportional(size);
+        let font = fonts::proportional(size);
         let measure = |text: &str| painter.layout_no_wrap(text.to_owned(), font.clone(), PAPER);
         let mut lines: Vec<String> = Vec::new();
         for item in items {
@@ -8688,6 +8966,8 @@ thread_local! {
     static TEST_CAMERA: std::cell::Cell<Option<TestCamera>> = const { std::cell::Cell::new(None) };
     /// The Tab board held open, for a test of the riding HUD.
     static TEST_SCOREBOARD: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// The gauge's CRUISE tag: Run forward latched.
+    pub(crate) static TEST_CRUISE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// The room's seats and the guest's link, for a test of the riding HUD.
     static TEST_ROOM: std::cell::RefCell<(SeatPings, Option<LinkQuality>)> =
         std::cell::RefCell::new(Default::default());
@@ -8757,7 +9037,7 @@ fn capture_menus(
                 ctx.data_mut(|data| data.insert_temp(options::tab_id(), tab));
             }
         }
-        if shot.page == Page::Garage {
+        if shot.page == Page::Garage && !path.to_string_lossy().contains("garage-search") {
             // The garage opens on its Progress tab.
             ctx.data_mut(|data| {
                 data.insert_temp(
@@ -8984,6 +9264,7 @@ fn paint_page_with(
                     replay_available: shot.replay_available,
                     replay: None,
                     scoreboard: TEST_SCOREBOARD.with(std::cell::Cell::get),
+                    cruise: TEST_CRUISE.with(std::cell::Cell::get),
                     scores: shot.scores,
                     kills: shot.kills,
                     roster: shot.scores,
@@ -9482,6 +9763,59 @@ mod target_text_tests {
             "Mint against Copper. First team to 24 frags."
         );
     }
+}
+
+/// Round 16: Accessibility with hold or toggle, Cruise and the menu text
+/// size; menu pages at each text size; the house rules' Joust chip; and the
+/// pad keyboard on the Garage's search and hex fields.
+/// `PECK_CAPTURE_DIR=/some/dir cargo test --release -p pecking-order capture_round16_access -- --ignored`
+#[cfg(test)]
+#[test]
+#[ignore = "requires a GPU and PECK_CAPTURE_DIR"]
+fn capture_round16_access() -> Result<(), Box<dyn std::error::Error>> {
+    use account::tests::shot;
+    let dir = std::path::PathBuf::from(std::env::var("PECK_CAPTURE_DIR")?);
+    std::fs::create_dir_all(&dir)?;
+    let mut shots = Vec::new();
+    for (page, name) in [
+        (Page::Accessibility, "accessibility"),
+        (Page::Home, "home"),
+        (Page::Settings, "settings"),
+        (Page::SkirmishSelect, "skirmish"),
+        (Page::Controls, "controls"),
+        (Page::FieldGuide, "field-guide"),
+        (Page::Courses, "courses"),
+        (Page::Advanced, "game-options"),
+    ] {
+        for text in TextSize::ALL {
+            for (w, h) in [(1280, 720), (660, 440)] {
+                let mut s = shot(page, AccountView::default());
+                s.settings.accessibility.text_size = text;
+                if page == Page::Accessibility {
+                    s.settings.accessibility.toggles =
+                        (1 << crate::controls::RUN_FORWARD) | (1 << crate::controls::PECK);
+                    s.settings.accessibility.cruise = true;
+                }
+                let file = format!("{name}-{text:?}-{w}x{h}.png").to_lowercase();
+                shots.push((dir.join(file), w, h, s));
+            }
+        }
+    }
+    capture_menus(&mut shots)?;
+    let mut house = vec![(
+        dir.join("skirmish-house-rules-joust.png"),
+        1080,
+        648,
+        shot(Page::SkirmishSelect, AccountView::default()),
+    )];
+    capture_menus(&mut house)?;
+    TEST_PAD_KEYBOARD.with(|k| k.set(true));
+    let mut pad = shot(Page::Garage, AccountView::default());
+    pad.settings.controller_active = true;
+    let mut garage = vec![(dir.join("garage-search-pad-keyboard.png"), 1280, 720, pad)];
+    let result = capture_menus(&mut garage);
+    TEST_PAD_KEYBOARD.with(|k| k.set(false));
+    result
 }
 
 /// The front door: Home, the skirmish and host setup pages and Game options,

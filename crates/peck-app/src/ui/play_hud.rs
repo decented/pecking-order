@@ -996,6 +996,12 @@ fn riding_hud(p: Panel<'_>, screen: Rect, scale: f32, m: Menu<'_>) -> Option<Cho
         true,
     );
     p.text(112., h - 52., 13., "m/s", PAPER, false);
+    // Run forward latched (a toggle or Cruise, Accessibility).
+    if m.cruise && s.own.kit.foot_ticks == 0 {
+        let tag = p.rect(140., h - 54., 48., 16.);
+        p.ui.painter().rect_filled(tag, 2., MINT);
+        p.text_mid(145., h - 46., 12., "CRUISE", INK, true);
+    }
     // The slipstream (v58): riding a rival's wake lifts your top speed.
     if crate::rider_cues::drafting(s) {
         let pulse = 0.8 + 0.2 * (s.tick as f32 * 0.3).sin();

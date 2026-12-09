@@ -461,6 +461,37 @@ fn a_newcomers_first_match_stays_inside_the_hud_budget() {
     assert!(worst.panels >= 4, "the audit counted the HUD: {worst:?}");
 }
 
+/// Round 16: with Run forward latched the gauge says CRUISE, inside the
+/// budget, in words the Field guide explains, and gone again once let go.
+#[test]
+fn the_cruise_tag_stays_inside_the_hud_budget() {
+    let glossary = HUD_GLOSSARY
+        .iter()
+        .map(|(term, detail)| format!("{term} {detail}"))
+        .collect::<String>();
+    assert!(glossary.contains("CRUISE"));
+    let settings = Settings::default();
+    let mut tagged = 0;
+    super::TEST_CRUISE.with(|c| c.set(true));
+    first_match(60, 20, &settings, |tick, frame, drawn| {
+        if frame.own.dead > 0 || frame.own.kit.foot_ticks > 0 {
+            return;
+        }
+        tagged += usize::from(drawn.texts.iter().any(|t| t == "CRUISE"));
+        assert!(
+            drawn.load.panels <= FIRST_MATCH_PANELS && drawn.load.overlaps == 0,
+            "tick {tick}: {:?}: {:?}",
+            drawn.load,
+            drawn.texts
+        );
+    });
+    super::TEST_CRUISE.with(|c| c.set(false));
+    assert!(tagged > 0, "the gauge showed CRUISE");
+    first_match(10, 10, &settings, |_, _, drawn| {
+        assert!(!drawn.texts.iter().any(|t| t == "CRUISE"));
+    });
+}
+
 /// Every word the HUD prints in capitals across a match is a noun the Field
 /// guide explains (names of places and riders aside).
 #[test]
@@ -586,6 +617,34 @@ fn capture_first_match_hud() -> Result<(), Box<dyn std::error::Error>> {
         &settings,
     )]);
     GUIDE_HUD_TAB.with(|t| t.set(false));
+    result
+}
+
+/// Round 16: the riding HUD twenty seconds in with Run forward latched
+/// (`cruise-hud.png`), the gauge's CRUISE tag by its m/s.
+/// `PECK_CAPTURE_DIR=dir cargo test --release -p pecking-order capture_cruise_hud -- --ignored`
+#[test]
+#[ignore = "requires a GPU and PECK_CAPTURE_DIR"]
+fn capture_cruise_hud() -> Result<(), Box<dyn std::error::Error>> {
+    let dir = std::path::PathBuf::from(std::env::var("PECK_CAPTURE_DIR")?);
+    std::fs::create_dir_all(&dir)?;
+    let settings = Settings::default();
+    let mut frames = Vec::new();
+    first_match(20, 1200, &settings, |_, frame, _| {
+        frames.push(frame.clone())
+    });
+    let frame = frames.pop().ok_or("no frame")?;
+    TEST_CAMERA.with(|c| c.set(Some(camera(&frame, 1280. / 720.))));
+    super::TEST_CRUISE.with(|c| c.set(true));
+    let result = capture_menus(&mut [hud_shot(
+        &dir,
+        "cruise-hud.png",
+        Page::Play,
+        Some(&frame),
+        &settings,
+    )]);
+    super::TEST_CRUISE.with(|c| c.set(false));
+    TEST_CAMERA.with(|c| c.set(None));
     result
 }
 

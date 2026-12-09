@@ -1,5 +1,23 @@
 use super::*;
 
+/// The pad keyboard for the rider search.
+const SEARCH_KEYS: pad_keyboard::Field = pad_keyboard::Field {
+    limit: 32,
+    ..pad_keyboard::Field::link("FIND A RIDER")
+};
+/// The pad keyboard for the plumage and tack hex colours: six digits and
+/// letters, the "#" optional.
+const HEX_KEYS: [pad_keyboard::Field; 2] = [
+    pad_keyboard::Field {
+        limit: 7,
+        ..pad_keyboard::Field::link("PLUMAGE HEX")
+    },
+    pad_keyboard::Field {
+        limit: 7,
+        ..pad_keyboard::Field::link("TACK HEX")
+    },
+];
+
 fn hex_colour([r, g, b]: [u8; 3]) -> String {
     format!("#{r:02X}{g:02X}{b:02X}")
 }
@@ -208,7 +226,9 @@ pub(super) fn garage_menu(
             .font(egui::TextStyle::Body)
             .margin(egui::Margin::symmetric(9, 5));
         let search_field = p.ui.put(search, edit);
-        if search_field.changed() {
+        let typed = shelf.search.clone();
+        pad_keyboard::attach(p, &search_field, &mut shelf.search, SEARCH_KEYS);
+        if search_field.changed() || shelf.search != typed {
             shelf.page = 0;
         }
         accessible_name(search_field, "Find a council rider");
@@ -398,7 +418,9 @@ pub(super) fn garage_menu(
                 .char_limit(7)
                 .hint_text("#RRGGBB");
             let hex_field = p.ui.put(p.rect(246., y - 5., 113., 27.), entry);
-            if hex_field.changed() {
+            let typed = hex.clone();
+            pad_keyboard::attach(p, &hex_field, hex, HEX_KEYS[idx]);
+            if hex_field.changed() || *hex != typed {
                 let text = hex.strip_prefix('#').unwrap_or(hex);
                 if text.len() == 6
                     && let Ok(rgb) = u32::from_str_radix(text, 16)

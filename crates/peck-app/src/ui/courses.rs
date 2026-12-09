@@ -148,9 +148,8 @@ pub(super) fn courses_menu(p: &mut Panel<'_>, screen: Rect, base: f32, m: &Menu)
     };
     p.text(x + 38., base + 41., 19., "PECKING ORDER", green, true);
     p.text(x + 35., base + 62., 71., "COURSES", carbon, true);
-    p.text(
-        x + 330.,
-        base + 104.,
+    p.text_in(
+        (x + 330., base + 104., width - 369.),
         18.,
         "Practice and side games, solo or couch. Press Y on a second pad to ride along.",
         green,
@@ -190,9 +189,9 @@ pub(super) fn courses_menu(p: &mut Panel<'_>, screen: Rect, base: f32, m: &Menu)
             p.ui.painter()
                 .rect_filled(p.rect(inset, y, 5., 44.), 0., red);
         }
-        p.text(
+        p.text_mid(
             inset + 16.,
-            y + 7.,
+            y + 22.,
             25.,
             course.name(),
             if on { stock } else { carbon },
@@ -216,9 +215,10 @@ pub(super) fn courses_menu(p: &mut Panel<'_>, screen: Rect, base: f32, m: &Menu)
         .rect_filled(p.rect(left, top, card_w, 5.), 0., green);
     p.text(left + 18., top + 16., 34., picked.name(), carbon, true);
     let wrap = |p: &Panel<'_>, x: f32, y: f32, w: f32, size: f32, text: &str, colour| {
-        let galley = p.ui.painter().layout(
+        let galley = fit_layout(
+            p.ui.painter(),
             text.to_owned(),
-            FontId::proportional(size * p.scale),
+            fonts::proportional(size * p.scale),
             colour,
             w * p.scale,
         );

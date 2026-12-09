@@ -21,7 +21,7 @@ fn right(p: &Panel<'_>, x: f32, y: f32, size: f32, text: &str, color: Color32, d
         p.xy(x, y),
         Align2::RIGHT_TOP,
         text,
-        FontId::new(
+        fonts::new(
             size * p.scale,
             if display {
                 FontFamily::Name("Display".into())
@@ -194,7 +194,7 @@ pub(super) fn xp_card(
             p.ui.painter()
                 .layout_no_wrap(
                     level_text,
-                    FontId::new(20. * p.scale, FontFamily::Name("Display".into())),
+                    fonts::new(20. * p.scale, FontFamily::Name("Display".into())),
                     PAPER,
                 )
                 .size()
@@ -271,9 +271,9 @@ pub(super) fn xp_card(
         let size = if display { 15. } else { 13. };
         let reserved = if callout.note.is_empty() { 0. } else { 82. };
         let font = if display {
-            FontId::new(size * p.scale, FontFamily::Name("Display".into()))
+            fonts::new(size * p.scale, FontFamily::Name("Display".into()))
         } else {
-            FontId::proportional(size * p.scale)
+            fonts::proportional(size * p.scale)
         };
         let galley = fitted(
             p.ui.painter(),
@@ -390,7 +390,7 @@ pub(super) fn challenges_panel(p: &Panel<'_>, screen: Rect, settings: &Settings,
     for (i, view) in views.iter().enumerate() {
         let y = top + 100. + i as f32 * 46.;
         let ink = if view.done { MINT } else { PAPER };
-        let font = FontId::proportional(13.5 * p.scale);
+        let font = fonts::proportional(13.5 * p.scale);
         let galley = fitted(
             p.ui.painter(),
             view.def.name,

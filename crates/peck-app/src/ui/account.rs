@@ -167,9 +167,10 @@ pub(super) fn para(
     text: &str,
     color: Color32,
 ) -> f32 {
-    let galley = p.ui.painter().layout(
+    let galley = fit_layout(
+        p.ui.painter(),
         text.to_owned(),
-        FontId::proportional(size * p.scale),
+        fonts::proportional(size * p.scale),
         color,
         width * p.scale,
     );

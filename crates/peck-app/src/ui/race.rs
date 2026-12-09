@@ -222,7 +222,7 @@ pub(super) fn race_program(
                     } else {
                         n.to_string()
                     },
-                    FontId::new(15. * p.scale, FontFamily::Name("Display".into())),
+                    fonts::new(15. * p.scale, FontFamily::Name("Display".into())),
                     stock,
                 );
             }
@@ -235,9 +235,10 @@ pub(super) fn race_program(
     if !m.status.is_empty() {
         let bounds = p.rect(40., base + 607., 309., 55.);
         let painter = p.ui.painter().with_clip_rect(bounds);
-        let message = painter.layout(
+        let message = fit_layout(
+            &painter,
             m.status.to_owned(),
-            FontId::proportional(14. * p.scale),
+            fonts::proportional(14. * p.scale),
             red,
             bounds.width(),
         );
@@ -260,7 +261,7 @@ fn home_label_size(p: &Panel<'_>, titles: &[&str], room: f32) -> f32 {
         painter
             .layout_no_wrap(
                 title.to_owned(),
-                FontId::new(size * p.scale, FontFamily::Name("Display".into())),
+                fonts::new(size * p.scale, FontFamily::Name("Display".into())),
                 INK,
             )
             .size()

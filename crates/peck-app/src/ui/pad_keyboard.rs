@@ -977,6 +977,47 @@ mod tests {
         assert!(settings.settings.rider_name.ends_with('x'));
     }
 
+    /// Round 16: the Garage's rider search and its plumage hex take the pad.
+    #[test]
+    fn a_pad_searches_the_council_and_mixes_a_plumage_hex() {
+        let couch = Couch::new(1280., 720.);
+        let mut garage = shot(Page::Garage, AccountView::default());
+        garage.settings.controller_active = true;
+        couch.focus_field(&mut garage);
+        for c in "ki".chars() {
+            couch.type_char(&mut garage, Layout::Full, c);
+        }
+        couch.press(&mut garage, &[PadPress::Start]);
+        assert!(!is_open(&couch.ctx));
+        let shelf = couch
+            .ctx
+            .data(|d| d.get_temp::<GarageShelf>(egui::Id::new("garage-shelf")))
+            .expect("shelf");
+        assert_eq!(shelf.search, "ki");
+        assert_eq!(shelf.page, 0);
+
+        // My ostrich: the first field is the plumage hex.
+        let couch = Couch::new(1280., 720.);
+        let mut garage = shot(Page::Garage, AccountView::default());
+        garage.settings.controller_active = true;
+        couch.ctx.data_mut(|d| {
+            d.insert_temp(
+                egui::Id::new("garage-shelf"),
+                GarageShelf {
+                    mount: true,
+                    ..Default::default()
+                },
+            )
+        });
+        couch.focus_field(&mut garage);
+        for c in "e05a2b".chars() {
+            couch.type_char(&mut garage, Layout::Full, c);
+        }
+        couch.press(&mut garage, &[PadPress::Start]);
+        let looks = peck_session::Appearance::unpack(garage.settings.livery);
+        assert_eq!(looks.coat_rgb, Some([0xe0, 0x5a, 0x2b]));
+    }
+
     #[test]
     fn a_keyboard_user_never_sees_the_pad_keyboard() {
         let couch = Couch::new(1280., 720.);

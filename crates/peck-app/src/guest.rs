@@ -104,6 +104,11 @@ impl Guest {
         })
     }
 
+    /// Run forward latched, for this player's CRUISE tag.
+    pub fn cruising(&self) -> bool {
+        self.controls.cruising()
+    }
+
     pub fn client(&self) -> Option<&Client> {
         match &self.link {
             Link::Joined(c) => Some(c),
@@ -209,12 +214,18 @@ impl Guest {
     }
 
     /// Take this pad's sticks and button changes for the frame.
-    pub fn read_pad(&mut self, pad: &gamepad::Other, bindings: &gamepad::Bindings, practice: bool) {
+    pub fn read_pad(
+        &mut self,
+        pad: &gamepad::Other,
+        bindings: &gamepad::Bindings,
+        practice: bool,
+        latches: controls::Latches,
+    ) {
         self.drive = pad.drive;
         self.look = pad.look;
         for &(button, pressed) in &pad.buttons {
             if let Some(action) = bindings.action(button, practice) {
-                self.controls.set(action, pressed);
+                self.controls.press(action, pressed, latches);
             }
         }
     }
@@ -266,7 +277,13 @@ impl Guest {
             ..Default::default()
         };
         let input = if riding {
-            controls::ride_input(self.controls.next_tick(), self.drive, false, aim)
+            if let Some(own) = c.latest.as_ref().map(|s| s.own) {
+                self.controls
+                    .observe(own.spawn_tick, own.hp <= 0 || own.kit.foot_ticks > 0);
+            }
+            let latches = settings.accessibility.latches();
+            let drive = self.controls.cruise_stick(self.drive, latches);
+            controls::ride_input(self.controls.next_tick(), drive, false, aim)
         } else {
             self.controls.settle();
             aim
