@@ -240,18 +240,17 @@ pub(super) fn cup_card(p: &mut Panel<'_>, screen: Rect, base: f32, m: Menu<'_>) 
             &progress,
         );
     }
-    if m.settings.matches > 0 {
-        p.text(
-            28.,
-            base + 492.,
-            14.,
-            &format!(
-                "Career   {} starts   /   {} wins   /   {} frags",
-                m.settings.matches, m.settings.wins, m.settings.frags
-            ),
-            INK,
-            false,
-        );
+    // The career line opens the service record.
+    let record = if m.settings.matches > 0 {
+        format!(
+            "Service record   {} starts  /  {} wins  /  {} frags",
+            m.settings.matches, m.settings.wins, m.settings.frags
+        )
+    } else {
+        "Service record".to_owned()
+    };
+    if chip(p, [28., base + 484., 357., 26.], &record, false) {
+        return Some(Choice::ServiceRecord);
     }
     if unlocked {
         let start = if stage == 3 {

@@ -29,6 +29,7 @@ mod run_hud;
 mod split_hud;
 pub use notify::{AUDIO_SECONDS, SystemNotices};
 pub use split_hud::{GuestHud, paint_guests, paint_in, paint_split_hint, split_parts};
+mod service;
 mod stats;
 pub mod training;
 mod widgets;
@@ -102,6 +103,8 @@ pub enum Page {
     Keeps,
     /// The passes this player's own Keep gives out.
     Passes,
+    /// The service record: the rider's career and medal case.
+    ServiceRecord,
 }
 #[derive(Copy, Clone, PartialEq)]
 pub enum Choice {
@@ -112,6 +115,9 @@ pub enum Choice {
     RetryHeat,
     FieldGuide,
     LeaveFieldGuide,
+    /// Open the service record, and go back from it.
+    ServiceRecord,
+    LeaveServiceRecord,
     Heat,
     Fullscreen,
     SelectSkirmish,
@@ -468,6 +474,9 @@ pub struct Settings {
     pub gallery_runs: Vec<crate::gallery_runs::Run>,
     /// Rider XP, titles and the week's challenges.
     pub progress: crate::progression::Progress,
+    /// The service record: matches by arena and mode, weapons, medals,
+    /// bests, nemeses and course bests.
+    pub career: crate::career::Career,
     pub best_lap_recording: Option<String>,
     pub show_practice_pace: bool,
     pub ride_camera: RideCamera,
@@ -584,6 +593,7 @@ impl Default for Settings {
             best_range_ticks: 0,
             gallery_runs: Vec::new(),
             progress: Default::default(),
+            career: Default::default(),
             best_lap_recording: None,
             show_practice_pace: true,
             ride_camera: RideCamera::default(),
@@ -724,6 +734,12 @@ impl Settings {
             self.ladder.pick = 0;
         }
         self.progress.migrate(self.matches, self.wins, self.frags);
+        self.career.backfill(
+            (self.matches, self.wins, self.frags),
+            &self.gallery_runs,
+            self.best_range_ticks,
+            self.best_lap,
+        );
         // A rider who already has matches behind them is not met with the offer.
         if self.matches > 0 {
             self.training.offered = true;
@@ -1815,6 +1831,7 @@ pub fn paint(ui: &mut Ui, m: Menu<'_>) -> Option<Choice> {
         account: m.account,
         in_play: m.settings.alerts_in_play,
         large_hud: m.settings.accessibility.large_hud,
+        reduce_motion: m.settings.accessibility.reduce_motion,
         system: m.system,
     };
     roster::set(&own_names(&m), m.seat_pings);
@@ -2116,6 +2133,7 @@ fn paint_page_body(ui: &mut Ui, m: Menu<'_>) -> Option<Choice> {
                 Page::TargetResults => "RANGE COMPLETE",
                 Page::TrainingDone => "TRAINING",
                 Page::Garage => "RIDER GARAGE",
+                Page::ServiceRecord => "SERVICE RECORD",
                 Page::Advanced => "GAME OPTIONS",
                 Page::Accessibility => "ACCESSIBILITY",
                 Page::Controls => "CONTROLS",
@@ -2387,6 +2405,14 @@ fn paint_page_body(ui: &mut Ui, m: Menu<'_>) -> Option<Choice> {
                     if !practice && !m.target_practice {
                         combat_basics(&p, screen, m.settings, m.frame.map(|s| s.twists));
                     }
+                    // The week's challenges, above Combat basics. A host's
+                    // room card has that side.
+                    if m.lan_role != Some(LanRole::Host) {
+                        let canvas = screen.width() / scale;
+                        let w = (canvas - 520.).min(424.);
+                        let top = h - 272. - 10. - progress::WEEK_HEIGHT;
+                        progress::this_week(&p, canvas - w - 20., top, w, m.settings, m.now);
+                    }
                     if m.lan_role == Some(LanRole::Host) {
                         if let Some(c) = room_riders_card(&mut p, screen, &m) {
                             selected = Some(c);
@@ -2404,6 +2430,12 @@ fn paint_page_body(ui: &mut Ui, m: Menu<'_>) -> Option<Choice> {
                     }
                     if selected.is_some() {
                         return selected;
+                    }
+                }
+                Page::ServiceRecord => {
+                    if let Some(choice) = service::service_record(&mut p, screen, base, m.settings)
+                    {
+                        return Some(choice);
                     }
                 }
                 Page::Advanced => {
@@ -3007,6 +3039,19 @@ fn paint_page_body(ui: &mut Ui, m: Menu<'_>) -> Option<Choice> {
                         egui::Id::new("range result"),
                         &format!("All targets cleared in {time}. {attacks}. {comparison}."),
                     );
+                    if let Some(report) = m.award.filter(|r| r.course.is_some()) {
+                        let left = screen.width() / scale - progress::CARD_WIDTH - 22.;
+                        progress::xp_card(
+                            &p,
+                            left,
+                            base + 132.,
+                            h - 14. - (base + 132.),
+                            report,
+                            &m.settings.progress,
+                            m.xp_seconds,
+                            m.settings.accessibility.reduce_motion,
+                        );
+                    }
                     if p.primary_button(40., base + 322., bw, "Try again") {
                         return Some(Choice::TargetPractice);
                     }
@@ -3071,6 +3116,24 @@ fn paint_page_body(ui: &mut Ui, m: Menu<'_>) -> Option<Choice> {
                                 &format!("{name}, {time:.2} seconds{comparison}"),
                             );
                         }
+                    }
+                    if let Some(report) = m.award.filter(|r| r.course.is_some()) {
+                        let left = screen.width() / scale - progress::CARD_WIDTH - 22.;
+                        let top = if s.trial.splits.is_some() {
+                            base + 455.
+                        } else {
+                            base + 132.
+                        };
+                        progress::xp_card(
+                            &p,
+                            left,
+                            top,
+                            h - 10. - top,
+                            report,
+                            &m.settings.progress,
+                            m.xp_seconds,
+                            m.settings.accessibility.reduce_motion,
+                        );
                     }
                     if p.primary_button(40., base + 338., bw, "Enter the Cup programme") {
                         return Some(Choice::CupCard);
@@ -8693,6 +8756,9 @@ thread_local! {
         std::cell::RefCell::new(Default::default());
     /// This player's seat in the lobby, for a test of the Waiting page.
     static TEST_LOBBY_RIDER: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
+    /// The challenge chip a test shot shows: its text and age.
+    pub(crate) static TEST_CHALLENGE: std::cell::RefCell<Option<(String, f32)>> =
+        const { std::cell::RefCell::new(None) };
     /// The game's own notices for a test: crashed, the audio notice and its age.
     static TEST_SYSTEM: std::cell::RefCell<(bool, Option<String>, f32)> =
         const { std::cell::RefCell::new((false, None, 0.)) };
@@ -8908,6 +8974,7 @@ fn paint_page_with(
     let camera = TEST_CAMERA.with(std::cell::Cell::get);
     let (seat_pings, link_quality) = TEST_ROOM.with(|r| r.borrow().clone());
     let system = TEST_SYSTEM.with(|s| s.borrow().clone());
+    let challenge = TEST_CHALLENGE.with(|c| c.borrow().clone());
     let (removable, held, room_news, rejoin) = TEST_HOSTING.with(|r| r.borrow().clone());
     let mut choice = None;
     let output = ctx.run_ui(
@@ -8999,6 +9066,7 @@ fn paint_page_with(
                     system: SystemNotices {
                         crashed: system.0,
                         audio: system.1.as_deref().map(|text| (text, system.2)),
+                        challenge: challenge.as_ref().map(|(text, age)| (text.as_str(), *age)),
                     },
                     removable: &removable,
                     held: &held,

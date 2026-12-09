@@ -110,6 +110,8 @@ pub(super) struct Frame<'a> {
     /// Settings › Gameplay: show the chip (and chime) while riding.
     pub in_play: bool,
     pub large_hud: bool,
+    /// Accessibility: no fades.
+    pub reduce_motion: bool,
     /// The game's own notices: the last session crashed, sound moved.
     pub system: SystemNotices<'a>,
 }
@@ -122,6 +124,9 @@ pub struct SystemNotices<'a> {
     pub crashed: bool,
     /// "Audio moved to …", and how many seconds it has shown.
     pub audio: Option<(&'a str, f32)>,
+    /// While riding: a weekly challenge that just moved ("Take Revenge twice
+    /// · 1 / 2"), and how many seconds it has shown.
+    pub challenge: Option<(&'a str, f32)>,
 }
 
 /// How long the quiet audio notice shows; it fades over its last second.
@@ -129,8 +134,10 @@ pub const AUDIO_SECONDS: f32 = 4.;
 
 /// Draw the notification layer over whatever page `f.page` drew.
 pub(super) fn layer(ui: &mut Ui, f: Frame<'_>) -> Option<Choice> {
-    ui.ctx()
-        .data_mut(|d| d.insert_temp::<Option<Rect>>(chip_id(), None));
+    ui.ctx().data_mut(|d| {
+        d.insert_temp::<Option<Rect>>(chip_id(), None);
+        d.insert_temp::<Option<Rect>>(challenge_chip_id(), None);
+    });
     let all = items(f.account);
     let screen = ui.max_rect();
     let scale = interface_scale(screen.size(), f.page == Page::Play && f.large_hud);
@@ -146,10 +153,106 @@ pub(super) fn layer(ui: &mut Ui, f: Frame<'_>) -> Option<Choice> {
     } else {
         item_layer(&mut p, screen, &f, &all)
     };
+    if let Some((text, age)) = f
+        .system
+        .challenge
+        .filter(|_| f.in_play && f.page == Page::Play)
+    {
+        challenge_chip(&mut p, screen, text, age, f.reduce_motion);
+    }
     if let Some((text, age)) = f.system.audio {
         quiet_chip(&mut p, screen, f.page, text, age);
     }
     chosen
+}
+
+/// Where the challenge chip was drawn this frame.
+fn challenge_chip_id() -> egui::Id {
+    egui::Id::new("challenge chip")
+}
+#[cfg(test)]
+pub(super) fn challenge_chip_rect(ctx: &egui::Context) -> Option<Rect> {
+    ctx.data(|d| d.get_temp::<Option<Rect>>(challenge_chip_id()).flatten())
+}
+
+/// Move `rect` down past anything in `avoid` it would touch.
+fn step_clear(mut rect: Rect, avoid: &[Rect], scale: f32) -> Rect {
+    for _ in 0..8 {
+        let margin = rect.expand(6. * scale);
+        let Some(below) = avoid
+            .iter()
+            .filter(|r| r.intersects(margin))
+            .map(|r| r.bottom())
+            .reduce(f32::max)
+        else {
+            break;
+        };
+        rect = rect.translate(vec2(0., below + 8. * scale - rect.top()));
+    }
+    rect
+}
+
+/// A weekly challenge that moved while riding: top centre, below an invite
+/// chip and clear of the HUD panels, for its three seconds. It fades out
+/// over the last half second unless motion is reduced.
+fn challenge_chip(p: &mut Panel<'_>, screen: Rect, text: &str, age: f32, reduce_motion: bool) {
+    let total = crate::challenge_live::CHIP_SECONDS;
+    if age.is_nan() || !(0. ..total).contains(&age) {
+        return;
+    }
+    let fade = if reduce_motion {
+        1.
+    } else {
+        ((total - age) / 0.5).clamp(0., 1.)
+    };
+    let scale = p.scale;
+    let painter = p.ui.painter().clone();
+    let galley = painter.layout_no_wrap(
+        text.to_owned(),
+        FontId::proportional(16. * scale),
+        PAPER.gamma_multiply(fade),
+    );
+    let size = vec2(galley.size().x + 44. * scale, 30. * scale);
+    let rect = Rect::from_center_size(
+        pos2(screen.center().x, screen.top() + 12. * scale + size.y * 0.5),
+        size,
+    );
+    let mut avoid: Vec<Rect> =
+        p.ui.ctx()
+            .data(|d| d.get_temp::<HudPlates>(HudLoad::plates()))
+            .map(|plates| plates.panels)
+            .unwrap_or_default();
+    avoid.extend(
+        p.ui.ctx()
+            .data(|d| d.get_temp::<Option<Rect>>(chip_id()).flatten()),
+    );
+    let rect = step_clear(rect, &avoid, scale);
+    painter.rect_filled(
+        rect,
+        4. * scale,
+        Color32::from_rgba_unmultiplied(20, 30, 35, 220).gamma_multiply(fade),
+    );
+    // The challenge mark: a mint tab on the left.
+    painter.rect_filled(
+        Rect::from_min_size(rect.min, vec2(6. * scale, rect.height())),
+        2. * scale,
+        MINT.gamma_multiply(fade),
+    );
+    painter.galley(
+        pos2(
+            rect.left() + 22. * scale,
+            rect.center().y - galley.size().y * 0.5,
+        ),
+        galley,
+        PAPER,
+    );
+    p.ui.ctx()
+        .data_mut(|d| d.insert_temp::<Option<Rect>>(challenge_chip_id(), Some(rect)));
+    p.announce(
+        rect,
+        egui::Id::new("challenge notice"),
+        &format!("Weekly challenge: {text}"),
+    );
 }
 
 /// The pages that show notices as cards, bottom right.
@@ -167,6 +270,7 @@ fn card_page(page: Page) -> bool {
             | Page::SkirmishSelect
             | Page::HostSelect
             | Page::Garage
+            | Page::ServiceRecord
             | Page::Controls
             | Page::Contacts
             | Page::Relays
@@ -200,6 +304,7 @@ fn item_layer(p: &mut Panel<'_>, screen: Rect, f: &Frame<'_>, all: &[Item<'_>]) 
         | Page::SkirmishSelect
         | Page::HostSelect
         | Page::Garage
+        | Page::ServiceRecord
         | Page::Controls
         | Page::Contacts
         | Page::Relays
@@ -256,6 +361,10 @@ fn quiet_chip(p: &mut Panel<'_>, screen: Rect, page: Page, text: &str, age: f32)
     avoid.extend(
         p.ui.ctx()
             .data(|d| d.get_temp::<Option<Rect>>(chip_id()).flatten()),
+    );
+    avoid.extend(
+        p.ui.ctx()
+            .data(|d| d.get_temp::<Option<Rect>>(challenge_chip_id()).flatten()),
     );
     for _ in 0..8 {
         let margin = rect.expand(6. * scale);

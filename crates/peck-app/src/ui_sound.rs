@@ -14,11 +14,10 @@ pub fn choice_cue(choice: Choice) -> Option<UiCue> {
         | TargetPractice | Gallery | GorgeRun | Narrows | RideCourse | DailyGorge | RetryCourse
         | StartGrid | Rematch => UiCue::Start,
         // Leaving or cancelling.
-        Back | Home | Resume | LeaveFieldGuide | LeaveTraining | LeaveTargetPractice
-        | CancelSceneLoad | CancelBinding | CancelBindingSwap | CancelSignIn | CancelPairing
-        | SkipFinale | TrainingSkip | SkipTrainingStep | Quit | RemoveRider(_) | BlockRider(_) => {
-            UiCue::Back
-        }
+        Back | Home | Resume | LeaveFieldGuide | LeaveServiceRecord | LeaveTraining
+        | LeaveTargetPractice | CancelSceneLoad | CancelBinding | CancelBindingSwap
+        | CancelSignIn | CancelPairing | SkipFinale | TrainingSkip | SkipTrainingStep | Quit
+        | RemoveRider(_) | BlockRider(_) => UiCue::Back,
         // Flipping an option or a transport control.
         Fullscreen | ReplayToggle | ReplaySpeed | ReplayCamera | ReplayPhoto | RideCamera
         | SteeringScheme | DriftBack | CourseLevel | CourseTwist | CoursePair
@@ -33,6 +32,7 @@ pub fn choice_cue(choice: Choice) -> Option<UiCue> {
         Opening
         | CupCard
         | FieldGuide
+        | ServiceRecord
         | SelectSkirmish
         | SelectHost
         | Replay
