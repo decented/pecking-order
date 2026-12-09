@@ -186,6 +186,12 @@ pub enum Choice {
     Browse,
     QuickJoin,
     Room(std::net::SocketAddr),
+    /// Back into the room whose link dropped, as the same rider.
+    Rejoin,
+    /// Hosting: remove this rider from the room.
+    RemoveRider(u64),
+    /// Hosting: remove this rider and turn them away for the room's life.
+    BlockRider(u64),
     Address,
     Settings,
     Back,
@@ -1491,6 +1497,14 @@ pub struct Menu<'a> {
     pub seat_pings: &'a SeatPings,
     /// A guest's own link to the host, for the connection glyph.
     pub link_quality: Option<LinkQuality>,
+    /// Hosting: the riders the host may remove (never its own players).
+    pub removable: &'a [u64],
+    /// Hosting: the seats held for riders whose link dropped.
+    pub held: &'a [u64],
+    /// Hosting: the latest news of the room's seats ("Sam Jones is back").
+    pub room_news: Option<&'a str>,
+    /// After the link to a room dropped: seconds left to Rejoin it.
+    pub rejoin: Option<u64>,
 }
 impl Menu<'_> {
     /// Rows that carry each rider's team: the live standings, or the replay roster.
@@ -2259,6 +2273,15 @@ fn paint_page_body(ui: &mut Ui, m: Menu<'_>) -> Option<Choice> {
                     if !practice && !m.target_practice {
                         combat_basics(&p, screen, m.settings, m.frame.map(|s| s.twists));
                     }
+                    if m.lan_role == Some(LanRole::Host) {
+                        if let Some(c) = room_riders_card(&mut p, screen, &m) {
+                            selected = Some(c);
+                        }
+                        if let Some(news) = m.room_news {
+                            let canvas = screen.width() / scale;
+                            room_news_plate(&p, canvas - 164., 80., news);
+                        }
+                    }
                     if let Some((address, invite)) = m.invite {
                         room_invite(&mut p, base + 551., bw, address, invite);
                     }
@@ -2550,10 +2573,29 @@ fn paint_page_body(ui: &mut Ui, m: Menu<'_>) -> Option<Choice> {
                     if let Some(c) = friends::friends_rooms(&mut p, screen, base, m.account) {
                         return Some(c);
                     }
+                    // The link to a room dropped: back to the same seat, for a minute.
+                    let list_top = if let Some(left) = m.rejoin {
+                        let line = format!("Link to the room lost · Rejoin within {left} s");
+                        p.announce(
+                            p.rect(40., base + 151., bw, 20.),
+                            egui::Id::new("rejoin offer"),
+                            // Said once, not every second of the countdown.
+                            "The link to the room was lost. Rejoin within a minute to keep your seat.",
+                        );
+                        p.text(40., base + 151., 16., &line, ORANGE, false);
+                        if p.primary_button(40., base + 176., bw, "Rejoin") {
+                            return Some(Choice::Rejoin);
+                        }
+                        p.ui.ctx()
+                            .request_repaint_after(std::time::Duration::from_millis(500));
+                        base + 229.
+                    } else {
+                        base + 151.
+                    };
                     if m.rooms.is_empty() {
                         p.text(
                             40.,
-                            base + 162.,
+                            list_top + 11.,
                             17.,
                             if m.searching {
                                 "Searching for local rooms…"
@@ -2564,7 +2606,7 @@ fn paint_page_body(ui: &mut Ui, m: Menu<'_>) -> Option<Choice> {
                             false,
                         );
                     } else {
-                        let rect = p.rect(40., base + 151., 357., 133.);
+                        let rect = p.rect(40., list_top, 357., base + 284. - list_top);
                         let mut list = p.ui.new_child(egui::UiBuilder::new().max_rect(rect));
                         let mut chosen = None;
                         egui::ScrollArea::vertical().max_height(rect.height()).show(
@@ -2646,8 +2688,17 @@ fn paint_page_body(ui: &mut Ui, m: Menu<'_>) -> Option<Choice> {
                                 return Some(c);
                             }
                         } else {
-                            let bottom =
-                                room_roster(&p, screen, base, &lobby.riders, m.lobby_rider);
+                            let (bottom, removed) = room_roster(
+                                &mut p,
+                                screen,
+                                base,
+                                &lobby.riders,
+                                m.lobby_rider,
+                                if hosting { m.removable } else { &[] },
+                            );
+                            if removed.is_some() {
+                                return removed;
+                            }
                             let left = screen.width() / p.scale - 304.;
                             let room = h - 14. - (bottom + 10.);
                             if let (_, Some(c)) =
@@ -2759,6 +2810,8 @@ fn paint_page_body(ui: &mut Ui, m: Menu<'_>) -> Option<Choice> {
                         .filter(|_| hosting && m.account.picker)
                     {
                         p.text(40., base + 545., 14., notice, ORANGE, false);
+                    } else if let Some(news) = m.room_news.filter(|_| hosting) {
+                        room_news_plate(&p, 40. + bw / 2., base + 553., news);
                     } else if hosting {
                         let line = if m.settings.lan_online {
                             "Passes work in this room from anywhere."
@@ -3400,13 +3453,142 @@ fn lobby_rules(lobby: &peck_session::LobbyStatus) -> String {
     }
 }
 
+/// A host's "Remove" and "Remove and block" for one rider's row, at (`x`,
+/// `y`). Each takes a second press within three seconds, as the Friends
+/// page's rows do; a screen reader hears "Remove Sam Jones".
+fn remove_actions(p: &mut Panel<'_>, x: f32, y: f32, id: u64, name: &str) -> Option<Choice> {
+    let now = p.ui.input(|i| i.time);
+    let mut chosen = None;
+    for (dx, w, label, said, block) in [
+        (0., 62., "Remove", "Remove", false),
+        (66., 54., "Block", "Remove and block", true),
+    ] {
+        let key = egui::Id::new(("remove rider", id, block));
+        let armed =
+            p.ui.data(|d| d.get_temp::<f64>(key))
+                .is_some_and(|at| now - at < CONFIRM_SECONDS)
+                || test_remove_armed(id, block);
+        if armed {
+            p.ui.request_repaint_after(std::time::Duration::from_millis(250));
+        }
+        let (shown, said) = if armed {
+            ("Again", format!("Again: {said} {name}"))
+        } else {
+            (label, format!("{said} {name}"))
+        };
+        let mut face = egui::RichText::new(shown).size(13. * p.scale);
+        if armed {
+            face = face.color(INK);
+        }
+        let mut button = egui::Button::new(face);
+        if armed {
+            button = button.fill(ORANGE);
+        }
+        let response = p.ui.put(p.rect(x + dx, y, w, 21.), button);
+        accessible_name(response.clone(), &said);
+        let pressed = response.clicked();
+        if pressed && armed {
+            p.ui.data_mut(|d| d.remove::<f64>(key));
+            chosen = Some(if block {
+                Choice::BlockRider(id)
+            } else {
+                Choice::RemoveRider(id)
+            });
+        } else if pressed {
+            p.ui.data_mut(|d| d.insert_temp(key, now));
+        }
+    }
+    chosen
+}
+
+/// A capture test's Remove (or Block) already pressed once.
+#[cfg(not(test))]
+fn test_remove_armed(_: u64, _: bool) -> bool {
+    false
+}
+#[cfg(test)]
+fn test_remove_armed(id: u64, block: bool) -> bool {
+    TEST_REMOVE_ARMED.with(std::cell::Cell::get) == Some((id, block))
+}
+
+/// The news of a hosted room's seats ("Sam Jones is back"), on a plate
+/// centred at (`x`, `y`), read out as it changes.
+fn room_news_plate(p: &Panel<'_>, x: f32, y: f32, news: &str) {
+    let painter = p.ui.painter();
+    let label = painter.layout_no_wrap(news.to_owned(), FontId::proportional(15. * p.scale), PAPER);
+    let bounds = Rect::from_center_size(p.xy(x, y), label.size());
+    let plate = bounds.expand2(vec2(10., 4.) * p.scale);
+    painter.rect_filled(plate, 3., INK);
+    painter.rect_filled(
+        Rect::from_min_size(plate.min, vec2(3. * p.scale, plate.height())),
+        0.,
+        ORANGE,
+    );
+    painter.galley(bounds.min, label, PAPER);
+    p.announce(plate, egui::Id::new(("room news", news)), news);
+}
+
+/// The riders in a hosted match, on the Pause page, each with Remove and
+/// Block: the Tab board's rows, where the pointer is free to press them.
+fn room_riders_card(p: &mut Panel<'_>, screen: Rect, m: &Menu<'_>) -> Option<Choice> {
+    let rows: Vec<(u64, String)> = m
+        .removable
+        .iter()
+        .map(|&id| {
+            let name = match m.scores.iter().find(|e| e.id == id) {
+                Some(entry) => race_name(m.scores, id, usize::from(entry.rider)).into_owned(),
+                None => roster::name(id).unwrap_or_else(|| format!("Rider {id}")),
+            };
+            (id, name)
+        })
+        .collect();
+    if rows.is_empty() {
+        return None;
+    }
+    let canvas = screen.width() / p.scale;
+    let left = canvas - 304.;
+    let top = 100.;
+    // Above the combat basics card.
+    let room = (screen.height() / p.scale - 272. - top - 50.).max(23.);
+    let shown = rows.len().min((room / 23.) as usize).max(1);
+    let height = 50. + shown as f32 * 23.;
+    p.ui.painter()
+        .rect_filled(p.rect(left, top, 280., height), 3., INK);
+    p.text(left + 15., top + 9., 21., "RIDERS IN THE ROOM", MINT, true);
+    let mut chosen = None;
+    for (row, (id, name)) in rows.iter().take(shown).enumerate() {
+        let y = top + 42. + row as f32 * 23.;
+        let held = m.held.contains(id);
+        let note = if held { "  · dropped" } else { "" };
+        p.accessible_label(
+            p.rect(left + 15., y, 126., 23.),
+            egui::Id::new(("room rider", *id)),
+            &format!("{name}{}", if held { ", dropped, seat held" } else { "" }),
+        );
+        p.fit_text(
+            left + 15.,
+            y + 2.,
+            15.,
+            (name, note),
+            if held { ORANGE } else { PAPER },
+            false,
+            126.,
+        );
+        if let Some(c) = remove_actions(p, left + 145., y, *id, name) {
+            chosen = Some(c);
+        }
+    }
+    chosen
+}
+
 fn room_roster(
-    p: &Panel<'_>,
+    p: &mut Panel<'_>,
     screen: Rect,
     base: f32,
     riders: &[peck_session::LobbyRider],
     local: Option<u64>,
-) -> f32 {
+    removable: &[u64],
+) -> (f32, Option<Choice>) {
     let left = screen.width() / p.scale - 304.;
     let shown = riders.len().min(16);
     let extra = usize::from(riders.len() > shown);
@@ -3414,6 +3596,7 @@ fn room_roster(
     p.ui.painter()
         .rect_filled(p.rect(left, base + 146., 280., height), 3., INK);
     p.text(left + 15., base + 155., 21., "ROOM ROSTER", MINT, true);
+    let mut chosen = None;
     for (row, entry) in riders.iter().take(shown).enumerate() {
         let id = entry.id;
         let y = base + 188. + row as f32 * 23.;
@@ -3429,19 +3612,32 @@ fn room_roster(
             Some(name) => format!("{} · {rider}", crate::account::clean(&name)),
             None => rider,
         };
+        // The host may remove any guest (never its own players).
+        let actions = !you && removable.contains(&id);
         p.accessible_label(
-            p.rect(left + 15., y, 249., 23.),
+            p.rect(left + 15., y, if actions { 126. } else { 249. }, 23.),
             egui::Id::new(("lobby rider", id)),
             &format!("{rider}{}", if you { ", you" } else { "" }),
         );
-        p.text(
-            left + 15.,
-            y,
-            16.,
-            &rider,
-            if you { MINT } else { PAPER },
-            false,
-        );
+        if actions {
+            p.fit_text(left + 15., y, 16., (&rider, ""), PAPER, false, 126.);
+            // The person's name alone for the buttons: "Remove Sam Jones".
+            let name = roster::name(id)
+                .map(|n| crate::account::clean(&n))
+                .unwrap_or_else(|| character_label(id, character, shared).into_owned());
+            if let Some(c) = remove_actions(p, left + 145., y + 1., id, &name) {
+                chosen = Some(c);
+            }
+        } else {
+            p.text(
+                left + 15.,
+                y,
+                16.,
+                &rider,
+                if you { MINT } else { PAPER },
+                false,
+            );
+        }
         if you {
             p.text(left + 210., y, 16., "You", MINT, true);
         }
@@ -3456,7 +3652,7 @@ fn room_roster(
             false,
         );
     }
-    base + 146. + height
+    (base + 146. + height, chosen)
 }
 
 /// An internet room's code, large, with how many relays carry it.
@@ -8303,7 +8499,16 @@ thread_local! {
         std::cell::RefCell::new(Default::default());
     /// This player's seat in the lobby, for a test of the Waiting page.
     static TEST_LOBBY_RIDER: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
+    /// Hosting: the riders the host may remove, the held seats and the
+    /// room's news; and a guest's Rejoin offer (seconds left).
+    static TEST_HOSTING: std::cell::RefCell<TestHosting> =
+        std::cell::RefCell::new(Default::default());
+    /// A rider's Remove (false) or Block (true) pressed once, awaiting the second.
+    static TEST_REMOVE_ARMED: std::cell::Cell<Option<(u64, bool)>> =
+        const { std::cell::Cell::new(None) };
 }
+#[cfg(test)]
+type TestHosting = (Vec<u64>, Vec<u64>, Option<String>, Option<u64>);
 
 /// Render pages offscreen at each size and save them as PNG files.
 #[cfg(test)]
@@ -8471,6 +8676,7 @@ fn paint_page_with(
         (String::new(), String::new(), String::new(), String::new());
     let camera = TEST_CAMERA.with(std::cell::Cell::get);
     let (seat_pings, link_quality) = TEST_ROOM.with(|r| r.borrow().clone());
+    let (removable, held, room_news, rejoin) = TEST_HOSTING.with(|r| r.borrow().clone());
     ctx.run_ui(
         egui::RawInput {
             screen_rect: Some(screen),
@@ -8556,6 +8762,10 @@ fn paint_page_with(
                     bunker_input: &mut bunker_input,
                     seat_pings: &seat_pings,
                     link_quality,
+                    removable: &removable,
+                    held: &held,
+                    room_news: room_news.as_deref(),
+                    rejoin,
                 },
             );
         },

@@ -1810,9 +1810,8 @@ mod tests {
         let mut told = None;
         until("the guest is told", || {
             host.poll().unwrap();
-            match clients[1].poll() {
-                Err(e) => told = Some(e.to_string()),
-                Ok(()) => {}
+            if let Err(e) = clients[1].poll() {
+                told = Some(e.to_string());
             }
             told.is_some()
         });

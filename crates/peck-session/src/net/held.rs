@@ -367,6 +367,13 @@ impl Host {
 mod tests {
     use super::*;
 
+    /// Held seats, rejoin and removal ride on the messages 0.9.55–0.9.58
+    /// already speak: the rules version stays where they play.
+    #[test]
+    fn the_rules_version_stays_where_released_builds_play() {
+        assert_eq!(VERSION, 60);
+    }
+
     #[test]
     fn a_held_seat_is_fed_neutral_inputs_past_everything_queued() {
         let mut h = HeldSeat {

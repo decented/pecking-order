@@ -1,4 +1,4 @@
-use peck_session::{HZ, Host, InviteId, PeerPersona, Result, Rules};
+use peck_session::{HZ, Host, InviteId, PeerPersona, Result, Rules, SeatEvent};
 use std::collections::BTreeMap;
 use std::{
     net::{Ipv4Addr, SocketAddr},
@@ -35,6 +35,10 @@ enum Update {
     AddedYou(String),
     /// The pass that let each seated rider in, by rider id.
     Admitted(BTreeMap<u64, InviteId>),
+    /// Riders joined, dropped (seat held), back, left or removed.
+    Seats(Vec<SeatEvent>),
+    /// The seats held now for riders whose link dropped.
+    Held(Vec<u64>),
 }
 
 /// What the window asks of the authority thread.
@@ -48,6 +52,8 @@ enum Command {
     KeepPass(u64, [u8; 32]),
     /// The window's own client sits in this seat.
     OwnSeat(u64),
+    /// Remove this rider from the room; `true` blocks them too.
+    Remove(u64, bool),
 }
 
 pub struct DesktopHost {
@@ -71,6 +77,10 @@ pub struct DesktopHost {
     pub admitted: BTreeMap<u64, InviteId>,
     /// The seat of the window's own client, once told to the room.
     own_seat: Option<u64>,
+    /// Seat news not yet shown, oldest first.
+    pub seat_events: Vec<SeatEvent>,
+    /// Seats held for riders whose link dropped.
+    pub held: Vec<u64>,
 }
 
 impl DesktopHost {
@@ -143,6 +153,8 @@ impl DesktopHost {
             added_you: Vec::new(),
             admitted: BTreeMap::new(),
             own_seat: None,
+            seat_events: Vec::new(),
+            held: Vec::new(),
         })
     }
 
@@ -191,6 +203,17 @@ impl DesktopHost {
         }
     }
 
+    /// Remove rider `id` from the room ("The host removed you from this
+    /// room."); with `block`, turn them away for the room's life. Never the
+    /// window's own seat.
+    pub fn remove(&self, id: u64, block: bool) {
+        if self.own_seat != Some(id)
+            && let Some(start) = &self.start
+        {
+            let _ = start.try_send(Command::Remove(id, block));
+        }
+    }
+
     /// Pass this player's "I have added you" to the seated rider whose
     /// runtime key is `to`.
     pub fn send_added_you(&self, to: [u8; 32], statement: String) {
@@ -217,6 +240,12 @@ impl DesktopHost {
                     }
                 }
                 Ok(Update::Admitted(admitted)) => self.admitted = admitted,
+                Ok(Update::Seats(events)) => {
+                    self.seat_events.extend(events);
+                    let excess = self.seat_events.len().saturating_sub(64);
+                    self.seat_events.drain(..excess);
+                }
+                Ok(Update::Held(held)) => self.held = held,
                 Err(mpsc::TryRecvError::Empty) => return Ok(()),
                 Err(mpsc::TryRecvError::Disconnected) => return Err("The LAN host stopped.".into()),
             }
@@ -250,10 +279,19 @@ fn drive(
     let mut relays_checked = Instant::now();
     let mut recording_failed = host.runner.recording_error().is_some();
     let mut personas = BTreeMap::new();
+    let mut held_seats: Vec<u64> = Vec::new();
     loop {
         match commands.recv_timeout(next.saturating_duration_since(Instant::now())) {
             Ok(Command::StartGrid) => host.start_grid(),
             Ok(Command::OwnSeat(id)) => host.set_own_seat(id),
+            Ok(Command::Remove(id, block)) => {
+                if host.remove(id, block) {
+                    eprintln!(
+                        "room: removed rider {id}{}",
+                        if block { " and blocked them" } else { "" }
+                    );
+                }
+            }
             Ok(Command::AddedYou(to, statement)) => {
                 host.send_added_you(to, &statement);
             }
@@ -273,6 +311,15 @@ fn drive(
             Err(mpsc::RecvTimeoutError::Timeout) => {
                 host.poll()?;
                 host.notices.clear();
+                let events = host.take_seat_events();
+                if !events.is_empty() {
+                    let _ = updates.send(Update::Seats(events));
+                }
+                let now_held: Vec<u64> = host.held_seats().into_iter().map(|(id, _)| id).collect();
+                if now_held != held_seats {
+                    held_seats.clone_from(&now_held);
+                    let _ = updates.send(Update::Held(now_held));
+                }
                 if !announced && let Some(address) = host.handle.local_addr() {
                     announced = true;
                     let _ = updates.send(Update::Ready(Address {

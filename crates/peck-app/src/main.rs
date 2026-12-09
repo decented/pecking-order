@@ -34,6 +34,7 @@ mod practice_pace;
 mod presence;
 mod profile;
 mod progression;
+mod rejoin;
 mod relays;
 mod rider_cues;
 mod rival_marker;
@@ -352,6 +353,12 @@ struct GameApp {
     guests: Vec<guest::Guest>,
     /// How this window reached its LAN room, so extra players can follow.
     lan_door: Option<guest::Door>,
+    /// The room this window last joined as a guest, and the key it used.
+    last_room: Option<rejoin::LastRoom>,
+    /// After the link to it dropped: the Join page's Rejoin, for a minute.
+    rejoin: Option<rejoin::Rejoin>,
+    /// Hosting: the latest news of the room's seats, and when it came.
+    room_news: Option<(String, Instant)>,
     circuit_map: ui::CircuitMapView,
     prior_course_best: ui::CourseBest,
     /// The ghost of your best run on the course you're riding.
@@ -540,6 +547,9 @@ impl GameApp {
             rumble: Default::default(),
             guests: Vec::new(),
             lan_door: None,
+            last_room: None,
+            rejoin: None,
+            room_news: None,
             circuit_map: Default::default(),
             prior_course_best: Default::default(),
             ghosts: Default::default(),
@@ -1173,6 +1183,10 @@ impl GameApp {
                 self.invite_picker = false;
                 self.played_recorded = false;
                 self.social.new_room();
+                // Hosting: no room of someone else's to go back to.
+                self.last_room = None;
+                self.rejoin = None;
+                self.room_news = None;
                 let host = DesktopHost::open_as(
                     &data_dir(),
                     Rules {
@@ -1204,6 +1218,13 @@ impl GameApp {
                     host.start_grid();
                 }
             }
+            Choice::RemoveRider(id) | Choice::BlockRider(id) => {
+                if let Some(Link::Lan { host: Some(h), .. }) = &self.link
+                    && !self.own_seats().contains(&id)
+                {
+                    h.remove(id, matches!(opt, Choice::BlockRider(_)));
+                }
+            }
             Choice::Browse | Choice::QuickJoin => {
                 self.set_page(Page::Join);
                 self.link = None;
@@ -1212,28 +1233,45 @@ impl GameApp {
                 self.reset();
             }
             Choice::Room(addr) => {
-                let client = match &self.link {
-                    Some(Link::Search(search)) => search.join(addr),
-                    // A friend's room on this network, from the Friends page:
-                    // as heard by the presence look.
-                    _ => self
-                        .social
-                        .presence
-                        .lan_rooms()
-                        .into_iter()
-                        .find(|(_, r)| r.addr == addr && r.player_count < r.max_players)
-                        .map(|(_, r)| {
-                            let me = self.account.identity_for_play();
-                            peck_session::Client::dial_as(
-                                &data_dir(),
-                                r.addr,
-                                &r.token,
-                                me.as_ref(),
-                            )
-                        }),
-                }
-                .ok_or("That room is full or has left the network")?
-                .with_character(self.character());
+                let (client, last) =
+                    match &self.link {
+                        Some(Link::Search(search)) => (
+                            search.join(addr),
+                            search.rooms.iter().find(|r| r.addr == addr).map(|r| {
+                                rejoin::LastRoom {
+                                    door: rejoin::Door::Dial(r.addr, r.token.clone()),
+                                    identity: Some(search.identity().clone()),
+                                }
+                            }),
+                        ),
+                        // A friend's room on this network, from the Friends page:
+                        // as heard by the presence look.
+                        _ => self
+                            .social
+                            .presence
+                            .lan_rooms()
+                            .into_iter()
+                            .find(|(_, r)| r.addr == addr && r.player_count < r.max_players)
+                            .map(|(_, r)| {
+                                let me = self.play_identity();
+                                let client = peck_session::Client::dial_as(
+                                    &data_dir(),
+                                    r.addr,
+                                    &r.token,
+                                    Some(&me),
+                                );
+                                let last = rejoin::LastRoom {
+                                    door: rejoin::Door::Dial(r.addr, r.token.clone()),
+                                    identity: Some(me),
+                                };
+                                (Some(client), Some(last))
+                            })
+                            .unwrap_or((None, None)),
+                    };
+                let client = client
+                    .ok_or("That room is full or has left the network")?
+                    .with_character(self.character());
+                self.last_room = last;
                 if !matches!(self.link, Some(Link::Search(_))) {
                     self.played_recorded = false;
                     self.social.new_room();
@@ -1262,37 +1300,46 @@ impl GameApp {
                     return self.choose(Choice::Account);
                 }
                 let code = peck_session::room_code(&self.address).unwrap_or_default();
-                self.lan_door = Some(guest::Door::Code(code.clone()));
-                self.played_recorded = false;
-                self.social.new_room();
-                let me = self.account.identity_for_play();
-                self.link = Some(Link::Lan {
-                    host: None,
-                    client: Some(
-                        Client::code_as(&data_dir(), &code, me.as_ref())
-                            .with_character(self.character()),
-                    ),
-                });
-                self.mode = opt;
-                self.reset();
-                self.set_page(Page::Waiting);
+                let me = self.play_identity();
+                self.join_room(rejoin::Door::Code(code), me, opt);
             }
             Choice::Address => {
                 let (addr, token) = parse_invitation(&self.address)?;
-                self.lan_door = Some(guest::Door::Dial(addr, token.to_owned()));
-                self.played_recorded = false;
-                self.social.new_room();
-                let me = self.account.identity_for_play();
-                self.link = Some(Link::Lan {
-                    host: None,
-                    client: Some(
-                        Client::dial_as(&data_dir(), addr, token, me.as_ref())
-                            .with_character(self.character()),
-                    ),
-                });
-                self.mode = opt;
-                self.reset();
-                self.set_page(Page::Waiting);
+                let door = rejoin::Door::Dial(addr, token.to_owned());
+                let me = self.play_identity();
+                self.join_room(door, me, opt);
+            }
+            Choice::Rejoin => {
+                let now = Instant::now();
+                let Some(room) = self
+                    .rejoin
+                    .as_ref()
+                    .filter(|r| r.seconds_left(now).is_some())
+                    .map(|r| r.room.clone())
+                else {
+                    self.rejoin = None;
+                    return Err("Too late to rejoin. Join the room again from here.".into());
+                };
+                match (room.door, room.identity) {
+                    (rejoin::Door::Keep(host_key, secret), _) => {
+                        self.join_keep(host_key, secret)?;
+                    }
+                    (rejoin::Door::Code(_), _) if !self.account.online_allowed() => {
+                        self.status = "Sign in with My Signet to join an internet room.".into();
+                        return self.choose(Choice::Account);
+                    }
+                    (door, identity) => {
+                        // The same key as before: signed in, with a fresh
+                        // persona note if there is one.
+                        let now = self.account.identity_for_play();
+                        let me = match (identity, now) {
+                            (Some(old), Some(now)) if old.pubkey() == now.pubkey() => now,
+                            (Some(old), _) => old,
+                            (None, _) => self.play_identity(),
+                        };
+                        self.join_room(door, me, Choice::Address);
+                    }
+                }
             }
             Choice::Replay => {
                 self.from_cup = self.mode == Choice::Heat && self.page == Page::Results;
@@ -2546,6 +2593,44 @@ impl GameApp {
             Page::Friends | Page::FriendLink | Page::PlayedWith | Page::Keeps | Page::Passes
         )
     }
+    /// The key to join a room with: the signed-in player's, else a new
+    /// throwaway one (kept for a Rejoin, never written down).
+    fn play_identity(&self) -> Identity {
+        self.account
+            .identity_for_play()
+            .unwrap_or_else(Identity::ephemeral)
+    }
+    /// Join a room as a guest through `door` (a LAN invite or an internet
+    /// room's code), as `me`, remembering both so the Join page can offer
+    /// Rejoin if the link drops.
+    fn join_room(&mut self, door: rejoin::Door, me: Identity, mode: Choice) {
+        let client = match &door {
+            rejoin::Door::Dial(addr, token) => {
+                self.lan_door = Some(guest::Door::Dial(*addr, token.clone()));
+                Client::dial_as(&data_dir(), *addr, token, Some(&me))
+            }
+            rejoin::Door::Code(code) => {
+                self.lan_door = Some(guest::Door::Code(code.clone()));
+                Client::code_as(&data_dir(), code, Some(&me))
+            }
+            // A Keep is joined by its own search ([`Self::join_keep`]).
+            rejoin::Door::Keep(..) => return,
+        }
+        .with_character(self.character());
+        self.played_recorded = false;
+        self.social.new_room();
+        self.last_room = Some(rejoin::LastRoom {
+            door,
+            identity: Some(me),
+        });
+        self.link = Some(Link::Lan {
+            host: None,
+            client: Some(client),
+        });
+        self.mode = mode;
+        self.reset();
+        self.set_page(Page::Waiting);
+    }
     /// Join a Keep with a pass, as this install's own key (signed in or not):
     /// a pass belongs to the first player who uses it. The Keep's room is
     /// looked for on this network first, then (when this player may go
@@ -2554,6 +2639,10 @@ impl GameApp {
         eprintln!("keeps: joining {}", keeps::describe(&host_key));
         // Split-screen players can't follow: a pass is for one player.
         self.lan_door = None;
+        self.last_room = Some(rejoin::LastRoom {
+            door: rejoin::Door::Keep(host_key, secret),
+            identity: None,
+        });
         self.played_recorded = false;
         self.social.new_room();
         self.social.joining = Some((host_key, secret));
@@ -2855,6 +2944,75 @@ impl GameApp {
             }
         }
     }
+    /// The seats of this window's own players: its own client and its
+    /// split-screen guests.
+    fn own_seats(&self) -> Vec<u64> {
+        let own = match &self.link {
+            Some(Link::Lan {
+                client: Some(c), ..
+            }) => c.id,
+            _ => None,
+        };
+        own.into_iter()
+            .chain(
+                self.guests
+                    .iter()
+                    .filter_map(|g| g.client().and_then(|c| c.id)),
+            )
+            .collect()
+    }
+    /// Hosting: the riders the host may remove (every guest's seat, held
+    /// ones too; never this window's own players).
+    fn removable_riders(&self) -> Vec<u64> {
+        let Some(Link::Lan { host: Some(h), .. }) = &self.link else {
+            return Vec::new();
+        };
+        let own = self.own_seats();
+        h.personas
+            .keys()
+            .copied()
+            .filter(|id| !own.contains(id))
+            .collect()
+    }
+    /// A rider as the host's notices name them: the person, when their My
+    /// Signet note checks out, else their character.
+    fn seat_name(&mut self, event: &SeatEvent) -> String {
+        let checked = event.persona.as_ref().and_then(|p| {
+            account::roster_names(
+                &mut self.account,
+                &std::collections::BTreeMap::from([(event.id, p.clone())]),
+            )
+            .remove(&event.id)
+        });
+        checked
+            .or_else(|| self.roster_names.get(&event.id).cloned())
+            .map(|n| account::clean(&n))
+            .filter(|n| !n.is_empty())
+            .unwrap_or_else(|| {
+                let character = usize::from(event.character).min(garage::COUNCIL.len() - 1);
+                garage::COUNCIL[character].name.clone()
+            })
+    }
+    /// Hosting: the room's seat news as a notice, by the riders' names.
+    fn seat_news(&mut self, events: Vec<SeatEvent>) {
+        if !matches!(self.link, Some(Link::Lan { host: Some(_), .. })) {
+            self.room_news = None;
+            return;
+        }
+        let own = self.own_seats();
+        for event in events.iter().filter(|e| !own.contains(&e.id)) {
+            let name = self.seat_name(event);
+            let line = rejoin::seat_notice(&name, event.change, SEAT_HOLD);
+            self.room_news = Some((line, Instant::now()));
+        }
+        if self
+            .room_news
+            .as_ref()
+            .is_some_and(|(_, at)| at.elapsed() >= rejoin::NEWS_FOR)
+        {
+            self.room_news = None;
+        }
+    }
     /// A match started: the signed-in riders in it go in the played-with book.
     fn record_played_with(&mut self) {
         if self.played_recorded || !self.account.signed_in() {
@@ -2963,6 +3121,14 @@ impl GameApp {
             if self.mode == Choice::QuickJoin {
                 if let Some((addr, client)) = b.poll_room() {
                     self.lan_door = Some(guest::Door::Room(addr));
+                    self.last_room =
+                        b.rooms
+                            .iter()
+                            .find(|r| r.addr == addr)
+                            .map(|r| rejoin::LastRoom {
+                                door: rejoin::Door::Dial(r.addr, r.token.clone()),
+                                identity: Some(b.identity().clone()),
+                            });
                     join = Some(client.with_character(self.character()));
                 }
             } else {
@@ -2979,9 +3145,11 @@ impl GameApp {
         let character = self.character();
         let mut back_to_lobby = false;
         let mut match_ended = false;
+        let mut seat_news = Vec::new();
         if let Some(Link::Lan { host, client }) = &mut self.link {
             if let Some(h) = host {
                 h.poll()?;
+                seat_news.append(&mut h.seat_events);
                 if let Some(address) = &h.address {
                     if self.page == Page::Waiting {
                         // An internet room's code arrives after its LAN address.
@@ -3034,6 +3202,15 @@ impl GameApp {
                             return Err(keeps::failure_text(&error.to_string()).into());
                         }
                     } else if c.view.finished.is_none() {
+                        // The link dropped mid-match: the host holds the seat
+                        // a while for the same key, so offer to go back.
+                        if host.is_none()
+                            && c.link_lost
+                            && c.id.is_some()
+                            && let Some(room) = self.last_room.clone()
+                        {
+                            self.rejoin = Some(rejoin::Rejoin::new(room, Instant::now()));
+                        }
                         return Err(error);
                     } else {
                         // The results stay up; the room is gone.
@@ -3054,6 +3231,10 @@ impl GameApp {
                     }
                 }
                 self.status = c.status.clone();
+                if host.is_none() && c.id.is_some() {
+                    // Seated again: no Rejoin to offer.
+                    self.rejoin = None;
+                }
                 c.view.elapse(dt);
                 self.finale
                     .recorder
@@ -3071,6 +3252,7 @@ impl GameApp {
         }
         self.account.poll();
         self.check_roster();
+        self.seat_news(seat_news);
         self.exchange_added_you();
         self.save_keep();
         self.save_keep_passes();
@@ -3870,6 +4052,22 @@ impl GameApp {
             chase_frame = Some(shot);
         }
         let frame_time = (!self.still_menu()).then_some(dt);
+        // Hosting: who may be removed, the held seats, the room's news. A
+        // guest whose link dropped: how long Rejoin is offered.
+        let removable = self.removable_riders();
+        let held = match &self.link {
+            Some(Link::Lan { host: Some(h), .. }) => h.held.clone(),
+            _ => Vec::new(),
+        };
+        let room_news = self
+            .room_news
+            .as_ref()
+            .filter(|(_, at)| at.elapsed() < rejoin::NEWS_FOR)
+            .map(|(line, _)| line.clone());
+        let rejoin_left = self
+            .rejoin
+            .as_ref()
+            .and_then(|r| r.seconds_left(Instant::now()));
         let Some(d) = &mut self.display else { return };
         if let Some(scene) = &mut d.scene {
             scene.show_course_gates = !target_practice && !self.mode.is_course();
@@ -4256,6 +4454,10 @@ impl GameApp {
                     bunker_input: &mut self.bunker_input,
                     seat_pings: &seat_pings,
                     link_quality,
+                    removable: &removable,
+                    held: &held,
+                    room_news: room_news.as_deref(),
+                    rejoin: rejoin_left,
                 },
             );
             if split {
