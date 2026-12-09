@@ -534,6 +534,9 @@ pub struct Settings {
     pub lan_mode: peck_session::Mode,
     /// A hosted room is also an internet room, joined by its code.
     pub lan_online: bool,
+    /// Where a hosted room goes after each match: the same arena, the next,
+    /// or a random other one.
+    pub room_rotation: crate::rotation::Rotation,
     /// After a match in a hosted room, each rider with no way back gets a
     /// pass to this Keep (a return pass).
     pub give_return_passes: bool,
@@ -633,6 +636,7 @@ impl Default for Settings {
             aim_assist: true,
             lan_mode: peck_session::Mode::FreeForAll,
             lan_online: false,
+            room_rotation: Default::default(),
             give_return_passes: true,
             training: Default::default(),
             twists: peck_session::Twists::STANDARD,
@@ -751,6 +755,13 @@ impl Settings {
         self.twists = peck_session::Twists::STANDARD;
         self.skirmish_mode = peck_session::Mode::FreeForAll;
         self.lan_mode = peck_session::Mode::FreeForAll;
+    }
+
+    /// Move a hosted room's arena on by its rotation for the next match;
+    /// `true` if it moved.
+    pub fn rotate_room(&mut self, seed: u64) -> bool {
+        let next = self.room_rotation.next(self.map, seed);
+        std::mem::replace(&mut self.map, next) != next
     }
 
     /// Whether house rules are on for a skirmish (`false`) or a hosted room.
@@ -1560,6 +1571,8 @@ pub struct Menu<'a> {
     pub lan_role: Option<LanRole>,
     pub lobby: Option<&'a peck_session::LobbyStatus>,
     pub lobby_rider: Option<u64>,
+    /// The next match's rules as a 0.9.59+ host names them to its guests.
+    pub room_rules: Option<&'a peck_session::RoomRules>,
     pub searching: bool,
     pub debug: Option<String>,
     pub heat: bool,
@@ -2807,6 +2820,14 @@ fn paint_page_body(ui: &mut Ui, m: Menu<'_>) -> Option<Choice> {
                 }
                 Page::Waiting => {
                     let hosting = m.lan_role == Some(LanRole::Host);
+                    // The host sets the next match here until the countdown.
+                    let editing = hosting
+                        && !m.account.picker
+                        && m.lobby.is_some_and(|lobby| lobby.countdown.is_none());
+                    let rules_open_id = egui::Id::new("lobby house rules open");
+                    let rules_open = editing
+                        && p.ui
+                            .data(|data| data.get_temp::<bool>(rules_open_id).unwrap_or(false));
                     if let Some(lobby) = m.lobby {
                         if m.account.picker
                             && let Some(code) = m.room_code
@@ -2846,7 +2867,11 @@ fn paint_page_body(ui: &mut Ui, m: Menu<'_>) -> Option<Choice> {
                                 lobby.seats
                             ),
                         );
-                        p.text(40., base + 151., 27., lobby.arena.title(), MINT, true);
+                        if editing {
+                            arena::lobby_arena(&mut p, base + 149., bw, m.settings);
+                        } else {
+                            p.text(40., base + 151., 27., lobby.arena.title(), MINT, true);
+                        }
                         p.text(
                             40.,
                             base + 195.,
@@ -2855,8 +2880,27 @@ fn paint_page_body(ui: &mut Ui, m: Menu<'_>) -> Option<Choice> {
                             PAPER,
                             true,
                         );
-                        p.text(40., base + 240., 17., &lobby_rules(lobby), MINT, false);
-                        if let Some(seconds) = lobby.countdown {
+                        if editing {
+                            let s = &m.settings;
+                            let label = arena::room_rules_label(
+                                s.lan_mode,
+                                s.twists,
+                                s.lan_bots,
+                                s.difficulty,
+                                s.room_rotation,
+                            );
+                            let id = egui::Id::new("lobby house rules");
+                            if p.small_button(id, 40., base + 238., bw, &label, rules_open)
+                                .clicked()
+                            {
+                                p.ui.data_mut(|data| data.insert_temp(rules_open_id, !rules_open));
+                            }
+                        } else {
+                            lobby_rules_line(&mut p, base + 240., bw, lobby, m.room_rules);
+                        }
+                        if rules_open {
+                            arena::lobby_rules_panel(&mut p, base + 274., bw, 214., m.settings);
+                        } else if let Some(seconds) = lobby.countdown {
                             let unit = if seconds == 1 { "second" } else { "seconds" };
                             p.announce(
                                 p.rect(40., base + 272., bw, 45.),
@@ -2898,6 +2942,12 @@ fn paint_page_body(ui: &mut Ui, m: Menu<'_>) -> Option<Choice> {
                             progress,
                         );
                         p.text(40., base + 168., 18., progress, MINT, false);
+                    }
+                    if rules_open {
+                        if p.button(40., base + 497., bw, "Done", true) {
+                            p.ui.data_mut(|data| data.insert_temp(rules_open_id, false));
+                        }
+                        return None;
                     }
                     if let Some(code) = m.room_code {
                         room_code_card(&p, base + 318., code, m.relays);
@@ -3571,6 +3621,44 @@ fn finale_beat(p: &mut Panel<'_>, screen: Rect, h: f32, controller: bool) -> Opt
 }
 
 /// The room's rules in one line: mode, bot fill and, after the first, the round.
+/// A guest's line on the next match: the rules a 0.9.59+ host names
+/// ("Speed kills  ·  no bots"), else the mode and bots any host sends.
+fn lobby_rules_line(
+    p: &mut Panel<'_>,
+    y: f32,
+    width: f32,
+    lobby: &peck_session::LobbyStatus,
+    rules: Option<&peck_session::RoomRules>,
+) {
+    let Some(rules) = rules else {
+        p.text(40., y, 17., &lobby_rules(lobby), MINT, false);
+        return;
+    };
+    let mut line = arena::room_rules_label(
+        lobby.mode,
+        rules.twists,
+        lobby.bots,
+        lobby.difficulty,
+        Default::default(),
+    );
+    if lobby.round > 1 {
+        line = format!("{line}  ·  match {}", lobby.round);
+    }
+    let painter = p.ui.painter();
+    let galley = painter.layout(
+        line.clone(),
+        FontId::proportional(15. * p.scale),
+        MINT,
+        width * p.scale,
+    );
+    painter.galley(p.xy(40., y), galley, MINT);
+    p.accessible_label(
+        p.rect(40., y, width, 24.),
+        egui::Id::new("lobby rules line"),
+        &format!("Next match: {line}"),
+    );
+}
+
 fn lobby_rules(lobby: &peck_session::LobbyStatus) -> String {
     let mode = match lobby.mode {
         peck_session::Mode::Teams => "Team Frag",
@@ -8707,6 +8795,10 @@ thread_local! {
     /// room's news; and a guest's Rejoin offer (seconds left).
     static TEST_HOSTING: std::cell::RefCell<TestHosting> =
         std::cell::RefCell::new(Default::default());
+    /// The next match's rules as a guest's host names them, for a test of
+    /// the Waiting page.
+    static TEST_ROOM_RULES: std::cell::Cell<Option<peck_session::RoomRules>> =
+        const { std::cell::Cell::new(None) };
     /// A rider's Remove (false) or Block (true) pressed once, awaiting the second.
     static TEST_REMOVE_ARMED: std::cell::Cell<Option<(u64, bool)>> =
         const { std::cell::Cell::new(None) };
@@ -8748,6 +8840,9 @@ fn capture_menus(
             // Captured with the house rules panel open.
             ctx.data_mut(|data| data.insert_temp(egui::Id::new(("house rules open", false)), true));
         }
+        // The lobby's house rules, open in a hosted room's lobby.
+        let lobby_rules = path.to_string_lossy().contains("lobby-host-rules");
+        ctx.data_mut(|data| data.insert_temp(egui::Id::new("lobby house rules open"), lobby_rules));
         for (name, tab) in [
             ("-audio", options::Tab::Audio),
             ("-gameplay", options::Tab::Gameplay),
@@ -8909,6 +9004,7 @@ fn paint_page_with(
     let (seat_pings, link_quality) = TEST_ROOM.with(|r| r.borrow().clone());
     let system = TEST_SYSTEM.with(|s| s.borrow().clone());
     let (removable, held, room_news, rejoin) = TEST_HOSTING.with(|r| r.borrow().clone());
+    let room_rules = TEST_ROOM_RULES.with(std::cell::Cell::get);
     let mut choice = None;
     let output = ctx.run_ui(
         egui::RawInput {
@@ -8964,6 +9060,7 @@ fn paint_page_with(
                     lan_role: shot.lan_role.or(shot.lobby.map(|_| LanRole::Host)),
                     lobby: shot.lobby.map(|(lobby, _)| lobby),
                     lobby_rider: TEST_LOBBY_RIDER.with(std::cell::Cell::get),
+                    room_rules: room_rules.as_ref(),
                     searching: false,
                     debug: None,
                     heat: shot.heat,

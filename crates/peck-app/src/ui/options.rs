@@ -430,7 +430,7 @@ fn fps(v: f64) -> String {
 /// The house rules tab: the experiments for skirmishes and hosted rooms,
 /// off by default. Ride on Home always plays the standard rules.
 fn house_rules(u: &mut egui::Ui, scale: f32, settings: &mut Settings) {
-    use peck_session::{Mode, Twists};
+    use peck_session::Mode;
     let look = &ON_INK;
     let (title, line) = super::arena::rules_summary(settings, false);
     heading(u, scale, &title);
@@ -472,6 +472,23 @@ fn house_rules(u: &mut egui::Ui, scale: f32, settings: &mut Settings) {
         look,
     );
     rule(u, scale);
+    twist_toggles(u, scale, settings);
+    rule(u, scale);
+    if button(
+        u,
+        scale,
+        "Back to standard  ·  Speed kills",
+        settings.house_rules(false) || settings.house_rules(true),
+    ) {
+        settings.standard_rules();
+    }
+}
+
+/// The twists as switches on the dark panel: Game options' House rules tab
+/// and a hosted room's lobby.
+pub(super) fn twist_toggles(u: &mut egui::Ui, scale: f32, settings: &mut Settings) {
+    use peck_session::Twists;
+    let look = &ON_INK;
     let mut twists = settings.twists;
     let mut breakaway = twists.breakaway();
     if toggle(
@@ -574,13 +591,4 @@ fn house_rules(u: &mut egui::Ui, scale: f32, settings: &mut Settings) {
         };
     }
     settings.twists = twists;
-    rule(u, scale);
-    if button(
-        u,
-        scale,
-        "Back to standard  ·  Speed kills",
-        settings.house_rules(false) || settings.house_rules(true),
-    ) {
-        settings.standard_rules();
-    }
 }

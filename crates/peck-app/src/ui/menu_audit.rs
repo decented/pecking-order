@@ -105,6 +105,17 @@ fn draw(page: &mut Fixture, (w, h): (f32, f32)) -> Drawn {
     if let Some(tab) = page.tab {
         ctx.data_mut(|data| data.insert_temp(options::tab_id(), tab));
     }
+    if page.name == "lobby-host-rules" {
+        ctx.data_mut(|data| data.insert_temp(egui::Id::new("lobby house rules open"), true));
+    }
+    let guest_rules = (page.name == "lobby-guest").then(|| peck_session::RoomRules {
+        map: peck_session::ArenaId::RedGorge,
+        mode: peck_session::Mode::Teams,
+        twists: peck_session::Twists(peck_session::Twists::NOBODY_DIES),
+        bots: 3,
+        difficulty: 2,
+    });
+    TEST_ROOM_RULES.with(|r| r.set(guest_rules));
     let blank = ctx.load_texture(
         "blank",
         egui::ColorImage::new([1, 1], vec![INK]),
@@ -113,6 +124,7 @@ fn draw(page: &mut Fixture, (w, h): (f32, f32)) -> Drawn {
     let screen = Rect::from_min_size(Pos2::ZERO, vec2(w, h));
     paint_page(&ctx, screen, &mut page.shot, &blank);
     let out = paint_page(&ctx, screen, &mut page.shot, &blank);
+    TEST_ROOM_RULES.with(|r| r.set(None));
     let mut texts = Vec::new();
     for clipped in &out.shapes {
         flatten(clipped.clip_rect, &clipped.shape, &mut texts);
@@ -272,6 +284,17 @@ fn pages() -> Vec<Fixture> {
     let mut waiting = fixture("lobby", Page::Waiting, signed());
     waiting.shot.lobby = Some((lobby, "KMTRWX"));
     out.push(waiting);
+    // The host's house rules for the next match, open in the lobby.
+    let mut rules = fixture("lobby-host-rules", Page::Waiting, signed());
+    rules.shot.lobby = Some((lobby, "KMTRWX"));
+    rules.shot.settings.room_rotation = crate::rotation::Rotation::Cycle;
+    rules.shot.settings.lan_bots = 3;
+    out.push(rules);
+    // A guest's lobby, its host naming the rules (the twists with them).
+    let mut guest = fixture("lobby-guest", Page::Waiting, signed());
+    guest.shot.lobby = Some((lobby, ""));
+    guest.shot.lan_role = Some(LanRole::Guest);
+    out.push(guest);
     let (live, live_scores, finished, done_scores, kills) = matches();
     let mut pause = fixture("pause", Page::Pause, AccountView::default());
     pause.shot.frame = Some(live);
@@ -457,4 +480,46 @@ fn the_graphics_tab_says_there_is_more_below() {
         drawn.texts.iter().any(|t| t.text == "More"),
         "no scroll hint on Graphics"
     );
+}
+
+/// The lobby's rules as the desktop draws them: the host's lobby, its house
+/// rules open, and a guest's lobby, at 1280x720 and 660x440. The same
+/// fixtures the audit checks.
+/// `PECK_CAPTURE_DIR=/some/dir cargo test --release -p pecking-order capture_lobby_rules -- --ignored`
+#[test]
+#[ignore = "requires a GPU and PECK_CAPTURE_DIR"]
+fn capture_lobby_rules() -> Result<(), Box<dyn std::error::Error>> {
+    let dir = std::path::PathBuf::from(std::env::var("PECK_CAPTURE_DIR")?);
+    std::fs::create_dir_all(&dir)?;
+    for fixture_name in ["lobby", "lobby-host-rules", "lobby-guest"] {
+        let name = if fixture_name == "lobby" {
+            "lobby-host"
+        } else {
+            fixture_name
+        };
+        if name == "lobby-guest" {
+            TEST_ROOM_RULES.with(|r| {
+                r.set(Some(peck_session::RoomRules {
+                    map: peck_session::ArenaId::RedGorge,
+                    mode: peck_session::Mode::Teams,
+                    twists: peck_session::Twists(peck_session::Twists::NOBODY_DIES),
+                    bots: 3,
+                    difficulty: 2,
+                }))
+            });
+        }
+        let mut shots: Vec<_> = [(1280u32, 720u32), (660, 440)]
+            .into_iter()
+            .map(|(w, h)| {
+                let page = pages()
+                    .into_iter()
+                    .find(|p| p.name == fixture_name)
+                    .expect("a lobby fixture");
+                (dir.join(format!("{name}-{w}x{h}.png")), w, h, page.shot)
+            })
+            .collect();
+        capture_menus(&mut shots)?;
+        TEST_ROOM_RULES.with(|r| r.set(None));
+    }
+    Ok(())
 }

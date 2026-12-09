@@ -42,6 +42,10 @@ enum Update {
     Seats(Vec<SeatEvent>),
     /// The seats held now for riders whose link dropped.
     Held(Vec<u64>),
+    /// The room took new rules for its next match (as cut to fit).
+    Rules(Rules),
+    /// The room kept its rules, and why.
+    RulesRefused(String),
 }
 
 /// What the window asks of the authority thread.
@@ -59,6 +63,8 @@ enum Command {
     ListPublicly(bool),
     /// Remove this rider from the room; `true` blocks them too.
     Remove(u64, bool),
+    /// New rules for the next match (between matches only).
+    SetRules(Rules),
 }
 
 pub struct DesktopHost {
@@ -88,6 +94,12 @@ pub struct DesktopHost {
     pub seat_events: Vec<SeatEvent>,
     /// Seats held for riders whose link dropped.
     pub held: Vec<u64>,
+    /// The rules last asked of the room.
+    asked: Rules,
+    /// The rules the room has for its next match, as it last said.
+    pub rules: Rules,
+    /// Why the room last kept its rules, until it next takes new ones.
+    pub rules_refused: Option<String>,
 }
 
 impl DesktopHost {
@@ -166,6 +178,9 @@ impl DesktopHost {
             listed: Listed::Off,
             seat_events: Vec::new(),
             held: Vec::new(),
+            asked: rules,
+            rules,
+            rules_refused: None,
         })
     }
 
@@ -195,6 +210,20 @@ impl DesktopHost {
         if let Some(start) = &self.start {
             let _ = start.try_send(Command::KeepPass(id, secret));
         }
+    }
+    /// Ask the room to play its next match with `rules`: taken in its lobby
+    /// before the countdown or on the results, refused mid-match (see
+    /// `Host::set_rules`). Nothing is sent when they are what was last asked;
+    /// `true` when they were sent.
+    pub fn set_rules(&mut self, rules: Rules) -> bool {
+        if rules != self.asked
+            && let Some(start) = &self.start
+            && start.try_send(Command::SetRules(rules)).is_ok()
+        {
+            self.asked = rules;
+            return true;
+        }
+        false
     }
     /// Return every rider to this room's lobby once the match has finished.
     pub fn rematch(&self, seed: u64) {
@@ -270,6 +299,11 @@ impl DesktopHost {
                     self.seat_events.drain(..excess);
                 }
                 Ok(Update::Held(held)) => self.held = held,
+                Ok(Update::Rules(rules)) => {
+                    self.rules = rules;
+                    self.rules_refused = None;
+                }
+                Ok(Update::RulesRefused(why)) => self.rules_refused = Some(why),
                 Err(mpsc::TryRecvError::Empty) => return Ok(()),
                 Err(mpsc::TryRecvError::Disconnected) => return Err("The LAN host stopped.".into()),
             }
@@ -324,6 +358,24 @@ fn drive(
             Ok(Command::KeepPass(id, secret)) => {
                 if host.send_keep_pass(id, &secret) {
                     crate::diag!("passes: sent rider {id} a pass back");
+                }
+            }
+            Ok(Command::SetRules(rules)) => {
+                let path = host.runner.path.clone();
+                match host.set_rules(rules) {
+                    Ok(applied) => {
+                        let _ = updates.send(Update::Rules(applied));
+                        // In the lobby the waiting match was dealt again.
+                        if host.runner.path != path {
+                            let error = host.runner.recording_error().map(str::to_owned);
+                            recording_failed = error.is_some();
+                            let _ =
+                                updates.send(Update::Recording(host.runner.path.clone(), error));
+                        }
+                    }
+                    Err(why) => {
+                        let _ = updates.send(Update::RulesRefused(why.to_string()));
+                    }
                 }
             }
             Ok(Command::Rematch(seed)) => {
@@ -574,6 +626,88 @@ mod tests {
 
     fn made_id(hex: &str) -> peck_session::InviteId {
         crate::passes::parse_id(hex).unwrap()
+    }
+
+    /// The lobby's rules reach the room: its own player and a guest see
+    /// the new arena and twists, the waiting match is dealt again (its empty
+    /// recording goes), and the same rules again send nothing.
+    #[test]
+    fn the_lobby_changes_the_next_match() -> Result<()> {
+        use peck_session::{ArenaId, Mode, Twists};
+        let directory =
+            std::env::temp_dir().join(format!("peck-host-rules-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&directory);
+        let mut host = DesktopHost::open(&directory, Rules::default(), 42, false)?;
+        until(|| {
+            host.poll()?;
+            Ok(host.address.is_some())
+        })?;
+        let address = host.address.as_ref().unwrap();
+        let mut riders = std::array::from_fn::<_, 2, _>(|_| {
+            Client::dial(&directory, address.socket, &address.token)
+        });
+        until(|| {
+            for rider in &mut riders {
+                rider.poll()?;
+            }
+            Ok(riders.iter().all(|rider| {
+                rider
+                    .room_rules()
+                    .is_some_and(|r| r == &Rules::default().into())
+            }))
+        })?;
+        let first = host.recording_path.clone();
+        assert!(first.exists());
+        let rules = Rules {
+            map: ArenaId::Thornwatch,
+            mode: Mode::Teams,
+            twists: Twists(Twists::NOBODY_DIES),
+            bots: 2,
+            difficulty: 2,
+            ..Rules::default()
+        };
+        host.set_rules(rules);
+        until(|| {
+            host.poll()?;
+            for rider in &mut riders {
+                rider.poll()?;
+            }
+            Ok(host.rules == rules
+                && host.recording_path != first
+                && riders.iter().all(|rider| {
+                    rider.room_rules() == Some(&rules.into())
+                        && rider.lobby.as_ref().is_some_and(|l| {
+                            (l.arena, l.mode, l.bots, l.seats)
+                                == (ArenaId::Thornwatch, Mode::Teams, 2, 14)
+                        })
+                }))
+        })?;
+        assert!(!first.exists(), "the empty recording went");
+        assert!(host.rules_refused.is_none());
+        // Started, the room keeps its rules until the next lobby.
+        host.start_grid();
+        until(|| {
+            for rider in &mut riders {
+                rider.poll()?;
+            }
+            Ok(riders.iter().all(|rider| {
+                rider
+                    .view
+                    .latest
+                    .as_ref()
+                    .is_some_and(|s| s.arena.map == ArenaId::Thornwatch)
+            }))
+        })?;
+        host.set_rules(Rules::default());
+        until(|| {
+            host.poll()?;
+            Ok(host.rules_refused.is_some())
+        })?;
+        assert_eq!(host.rules, rules);
+        drop(riders);
+        drop(host);
+        let _ = std::fs::remove_dir_all(&directory);
+        Ok(())
     }
 
     #[test]

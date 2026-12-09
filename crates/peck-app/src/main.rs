@@ -41,6 +41,7 @@ mod rejoin;
 mod relays;
 mod rider_cues;
 mod rival_marker;
+mod rotation;
 mod rumble;
 mod scene;
 mod social;
@@ -1327,14 +1328,7 @@ impl GameApp {
                 self.room_news = None;
                 let mut host = DesktopHost::open_as(
                     &data_dir(),
-                    Rules {
-                        map: self.settings.map,
-                        bots: self.settings.lan_bots.min(15),
-                        difficulty: self.settings.difficulty,
-                        mode: self.settings.lan_mode,
-                        twists: self.settings.twists,
-                        ..Default::default()
-                    },
+                    self.room_rules(),
                     134,
                     self.settings.lan_online,
                     self.account.identity_for_play(),
@@ -2157,16 +2151,21 @@ impl GameApp {
                     self.set_page(Page::Settings);
                 }
             }
-            Choice::Rematch
-                if let Some(Link::Lan {
-                    host: Some(host), ..
-                }) = &self.link =>
-            {
-                // The same room, the same riders: everyone returns to the lobby.
+            Choice::Rematch if let Some(Link::Lan { host: Some(_), .. }) = &self.link => {
+                // The same room, the same riders: everyone returns to the
+                // lobby, on the next arena if the room rotates.
                 let seed = std::time::SystemTime::now()
                     .duration_since(std::time::UNIX_EPOCH)
                     .map_or(135, |t| t.as_secs());
-                host.rematch(seed);
+                let rules = self.rotate_room(seed);
+                if let Some(Link::Lan {
+                    host: Some(host), ..
+                }) = &mut self.link
+                {
+                    // Taken on the results, before the rematch deals the match.
+                    host.set_rules(rules);
+                    host.rematch(seed);
+                }
             }
             Choice::Rematch => {
                 if let Some(runner) = self.link.as_mut().and_then(Link::recorder) {
@@ -2184,6 +2183,48 @@ impl GameApp {
     /// Whether starting `opt` from the current page should first show the
     /// Basic training offer: a heat or skirmish started from its own page, on a
     /// profile that has neither answered the offer nor finished training.
+    /// The rules a hosted room plays, from the host page's and the lobby's
+    /// choices.
+    fn room_rules(&self) -> Rules {
+        Rules {
+            map: self.settings.map,
+            bots: self.settings.lan_bots.min(15),
+            difficulty: self.settings.difficulty,
+            mode: self.settings.lan_mode,
+            twists: self.settings.twists,
+            ..Default::default()
+        }
+    }
+    /// Move the hosted room's arena on for its next match, by its rotation,
+    /// and return the rules that match uses.
+    fn rotate_room(&mut self, seed: u64) -> Rules {
+        if self.settings.rotate_room(seed) {
+            self.save();
+        }
+        self.room_rules()
+    }
+    /// In a hosted room's lobby, before the countdown: the room plays what
+    /// the host's chips now say.
+    fn sync_room_rules(&mut self) {
+        if self.page != Page::Waiting {
+            return;
+        }
+        let rules = self.room_rules();
+        if let Some(Link::Lan {
+            host: Some(host),
+            client: Some(client),
+        }) = &mut self.link
+            && client.view.latest.is_none()
+            && client
+                .lobby
+                .as_ref()
+                .is_some_and(|lobby| lobby.countdown.is_none())
+            && host.set_rules(rules)
+        {
+            // The host's choices are its defaults for the next room too.
+            self.save();
+        }
+    }
     /// The garage character this player rides, for the LAN room roster.
     fn character(&self) -> u8 {
         peck_session::Appearance::unpack(self.settings.livery).rider as u8
@@ -3488,6 +3529,7 @@ impl GameApp {
         self.account.poll();
         self.check_roster();
         self.seat_news(seat_news);
+        self.sync_room_rules();
         self.exchange_added_you();
         self.save_keep();
         self.save_keep_passes();
@@ -4249,12 +4291,12 @@ impl GameApp {
         } else {
             std::borrow::Cow::Borrowed(status)
         };
-        let (lobby, lobby_rider) = match &self.link {
+        let (lobby, lobby_rider, room_rules) = match &self.link {
             Some(Link::Lan {
                 client: Some(client),
                 ..
-            }) => (client.lobby.as_ref(), client.id),
-            _ => (None, None),
+            }) => (client.lobby.as_ref(), client.id, client.room_rules()),
+            _ => (None, None, None),
         };
         let live_chase = matches!(self.link, Some(Link::Local(_) | Link::Lan { .. }))
             && self.settings.ride_camera != ui::RideCamera::Saddle;
@@ -4717,6 +4759,7 @@ impl GameApp {
                     },
                     lobby,
                     lobby_rider,
+                    room_rules,
                     searching: matches!(self.link, Some(Link::Search(_))),
                     debug: info.clone(),
                     scores: &scores,
@@ -5806,6 +5849,36 @@ mod training_flow_tests {
         app.choose(Choice::Bots)?;
         assert_eq!(local(&app), (Mode::Teams, app.settings.twists));
         Ok(())
+    }
+
+    /// With the rotation on Cycle arenas, a room opened on The Coop plays
+    /// Red Gorge after one "Back to the room" and Thornwatch after the next.
+    #[test]
+    fn a_rotating_room_visits_each_arena_in_turn() {
+        use peck_session::{ArenaId, Mode, Twists};
+        let mut app = app();
+        app.settings.room_rotation = rotation::Rotation::Cycle;
+        app.settings.lan_mode = Mode::Teams;
+        app.settings.twists = Twists(Twists::NOBODY_DIES);
+        app.settings.lan_bots = 3;
+        let mut visited = vec![app.room_rules()];
+        for seed in 0..2 {
+            assert!(app.settings.rotate_room(seed));
+            visited.push(app.room_rules());
+        }
+        assert_eq!(
+            visited.iter().map(|r| r.map).collect::<Vec<_>>(),
+            [ArenaId::Coop, ArenaId::RedGorge, ArenaId::Thornwatch]
+        );
+        // Only the arena moves: the house rules and bots ride along.
+        assert!(
+            visited.iter().all(
+                |r| (r.mode, r.twists, r.bots) == (Mode::Teams, Twists(Twists::NOBODY_DIES), 3)
+            )
+        );
+        app.settings.room_rotation = rotation::Rotation::Off;
+        assert!(!app.settings.rotate_room(9));
+        assert_eq!(app.room_rules().map, ArenaId::Thornwatch);
     }
 
     #[test]
