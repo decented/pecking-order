@@ -178,6 +178,19 @@ fn draw(page: &mut Fixture, (w, h): (f32, f32)) -> Drawn {
     if page.name == "lobby-host-rules" {
         ctx.data_mut(|data| data.insert_temp(egui::Id::new("lobby house rules open"), true));
     }
+    if let Some(shelf) = reward_shelf(&page.name) {
+        ctx.data_mut(|data| {
+            data.insert_temp(
+                egui::Id::new("garage-shelf"),
+                GarageShelf {
+                    rewards: true,
+                    mount: true,
+                    reward_shelf: shelf,
+                    ..Default::default()
+                },
+            )
+        });
+    }
     let guest_rules = (page.name == "lobby-guest").then(|| peck_session::RoomRules {
         map: peck_session::ArenaId::RedGorge,
         mode: peck_session::Mode::Teams,
@@ -382,6 +395,39 @@ pub(super) fn matches() -> (
     let done_scores = Box::leak(done_scores.into_boxed_slice());
     let kills = Box::leak(log.records().to_vec().into_boxed_slice());
     (live, live_scores, finished, done_scores, kills)
+}
+
+/// The Garage's Rewards shelf a fixture opens on, by its name.
+pub(super) fn reward_shelf(name: &str) -> Option<garage::RewardShelf> {
+    use garage::RewardShelf;
+    let rest = name.strip_prefix("garage-rewards-")?;
+    Some(match rest.split('-').next()? {
+        "cup" => RewardShelf::Cup,
+        "level" => RewardShelf::Level,
+        "plates" => RewardShelf::Plates,
+        _ => RewardShelf::Lights,
+    })
+}
+
+/// Round 19: the Garage's Rewards shelves, part way up the levels, each
+/// with a locked reward on try.
+pub(super) fn reward_pages() -> Vec<Fixture> {
+    use crate::level_rewards::TryOn;
+    let mut out = Vec::new();
+    for (name, try_on) in [
+        ("garage-rewards-cup", None),
+        ("garage-rewards-cup-preview", Some(TryOn::Cup(2))),
+        ("garage-rewards-level-preview", Some(TryOn::Colourway(12))),
+        ("garage-rewards-plates-preview", Some(TryOn::Plate(8))),
+        ("garage-rewards-lights-preview", Some(TryOn::Light(9))),
+    ] {
+        let mut f = fixture(name, Page::Garage, AccountView::default());
+        f.shot.settings.progress.xp = crate::progression::xp_for_level(17);
+        f.shot.settings.progress.plate = Some(1);
+        f.shot.settings.try_on = try_on;
+        out.push(f);
+    }
+    out
 }
 
 /// Every menu page, with representative data.
@@ -627,6 +673,7 @@ fn pages() -> Vec<Fixture> {
         f.shot.award = Some(course_report());
         out.push(f);
     }
+    out.extend(reward_pages());
     let mut results = fixture("results", Page::Results, signed());
     results.shot.frame = Some(finished);
     results.shot.scores = done_scores;
@@ -1495,4 +1542,204 @@ fn capture_round18_huge_text() -> Result<(), Box<dyn std::error::Error>> {
         }
     }
     Ok(())
+}
+
+/// Two painted texts whose glyphs cross, other than a drop shadow (the same
+/// text a few pixels off). `mine` picks the texts to check against all.
+fn text_on_text(drawn: &Drawn, mine: impl Fn(&Text) -> bool) -> Vec<String> {
+    let mut out = Vec::new();
+    for (i, a) in drawn.texts.iter().enumerate() {
+        for b in &drawn.texts[i + 1..] {
+            if !(mine(a) || mine(b)) {
+                continue;
+            }
+            let shadow = a.text == b.text
+                && (a.ink.min - b.ink.min).length() <= 3.
+                && (a.ink.size() - b.ink.size()).length() < 0.5;
+            let both = a.ink.intersect(b.ink);
+            if !shadow && both.is_positive() && both.area() > 1. {
+                out.push(format!(
+                    "\"{}\" runs into \"{}\": {:?} and {:?}",
+                    a.text, b.text, a.ink, b.ink
+                ));
+            }
+        }
+    }
+    out
+}
+
+/// Text the Rewards tab and its try-on card draw: the shelf chips, each
+/// row's name, note and button, the pager and the card. (The rest of the
+/// garage is checked by the page audit.)
+fn reward_text(text: &str) -> bool {
+    use crate::level_rewards::{COLOURWAYS, DAYLIGHT, LIGHTS, PLATES};
+    let name = text.trim_end_matches('…');
+    let names = crate::cup::REWARDS
+        .iter()
+        .map(|r| r.name)
+        .chain(COLOURWAYS.iter().map(|r| r.name))
+        .chain(PLATES.iter().map(|r| r.name))
+        .chain(LIGHTS.iter().map(|r| r.name))
+        .chain([DAYLIGHT.name, "Plain card"]);
+    let mut names = names;
+    names.any(|n| !name.is_empty() && n.starts_with(name))
+        || [
+            "Cup",
+            "Level",
+            "Plates",
+            "Lights",
+            "Wear",
+            "Wearing",
+            "Use",
+            "In use",
+            "Preview",
+            "Previewing",
+            "Prev",
+            "Next",
+            "NEW",
+        ]
+        .contains(&text)
+        || [
+            "Level ",
+            "Locked",
+            "Always yours",
+            "PREVIEW",
+            "Reach level",
+            "Earn ",
+        ]
+        .iter()
+        .any(|p| text.starts_with(p))
+        || text.contains(" Cup · ")
+        || text.contains(" Classic · ")
+        || text.contains(" Crown · ")
+        || (text.contains(" of ") && text.len() < 10)
+}
+
+/// Round 19: the Rewards shelves, the level card's "Next:" line and the XP
+/// card's UNLOCKED and "Next:" lines fit and keep clear of other text at
+/// every menu text size.
+#[test]
+fn level_rewards_text_keeps_clear_at_every_text_size() {
+    let (_, _, finished, done_scores, kills) = matches();
+    let mut pages = reward_pages();
+    let mut home = fixture("home", Page::Home, AccountView::default());
+    home.shot.settings.progress.xp = crate::progression::xp_for_level(6);
+    home.shot.settings.progress.plate = Some(0);
+    pages.push(home);
+    let mut results = fixture("results-unlocked", Page::Results, AccountView::default());
+    results.shot.frame = Some(finished);
+    results.shot.scores = done_scores;
+    results.shot.kills = kills;
+    results.shot.xp_seconds = 9.;
+    let summary = crate::progression::MatchSummary::new(
+        finished.arena.map,
+        finished.id,
+        done_scores,
+        kills,
+        30.,
+    )
+    .expect("the rider's standing");
+    let mut progress = crate::progression::Progress {
+        version: 1,
+        xp: crate::progression::xp_for_level(2) - 10,
+        ..Default::default()
+    };
+    results.shot.award = Some(progress.award(&summary, 1_765_324_800));
+    results.shot.settings.progress = progress;
+    pages.push(results);
+    let mut faults_seen = audit(&mut pages);
+    for page in pages.iter_mut() {
+        let all_mine = page.name.starts_with("garage-rewards");
+        for text in TextSize::ALL {
+            page.shot.settings.accessibility.text_size = text;
+            for &size in &SIZES {
+                let drawn = draw(page, size);
+                let mine = |t: &Text| {
+                    (all_mine && reward_text(&t.text))
+                        || t.text.starts_with("Next:")
+                        || t.text.starts_with("UNLOCKED")
+                };
+                if !all_mine {
+                    assert!(
+                        drawn.texts.iter().any(|t| t.text.starts_with("Next:")),
+                        "{}: no Next line at {size:?} {text:?}",
+                        page.name
+                    );
+                }
+                if page.name == "results-unlocked" {
+                    assert!(
+                        drawn.texts.iter().any(|t| t.text.starts_with("UNLOCKED")),
+                        "no UNLOCKED at {size:?} {text:?}"
+                    );
+                }
+                for fault in text_on_text(&drawn, mine) {
+                    faults_seen.push(format!(
+                        "{} at {}x{}, {text:?} text: {fault}",
+                        page.name, size.0, size.1
+                    ));
+                }
+            }
+        }
+    }
+    assert!(
+        faults_seen.is_empty(),
+        "{} faults:\n{}",
+        faults_seen.len(),
+        faults_seen.join("\n")
+    );
+}
+
+/// Round 19: the level rewards. The results XP card with an UNLOCKED line
+/// and the next reward, the main menu's level card with its plate and
+/// "Next:", and each Rewards shelf with a locked reward on try, at Standard
+/// and Huge text.
+/// `PECK_CAPTURE_DIR=dir cargo test --release -p pecking-order capture_round19_rewards -- --ignored`
+#[test]
+#[ignore = "requires a GPU and PECK_CAPTURE_DIR"]
+fn capture_round19_rewards() -> Result<(), Box<dyn std::error::Error>> {
+    let dir = std::path::PathBuf::from(std::env::var("PECK_CAPTURE_DIR")?);
+    std::fs::create_dir_all(&dir)?;
+    let (_, _, finished, done_scores, kills) = matches();
+    let summary = crate::progression::MatchSummary::new(
+        finished.arena.map,
+        finished.id,
+        done_scores,
+        kills,
+        30.,
+    )
+    .ok_or("the rider's standing")?;
+    let mut shots = Vec::new();
+    for text in [TextSize::Standard, TextSize::Huge] {
+        let tag = format!("{text:?}").to_lowercase();
+        // A first match: level 1 to 2, the first colourway unlocked.
+        let mut results = fixture("results", Page::Results, AccountView::default());
+        results.shot.frame = Some(finished);
+        results.shot.scores = done_scores;
+        results.shot.kills = kills;
+        results.shot.xp_seconds = 9.;
+        let mut progress = crate::progression::Progress {
+            version: 1,
+            xp: crate::progression::xp_for_level(2) - 10,
+            ..Default::default()
+        };
+        results.shot.award = Some(progress.award(&summary, 1_765_324_800));
+        results.shot.settings.progress = progress;
+        let mut home = fixture("home", Page::Home, AccountView::default());
+        home.shot.settings.progress.xp = crate::progression::xp_for_level(7);
+        home.shot.settings.progress.plate = Some(0);
+        let mut all = vec![
+            (format!("results-unlocked-{tag}"), results),
+            (format!("home-next-{tag}"), home),
+        ];
+        all.extend(
+            reward_pages()
+                .into_iter()
+                .map(|f| (format!("{}-{tag}", f.name), f)),
+        );
+        for (name, mut f) in all {
+            f.shot.settings.accessibility.text_size = text;
+            shots.push((dir.join(format!("{name}.png")), 1280, 720, f.shot));
+        }
+    }
+    capture_menus(&mut shots)
 }

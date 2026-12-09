@@ -1,6 +1,7 @@
 //! Drawing for rider progression: the XP card on the results pages, the
 //! weekly challenges on the main menu and the garage's Progress tab.
 use super::*;
+use crate::level_rewards::{self as xp_rewards, Kind};
 use crate::progression::{
     self as xp, MAX_LEVEL, Progress, Report, TITLES, is_prestige, level_progress, title_level,
     titles_open,
@@ -78,6 +79,49 @@ fn bar(p: &Panel<'_>, rect: Rect, fraction: f32, track: Color32, fill: Color32) 
     }
 }
 
+/// A rider plate's frame round a card (a level reward, on this machine
+/// only). `weight` scales its lines: 1 on a card, less on a swatch.
+pub(super) fn plate_frame(p: &Panel<'_>, rect: Rect, plate: Option<usize>, weight: f32) {
+    use crate::level_rewards::{Frame, PLATES};
+    let Some(plate) = plate.and_then(|i| PLATES.get(i)) else {
+        return;
+    };
+    let [r, g, b] = plate.colour;
+    let ink = Color32::from_rgb(r, g, b);
+    let u = p.scale * weight;
+    let painter = p.ui.painter();
+    if matches!(plate.frame, Frame::Rim | Frame::Full) {
+        painter.rect_stroke(rect, 3., Stroke::new(2. * u, ink), egui::StrokeKind::Inside);
+    }
+    if matches!(plate.frame, Frame::Band | Frame::Full) {
+        painter.rect_filled(
+            Rect::from_min_size(rect.min, vec2(rect.width(), 5. * u)),
+            egui::CornerRadius {
+                nw: 3,
+                ne: 3,
+                sw: 0,
+                se: 0,
+            },
+            ink,
+        );
+    }
+    if matches!(plate.frame, Frame::Corners | Frame::Full) {
+        let arm = (14. * u).min(rect.width() * 0.4).min(rect.height() * 0.4);
+        let inset = 1.5 * u;
+        let stroke = Stroke::new(3. * u, ink);
+        let r = rect.shrink(inset);
+        for (corner, dx, dy) in [
+            (r.left_top(), 1., 1.),
+            (r.right_top(), -1., 1.),
+            (r.left_bottom(), 1., -1.),
+            (r.right_bottom(), -1., -1.),
+        ] {
+            painter.line_segment([corner, corner + vec2(arm * dx, 0.)], stroke);
+            painter.line_segment([corner, corner + vec2(0., arm * dy)], stroke);
+        }
+    }
+}
+
 /// One line under the breakdown: what happened to the rider's progression.
 struct Callout {
     text: String,
@@ -88,8 +132,12 @@ struct Callout {
 enum CalloutKind {
     LevelUp,
     Title,
+    /// A level reward unlocked: a colourway, plate or stage light.
+    Unlocked,
     Done,
     Progress,
+    /// The next level reward, last and first to give way.
+    Next,
 }
 
 /// The XP gained by a match, an animated level bar and what it unlocked.
@@ -132,6 +180,15 @@ pub(super) fn xp_card(
             });
         }
     }
+    for reward in &report.new_rewards {
+        if reward.kind != Kind::Title && level >= reward.level {
+            callouts.push(Callout {
+                text: format!("UNLOCKED  ·  {}", reward.label()),
+                note: String::new(),
+                kind: CalloutKind::Unlocked,
+            });
+        }
+    }
     for note in &report.notes {
         callouts.push(if note.completed {
             Callout {
@@ -148,7 +205,18 @@ pub(super) fn xp_card(
         });
     }
     let listing = 100. + rows * ROW + 6.;
-    let capacity = (((room - listing - 8.) / LINE).floor().max(1.)) as usize;
+    // Callout lines are as tall as their text at the menu text size.
+    let line_h = LINE * fonts::factor().max(1.);
+    let capacity = (((room - listing - 8.) / line_h).floor().max(1.)) as usize;
+    // The next reward shows when there is room for it, and never counts as
+    // hidden.
+    if callouts.len() < capacity {
+        callouts.push(Callout {
+            text: xp_rewards::next_line(level),
+            note: String::new(),
+            kind: CalloutKind::Next,
+        });
+    }
     let hidden = callouts.len().saturating_sub(capacity);
     if hidden > 0 {
         let keep = capacity.saturating_sub(1);
@@ -158,10 +226,11 @@ pub(super) fn xp_card(
     let height = if lines == 0 {
         listing + 4.
     } else {
-        listing + lines as f32 * LINE + 8.
+        listing + lines as f32 * line_h + 8.
     };
     let card = p.rect(left, top, CARD_WIDTH, height);
     p.ui.painter().rect_filled(card, 2., INK);
+    plate_frame(p, card, progress.worn_plate(), 1.);
 
     p.text(x, top + 9., 22., "RIDER XP", MINT, true);
     right(
@@ -249,15 +318,24 @@ pub(super) fn xp_card(
 
     let mut y = top + listing;
     for callout in &callouts {
-        let line = p.rect(left + 8., y - 1., CARD_WIDTH - 16., LINE - 2.);
+        let line = p.rect(left + 8., y - 1., CARD_WIDTH - 16., line_h - 2.);
         let (ink, display) = match callout.kind {
             CalloutKind::LevelUp => {
                 p.ui.painter().rect_filled(line, 2., ORANGE);
                 (INK, true)
             }
             CalloutKind::Title => (ORANGE, true),
+            CalloutKind::Unlocked => {
+                p.ui.painter().rect_stroke(
+                    line,
+                    2.,
+                    Stroke::new(1.5 * p.scale, MINT),
+                    egui::StrokeKind::Inside,
+                );
+                (MINT, true)
+            }
             CalloutKind::Done => (MINT, false),
-            CalloutKind::Progress => (PAPER, false),
+            CalloutKind::Progress | CalloutKind::Next => (PAPER, false),
         };
         let size = if display { 15. } else { 13. };
         let reserved = if callout.note.is_empty() { 0. } else { 82. };
@@ -285,7 +363,7 @@ pub(super) fn xp_card(
                 false,
             );
         }
-        y += LINE;
+        y += line_h;
     }
     if hidden > 0 {
         p.text(x, y, 12., &format!("+{hidden} more"), PAPER, false);
@@ -308,6 +386,13 @@ pub(super) fn xp_card(
     for &index in &report.new_titles {
         spoken.push_str(&format!(" New title, {}.", TITLES[index]));
     }
+    for reward in report.new_rewards.iter().filter(|r| r.kind != Kind::Title) {
+        spoken.push_str(&format!(
+            " Unlocked, {}, in the garage's Rewards.",
+            reward.label()
+        ));
+    }
+    spoken.push_str(&format!(" {}.", xp_rewards::next_line(after)));
     for note in &report.notes {
         if note.completed {
             spoken.push_str(&format!(
@@ -340,11 +425,26 @@ pub(super) fn challenges_panel(
     let level = progress.level();
     let (_, into, span) = level_progress(progress.xp);
     let views = progress.challenges(now);
-    let height = 100. + views.len() as f32 * 46. + 36.;
+    let x = left + 14.;
+    // The next level reward, under the XP line, pushes the challenges down
+    // by its own height at the menu text size.
+    let next = xp_rewards::next_line(level);
+    let next_font = fonts::proportional(12. * p.scale);
+    let next_galley = fitted(
+        p.ui.painter(),
+        &next,
+        &next_font,
+        ORANGE,
+        (width - 28.) * p.scale,
+    );
+    let xp_h = p.line_galley(x, 12., "Ag", PAPER, false, None).size().y / p.scale;
+    let next_top = top + 52. + xp_h;
+    let shift = (xp_h + next_galley.size().y / p.scale - 21.).max(0.);
+    let height = 100. + shift + views.len() as f32 * 46. + 36.;
     let panel = p.rect(left, top, width, height);
     p.ui.painter()
         .rect_filled(panel, 3., Color32::from_rgba_unmultiplied(23, 34, 39, 232));
-    let x = left + 14.;
+    plate_frame(p, panel, progress.worn_plate(), 1.);
     let level_text = format!("LEVEL {level}");
     p.text(x, top + 8., 24., &level_text, PAPER, true);
     if is_prestige(level) {
@@ -370,14 +470,17 @@ pub(super) fn challenges_panel(
         )
     };
     p.text(x, top + 52., 12., &xp_line, PAPER, false);
+    p.ui.painter()
+        .galley(p.xy(x, next_top), next_galley, ORANGE);
     p.accessible_label(
-        p.rect(left, top, width, 66.),
+        p.rect(left, top, width, 66. + shift),
         egui::Id::new("rider level"),
         &format!(
-            "Rider level {level}, {}. {xp_line}.",
+            "Rider level {level}, {}. {xp_line}. {next}.",
             progress.title_name().unwrap_or("no title yet")
         ),
     );
+    let top = top + shift;
     p.text(x, top + 76., 15., "WEEKLY CHALLENGES", MINT, true);
     right(
         p,
@@ -447,7 +550,7 @@ pub(super) fn challenges_panel(
         );
     }
     // The way to the whole career.
-    let foot = p.rect(x, top + height - 34., width - 28., 26.);
+    let foot = p.rect(x, top - shift + height - 34., width - 28., 26.);
     let mut row = p.ui.new_child(egui::UiBuilder::new().max_rect(foot));
     widgets::row_button(
         &mut row,
