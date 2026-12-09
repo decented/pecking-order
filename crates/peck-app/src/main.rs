@@ -83,9 +83,33 @@ const GRID_TICKS: u16 = 3 * HZ as u16;
 
 /// Under Nobody dies, getting back on your bird restarts the shield, which
 /// looks like a new life. It isn't one, so the view must not turn.
-pub(crate) fn remounted(frame: &Snapshot) -> bool {
-    frame.twists.nobody_dies() && frame.own.kit.foot_ticks == 0 && frame.own.hp > 0
+///
+/// A course shows as Nobody dies too, and a run restarted there (Retry, a
+/// couch rider joining) starts a new life in the saddle as well, so a new
+/// spawn alone can't tell them apart: a remount is only one where the last
+/// frame had the rider on foot, close by.
+#[derive(Clone, Copy, Default)]
+pub(crate) struct LastSeen(Option<(bool, Vec3)>);
+
+impl LastSeen {
+    /// Note `frame`'s rider, and say whether it has just got back on its
+    /// bird where it was on foot.
+    pub(crate) fn remounted(&mut self, frame: &Snapshot) -> bool {
+        let rider = &frame.own;
+        let alive = rider.hp > 0;
+        let before = self
+            .0
+            .replace((alive && rider.kit.foot_ticks > 0, rider.pos));
+        frame.twists.nobody_dies()
+            && alive
+            && rider.kit.foot_ticks == 0
+            && before.is_some_and(|(afoot, at)| afoot && at.distance(rider.pos) < REMOUNT_REACH)
+    }
 }
+
+/// How far a rider's mount can carry them as they get back on; a restarted
+/// run puts them farther away than this, at the start.
+const REMOUNT_REACH: f32 = 6.;
 
 /// Our rider, predicted where we can, in a Breakaway match: the steering
 /// schemes in [`steering`] work from its line and speed.
@@ -450,6 +474,7 @@ struct GameApp {
     exit: bool,
     aligned: bool,
     spawn_tick: u32,
+    last_seen: LastSeen,
     cup_peak: f32,
     cup_rewards: u16,
     /// Fastest ground speed this match, from the rider's own snapshots.
@@ -667,6 +692,7 @@ impl GameApp {
             exit: false,
             aligned: false,
             spawn_tick: 0,
+            last_seen: LastSeen::default(),
             cup_peak: 0.,
             cup_rewards: 0,
             match_peak: 0.,
@@ -1263,11 +1289,24 @@ impl GameApp {
                 } else {
                     (self.settings.bots, self.settings.difficulty)
                 };
+                // Couch riders on this machine take a bot's place each.
+                let couch = if opt == Choice::Bots {
+                    self.guests
+                        .iter()
+                        .filter(|g| g.local_id().is_some())
+                        .count() as u8
+                } else {
+                    0
+                };
                 let rules = Rules {
                     map: self.settings.map,
                     difficulty,
                     practice: opt == Choice::Practice,
-                    bots: if opt == Choice::Bots { field_bots } else { 0 },
+                    bots: if opt == Choice::Bots {
+                        field_bots.saturating_sub(couch)
+                    } else {
+                        0
+                    },
                     seats: 16,
                     // Team Frag is an Arena skirmish mode; practice stays solo.
                     // Ride from Home is always the standard: speed kills.
@@ -1284,7 +1323,17 @@ impl GameApp {
                         Default::default()
                     },
                 };
-                self.link = Some(Link::Local(Box::new(Offline::new(rules)?)));
+                let mut offline = Offline::new(rules)?;
+                if opt == Choice::Bots {
+                    // Couch riders come along to the new match.
+                    for g in &mut self.guests {
+                        if let Some(rider) = g.local_id() {
+                            g.reset_local();
+                            offline.join(rider)?;
+                        }
+                    }
+                }
+                self.link = Some(Link::Local(Box::new(offline)));
                 if opt == Choice::Practice {
                     self.prior_course_best = ui::CourseBest {
                         ticks: self.settings.best_lap,
@@ -1415,10 +1464,7 @@ impl GameApp {
                 if let Some(runner) = self.link.as_mut().and_then(Link::recorder) {
                     runner.flush()?;
                 }
-                // Couch riders were seated in the course's game.
-                if self.guests.iter().any(|g| g.local_id().is_some()) {
-                    self.drop_all_guests();
-                }
+                // Couch riders wait on the Courses page for the next run.
                 self.daily = None;
                 self.link = None;
                 self.set_page(Page::Courses);
@@ -2445,6 +2491,7 @@ impl GameApp {
         self.accum = 0.;
         self.aligned = false;
         self.spawn_tick = 0;
+        self.last_seen = LastSeen::default();
         self.match_peak = 0.;
         self.xp_report = None;
         self.xp_shown = None;
@@ -2679,15 +2726,13 @@ impl GameApp {
     }
 
     /// QA: PECK_QA_GUEST=1 seats one padless rider beside player 1 on a
-    /// course, for headless checks.
+    /// course or in an offline arena match, for headless checks.
     fn qa_couch_guest(&mut self) -> Result<()> {
-        if self.mode.is_course()
+        if self.couch_game()
             && matches!(self.page, Page::Play | Page::Pause)
             && self.guests.is_empty()
             && std::env::var_os("PECK_QA_GUEST").is_some()
-            && let Some(Link::Local(o)) = &mut self.link
         {
-            o.join(2)?;
             self.guests.push(guest::Guest::join(
                 &data_dir(),
                 None,
@@ -2695,9 +2740,54 @@ impl GameApp {
                 self.settings.livery,
                 2,
             )?);
-            self.choose_quietly(Choice::RetryCourse)?;
+            self.seat_couch()?;
         }
         Ok(())
+    }
+
+    /// A game on this machine that couch riders can share: a course, or an
+    /// arena match against bots (Ride and Arena skirmish).
+    fn couch_game(&self) -> bool {
+        matches!(self.link, Some(Link::Local(_)))
+            && (self.mode.is_course() || self.mode == Choice::Bots)
+    }
+
+    /// Couch riders stay seated in a couch game, and on the pages that
+    /// start one, to ride in the next.
+    fn couch_keeps(&self) -> bool {
+        match &self.link {
+            Some(Link::Local(_)) => self.couch_game(),
+            Some(Link::Lan { .. }) => false,
+            _ => matches!(self.page, Page::Home | Page::SkirmishSelect | Page::Courses),
+        }
+    }
+
+    /// Where Y on a spare pad seats a couch rider.
+    fn couch_open(&self) -> bool {
+        if matches!(self.link, Some(Link::Local(_))) {
+            self.couch_game() && matches!(self.page, Page::Play | Page::Pause)
+        } else {
+            self.couch_keeps()
+        }
+    }
+
+    /// Seat the couch riders not yet in the game on this machine, and start
+    /// over so everyone sets off together. On a menu they wait for the next.
+    fn seat_couch(&mut self) -> Result<()> {
+        if !self.couch_game() {
+            return Ok(());
+        }
+        if self.mode.is_course() {
+            if let Some(Link::Local(o)) = &mut self.link {
+                for rider in self.guests.iter().filter_map(guest::Guest::local_id) {
+                    o.join(rider)?;
+                }
+            }
+            self.choose_quietly(Choice::RetryCourse)
+        } else {
+            // A new match with them seated, a bot fewer for each.
+            self.choose_quietly(Choice::Bots)
+        }
     }
 
     /// A pad button pressed while the Controls page listens for `action`'s.
@@ -2898,10 +2988,10 @@ impl GameApp {
         pad: &mut gamepad::State,
     ) -> Result<()> {
         use gilrs::Button;
-        // On a course on this machine, a spare pad can join the ride.
-        let couch = self.mode.is_course()
-            && matches!(self.link, Some(Link::Local(_)))
-            && matches!(self.page, Page::Play | Page::Pause);
+        // On a course or in an arena match on this machine, or on the pages
+        // that start one, a spare pad can join the ride.
+        let couch = self.couch_open();
+        let menu = couch && !matches!(self.page, Page::Play | Page::Pause);
         if self.guests.is_empty() && self.lan_door.is_none() && !couch {
             return Ok(());
         }
@@ -2945,7 +3035,9 @@ impl GameApp {
                     }
                 }
                 Some((slot, guest)) => {
-                    if (lobby || (couch && self.page == Page::Pause)) && pressed(Button::East) {
+                    if (lobby || menu || (couch && self.page == Page::Pause))
+                        && pressed(Button::East)
+                    {
                         leave.push(other.id);
                     } else {
                         guest.read_pad(other, self.settings.guest_pad(slot), practice);
@@ -3006,16 +3098,19 @@ impl GameApp {
                 self.clear_pad_controls();
                 self.settings.controller_active = false;
             }
-            if let (Some(rider), Some(Link::Local(o))) = (guest.local_id(), &mut self.link) {
-                o.join(rider)?;
-                seated = true;
-            }
+            seated |= guest.local_id().is_some();
             self.guests.push(guest);
-            self.status = format!("Player {number} joined.");
+            self.status = if menu {
+                format!("Player {number} joined: they ride in your next match.")
+            } else {
+                format!("Player {number} joined.")
+            };
         }
-        if seated {
+        if seated && !menu {
             // Everyone sets off together.
-            self.choose_quietly(Choice::RetryCourse)?;
+            let status = std::mem::take(&mut self.status);
+            self.seat_couch()?;
+            self.status = status;
         }
         Ok(())
     }
@@ -3031,13 +3126,6 @@ impl GameApp {
         self.guests.retain(|g| g.pad != id);
         if let (Some(gamepad), Some(id)) = (&mut self.gamepad, id) {
             gamepad.release(id);
-        }
-    }
-
-    fn drop_all_guests(&mut self) {
-        let pads: Vec<_> = self.guests.iter().map(|g| g.pad).collect();
-        for id in pads {
-            self.drop_guest(id);
         }
     }
 
@@ -3100,25 +3188,27 @@ impl GameApp {
             return;
         };
         let rider = frame.own;
-        if self.aligned && rider.spawn_tick == self.spawn_tick {
-            return;
-        }
-        if !self.aligned && !frame.practice {
-            frame.arena.map.preload_return_routes();
-        }
-        if self.aligned && remounted(frame) {
-            // Back in the saddle: keep looking where you were looking.
-            self.spawn_tick = rider.spawn_tick;
-            return;
-        }
-        let (yaw, pitch) = if self.aligned {
-            (respawn_yaw(frame), 0.)
+        let mut last_seen = self.last_seen;
+        let remounted = last_seen.remounted(frame);
+        let new_life = !self.aligned || rider.spawn_tick != self.spawn_tick;
+        let (yaw, pitch) = if new_life && !(self.aligned && remounted) {
+            if !self.aligned && !frame.practice {
+                frame.arena.map.preload_return_routes();
+            }
+            if self.aligned {
+                (respawn_yaw(frame), 0.)
+            } else {
+                (
+                    f32::from(rider.yaw) / 10430.378,
+                    f32::from(rider.pitch) / 20860.75,
+                )
+            }
         } else {
-            (
-                f32::from(rider.yaw) / 10430.378,
-                f32::from(rider.pitch) / 20860.75,
-            )
+            // The same life, or back in the saddle: keep looking where
+            // you were looking.
+            (self.yaw, self.pitch)
         };
+        self.last_seen = last_seen;
         self.yaw = yaw;
         self.pitch = pitch;
         self.spawn_tick = rider.spawn_tick;
@@ -3732,20 +3822,21 @@ impl GameApp {
         self.noted_recording = Some(path);
     }
     fn advance(&mut self, dt: f32) -> Result<()> {
-        // Split-screen players belong to a LAN room or a course on this
-        // machine: leaving it lets them go.
-        if !matches!(self.link, Some(Link::Lan { .. })) {
+        // Split-screen players belong to a LAN room or a couch game on this
+        // machine (and the menus that start one): leaving it lets them go.
+        let lan = matches!(self.link, Some(Link::Lan { .. }));
+        if !lan {
             self.lan_door = None;
-            let couch = self.mode.is_course() && matches!(self.link, Some(Link::Local(_)));
-            let pads: Vec<_> = self
-                .guests
-                .iter()
-                .filter(|g| !(couch && g.local_id().is_some()))
-                .map(|g| g.pad)
-                .collect();
-            for id in pads {
-                self.drop_guest(id);
-            }
+        }
+        let couch = self.couch_keeps();
+        let pads: Vec<_> = self
+            .guests
+            .iter()
+            .filter(|g| if g.local_id().is_some() { !couch } else { !lan })
+            .map(|g| g.pad)
+            .collect();
+        for id in pads {
+            self.drop_guest(id);
         }
         if let Some(scan) = &self.replay_scan {
             use std::sync::mpsc::TryRecvError;
@@ -6204,6 +6295,9 @@ fn run_desktop() -> Result<()> {
 fn show_startup_error(error: &str) {
     crash::show_error("Pecking Order could not start", error);
 }
+
+#[cfg(test)]
+mod couch_tests;
 
 #[cfg(test)]
 mod binding_edit_tests {
