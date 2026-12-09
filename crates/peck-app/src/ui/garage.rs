@@ -84,6 +84,8 @@ pub(super) fn garage_menu(
         progress::garage_tab(p, base, m.settings);
     } else if shelf.saved {
         p.text(28., base + 145., 22., "Saved looks", INK, true);
+        // A slot's buttons keep a line height under its name.
+        let chips = 30. + p.line_grow(19., true);
         for (index, slot) in m.settings.saved_looks.iter_mut().enumerate() {
             let y = base + 187. + index as f32 * 97.;
             let slot_number = index + 1;
@@ -95,7 +97,13 @@ pub(super) fn garage_menu(
                     format!("{}  /  {}", COUNCIL[a.rider].name, BREEDS[a.breed])
                 },
             );
-            p.text(28., y, 19., &format!("{slot_number}   {name}"), INK, true);
+            p.text_in(
+                (28., y, 397.),
+                19.,
+                &format!("{slot_number}   {name}"),
+                INK,
+                true,
+            );
             p.accessible_label(
                 p.rect(28., y, 397., 25.),
                 id,
@@ -104,7 +112,7 @@ pub(super) fn garage_menu(
             if let Some(code) = *slot {
                 let wear = chip_response(
                     p,
-                    [28., y + 30., 124., 33.],
+                    [28., y + chips, 124., 33.],
                     id.with("wear"),
                     "Wear look",
                     gear.pack() == code,
@@ -120,7 +128,7 @@ pub(super) fn garage_menu(
                 if gear.pack() != code {
                     let replace = chip_response(
                         p,
-                        [162., y + 30., 144., 33.],
+                        [162., y + chips, 144., 33.],
                         id.with("replace"),
                         "Replace look",
                         false,
@@ -133,7 +141,7 @@ pub(super) fn garage_menu(
             } else {
                 let store = chip_response(
                     p,
-                    [28., y + 30., 167., 33.],
+                    [28., y + chips, 167., 33.],
                     id.with("store"),
                     "Store current look",
                     false,
@@ -270,10 +278,12 @@ pub(super) fn garage_menu(
         {
             let y = base + 147. + j as f32 * 96.;
             p.text(28., y, 15., label, INK, false);
+            // The choices keep a line height under their heading.
+            let chips = y + 29. + p.line_grow(15., false);
             for (i, name) in choices.iter().enumerate() {
                 if chip(
                     p,
-                    [28. + 134. * i as f32, y + 29., 128., 36.],
+                    [28. + 134. * i as f32, chips, 128., 36.],
                     name,
                     *selected == i,
                 ) {
@@ -318,17 +328,24 @@ pub(super) fn garage_menu(
         .enumerate()
         {
             p.text(28., y, 15., title, INK, false);
-            p.text(
-                107.,
+            // The colour's name follows its heading, short of the hex field;
+            // the swatches keep a line height under it.
+            let named = 28. + p.line_galley(28., 15., title, INK, false, None).size().x / p.scale;
+            let name_x = (named + 14.).max(107.);
+            let below = p.line_grow(19., true);
+            let paint_name = if let Some(rgb) = *custom {
+                worn_colourway_name(idx, rgb, earned, m.settings.progress.level())
+            } else {
+                items[*which].0
+            };
+            p.fit_text(
+                name_x,
                 y - 3.,
                 19.,
-                if let Some(rgb) = *custom {
-                    worn_colourway_name(idx, rgb, earned, m.settings.progress.level())
-                } else {
-                    items[*which].0
-                },
+                (paint_name, ""),
                 INK,
                 true,
+                238. - name_x,
             );
             let swatch = |i: usize| {
                 if idx == 0 && i == 0 {
@@ -381,16 +398,16 @@ pub(super) fn garage_menu(
                 && (digits.len() != 6 || !digits.bytes().all(|c| c.is_ascii_hexdigit()))
             {
                 let hint = "Use six hex digits, e.g. #398E98. Previous paint is on the bird.";
-                p.text(28., y + 71., 13., hint, INK, false);
+                p.text(28., y + 71. + below, 13., hint, INK, false);
                 p.announce(
-                    p.rect(28., y + 71., 397., 20.),
+                    p.rect(28., y + 71. + below, 397., 20.),
                     egui::Id::new(("colour entry warning", idx)),
                     &format!("{colour_name}. {hint}"),
                 );
             }
             for (i, (label, _)) in items.iter().enumerate() {
                 let c = swatch(i);
-                let rect = p.rect(28. + i as f32 * 57., y + 29., 48., 39.);
+                let rect = p.rect(28. + i as f32 * 57., y + 29. + below, 48., 39.);
                 let response =
                     p.ui.interact(
                         rect,
@@ -428,17 +445,34 @@ pub(super) fn garage_menu(
         [p.xy(28., base + 488.), p.xy(425., base + 488.)],
         Stroke::new(p.scale, INK),
     );
-    p.text(28., base + 499., 28., &COUNCIL[gear.rider].name, INK, true);
-    p.text(
+    // The rider's name and role, short of the Saved looks and Rewards
+    // buttons (and the Rewards badge left of them), the role a line height
+    // under the name.
+    let unseen = m.settings.rewards_unseen();
+    let badge = unseen != 0 || shelf.reveal != 0;
+    p.fit_text(
         28.,
-        base + 539.,
+        base + 499.,
+        28.,
+        (&COUNCIL[gear.rider].name, ""),
+        INK,
+        true,
+        266.,
+    );
+    p.fit_text(
+        28.,
+        base + 499. + p.line_below((28., true), (17., false)).max(40.),
         17.,
-        &format!(
-            "{}    /    {}",
-            COUNCIL[gear.rider].role, BREEDS[gear.breed]
+        (
+            &format!(
+                "{}    /    {}",
+                COUNCIL[gear.rider].role, BREEDS[gear.breed]
+            ),
+            "",
         ),
         INK,
         false,
+        if badge { 222. } else { 266. },
     );
     if chip(
         p,
@@ -451,17 +485,17 @@ pub(super) fn garage_menu(
         shelf.progress = false;
         m.settings.inspection = Inspection::Full;
     }
-    let unseen = m.settings.rewards_unseen();
     let reward_chip = chip(
         p,
         [302., base + 541., 123., 33.],
         "Rewards",
         shelf.rewards && !shelf.saved,
     );
-    if unseen != 0 || shelf.reveal != 0 {
-        let badge = p.rect(392., base + 535., 40., 15.);
+    if badge {
+        // Beside the Rewards button, at its middle.
+        let badge = p.rect(256., base + 550., 40., 15.);
         p.ui.painter().rect_filled(badge, 7., ORANGE);
-        p.text(399., base + 536., 11., "NEW", INK, true);
+        p.text_mid_in((263., base + 557.5, Some(30.)), 11., "NEW", INK, true);
     }
     if reward_chip {
         shelf.rewards = !shelf.rewards || shelf.saved;
@@ -846,10 +880,11 @@ fn rewards_tab(
         }
     }
     let rows = rows(shelf.reward_shelf, settings, gear, earned, shelf.reveal);
-    // Rows are as tall as their two lines at the menu text size.
-    let name_h = p.line_galley(68., 16., "Ag", INK, true, None).size().y / p.scale;
-    let sub_h = p.line_galley(68., 11., "Ag", INK, false, None).size().y / p.scale;
-    let row_h = (name_h + sub_h).max(31.);
+    // Each row: the reward's name, and a line below it where it comes from;
+    // rows grow with the menu text size and the shelf pages instead of
+    // scrolling.
+    let under = p.line_below((16., true), (11., false));
+    let row_h = (under + p.line_h(11., false)).max(31.);
     let pitch = row_h + 4.;
     let (top, bottom) = (base + 178., base + 484.);
     let fit = (((bottom - top) / pitch).floor() as usize).max(2);
@@ -878,7 +913,7 @@ fn rewards_tab(
         p.fit_text(68., y, 16., (row.name, ""), ink, true, room);
         p.fit_text(
             68.,
-            y + name_h,
+            y + under,
             11.,
             (&row.sub, ""),
             ink,

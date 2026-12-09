@@ -227,7 +227,7 @@ pub(super) fn arena_menu(
         );
         p.text(
             43.,
-            y + 43.,
+            y + (4. + p.line_below((30., true), (16., false))).max(43.),
             16.,
             subtitle,
             if hot { MINT } else { INK },
@@ -438,7 +438,14 @@ pub(super) fn rules_summary_of(
 }
 
 /// The rules in a title and a line on the setup pages.
+/// The rules' title and summary line, between the arena's line and the
+/// bot rows: they hold Largest text at most, as at Huge the title's
+/// capitals and the line under it stand taller than that gap.
 fn rules_line(p: &mut Panel<'_>, y: f32, hosting: bool, settings: &Settings) {
+    held_at_largest(|| rules_lines(p, y, hosting, settings));
+}
+
+fn rules_lines(p: &mut Panel<'_>, y: f32, hosting: bool, settings: &Settings) {
     let (title, line) = rules_summary(settings, hosting);
     let house = settings.house_rules(hosting);
     p.text(

@@ -198,7 +198,8 @@ pub(super) fn account_menu(
     if let Some(name) = &a.name {
         p.text(40., y, 15., "SIGNED IN AS", MINT, true);
         p.text(40., y + 19., 34., name, PAPER, true);
-        y += 66.;
+        // The next line keeps a line height under the name.
+        y += (19. + p.line_h(34., true) + 2.).max(66.);
         let line = match &a.stage {
             SignInStage::Done { warning: Some(w) } => w.clone(),
             _ if a.attested => "Everyone in a room with you can see it's really you.".into(),

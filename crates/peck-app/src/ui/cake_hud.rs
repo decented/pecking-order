@@ -434,18 +434,22 @@ pub(super) fn standings(
     let rows_sorted = ranked(scores, cake);
     let rows = rows_sorted.len().min(capacity);
     let own = rows_sorted.iter().position(|entry| entry.id == rider);
-    p.ui.painter()
-        .rect_filled(p.rect(left, top, width, 58. + rows as f32 * 22.), 2., INK);
+    let (head, under) = board_drop(p);
+    p.ui.painter().rect_filled(
+        p.rect(left, top, width, 58. + under + rows as f32 * 22.),
+        2.,
+        INK,
+    );
     p.text(left + 16., top + 9., 24., title, MINT, true);
     p.accessible_label(
         p.rect(left + 16., top + 9., 282., 25.),
         egui::Id::new(("standings title", title)),
         title,
     );
-    p.text(left + 18., top + 35., 12., "POS", PAPER, false);
-    p.text(left + 58., top + 35., 12., "RIDER", PAPER, false);
-    p.text(left + 206., top + 35., 12., "CAKE", CAKE_PINK, false);
-    p.text(left + 260., top + 35., 12., "FRAGS", PAPER, false);
+    p.text(left + 18., top + 35. + head, 12., "POS", PAPER, false);
+    p.text(left + 58., top + 35. + head, 12., "RIDER", PAPER, false);
+    p.text(left + 206., top + 35. + head, 12., "CAKE", CAKE_PINK, false);
+    p.text(left + 260., top + 35. + head, 12., "FRAGS", PAPER, false);
     for line in 0..rows {
         let index = if line + 1 == rows {
             own.filter(|index| *index >= rows).unwrap_or(line)
@@ -453,7 +457,7 @@ pub(super) fn standings(
             line
         };
         let entry = rows_sorted[index];
-        let y = top + 50. + line as f32 * 22.;
+        let y = top + 50. + under + line as f32 * 22.;
         let ink = if entry.id == rider { MINT } else { PAPER };
         let name = race_name(scores, entry.id, usize::from(entry.rider));
         let held = cake.held_by(entry.id);
@@ -493,9 +497,9 @@ pub(super) fn standings(
         p.text(left + 267., y, 15., &entry.frags.to_string(), ink, false);
     }
     if pings {
-        ping_cells(p, left, top + 35., &ping_rows);
+        ping_cells(p, left, top + 35. + head, &ping_rows);
     }
-    top + 58. + rows as f32 * 22.
+    top + 58. + under + rows as f32 * 22.
 }
 
 fn point_count(points: u32) -> String {
