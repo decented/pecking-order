@@ -458,14 +458,14 @@ mod tests {
     fn the_relays_page_adds_checks_and_moves_relays() {
         let b = page(view(Which::Game));
         for want in [
-            "Game (6)",
+            "Game (3)",
             "Sign-in (3)",
             "Add",
             "Check all",
             "Test relays",
             "Back",
-            "Move relay.damus.io down",
-            "Remove nos.lol",
+            "Move relay.primal.net down",
+            "Remove relay.ditto.pub",
         ] {
             assert!(b.iter().any(|l| l == want), "{want} missing from {b:?}");
         }

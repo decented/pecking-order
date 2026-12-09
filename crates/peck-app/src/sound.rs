@@ -2380,7 +2380,8 @@ impl Sound {
                 Sting::LastFrag => (2, 0.3),
                 Sting::FinalMinute => (3, 0.),
             };
-            self.sting(index, effects, after);
+            // Stings are music: a rider who turns the music down hears none.
+            self.sting(index, cfg.music_volume(), after);
         }
         if s.tick == self.observed {
             return;

@@ -728,10 +728,14 @@ mod tests {
     #[test]
     #[ignore = "sends test events to the public default relays"]
     fn live_relay_probe() {
-        let urls: Vec<String> = peck_session::DEFAULT_RELAYS
-            .iter()
-            .map(|s| (*s).to_owned())
-            .collect();
+        // PECK_PROBE_RELAYS (comma-separated) tests candidates instead.
+        let urls: Vec<String> = match std::env::var("PECK_PROBE_RELAYS") {
+            Ok(list) => peck_session::parse_relays(&list),
+            Err(_) => peck_session::DEFAULT_RELAYS
+                .iter()
+                .map(|s| (*s).to_owned())
+                .collect(),
+        };
         let now = crate::account::unix_now();
         let reports = test_all(Arc::new(WsConnector), urls, now)
             .wait(Duration::from_secs(120))

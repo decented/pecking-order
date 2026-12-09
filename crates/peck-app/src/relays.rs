@@ -39,8 +39,8 @@ pub const MAX_RELAYS: usize = 16;
 /// My Signet's own), as Twang Thang and Stampede do.
 pub const DEFAULT_SIGNIN: [&str; 3] = [
     "wss://relay.primal.net",
-    "wss://nos.lol",
-    "wss://relay.damus.io",
+    "wss://relay.nostrcheck.me",
+    "wss://relay.ditto.pub",
 ];
 /// Relays that must never carry game traffic: the owner's private signer
 /// relay only takes the signer's own kinds and would refuse everything else.

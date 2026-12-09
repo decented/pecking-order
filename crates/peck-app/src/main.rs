@@ -4593,7 +4593,7 @@ impl GameApp {
                 if let Some(sound) = &self.sound {
                     sound.call(2, self.settings.race_calls_volume());
                     if self.mode != Choice::TargetPractice {
-                        sound.result_sting(win, self.settings.effects_volume());
+                        sound.result_sting(win, self.settings.music_volume());
                     }
                 }
                 if self.mode == Choice::TargetPractice {

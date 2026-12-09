@@ -837,6 +837,11 @@ impl Settings {
         self.master_volume.clamp(0., 1.) * self.volume.clamp(0., 1.)
     }
 
+    /// The music bed and the match and Results stings.
+    pub fn music_volume(&self) -> f32 {
+        self.master_volume.clamp(0., 1.) * self.music.clamp(0., 1.)
+    }
+
     pub fn race_calls_volume(&self) -> f32 {
         self.master_volume.clamp(0., 1.) * self.voice.clamp(0., 1.)
     }
