@@ -1378,6 +1378,49 @@ impl Game {
         }
         seat
     }
+    /// The standings as the authority sends them, page by page: what a
+    /// rider who takes a held seat back needs to see the match as it is.
+    pub fn standings_pages(&self) -> Vec<Vec<u8>> {
+        let scores: Vec<_> = self.scores().collect();
+        // A short final page marks the complete result, including fields of exactly 80.
+        let terminator =
+            (self.outcome.is_some() && !scores.is_empty() && scores.len().is_multiple_of(80))
+                .then_some(&[][..]);
+        scores
+            .chunks(80)
+            .chain(terminator)
+            .enumerate()
+            .map(|(page, chunk)| {
+                encode(&Standings {
+                    version: VERSION,
+                    first: page == 0,
+                    started: self.started.unwrap_or(WAITING_FOR_RIVAL),
+                    outcome: self.outcome,
+                    scores: chunk.to_vec(),
+                })
+            })
+            .collect()
+    }
+    /// The kill feed's current window as a rider who joins mid-match gets
+    /// it, if anything is in it.
+    pub fn kill_feed_window(&self) -> Option<Vec<u8>> {
+        self.feed
+            .recent()
+            .next()
+            .is_some()
+            .then(|| KillFeed::new(self.feed.recent().copied()).to_bytes())
+    }
+    /// Rider `id`'s seat as its inputs see it: the last input it rode on,
+    /// and the newest sequence number it has had or has waiting. Read only:
+    /// the host uses it to hold a dropped rider's seat.
+    pub fn seat_input(&self, id: u64) -> Option<(Input, u32)> {
+        let s = self.seats.get(&id).filter(|s| !s.bot)?;
+        let newest = s
+            .pending
+            .last_key_value()
+            .map_or(s.last.seq, |(&seq, _)| seq.max(s.last.seq));
+        Some((s.last, newest))
+    }
     pub fn scores(&self) -> impl Iterator<Item = ScoreEntry> + '_ {
         self.seats.iter().map(|(&id, seat)| ScoreEntry {
             id,
@@ -1794,24 +1837,11 @@ impl Game {
                 }
             }
             if game.standings_changed {
-                let scores: Vec<_> = game.scores().collect();
-                // A short final page marks the complete result, including fields of exactly 80.
-                let terminator = (game.outcome.is_some()
-                    && !scores.is_empty()
-                    && scores.len().is_multiple_of(80))
-                .then_some(&[][..]);
-                for (page, chunk) in scores.chunks(80).chain(terminator).enumerate() {
-                    let update = Standings {
-                        version: VERSION,
-                        first: page == 0,
-                        started: game.started.unwrap_or(WAITING_FOR_RIVAL),
-                        outcome: game.outcome,
-                        scores: chunk.to_vec(),
-                    };
+                for bytes in game.standings_pages() {
                     out.push(Command::Send {
                         target: Target::Broadcast,
                         delivery: Delivery::Reliable,
-                        bytes: encode(&update),
+                        bytes,
                     });
                 }
             }
