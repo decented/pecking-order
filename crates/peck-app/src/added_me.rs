@@ -210,10 +210,10 @@ impl AddedMe {
         match serde_json::to_string_pretty(&file) {
             Ok(text) => {
                 if let Err(e) = crate::passes::write_private_atomic(path, &text) {
-                    eprintln!("added me: not saved ({})", e.kind());
+                    crate::diag!("added me: not saved ({})", e.kind());
                 }
             }
-            Err(_) => eprintln!("added me: not saved"),
+            Err(_) => crate::diag!("added me: not saved"),
         }
     }
 }

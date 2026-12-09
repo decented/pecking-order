@@ -4,7 +4,7 @@ use peck_session::{
     ArenaId, BLAST_TICKS, HZ, KillRecord, MATCH_TICKS, Medal, ObjectKind, ObjectView, ScoreEntry,
     Snapshot, Vec3, Weapon, medals,
 };
-use rodio::{Decoder, OutputStream, Sink, Source, buffer::SamplesBuffer};
+use rodio::{Decoder, Sink, Source, buffer::SamplesBuffer};
 use std::{
     cell::Cell,
     io::Cursor,
@@ -1483,8 +1483,162 @@ pub enum AudioMode {
     LanMatch,
 }
 
+/// The whole mix after its soft clip, shared so that a new device stream
+/// carries on where the last one stopped: the music bed, the ambience and
+/// every sink keep their place and their volume across a device change.
+type SharedMix = Arc<std::sync::Mutex<SoftClip<rodio::dynamic_mixer::DynamicMixer<f32>>>>;
+
+/// Samples the device stream takes from the shared mix per lock: even, so
+/// the stereo pairs stay in step.
+const PULL_CHUNK: usize = 512;
+
+/// The device stream's view of the shared mix: it takes a chunk at a time.
+struct Pull {
+    mix: SharedMix,
+    chunk: Vec<f32>,
+    at: usize,
+}
+impl Iterator for Pull {
+    type Item = f32;
+    fn next(&mut self) -> Option<f32> {
+        if self.at == self.chunk.len() {
+            let mut mix = self.mix.lock().unwrap_or_else(|p| p.into_inner());
+            self.chunk.clear();
+            // An empty mix is silence, never the end: the stream outlives it.
+            self.chunk
+                .extend((0..PULL_CHUNK).map(|_| mix.next().unwrap_or(0.)));
+            self.at = 0;
+        }
+        self.at += 1;
+        Some(self.chunk[self.at - 1])
+    }
+}
+impl Source for Pull {
+    fn current_frame_len(&self) -> Option<usize> {
+        None
+    }
+    fn channels(&self) -> u16 {
+        2
+    }
+    fn sample_rate(&self) -> u32 {
+        MUSIC_RATE
+    }
+    fn total_duration(&self) -> Option<std::time::Duration> {
+        None
+    }
+}
+
+/// A stream to an audio output device, and whether it has reported an
+/// error (the device went away, or stopped).
+pub struct Output {
+    _stream: Option<cpal::Stream>,
+    device: String,
+    failed: Arc<std::sync::atomic::AtomicBool>,
+}
+impl Output {
+    /// A stream on the system's default output device, playing `mix`.
+    fn open(mix: &SharedMix) -> Result<Self, String> {
+        use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
+        let device = cpal::default_host()
+            .default_output_device()
+            .ok_or("There is no audio output device.")?;
+        let name = device.name().unwrap_or_else(|_| "the audio output".into());
+        let failed = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let mut configs = vec![device.default_output_config().map_err(|e| e.to_string())?];
+        if let Ok(supported) = device.supported_output_configs() {
+            configs.extend(supported.map(|c| c.with_max_sample_rate()));
+        }
+        let mut last_error = String::from("No output format worked.");
+        for config in configs {
+            match build_stream(&device, &config, mix, &failed) {
+                Ok(stream) => {
+                    stream.play().map_err(|e| e.to_string())?;
+                    return Ok(Self {
+                        _stream: Some(stream),
+                        device: name,
+                        failed,
+                    });
+                }
+                Err(e) => last_error = e.to_string(),
+            }
+        }
+        Err(last_error)
+    }
+    /// A stand-in output that plays nowhere, for tests.
+    #[cfg(test)]
+    fn silent(device: &str) -> Self {
+        Self {
+            _stream: None,
+            device: device.into(),
+            failed: Default::default(),
+        }
+    }
+}
+
+/// A device stream in the device's own format, fed from `mix` through a
+/// rodio mixer that converts the rate and channels.
+fn build_stream(
+    device: &cpal::Device,
+    config: &cpal::SupportedStreamConfig,
+    mix: &SharedMix,
+    failed: &Arc<std::sync::atomic::AtomicBool>,
+) -> Result<cpal::Stream, cpal::BuildStreamError> {
+    use cpal::{FromSample, SampleFormat, SizedSample, traits::DeviceTrait};
+    fn typed<T: SizedSample + FromSample<f32> + Send + 'static>(
+        device: &cpal::Device,
+        config: &cpal::StreamConfig,
+        mut feed: rodio::dynamic_mixer::DynamicMixer<f32>,
+        failed: Arc<std::sync::atomic::AtomicBool>,
+    ) -> Result<cpal::Stream, cpal::BuildStreamError> {
+        device.build_output_stream::<T, _, _>(
+            config,
+            move |data: &mut [T], _| {
+                for d in data {
+                    *d = T::from_sample(feed.next().unwrap_or(0.));
+                }
+            },
+            move |error| {
+                if !failed.swap(true, Ordering::Relaxed) {
+                    crate::crash::keep(&format!("audio: the output stream stopped ({error})"));
+                }
+            },
+            None,
+        )
+    }
+    let (feed_in, feed) =
+        rodio::dynamic_mixer::mixer::<f32>(config.channels(), config.sample_rate().0);
+    feed_in.add(Pull {
+        mix: mix.clone(),
+        chunk: Vec::with_capacity(PULL_CHUNK),
+        at: 0,
+    });
+    let stream_config = config.config();
+    let failed = failed.clone();
+    match config.sample_format() {
+        SampleFormat::F32 => typed::<f32>(device, &stream_config, feed, failed),
+        SampleFormat::F64 => typed::<f64>(device, &stream_config, feed, failed),
+        SampleFormat::I8 => typed::<i8>(device, &stream_config, feed, failed),
+        SampleFormat::I16 => typed::<i16>(device, &stream_config, feed, failed),
+        SampleFormat::I32 => typed::<i32>(device, &stream_config, feed, failed),
+        SampleFormat::U8 => typed::<u8>(device, &stream_config, feed, failed),
+        SampleFormat::U16 => typed::<u16>(device, &stream_config, feed, failed),
+        SampleFormat::U32 => typed::<u32>(device, &stream_config, feed, failed),
+        _ => Err(cpal::BuildStreamError::StreamConfigNotSupported),
+    }
+}
+
+/// The levels a device change must not touch: the stem gains, then each
+/// sink's volume and whether it is paused.
+#[cfg(test)]
+#[derive(Debug, PartialEq)]
+struct Levels {
+    stems: [f32; 4],
+    sinks: Vec<(f32, bool)>,
+}
+
 pub struct Sound {
-    _stream: OutputStream,
+    output: Option<Output>,
+    mix: SharedMix,
     bus: Bus,
     fire: [[Clip; FIRE_VARIANTS]; 6],
     variants: Variants,
@@ -1558,10 +1712,67 @@ pub struct Sound {
     gadget: u8,
 }
 impl Sound {
+    /// Sound on the default output device, or `None` if there is none.
     pub fn open() -> Option<Self> {
-        let (stream, handle) = OutputStream::try_default().ok()?;
+        let mut sound = Self::detached()?;
+        match Output::open(&sound.mix) {
+            Ok(output) => sound.output = Some(output),
+            Err(error) => {
+                crate::diag!("audio: no output ({error})");
+                return None;
+            }
+        }
+        Some(sound)
+    }
+    /// The device the sound plays on.
+    pub fn device(&self) -> &str {
+        self.output.as_ref().map_or("", |o| o.device.as_str())
+    }
+    /// The device stream reported an error: the device went away or stopped.
+    pub fn failed(&self) -> bool {
+        self.output
+            .as_ref()
+            .is_none_or(|o| o.failed.load(Ordering::Relaxed))
+    }
+    /// Close the device stream and open one on the default device, with the
+    /// mix carrying on where it was. The device it opened, or why not.
+    pub fn reattach(&mut self) -> Result<String, String> {
+        self.swap_output(Output::open)
+    }
+    #[cfg(test)]
+    fn levels(&self) -> Levels {
+        Levels {
+            stems: std::array::from_fn(|i| {
+                f32::from_bits(self.stem_gains[i].load(Ordering::Relaxed))
+            }),
+            sinks: [
+                &self._bed,
+                &self.wind,
+                &self.draft,
+                &self.whine,
+                &self.slide,
+            ]
+            .into_iter()
+            .chain(&self.venues)
+            .map(|s| (s.volume(), s.is_paused()))
+            .collect(),
+        }
+    }
+    fn swap_output(
+        &mut self,
+        open: impl FnOnce(&SharedMix) -> Result<Output, String>,
+    ) -> Result<String, String> {
+        // The old stream stops pulling before the new one starts.
+        drop(self.output.take());
+        let output = open(&self.mix)?;
+        let device = output.device.clone();
+        self.output = Some(output);
+        Ok(device)
+    }
+    /// Every sound and sink, mixed and ready, but on no device yet.
+    fn detached() -> Option<Self> {
         let (controller, mixed) = rodio::dynamic_mixer::mixer::<f32>(2, MUSIC_RATE);
-        handle.play_raw(SoftClip(mixed)).ok()?;
+        let mix: SharedMix = Arc::new(std::sync::Mutex::new(SoftClip(mixed)));
         let bus = Bus { controller };
         let stem_gains: StemGains = Arc::new([const { AtomicU32::new(0) }; 4]);
         let bed = bus.sink();
@@ -1592,7 +1803,8 @@ impl Sound {
             venues.push(sink);
         }
         Some(Self {
-            _stream: stream,
+            output: None,
+            mix,
             bus,
             _bed: bed,
             stem_gains,
@@ -2328,6 +2540,66 @@ impl Sound {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A device change swaps only the stream: every bus volume, stem gain
+    /// and pause is the same after it, and the mix carries on. No device is
+    /// opened (the stand-in output plays nowhere).
+    #[test]
+    fn a_reopen_keeps_the_bus_volumes() {
+        let mut sound = Sound::detached().expect("the mix builds without a device");
+        assert!(sound.failed(), "no device yet");
+        sound
+            .swap_output(|_| Ok(Output::silent("Speakers")))
+            .expect("stand-in");
+        assert_eq!(sound.device(), "Speakers");
+        assert!(!sound.failed());
+        let settings = Settings {
+            master_volume: 0.8,
+            music: 0.6,
+            ..Default::default()
+        };
+        sound.idle(&settings);
+        sound.wind.set_volume(0.4);
+        sound.draft.set_volume(0.2);
+        sound.whine.set_volume(0.1);
+        sound.venues[1].play();
+        sound.venues[1].set_volume(0.7);
+        let before = sound.levels();
+        assert!(before.stems.iter().any(|g| *g > 0.), "{before:?}");
+        // The old stream fails; a new one opens on the headphones.
+        sound
+            .output
+            .as_ref()
+            .expect("output")
+            .failed
+            .store(true, Ordering::Relaxed);
+        assert!(sound.failed());
+        let opened = sound.swap_output(|_| Ok(Output::silent("Headphones")));
+        assert_eq!(opened.as_deref(), Ok("Headphones"));
+        assert!(!sound.failed());
+        assert_eq!(sound.levels(), before);
+        // A failed open leaves no output, and the levels alone.
+        let failed = sound.swap_output(|_| Err("gone".into()));
+        assert!(failed.is_err());
+        assert!(sound.failed());
+        assert_eq!(sound.levels(), before);
+    }
+
+    /// The device stream's pull keeps the mix going, even past its end.
+    #[test]
+    fn the_pull_never_ends() {
+        let (controller, mixed) = rodio::dynamic_mixer::mixer::<f32>(2, MUSIC_RATE);
+        let mix: SharedMix = Arc::new(std::sync::Mutex::new(SoftClip(mixed)));
+        controller.add(SamplesBuffer::new(2, MUSIC_RATE, vec![0.25; 8]));
+        let mut pull = Pull {
+            mix,
+            chunk: Vec::new(),
+            at: 0,
+        };
+        let head: Vec<f32> = pull.by_ref().take(8).collect();
+        assert_eq!(head, vec![0.25; 8]);
+        assert!(pull.take(PULL_CHUNK * 2).all(|s| s == 0.));
+    }
 
     /// Zero crossings per second: a rough brightness, enough to tell a high
     /// ping from a round bell or a low crash.

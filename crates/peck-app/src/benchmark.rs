@@ -254,7 +254,7 @@ pub fn run(
             gpu.push(ms(0, 3));
             arena.push(ms(0, 1));
             if std::env::var_os("PECK_BENCH_TRACE").is_some() {
-                eprintln!(
+                crate::diag!(
                     "frame {} {} arena {:.2} shots {}",
                     arena.len(),
                     if overview { "overview" } else { "saddle" },

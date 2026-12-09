@@ -482,7 +482,7 @@ impl Passes {
             Err(e) => (Table::default(), Some(format!("{FILE} couldn't be read: {e}"))),
         };
         if let Some(p) = &problem {
-            eprintln!("passes: off. {p}");
+            crate::diag!("passes: off. {p}");
         }
         Passes(Arc::new(Mutex::new(Inner {
             path,

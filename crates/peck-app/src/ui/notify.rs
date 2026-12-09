@@ -110,16 +110,28 @@ pub(super) struct Frame<'a> {
     /// Settings › Gameplay: show the chip (and chime) while riding.
     pub in_play: bool,
     pub large_hud: bool,
+    /// The game's own notices: the last session crashed, sound moved.
+    pub system: SystemNotices<'a>,
 }
+
+/// What the game itself tells the player, beside invites and friends.
+#[derive(Clone, Copy, Default)]
+pub struct SystemNotices<'a> {
+    /// The last session ended in a crash: offer the crash folder until
+    /// dismissed.
+    pub crashed: bool,
+    /// "Audio moved to …", and how many seconds it has shown.
+    pub audio: Option<(&'a str, f32)>,
+}
+
+/// How long the quiet audio notice shows; it fades over its last second.
+pub const AUDIO_SECONDS: f32 = 4.;
 
 /// Draw the notification layer over whatever page `f.page` drew.
 pub(super) fn layer(ui: &mut Ui, f: Frame<'_>) -> Option<Choice> {
     ui.ctx()
         .data_mut(|d| d.insert_temp::<Option<Rect>>(chip_id(), None));
     let all = items(f.account);
-    if all.is_empty() {
-        return None;
-    }
     let screen = ui.max_rect();
     let scale = interface_scale(screen.size(), f.page == Page::Play && f.large_hud);
     let mut p = Panel {
@@ -127,17 +139,59 @@ pub(super) fn layer(ui: &mut Ui, f: Frame<'_>) -> Option<Choice> {
         origin: screen.min,
         scale,
     };
+    let chosen = if card_page(f.page) {
+        cards(&mut p, screen, &all, f.system.crashed)
+    } else if all.is_empty() {
+        None
+    } else {
+        item_layer(&mut p, screen, &f, &all)
+    };
+    if let Some((text, age)) = f.system.audio {
+        quiet_chip(&mut p, screen, f.page, text, age);
+    }
+    chosen
+}
+
+/// The pages that show notices as cards, bottom right.
+fn card_page(page: Page) -> bool {
+    !matches!(
+        page,
+        Page::Play
+            | Page::Intro
+            | Page::Replay
+            | Page::Pause
+            | Page::Results
+            | Page::Courses
+            | Page::FieldGuide
+            | Page::ReplayLibrary
+            | Page::SkirmishSelect
+            | Page::HostSelect
+            | Page::Garage
+            | Page::Controls
+            | Page::Contacts
+            | Page::Relays
+            | Page::PlayedWith
+            | Page::Keeps
+            | Page::Passes
+            | Page::Join
+            | Page::Waiting
+            | Page::Friends
+    )
+}
+
+/// Invites and friend news on the pages without cards.
+fn item_layer(p: &mut Panel<'_>, screen: Rect, f: &Frame<'_>, all: &[Item<'_>]) -> Option<Choice> {
     match f.page {
         Page::Play | Page::Intro | Page::Replay => {
             if f.in_play {
-                chip(&mut p, screen, f.page, &all, f.account.notice_age);
+                chip(p, screen, f.page, all, f.account.notice_age);
             }
             None
         }
         // Pause: under the fullscreen button (Combat basics fills the
         // bottom). Results: at the bottom (the standings fill the top).
-        Page::Pause => rows(&mut p, screen, f.page, &all, Some(80.)),
-        Page::Results => rows(&mut p, screen, f.page, &all, None),
+        Page::Pause => rows(p, screen, f.page, all, Some(80.)),
+        Page::Results => rows(p, screen, f.page, all, None),
         // Full-width pages, and pages with a list or panel down the right:
         // a strip across the top right, the one place they leave free.
         Page::Courses
@@ -153,21 +207,82 @@ pub(super) fn layer(ui: &mut Ui, f: Frame<'_>) -> Option<Choice> {
         | Page::Keeps
         | Page::Passes
         | Page::Join
-        | Page::Waiting => rows(&mut p, screen, f.page, &all, Some(10.)),
+        | Page::Waiting => rows(p, screen, f.page, all, Some(10.)),
         // The Friends page lists requests and news itself.
         Page::Friends => {
             let invites: Vec<_> = all
-                .into_iter()
+                .iter()
+                .copied()
                 .filter(|i| matches!(i, Item::Invite(..)))
                 .collect();
             if invites.is_empty() {
                 None
             } else {
-                rows(&mut p, screen, f.page, &invites, Some(10.))
+                rows(p, screen, f.page, &invites, Some(10.))
             }
         }
-        _ => cards(&mut p, screen, &all),
+        _ => None,
     }
+}
+
+/// The quiet notice that sound moved device: top centre, below any invite
+/// chip and clear of the HUD panels, fading out after [`AUDIO_SECONDS`].
+fn quiet_chip(p: &mut Panel<'_>, screen: Rect, page: Page, text: &str, age: f32) {
+    if age.is_nan() || !(0. ..AUDIO_SECONDS).contains(&age) {
+        return;
+    }
+    let fade = (AUDIO_SECONDS - age).clamp(0., 1.);
+    let scale = p.scale;
+    let painter = p.ui.painter().clone();
+    let galley = painter.layout_no_wrap(
+        text.to_owned(),
+        FontId::proportional(15. * scale),
+        PAPER.gamma_multiply(fade),
+    );
+    let size = vec2(galley.size().x + 30. * scale, 28. * scale);
+    let mut rect = Rect::from_center_size(
+        pos2(screen.center().x, screen.top() + 12. * scale + size.y * 0.5),
+        size,
+    );
+    let mut avoid = Vec::new();
+    if page == Page::Play {
+        avoid.extend(
+            p.ui.ctx()
+                .data(|d| d.get_temp::<HudPlates>(HudLoad::plates()))
+                .map(|plates| plates.panels)
+                .unwrap_or_default(),
+        );
+    }
+    avoid.extend(
+        p.ui.ctx()
+            .data(|d| d.get_temp::<Option<Rect>>(chip_id()).flatten()),
+    );
+    for _ in 0..8 {
+        let margin = rect.expand(6. * scale);
+        let Some(below) = avoid
+            .iter()
+            .filter(|r| r.intersects(margin))
+            .map(|r| r.bottom())
+            .reduce(f32::max)
+        else {
+            break;
+        };
+        rect = rect.translate(vec2(0., below + 8. * scale - rect.top()));
+    }
+    painter.rect_filled(
+        rect,
+        4. * scale,
+        Color32::from_rgba_unmultiplied(20, 30, 35, 210).gamma_multiply(fade),
+    );
+    painter.galley(
+        pos2(
+            rect.left() + 15. * scale,
+            rect.center().y - galley.size().y * 0.5,
+        ),
+        galley,
+        PAPER,
+    );
+    p.announce(rect, egui::Id::new("audio notice"), text);
 }
 
 /// The in-play chip: the first item, top centre, clear of the HUD panels.
@@ -350,7 +465,7 @@ fn rows(
 }
 
 /// The menu pages: a card per item, bottom right.
-fn cards(p: &mut Panel<'_>, screen: Rect, all: &[Item<'_>]) -> Option<Choice> {
+fn cards(p: &mut Panel<'_>, screen: Rect, all: &[Item<'_>], crashed: bool) -> Option<Choice> {
     let hidden: std::collections::BTreeSet<String> =
         p.ui.ctx()
             .data(|d| d.get_temp(hidden_id()))
@@ -363,11 +478,16 @@ fn cards(p: &mut Panel<'_>, screen: Rect, all: &[Item<'_>]) -> Option<Choice> {
     let w = 340.;
     let left = screen.width() / p.scale - w - 24.;
     let bottom = screen.height() / p.scale - 24.;
-    let count = shown.len().min(3);
+    // The crash card takes the bottom slot.
+    let first = usize::from(crashed);
+    if crashed {
+        chosen = crash_card(p, left, bottom - 98., w);
+    }
+    let count = shown.len().min(3 - first);
     if shown.len() > count {
         p.text(
             left,
-            bottom - count as f32 * 98. - 20.,
+            bottom - (first + count) as f32 * 98. - 20.,
             14.,
             &format!("+{} more waiting", shown.len() - count),
             PAPER,
@@ -375,7 +495,7 @@ fn cards(p: &mut Panel<'_>, screen: Rect, all: &[Item<'_>]) -> Option<Choice> {
         );
     }
     for (slot, item) in shown.into_iter().take(count).enumerate() {
-        let y = bottom - (slot as f32 + 1.) * 98.;
+        let y = bottom - (first + slot) as f32 * 98. - 98.;
         p.ui.painter().rect_filled(p.rect(left, y, w, 90.), 3., INK);
         let (head, title) = match item {
             Item::Invite(..) => ("ROOM INVITE", format!("{} invited you", item.name())),
@@ -442,6 +562,53 @@ fn cards(p: &mut Panel<'_>, screen: Rect, all: &[Item<'_>]) -> Option<Choice> {
                 }
             }
         }
+    }
+    chosen
+}
+
+/// The card after a crash: Open crash folder and Dismiss.
+fn crash_card(p: &mut Panel<'_>, left: f32, y: f32, w: f32) -> Option<Choice> {
+    p.ui.painter().rect_filled(p.rect(left, y, w, 90.), 3., INK);
+    p.ui.painter()
+        .rect_filled(p.rect(left, y, 5., 90.), 2., COPPER);
+    p.text(left + 14., y + 8., 13., "LAST TIME", COPPER, true);
+    let painter = p.ui.painter().with_clip_rect(p.rect(left, y, w - 8., 90.));
+    painter.text(
+        p.xy(left + 14., y + 25.),
+        Align2::LEFT_TOP,
+        "The game closed unexpectedly",
+        FontId::new(18. * p.scale, FontFamily::Name("Display".into())),
+        PAPER,
+    );
+    p.announce(
+        p.rect(left, y, w, 90.),
+        egui::Id::new("crash notice"),
+        "Pecking Order closed unexpectedly last time. A crash report was saved.",
+    );
+    let mut chosen = None;
+    if p.button_with_id(
+        egui::Id::new("open crash folder"),
+        left + 14.,
+        y + 46.,
+        176.,
+        "Open crash folder",
+        true,
+    )
+    .clicked()
+    {
+        chosen = Some(Choice::OpenCrashFolder);
+    }
+    if p.button_with_id(
+        egui::Id::new("dismiss crash"),
+        left + 200.,
+        y + 46.,
+        124.,
+        "Dismiss",
+        false,
+    )
+    .clicked()
+    {
+        chosen = Some(Choice::DismissCrash);
     }
     chosen
 }
@@ -557,6 +724,106 @@ mod tests {
             b.iter().any(|l| l == "Join") && b.iter().any(|l| l == "Friends"),
             "{b:?}"
         );
+    }
+
+    /// Set the game's own notices for the next shots on this thread.
+    fn system(crashed: bool, audio: Option<(&str, f32)>) {
+        super::super::TEST_SYSTEM.with(|s| {
+            *s.borrow_mut() = (
+                crashed,
+                audio.map(|(text, _)| text.to_owned()),
+                audio.map_or(0., |(_, age)| age),
+            )
+        });
+    }
+
+    /// After a crash, Home offers the crash folder and Dismiss, below any
+    /// invite card; without one, neither button is there.
+    #[test]
+    fn home_offers_the_crash_folder_after_a_crash() {
+        system(true, None);
+        let b = buttons(&mut shot(Page::Home, AccountView::default()));
+        let t = texts(&mut shot(Page::Home, AccountView::default()));
+        system(false, None);
+        for want in ["Open crash folder", "Dismiss"] {
+            assert!(b.iter().any(|l| l == want), "{want}: {b:?}");
+        }
+        assert!(
+            t.iter()
+                .any(|l| l.contains("Pecking Order closed unexpectedly last time")),
+            "{t:?}"
+        );
+        // With invites waiting too, both show.
+        system(true, None);
+        let b = buttons(&mut shot(Page::Settings, notified()));
+        system(false, None);
+        for want in ["Open crash folder", "Join", "Dismiss"] {
+            assert!(b.iter().any(|l| l == want), "{want}: {b:?}");
+        }
+        let b = buttons(&mut shot(Page::Home, AccountView::default()));
+        assert!(!b.iter().any(|l| l == "Open crash folder"), "{b:?}");
+    }
+
+    /// "Audio moved to …" shows quietly on any page, riding included, and
+    /// is gone once its time is up.
+    #[test]
+    fn the_audio_notice_shows_and_fades() {
+        let (frame, scores) = live();
+        for page in [Page::Home, Page::Play, Page::Join, Page::Results] {
+            system(false, Some(("Audio moved to Headphones", 1.)));
+            let mut s = shot(page, notified());
+            if matches!(page, Page::Play | Page::Results) {
+                s.frame = Some(&frame);
+                s.scores = &scores;
+            }
+            let t = texts(&mut s);
+            assert!(
+                t.iter().any(|l| l == "Audio moved to Headphones"),
+                "page {}: {t:?}",
+                page as u8
+            );
+            system(
+                false,
+                Some(("Audio moved to Headphones", AUDIO_SECONDS + 0.1)),
+            );
+            let t = texts(&mut s);
+            system(false, None);
+            assert!(
+                !t.iter().any(|l| l == "Audio moved to Headphones"),
+                "page {}: {t:?}",
+                page as u8
+            );
+        }
+    }
+
+    /// The crash card and the audio notice, as drawn.
+    /// `PECK_CAPTURE_DIR=dir cargo test --release -p pecking-order capture_system_notices -- --ignored`
+    #[test]
+    #[ignore = "requires a GPU and PECK_CAPTURE_DIR"]
+    fn capture_system_notices() -> Result<(), Box<dyn std::error::Error>> {
+        let dir = std::path::PathBuf::from(std::env::var("PECK_CAPTURE_DIR")?);
+        std::fs::create_dir_all(&dir)?;
+        let (frame, scores) = live();
+        system(true, Some(("Audio moved to Headphones (USB Audio)", 1.)));
+        let mut shots: Vec<_> = [
+            ("home", Page::Home, AccountView::default(), 1280u32, 720u32),
+            ("home-invites", Page::Home, notified(), 1280, 720),
+            ("home-small", Page::Home, AccountView::default(), 660, 440),
+            ("play", Page::Play, AccountView::default(), 1280, 720),
+        ]
+        .into_iter()
+        .map(|(name, page, account, w, h)| {
+            let mut s = shot(page, account);
+            if page == Page::Play {
+                s.frame = Some(&frame);
+                s.scores = &scores;
+            }
+            (dir.join(format!("system-notice-{name}.png")), w, h, s)
+        })
+        .collect();
+        let result = capture_menus(&mut shots);
+        system(false, None);
+        result
     }
 
     /// The notice cards and rows on the menu pages, as drawn.

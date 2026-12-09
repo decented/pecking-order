@@ -168,10 +168,10 @@ impl PlayedWith {
         match serde_json::to_string_pretty(&file) {
             Ok(text) => {
                 if let Err(e) = crate::passes::write_private_atomic(path, &text) {
-                    eprintln!("played with: not saved ({})", e.kind());
+                    crate::diag!("played with: not saved ({})", e.kind());
                 }
             }
-            Err(_) => eprintln!("played with: not saved"),
+            Err(_) => crate::diag!("played with: not saved"),
         }
     }
 }

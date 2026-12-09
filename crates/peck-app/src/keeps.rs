@@ -201,7 +201,7 @@ fn path(dir: &Path) -> PathBuf {
 fn open(dir: &Path) -> std::io::Result<Keeps> {
     let keeps = Keeps::load(path(dir));
     if let Some(moved) = keeps.as_ref().ok().and_then(|k| k.set_aside()) {
-        eprintln!(
+        crate::diag!(
             "keeps: {} was unreadable; kept as {}, starting an empty list",
             path(dir).display(),
             moved.display()
@@ -216,7 +216,7 @@ pub fn load(dir: &Path) -> Vec<Keep> {
     match open(dir) {
         Ok(k) => k.list().to_vec(),
         Err(e) => {
-            eprintln!("keeps: {} is unreadable ({e})", path(dir).display());
+            crate::diag!("keeps: {} is unreadable ({e})", path(dir).display());
             Vec::new()
         }
     }

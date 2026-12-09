@@ -108,7 +108,7 @@ impl Script {
     pub fn from_env(data: &std::path::Path) -> Option<Self> {
         let path = std::env::var_os("PECK_INPUT_SCRIPT")?;
         let text = std::fs::read_to_string(&path).unwrap_or_else(|e| {
-            eprintln!(
+            crate::diag!(
                 "PECK_INPUT_SCRIPT: couldn't read {}: {e}",
                 path.to_string_lossy()
             );
@@ -117,7 +117,7 @@ impl Script {
         match Self::parse(&text, data.join("shots")) {
             Ok(script) => Some(script),
             Err(e) => {
-                eprintln!("PECK_INPUT_SCRIPT: {e}");
+                crate::diag!("PECK_INPUT_SCRIPT: {e}");
                 std::process::exit(2)
             }
         }
@@ -329,7 +329,7 @@ impl Script {
 
     fn shoot(&mut self, delay: u32, name: &str) {
         let path = self.dir.join(format!("{name}.png"));
-        eprintln!(
+        crate::diag!(
             "PECK_INPUT_SCRIPT: {:.2} s: picture {}",
             self.tick as f32 / peck_session::HZ as f32,
             path.display()

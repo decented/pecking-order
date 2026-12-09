@@ -93,6 +93,21 @@ fn achievable_rate(target: u16, cap: u16, refresh_millihertz: Option<u32>) -> f3
         .map_or(requested, |v| requested.min(v as f32 / 1000.))
 }
 
+/// Instead of a silent panic or a freeze, a lost device (a driver reset, a
+/// GPU switch) or an error nothing caught becomes a crash report and a
+/// Restart or Quit choice, on the next pass of the event loop.
+pub fn watch_device(device: &wgpu::Device) {
+    device.set_device_lost_callback(|reason, message| {
+        // Destroyed is the game itself letting the device go.
+        if reason != wgpu::DeviceLostReason::Destroyed {
+            crate::crash::gpu_fault(format!("The graphics device was lost: {message}"));
+        }
+    });
+    device.on_uncaptured_error(Arc::new(|error| {
+        crate::crash::gpu_fault(format!("Graphics error: {error}"));
+    }));
+}
+
 pub fn fit_window(requested: PhysicalSize<u32>, monitor: PhysicalSize<u32>) -> PhysicalSize<u32> {
     let width = monitor.width.saturating_sub(40).max(1);
     let height = monitor.height.saturating_sub(72).max(1);
@@ -119,10 +134,12 @@ impl Display {
             recommended_graphics.apply(settings);
             settings.hardware_preset = false;
         }
+        crate::crash::set_adapter(&adapter.get_info());
         let (d, q) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
             memory_hints: MEMORY,
             ..Default::default()
         }))?;
+        watch_device(&d);
         let mut cfg = surface
             .get_default_config(&adapter, size.width.max(1), size.height.max(1))
             .ok_or("missing surface config")?;
@@ -714,6 +731,30 @@ impl Display {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// An error nothing caught reaches the crash net instead of panicking,
+    /// and dropping the device is not a fault.
+    #[test]
+    #[ignore = "requires a GPU"]
+    fn an_uncaught_graphics_error_is_a_fault_not_a_panic() -> Result<()> {
+        let ins = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
+        let adapter = pollster::block_on(ins.request_adapter(&Default::default()))?;
+        let (device, _queue) = pollster::block_on(adapter.request_device(&Default::default()))?;
+        watch_device(&device);
+        let _ = crate::crash::take_gpu_fault();
+        // MAP_READ may not go with STORAGE: a validation error.
+        let _ = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("invalid"),
+            size: 16,
+            usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::STORAGE,
+            mapped_at_creation: false,
+        });
+        let fault = crate::crash::take_gpu_fault().ok_or("no fault")?;
+        assert!(fault.starts_with("Graphics error:"), "{fault}");
+        drop(device);
+        assert_eq!(crate::crash::take_gpu_fault(), None);
+        Ok(())
+    }
 
     #[test]
     fn window_presets_fit_the_monitor_and_keep_their_aspect() {
