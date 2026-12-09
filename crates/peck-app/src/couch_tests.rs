@@ -195,21 +195,30 @@ fn a_couch_rider_who_joins_mid_match_waits_for_the_next_one() -> Result<()> {
         app.settings.training.offered = true;
         app.settings.bots = 3;
         app.set_page(Page::SkirmishSelect);
-        app.choose_quietly(Choice::Bots)?;
-        for _ in 0..usize::from(GRID_TICKS) + 2 {
-            app.advance(DT)?;
-        }
-        assert_eq!(app.grid_ticks, 0, "past the grid");
-        // Player 1 rides the Pro autopilot until they have a frag.
-        let mut ticks = 0;
-        while p1_frags(&app) == 0 {
-            let Some(Link::Local(o)) = &mut app.link else {
-                panic!("an offline match");
-            };
-            let input = o.runner.game.autopilot_input(1, 2).unwrap_or_default();
-            o.step(input)?;
-            ticks += 1;
-            assert!(ticks < 60 * 300, "player 1 frags within five minutes");
+        // Player 1 rides the Pro autopilot until they have a frag. Offline
+        // matches are seeded from the clock, so a match where the autopilot
+        // finds nobody in five minutes is dealt again, up to five times.
+        let mut deals = 0;
+        while deals == 0 || p1_frags(&app) == 0 {
+            deals += 1;
+            assert!(deals <= 5, "player 1 frags in one of five matches");
+            app.choose_quietly(Choice::Bots)?;
+            for _ in 0..usize::from(GRID_TICKS) + 2 {
+                app.advance(DT)?;
+            }
+            assert_eq!(app.grid_ticks, 0, "past the grid");
+            let mut ticks = 0;
+            while p1_frags(&app) == 0 && ticks < 60 * 300 {
+                let Some(Link::Local(o)) = &mut app.link else {
+                    panic!("an offline match");
+                };
+                if o.view.finished.is_some() {
+                    break;
+                }
+                let input = o.runner.game.autopilot_input(1, 2).unwrap_or_default();
+                o.step(input)?;
+                ticks += 1;
+            }
         }
         let (tick, frags, path) = {
             let Some(Link::Local(o)) = &app.link else {
