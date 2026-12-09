@@ -42,12 +42,24 @@ pub fn lines(settings: &Settings, objective: &Objective) -> Lines {
     let fire = settings.key(crate::controls::PRIMARY_FIRE);
     let peck = settings.key(7);
     let (run, steer) = run_and_steer(settings);
+    // The words for working each key follow the Hold, Toggle and Cruise
+    // settings (Accessibility); with them all on Hold the text is as before.
+    use crate::controls::{PECK, Press, RUN_FORWARD};
+    let cruise = settings.press(RUN_FORWARD) == Press::Cruise;
+    let run_verb = settings.verb(RUN_FORWARD, &run);
+    let keep_run = settings.keep(RUN_FORWARD, &run);
+    let peck_verb = settings.verb(PECK, peck);
     let hint = objective.hint;
     let step = objective.step;
     let (body, help) = match (step, objective.phase) {
         (Step::Steer, _) => (
             format!(
-                "Hold {run} to run and steer with {steer}. The bird turns like a car: wider the faster it runs. Ride {STEER_DISTANCE:.0} m at a trot or faster, round the oval.{}",
+                "{} The bird turns like a car: wider the faster it runs. Ride {STEER_DISTANCE:.0} m at a trot or faster, round the oval.{}",
+                if cruise {
+                    format!("{run_verb}. Steer with {steer}.")
+                } else {
+                    format!("{run_verb} to run and steer with {steer}.")
+                },
                 objective
                     .progress
                     .map(|p| format!(" {p}% done."))
@@ -58,10 +70,10 @@ pub fn lines(settings: &Settings, objective: &Objective) -> Lines {
         ),
         (Step::RunToFire, _) => (
             format!(
-                "Below a trot nothing fires. Keep {run} held to stay above {LASER_SPEED:.0} m/s, then hit the Rookie with Laser Eyes: {fire}. The faster you ride, the harder you hit."
+                "Below a trot nothing fires. {keep_run} to stay above {LASER_SPEED:.0} m/s, then hit the Rookie with Laser Eyes: {fire}. The faster you ride, the harder you hit."
             ),
             format!(
-                "At a gallop the eyes fire steadily. Ride straight behind a rival to catch its slipstream and reach the redline. Keep {run} held while you shoot."
+                "At a gallop the eyes fire steadily. Ride straight behind a rival to catch its slipstream and reach the redline. {keep_run} while you shoot."
             ),
         ),
         (Step::Egg, Phase::Fire(weapon)) => {
@@ -90,7 +102,8 @@ pub fn lines(settings: &Settings, objective: &Objective) -> Lines {
                             .unwrap_or_default()
                     ),
                     format!(
-                        "The egg only grows at a trot or faster, and fastest at a gallop. Hold {run}, wait for the glow, then {fire}."
+                        "The egg only grows at a trot or faster, and fastest at a gallop. {run_verb}{} wait for the glow, then {fire}.",
+                        if cruise { ";" } else { "," }
                     ),
                 ),
             }
@@ -102,17 +115,28 @@ pub fn lines(settings: &Settings, objective: &Objective) -> Lines {
         ),
         (Step::Joust, _) => (
             format!(
-                "Catch the Rookie at a gallop, hold {peck} to lower the beak, and ride through it from behind or the side. At a gallop a joust kills."
+                "Catch the Rookie at a gallop, {} to lower the beak, and ride through it from behind or the side. At a gallop a joust kills.",
+                lower_first(&peck_verb)
             ),
             format!(
-                "Hold {peck} until BEAK DOWN shows, keep {run} held, and steer straight into the Rookie. With the beak down you can't shoot."
+                "{}, {}, and steer straight into the Rookie. With the beak down you can't shoot.",
+                if settings.press(PECK) == Press::Hold {
+                    format!("{peck_verb} until BEAK DOWN shows")
+                } else {
+                    format!("{peck_verb} so BEAK DOWN shows")
+                },
+                lower_first(&keep_run)
             ),
         ),
         (Step::Frag, _) => (
             format!(
-                "Take the Rookie out: shoot it at speed, egg it or joust it. Fire: {fire}. Beak: hold {peck}."
+                "Take the Rookie out: shoot it at speed, egg it or joust it. Fire: {fire}. Beak: {}.",
+                lower_first(&peck_verb)
             ),
-            format!("Keep moving: a slow rider can't fire back. Hold {run} and close in."),
+            format!(
+                "Keep moving: a slow rider can't fire back. {run_verb}{} close in.",
+                if cruise { ", and" } else { " and" }
+            ),
         ),
     };
     // Out in the service lane: the way back comes first, whatever the step.
@@ -728,6 +752,27 @@ mod tests {
                 pad.clone(),
                 active(Step::Joust, Phase::Main, None, None),
             ),
+            // Round 17: the words follow Cruise and Toggle.
+            shot(
+                "training-step1-cruise.png",
+                Page::Play,
+                {
+                    let mut cruise = Settings::default();
+                    cruise.accessibility.cruise = true;
+                    cruise
+                },
+                active(Step::Steer, Phase::Main, None, None),
+            ),
+            shot(
+                "training-step4-peck-toggle.png",
+                Page::Play,
+                {
+                    let mut toggle = Settings::default();
+                    toggle.accessibility.toggles = 1 << crate::controls::PECK;
+                    toggle
+                },
+                active(Step::Joust, Phase::Main, Some(Hint::Stalled), None),
+            ),
             shot(
                 "training-complete.png",
                 Page::TrainingDone,
@@ -740,5 +785,171 @@ mod tests {
             ),
         ];
         capture_menus(&mut shots)
+    }
+
+    /// Every training line and Combat basics tip for `settings`: on every
+    /// step, phase and hint, and for each rule set and steering scheme.
+    fn taught(settings: &Settings) -> Vec<String> {
+        let mut out = Vec::new();
+        for step in Step::ALL {
+            for phase in [Phase::Main, Phase::Fire(Weapon::Egg)] {
+                for hint in [
+                    None,
+                    Some(Hint::Stalled),
+                    Some(Hint::Weak(30)),
+                    Some(Hint::Lane),
+                ] {
+                    for selected in [false, true] {
+                        let mut o = objective(step, phase, hint);
+                        o.equip = Some(crate::basic_training::Equip {
+                            action: 13,
+                            selected,
+                        });
+                        o.progress = Some(40);
+                        let words = lines(settings, &o);
+                        out.push(words.body);
+                        out.extend(words.hint);
+                    }
+                }
+            }
+        }
+        use peck_session::Twists;
+        for twists in [
+            Twists::STANDARD,
+            Twists(Twists::BREAKAWAY),
+            Twists(0),
+            Twists(Twists::NOBODY_DIES),
+            Twists(Twists::NOBODY_DIES | Twists::BREAKAWAY),
+            Twists(Twists::NOBODY_DIES | Twists::BUNTING),
+        ] {
+            for scheme in crate::steering::Scheme::ALL {
+                let s = Settings {
+                    steering: scheme,
+                    ..settings.clone()
+                };
+                for tip in combat_tips_for(&s, twists) {
+                    out.push(format!("{} | {} | {}", tip.title, tip.control, tip.detail));
+                }
+            }
+        }
+        out
+    }
+
+    /// [`taught`] on keyboard and on a controller with every action held,
+    /// one line each: round 16's words, which Hold keeps byte for byte.
+    fn taught_on_hold() -> String {
+        let pad = Settings {
+            controller_active: true,
+            ..Default::default()
+        };
+        let mut text = String::new();
+        for settings in [Settings::default(), pad] {
+            for line in taught(&settings) {
+                text.push_str(&line);
+                text.push('\n');
+            }
+        }
+        text
+    }
+
+    /// Round 17: with every action on Hold, training and Combat basics say
+    /// exactly what round 16 said, on keyboard and controller.
+    #[test]
+    fn with_every_action_held_the_words_are_round_16s() {
+        let golden = include_str!("training_hold_r16.txt");
+        for (i, (now, then)) in taught_on_hold().lines().zip(golden.lines()).enumerate() {
+            assert_eq!(now, then, "line {}", i + 1);
+        }
+        assert_eq!(taught_on_hold(), golden);
+    }
+
+    /// The hold, toggle and Cruise choices a rider can make, on keyboard
+    /// and controller.
+    fn latched_settings() -> Vec<Settings> {
+        let all = crate::controls::TOGGLEABLE
+            .iter()
+            .fold(0, |mask, &index| mask | (1 << index));
+        let mut out = Vec::new();
+        for controller_active in [false, true] {
+            for (toggles, cruise) in [(all, false), (0, true), (all, true)] {
+                let mut s = Settings {
+                    controller_active,
+                    ..Default::default()
+                };
+                s.accessibility.toggles = toggles;
+                s.accessibility.cruise = cruise;
+                out.push(s);
+            }
+        }
+        out
+    }
+
+    /// Round 17: an action set to Toggle, or Run forward on Cruise, is never
+    /// taught as "Hold {key}" or "keep {key} held".
+    #[test]
+    fn toggled_and_cruised_actions_are_never_taught_as_held() {
+        for settings in latched_settings() {
+            let latched: Vec<String> = crate::controls::TOGGLEABLE
+                .into_iter()
+                .filter(|&a| settings.press(a) != crate::controls::Press::Hold)
+                .map(|a| settings.key(a).to_lowercase())
+                .collect();
+            assert!(!latched.is_empty());
+            for line in taught(&settings) {
+                let lower = line.to_lowercase();
+                for key in &latched {
+                    for held in [format!("hold {key}"), format!("keep {key} held")] {
+                        assert!(!lower.contains(&held), "{held:?} in {line:?}");
+                    }
+                }
+            }
+        }
+    }
+
+    /// Cruise is taught as a tap and a brake; Toggle as a tap.
+    #[test]
+    fn cruise_and_toggle_are_taught_as_taps() {
+        use crate::controls::{PECK, Press, RUN_FORWARD};
+        let mut cruise = Settings::default();
+        cruise.accessibility.cruise = true;
+        assert_eq!(cruise.press(RUN_FORWARD), Press::Cruise);
+        let steer = lines(&cruise, &objective(Step::Steer, Phase::Main, None)).body;
+        assert!(
+            steer.starts_with("Tap W to cruise, S to stop. Steer with A / D."),
+            "{steer}"
+        );
+        let fire = lines(&cruise, &objective(Step::RunToFire, Phase::Main, None)).body;
+        assert!(
+            fire.contains("Keep cruising (S stops) to stay above"),
+            "{fire}"
+        );
+        let mut toggle = Settings::default();
+        toggle.accessibility.toggles = 1 << PECK;
+        let joust = lines(&toggle, &objective(Step::Joust, Phase::Main, None)).body;
+        assert!(
+            joust.contains("tap Q (toggle) to lower the beak"),
+            "{joust}"
+        );
+        let help = lines(
+            &toggle,
+            &objective(Step::Joust, Phase::Main, Some(Hint::Stalled)),
+        );
+        assert!(
+            help.hint
+                .unwrap()
+                .starts_with("Tap Q (toggle) so BEAK DOWN shows, keep W held,"),
+        );
+        // The pad's stick runs by how far it's pushed, so only Cruise changes it.
+        let mut pad = Settings {
+            controller_active: true,
+            ..Default::default()
+        };
+        pad.accessibility.toggles = 1 << RUN_FORWARD;
+        assert_eq!(pad.press(RUN_FORWARD), Press::Hold);
+        pad.accessibility.cruise = true;
+        assert_eq!(
+            pad.verb(RUN_FORWARD, "Left stick"),
+            "Push Left stick all the way to cruise, pull back to stop"
+        );
     }
 }

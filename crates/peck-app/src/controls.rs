@@ -19,7 +19,7 @@ pub const KEYS: [(&str, &str); 19] = [
     ("Second pickup", "Digit3"),
     ("Show standings", "Tab"),
     ("Fire / charge", "MouseLeft"),
-    ("Look around (hold)", "AltLeft"),
+    ("Look around", "AltLeft"),
     ("Recentre view", "KeyV"),
 ];
 
@@ -64,6 +64,25 @@ impl Latches {
     fn latching(self, index: usize) -> bool {
         self.toggles & (1 << index) != 0 || (index == RUN_FORWARD && self.cruise)
     }
+    /// How the rider works `index`: held, toggled, or (Run forward) cruised.
+    pub fn press(self, index: usize) -> Press {
+        if index == RUN_FORWARD && self.cruise {
+            Press::Cruise
+        } else if TOGGLEABLE.contains(&index) && self.toggles & (1 << index) != 0 {
+            Press::Toggle
+        } else {
+            Press::Hold
+        }
+    }
+}
+
+/// How a sustained action is worked, for the words that teach it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Press {
+    Hold,
+    Toggle,
+    /// Run forward with Cruise on: a tap keeps running until Run backward.
+    Cruise,
 }
 
 /// A press and release may both arrive before the next simulation tick.

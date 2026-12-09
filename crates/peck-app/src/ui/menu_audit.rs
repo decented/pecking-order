@@ -36,6 +36,8 @@ struct Control {
 struct Drawn {
     texts: Vec<Text>,
     controls: Vec<Control>,
+    /// Each button's label and the text painted for it.
+    labels: Vec<(String, String)>,
 }
 
 fn flatten(clip: Rect, shape: &egui::Shape, out: &mut Vec<Text>) {
@@ -121,6 +123,8 @@ fn draw(page: &mut Fixture, (w, h): (f32, f32)) -> Drawn {
     });
     TEST_ROOM_RULES.with(|r| r.set(guest_rules));
     version_help(&page.name);
+    TEST_PAD.with(|pad| pad.set(page.pad));
+    TEST_MONITORS.with(|m| *m.borrow_mut() = page.monitors.clone());
     let blank = ctx.load_texture(
         "blank",
         egui::ColorImage::new([1, 1], vec![INK]),
@@ -131,9 +135,13 @@ fn draw(page: &mut Fixture, (w, h): (f32, f32)) -> Drawn {
         TEST_REPLAYS.with(|r| *r.borrow_mut() = super::replay_library::tests::library());
     }
     paint_page(&ctx, screen, &mut page.shot, &blank);
+    widgets::PAINTED_LABELS.with(|labels| labels.borrow_mut().clear());
     let out = paint_page(&ctx, screen, &mut page.shot, &blank);
+    let labels = widgets::PAINTED_LABELS.with(|labels| std::mem::take(&mut *labels.borrow_mut()));
     TEST_ROOM_RULES.with(|r| r.set(None));
     version_help("");
+    TEST_PAD.with(|pad| pad.set(Default::default()));
+    TEST_MONITORS.with(|m| m.borrow_mut().clear());
     TEST_REPLAYS.with(|r| *r.borrow_mut() = Default::default());
     let mut texts = Vec::new();
     for clipped in &out.shapes {
@@ -158,7 +166,11 @@ fn draw(page: &mut Fixture, (w, h): (f32, f32)) -> Drawn {
             })
             .collect()
     });
-    Drawn { texts, controls }
+    Drawn {
+        texts,
+        controls,
+        labels,
+    }
 }
 
 /// Round 17's version help, by fixture name: Join a match after the search
@@ -194,6 +206,10 @@ struct Fixture {
     service_tab: Option<service::Tab>,
     /// The replay library with recordings in it.
     library: bool,
+    /// The gamepad: connected, listening for a button, the last note.
+    pad: (bool, Option<usize>, Option<&'static str>),
+    /// The monitors connected (Graphics shows a Monitor row for two or more).
+    monitors: Vec<String>,
 }
 
 fn fixture(name: &str, page: Page, account: AccountView) -> Fixture {
@@ -203,6 +219,8 @@ fn fixture(name: &str, page: Page, account: AccountView) -> Fixture {
         tab: None,
         service_tab: None,
         library: false,
+        pad: Default::default(),
+        monitors: Vec::new(),
     }
 }
 
@@ -283,6 +301,8 @@ fn pages() -> Vec<Fixture> {
             tab: None,
             service_tab: None,
             library: false,
+            pad: Default::default(),
+            monitors: Vec::new(),
         },
         fixture("garage", Page::Garage, AccountView::default()),
         fixture("replays", Page::ReplayLibrary, AccountView::default()),
@@ -299,6 +319,30 @@ fn pages() -> Vec<Fixture> {
         fixture("settings-signed-in", Page::Settings, view()),
         fixture("accessibility", Page::Accessibility, AccountView::default()),
         fixture("controls", Page::Controls, AccountView::default()),
+        Fixture {
+            pad: (true, None, None),
+            ..fixture("controls-pad", Page::Controls, AccountView::default())
+        },
+        Fixture {
+            pad: (true, Some(crate::controls::PECK), None),
+            ..fixture(
+                "controls-pad-listening",
+                Page::Controls,
+                AccountView::default(),
+            )
+        },
+        Fixture {
+            pad: (
+                true,
+                None,
+                Some("Jump / flap / mount on D-pad right. Second pickup moved to A."),
+            ),
+            ..fixture(
+                "controls-pad-swapped",
+                Page::Controls,
+                AccountView::default(),
+            )
+        },
         fixture("join", Page::Join, AccountView::default()),
         fixture("join-friends-rooms", Page::Join, open()),
         fixture("join-empty-help", Page::Join, AccountView::default()),
@@ -337,6 +381,24 @@ fn pages() -> Vec<Fixture> {
         f.tab = Some(tab);
         out.push(f);
     }
+    // Two monitors: Graphics gains its Monitor row.
+    let mut monitors = fixture(
+        "game-options-monitors",
+        Page::Advanced,
+        AccountView::default(),
+    );
+    monitors.tab = Some(options::Tab::Graphics);
+    monitors.monitors = vec!["DP-1".into(), "HDMI-A-1".into()];
+    monitors.shot.settings.fullscreen = true;
+    out.push(monitors);
+    // Toggles and Cruise: the Controls list's (toggle) and (cruise) notes,
+    // and Pause's controls worded for them.
+    let mut toggled = fixture("controls-toggles", Page::Controls, AccountView::default());
+    toggled.shot.settings.accessibility.toggles = crate::controls::TOGGLEABLE
+        .iter()
+        .fold(0, |mask, &index| mask | (1 << index));
+    toggled.shot.settings.accessibility.cruise = true;
+    out.push(toggled);
     let mut host_online = fixture("host-internet", Page::HostSelect, AccountView::default());
     host_online.shot.settings.lan_online = true;
     host_online.shot.settings.lan_bots = 3;
@@ -361,6 +423,20 @@ fn pages() -> Vec<Fixture> {
     pause.shot.frame = Some(live);
     pause.shot.scores = live_scores;
     out.push(pause);
+    let mut pause_toggles = fixture("pause-toggles", Page::Pause, AccountView::default());
+    pause_toggles.shot.frame = Some(live);
+    pause_toggles.shot.scores = live_scores;
+    pause_toggles.shot.settings.accessibility.toggles = crate::controls::TOGGLEABLE
+        .iter()
+        .fold(0, |mask, &index| mask | (1 << index));
+    pause_toggles.shot.settings.accessibility.cruise = true;
+    out.push(pause_toggles);
+    let mut pause_pad = fixture("pause-pad-toggles", Page::Pause, AccountView::default());
+    pause_pad.shot.frame = Some(live);
+    pause_pad.shot.scores = live_scores;
+    pause_pad.shot.settings.controller_active = true;
+    pause_pad.shot.settings.accessibility.toggles = pause_toggles_mask();
+    out.push(pause_pad);
     // Pause carries the week's challenges, part done.
     let mut pause_week = fixture("pause-this-week", Page::Pause, AccountView::default());
     pause_week.shot.frame = Some(live);
@@ -400,6 +476,13 @@ fn pages() -> Vec<Fixture> {
     results.shot.lan_role = Some(LanRole::Host);
     out.push(results);
     out
+}
+
+/// Every action that can toggle, set to.
+fn pause_toggles_mask() -> u32 {
+    crate::controls::TOGGLEABLE
+        .iter()
+        .fold(0, |mask, &index| mask | (1 << index))
 }
 
 /// Progress part way through `now`'s week, one challenge done.
@@ -445,6 +528,12 @@ pub(super) fn course_report() -> crate::progression::Report {
 /// What is wrong with one drawn page, one line each.
 fn faults(drawn: &Drawn, screen: Rect) -> Vec<String> {
     let mut out = Vec::new();
+    // Every button shows its whole label, never one cut short.
+    for (label, painted) in &drawn.labels {
+        if label != painted {
+            out.push(format!("the button \"{label}\" is cut to \"{painted}\""));
+        }
+    }
     // Half a pixel of give for rounding at the scaled sizes.
     let slack = 0.75;
     for t in &drawn.texts {
@@ -586,6 +675,21 @@ fn every_menu_page_fits_at_every_size() {
         "{} faults:\n{}",
         faults.len(),
         faults.join("\n")
+    );
+}
+
+#[test]
+fn the_audit_catches_a_cut_label() {
+    let mut controls = vec![fixture("controls", Page::Controls, AccountView::default())];
+    assert!(audit(&mut controls).is_empty());
+    TEST_CONTROLS_FOOTER.with(|w| w.set(Some(151.)));
+    let faults = audit(&mut controls);
+    TEST_CONTROLS_FOOTER.with(|w| w.set(None));
+    assert!(
+        faults
+            .iter()
+            .any(|f| f.contains("\"Back to settings\" is cut to \"Back to setti")),
+        "{faults:?}"
     );
 }
 
@@ -851,6 +955,45 @@ fn capture_lobby_rules() -> Result<(), Box<dyn std::error::Error>> {
             .collect();
         capture_menus(&mut shots)?;
         TEST_ROOM_RULES.with(|r| r.set(None));
+    }
+    Ok(())
+}
+
+/// Round 17: the Controls page (footer buttons whole, the gamepad's
+/// press-to-bind rows: a preview with no pad, connected, listening, after
+/// a swap, and with toggles and Cruise), Pause's rider controls with
+/// toggles, and Graphics' display mode (with two monitors). The audit's
+/// own fixtures, at 1280x720 and 660x440.
+/// `PECK_CAPTURE_DIR=dir cargo test --release -p pecking-order capture_round17_menus -- --ignored`
+#[test]
+#[ignore = "requires a GPU and PECK_CAPTURE_DIR"]
+fn capture_round17_menus() -> Result<(), Box<dyn std::error::Error>> {
+    let dir = std::path::PathBuf::from(std::env::var("PECK_CAPTURE_DIR")?);
+    std::fs::create_dir_all(&dir)?;
+    for name in [
+        "controls",
+        "controls-pad",
+        "controls-pad-listening",
+        "controls-pad-swapped",
+        "controls-toggles",
+        "pause-toggles",
+        "pause-pad-toggles",
+        "game-options",
+        "game-options-monitors",
+    ] {
+        for (w, h) in [(1280u32, 720u32), (660, 440)] {
+            let page = pages()
+                .into_iter()
+                .find(|p| p.name == name)
+                .expect("a fixture");
+            TEST_PAD.with(|pad| pad.set(page.pad));
+            TEST_MONITORS.with(|m| *m.borrow_mut() = page.monitors.clone());
+            let result =
+                capture_menus(&mut [(dir.join(format!("{name}-{w}x{h}.png")), w, h, page.shot)]);
+            TEST_PAD.with(|pad| pad.set(Default::default()));
+            TEST_MONITORS.with(|m| m.borrow_mut().clear());
+            result?;
+        }
     }
     Ok(())
 }

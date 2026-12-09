@@ -21,7 +21,7 @@ pub(super) fn advanced_options(
     base: f32,
     settings: &mut Settings,
     recommended: GraphicsPreset,
-    display_cap: u16,
+    (display_cap, (monitors, on)): (u16, (&[String], Option<usize>)),
     loading: bool,
     audio_available: bool,
 ) -> bool {
@@ -90,6 +90,45 @@ pub(super) fn advanced_options(
                 if settings.cap == 0 {
                     // Not matched to a display yet: show the one in use.
                     settings.cap = display_cap;
+                }
+                choices(
+                    u,
+                    scale,
+                    Some(("Display mode", column)),
+                    &mut settings.fullscreen,
+                    &[(false, "Windowed"), (true, "Borderless fullscreen")],
+                    |label| format!("Display mode, {label}"),
+                    look,
+                );
+                if monitors.len() > 1 {
+                    // The chosen monitor, else the one the window is on.
+                    let mut pick = crate::gpu::monitor_index(monitors, settings.monitor.as_deref())
+                        .or(on)
+                        .unwrap_or(usize::MAX);
+                    let numbers: Vec<String> = (1..=monitors.len()).map(|n| n.to_string()).collect();
+                    let options: Vec<(usize, &str)> =
+                        numbers.iter().map(String::as_str).enumerate().collect();
+                    if choices(
+                        u,
+                        scale,
+                        Some(("Monitor", column)),
+                        &mut pick,
+                        &options,
+                        |label| {
+                            let name = label
+                                .parse::<usize>()
+                                .ok()
+                                .and_then(|n| monitors.get(n.wrapping_sub(1)))
+                                .map_or("", String::as_str);
+                            format!("Monitor {label}, {name}")
+                        },
+                        look,
+                    ) {
+                        settings.monitor = monitors.get(pick).cloned();
+                    }
+                    if let Some(name) = monitors.get(pick) {
+                        paragraph(u, scale, &format!("Monitor {}: {name}", pick + 1), PAPER);
+                    }
                 }
                 let previous_output = settings.output;
                 let medium_scale = !settings.dynamic && GraphicsPreset::Medium.matches(settings);

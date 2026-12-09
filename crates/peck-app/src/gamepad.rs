@@ -368,6 +368,15 @@ impl Bindings {
         }
     }
 
+    /// Bind `action` to `button` as the Controls page's press-to-bind does:
+    /// the action that had `button` takes `action`'s old one. Returns that
+    /// action, when one moved.
+    pub fn press(&mut self, action: usize, button: Button) -> Option<usize> {
+        let before = self.action(button, true).filter(|&other| other != action);
+        self.assign(action, button);
+        before.filter(|_| self.button(action) == Some(button))
+    }
+
     pub fn label(&self, action: usize) -> Option<&'static str> {
         self.button(action).map(button_name)
     }
@@ -396,6 +405,33 @@ pub fn button_name(button: Button) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Round 17: pressing RB for Peck on the Controls page takes RB from
+    /// whatever had it, which gets Peck's old button.
+    #[test]
+    fn binding_peck_to_rb_by_press_swaps_rbs_previous_action() {
+        use crate::controls::{PECK, PRIMARY_FIRE};
+        let mut bindings = Bindings::default();
+        assert_eq!(bindings.button(PECK), Some(Button::RightTrigger));
+        // Fire takes RB; Peck moves to Fire's RT.
+        assert_eq!(
+            bindings.press(PRIMARY_FIRE, Button::RightTrigger),
+            Some(PECK)
+        );
+        assert_eq!(bindings.button(PECK), Some(Button::RightTrigger2));
+        // Now Peck by press: RB comes back, and Fire, its holder, gets RT.
+        assert_eq!(
+            bindings.press(PECK, Button::RightTrigger),
+            Some(PRIMARY_FIRE)
+        );
+        assert_eq!(bindings.button(PECK), Some(Button::RightTrigger));
+        assert_eq!(bindings.button(PRIMARY_FIRE), Some(Button::RightTrigger2));
+        // A button no action has: nothing moves. Its own button: nothing moves.
+        assert_eq!(bindings.press(PECK, Button::RightTrigger), None);
+        // Buttons the game keeps (Start) are refused.
+        assert_eq!(bindings.press(PECK, Button::Start), None);
+        assert_eq!(bindings.button(PECK), Some(Button::RightTrigger));
+    }
 
     #[test]
     fn controller_swaps_are_persistent_and_keep_practice_actions_scoped() {

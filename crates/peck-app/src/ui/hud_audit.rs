@@ -18,6 +18,8 @@ const FIRST_MATCH_LABELS: u32 = 2;
 pub(crate) struct Drawn {
     pub texts: Vec<String>,
     pub load: HudLoad,
+    /// Everything painted, in order, for geometry checks.
+    pub shapes: Vec<egui::epaint::ClippedShape>,
 }
 
 fn collect(shape: &egui::Shape, out: &mut Vec<String>) {
@@ -162,6 +164,7 @@ fn draw_page_ctx(
         Drawn {
             texts,
             load: HudLoad::get(&ctx),
+            shapes: out.shapes,
         },
         ctx,
     )
@@ -494,6 +497,124 @@ fn the_cruise_tag_stays_inside_the_hud_budget() {
     first_match(10, 10, &settings, |_, _, drawn| {
         assert!(!drawn.texts.iter().any(|t| t == "CRUISE"));
     });
+}
+
+/// A standard-rules frame on The Coop with one Lightning Rod crate 30 m
+/// from the rider at `bearing` degrees from where they look (to the right
+/// on screen), and the settings of a rider past their first matches.
+pub(super) fn crate_frame(bearing: f32) -> (Snapshot, Settings) {
+    let mut game = Game::new(
+        Rules {
+            map: ArenaId::Coop,
+            bots: 2,
+            seats: 4,
+            twists: Twists::STANDARD,
+            ..Rules::default()
+        },
+        11,
+    );
+    for tick in 1..=2 * peck_session::HZ {
+        game.tick(Time::at_tick(u64::from(tick), peck_session::HZ).unwrap())
+            .unwrap();
+    }
+    let mut frame = game.snapshot(1001).expect("a seat");
+    let look = peck_session::Input {
+        yaw: frame.own.yaw,
+        ..Default::default()
+    }
+    .direction()
+    .with_y(0.)
+    .normalize_or_zero();
+    let right = glam::Vec3::new(look.z, 0., -look.x);
+    let (sin, cos) = bearing.to_radians().sin_cos();
+    let at = frame.own.pos + (look * cos + right * sin) * 30.;
+    frame
+        .arena
+        .objects
+        .retain(|o| o.kind != peck_session::ObjectKind::Crate);
+    frame.arena.objects.push(peck_session::ObjectView {
+        velocity: [0; 3],
+        life_left: 255,
+        id: 9_001,
+        kind: peck_session::ObjectKind::Crate,
+        livery: 0,
+        xyz: peck_session::pack(at.with_y(frame.own.pos.y)),
+        yaw: i16::from(peck_session::Gadget::Rod.code()),
+    });
+    let settings = Settings {
+        matches: 20,
+        ..Settings::default()
+    };
+    (frame, settings)
+}
+
+/// Round 17: with a crate off screen on each diagonal, its marker's arrow
+/// (a triangle in the gadget's colour) never lies over its name.
+#[test]
+fn an_off_screen_crates_arrow_leaves_its_name_readable() {
+    let colour = super::breakaway_hud::gadget_colour(peck_session::Gadget::Rod);
+    for bearing in [45., 135., 225., 315.] {
+        let (frame, settings) = crate_frame(bearing);
+        let drawn = draw_with(&frame, &[], &[], &settings, Default::default());
+        let mut names = Vec::new();
+        let mut arrows = Vec::new();
+        fn walk(
+            shape: &egui::Shape,
+            colour: Color32,
+            names: &mut Vec<Rect>,
+            arrows: &mut Vec<Rect>,
+        ) {
+            match shape {
+                egui::Shape::Text(t) if t.galley.text().starts_with("LIGHTNING ROD") => {
+                    names.push(t.galley.rect.translate(t.pos.to_vec2()));
+                }
+                egui::Shape::Path(p) if p.points.len() == 3 && p.fill == colour => {
+                    arrows.push(Rect::from_points(&p.points));
+                }
+                egui::Shape::Vec(v) => v.iter().for_each(|s| walk(s, colour, names, arrows)),
+                _ => {}
+            }
+        }
+        for clipped in &drawn.shapes {
+            walk(&clipped.shape, colour, &mut names, &mut arrows);
+        }
+        assert_eq!(
+            names.len(),
+            1,
+            "{bearing}°: the crate is named once: {:?}",
+            drawn.texts
+        );
+        if bearing > 90. && bearing < 270. {
+            assert_eq!(arrows.len(), 1, "{bearing}°: a crate behind has an arrow");
+        }
+        for arrow in &arrows {
+            assert!(
+                !arrow.intersects(names[0]),
+                "{bearing}°: the arrow {arrow:?} covers the name {:?}",
+                names[0]
+            );
+        }
+    }
+}
+
+/// Round 17: crates off screen on the four diagonals, each with its edge
+/// marker (`crate-edge-markers-<bearing>.png`).
+/// `PECK_CAPTURE_DIR=dir cargo test --release -p pecking-order capture_crate_edge_markers -- --ignored`
+#[test]
+#[ignore = "requires a GPU and PECK_CAPTURE_DIR"]
+fn capture_crate_edge_markers() -> Result<(), Box<dyn std::error::Error>> {
+    let dir = std::path::PathBuf::from(std::env::var("PECK_CAPTURE_DIR")?);
+    std::fs::create_dir_all(&dir)?;
+    for bearing in [45., 135., 225., 315.] {
+        let (frame, settings) = crate_frame(bearing);
+        let name = format!("crate-edge-markers-{bearing:03.0}.png");
+        TEST_CAMERA.with(|c| c.set(Some(camera(&frame, 1280. / 720.))));
+        let result =
+            capture_menus(&mut [hud_shot(&dir, &name, Page::Play, Some(&frame), &settings)]);
+        TEST_CAMERA.with(|c| c.set(None));
+        result?;
+    }
+    Ok(())
 }
 
 /// Every word the HUD prints in capitals across a match is a noun the Field

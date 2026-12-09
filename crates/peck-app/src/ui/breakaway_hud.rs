@@ -2,7 +2,7 @@
 //! EMP's warning, the hot egg's fuse and where the crates are.
 use super::*;
 
-fn gadget_colour(gadget: peck_session::Gadget) -> Color32 {
+pub(super) fn gadget_colour(gadget: peck_session::Gadget) -> Color32 {
     let [r, g, b] = crate::equipment::gadget_color(gadget);
     Color32::from_rgb((r * 255.) as u8, (g * 255.) as u8, (b * 255.) as u8)
 }
@@ -55,6 +55,83 @@ fn plate(
     painter.rect_filled(rect, 3., fill);
     painter.galley(rect.center() - galley.size() * 0.5, galley, ink);
     rect
+}
+
+/// An off-screen crate's name plate and the arrow beside it that points the
+/// way.
+#[derive(Debug)]
+pub(super) struct EdgeMarker {
+    pub plate: Rect,
+    pub arrow: [Pos2; 3],
+}
+
+/// Where an off-screen crate's marker goes: a plate of `plate_size` pinned
+/// toward `dir` (screen space, y down) and its arrow, both inside `edge`.
+/// The arrow starts just outside the plate, clear of its name on every side.
+pub(super) fn edge_marker(
+    edge: Rect,
+    dir: egui::Vec2,
+    plate_size: egui::Vec2,
+    scale: f32,
+) -> EdgeMarker {
+    let dir = if dir.length_sq() > 1e-6 {
+        dir.normalized()
+    } else {
+        vec2(0., -1.)
+    };
+    let (gap, length, half_width) = (2. * scale, 10. * scale, 6. * scale);
+    let half = plate_size * 0.5;
+    let side = vec2(-dir.y, dir.x);
+    // How far along `dir` the arrow's base must sit for the whole triangle
+    // to clear the plate past one of its sides: the base's corners reach
+    // back by `half_width` across the arrow.
+    let (ax, ay) = (dir.x.abs(), dir.y.abs());
+    let past_x = if ax > 1e-4 {
+        (half.x + gap + half_width * ay) / ax
+    } else {
+        f32::INFINITY
+    };
+    let past_y = if ay > 1e-4 {
+        (half.y + gap + half_width * ax) / ay
+    } else {
+        f32::INFINITY
+    };
+    let base = past_x.min(past_y);
+    let shape = |centre: Pos2| {
+        let foot = centre + dir * base;
+        (
+            Rect::from_center_size(centre, plate_size),
+            [
+                centre + dir * (base + length),
+                foot + side * half_width,
+                foot - side * half_width,
+            ],
+        )
+    };
+    // The tip on the edge, where the ray from the middle leaves it; then
+    // the plate and arrow moved in until both are inside.
+    let span = edge.size() * 0.5;
+    let reach = (span.x / ax.max(1e-3)).min(span.y / ay.max(1e-3));
+    let mut centre = edge.center() + dir * (reach - base - length);
+    let (plate, arrow) = shape(centre);
+    let bounds = plate.union(Rect::from_points(&arrow));
+    let shift = |lo: f32, hi: f32, min: f32, max: f32| {
+        if hi - lo > max - min {
+            (min + max) * 0.5 - (lo + hi) * 0.5
+        } else if lo < min {
+            min - lo
+        } else if hi > max {
+            max - hi
+        } else {
+            0.
+        }
+    };
+    centre += vec2(
+        shift(bounds.left(), bounds.right(), edge.left(), edge.right()),
+        shift(bounds.top(), bounds.bottom(), edge.top(), edge.bottom()),
+    );
+    let (plate, arrow) = shape(centre);
+    EdgeMarker { plate, arrow }
 }
 
 pub(super) fn breakaway_hud(
@@ -397,25 +474,72 @@ pub(super) fn overlay(
                 let to = (at - s.own.pos).with_y(0.).normalize_or_zero();
                 let right = glam::Vec3::new(look.z, 0., -look.x);
                 let (x, y) = (to.dot(right), -to.dot(look));
-                let dir = vec2(x, y).normalized();
-                let half = edge.size() * 0.5;
-                let t = (half.x / dir.x.abs().max(1e-3)).min(half.y / dir.y.abs().max(1e-3));
-                let point = edge.center() + dir * t;
-                let rect = plate(painter, point, text, 12. * scale, colour, INK);
-                let tip =
-                    rect.center() + dir * (rect.width().max(rect.height()) * 0.5 + 10. * scale);
-                let side = vec2(-dir.y, dir.x) * 6. * scale;
+                let size = 12. * scale;
+                let galley = painter.layout_no_wrap(
+                    text,
+                    FontId::new(size, FontFamily::Name("Display".into())),
+                    INK,
+                );
+                let marker = edge_marker(
+                    edge,
+                    vec2(x, y),
+                    galley.size() + vec2(14., 6.) * (size / 15.),
+                    scale,
+                );
                 painter.add(egui::Shape::convex_polygon(
-                    vec![
-                        tip,
-                        rect.center() + dir * rect.height() * 0.6 + side,
-                        rect.center() + dir * rect.height() * 0.6 - side,
-                    ],
+                    marker.arrow.to_vec(),
                     colour,
                     Stroke::NONE,
                 ));
-                rect
+                painter.rect_filled(marker.plate, 3., colour);
+                painter.galley(marker.plate.center() - galley.size() * 0.5, galley, INK);
+                marker.plate.union(Rect::from_points(&marker.arrow))
             }
         });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Round 17: an off-screen crate's arrow never covers its name, and the
+    /// plate and arrow stay inside the edge, in 16 directions round the
+    /// circle, for a short and a long name, at two scales.
+    #[test]
+    fn an_edge_markers_arrow_never_covers_its_name() {
+        for scale in [1., 0.6] {
+            let screen = Rect::from_min_size(Pos2::ZERO, vec2(1280., 720.) * scale);
+            let edge = Rect::from_min_max(
+                screen.min + vec2(90., 40.) * scale,
+                screen.max - vec2(90., 110.) * scale,
+            );
+            for text in [vec2(46., 12.), vec2(152., 14.)] {
+                let text = text * scale;
+                let plate_size = text + vec2(14., 6.) * 0.8 * scale;
+                for i in 0..16 {
+                    let angle = i as f32 * std::f32::consts::TAU / 16.;
+                    let dir = vec2(angle.sin(), -angle.cos());
+                    let m = edge_marker(edge, dir, plate_size, scale);
+                    let name = Rect::from_center_size(m.plate.center(), text);
+                    let arrow = Rect::from_points(&m.arrow);
+                    assert!(
+                        !arrow.intersects(m.plate),
+                        "{i}/16 at {scale}: the arrow {arrow:?} touches the plate {:?}",
+                        m.plate
+                    );
+                    assert!(!arrow.intersects(name), "{i}/16: the arrow covers the name");
+                    for (what, r) in [("plate", m.plate), ("arrow", arrow)] {
+                        assert!(
+                            edge.expand(0.01).contains_rect(r),
+                            "{i}/16 at {scale}: the {what} {r:?} leaves {edge:?}"
+                        );
+                    }
+                    // The arrow points the way: its tip is further along `dir`.
+                    let tip = m.arrow[0] - m.plate.center();
+                    assert!(tip.normalized().dot(dir) > 0.99, "{i}/16 points {tip:?}");
+                }
+            }
+        }
     }
 }

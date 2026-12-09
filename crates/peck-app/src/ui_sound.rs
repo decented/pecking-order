@@ -15,9 +15,10 @@ pub fn choice_cue(choice: Choice) -> Option<UiCue> {
         | RideDailyAgainst(_) | StartGrid | Rematch => UiCue::Start,
         // Leaving or cancelling.
         Back | Home | Resume | LeaveFieldGuide | LeaveServiceRecord | LeaveTraining
-        | LeaveTargetPractice | CancelSceneLoad | CancelBinding | CancelBindingSwap
-        | CancelSignIn | CancelPairing | SkipFinale | TrainingSkip | SkipTrainingStep | Quit
-        | RemoveRider(_) | BlockRider(_) | DeleteRecording(_) | RemoveUnreadable => UiCue::Back,
+        | LeaveTargetPractice | CancelSceneLoad | CancelBinding | CancelPadBinding
+        | CancelBindingSwap | CancelSignIn | CancelPairing | SkipFinale | TrainingSkip
+        | SkipTrainingStep | Quit | RemoveRider(_) | BlockRider(_) | DeleteRecording(_)
+        | RemoveUnreadable => UiCue::Back,
         // Flipping an option or a transport control.
         Fullscreen | ReplayToggle | ReplaySpeed | ReplayCamera | ReplayPhoto | RideCamera
         | SteeringScheme | DriftBack | CourseLevel | CourseTwist | CoursePair
@@ -47,6 +48,7 @@ pub fn choice_cue(choice: Choice) -> Option<UiCue> {
         | Accessibility
         | Controls
         | Bind(_)
+        | PadBind(_)
         | BindMouse(..)
         | ClearBinding(_)
         | RestoreKeyboardDefaults
@@ -251,6 +253,8 @@ mod tests {
             Accessibility,
             Controls,
             Bind(0),
+            PadBind(7),
+            CancelPadBinding,
             BindMouse(0, "MouseLeft"),
             ClearBinding(0),
             CancelBinding,

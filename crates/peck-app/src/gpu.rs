@@ -25,6 +25,10 @@ pub struct Display {
     /// HDR world target, bloom chain and tonemapped resolve into the surface.
     post: crate::composite::bloom::Post,
     output: u8,
+    /// The display mode last applied: fullscreen, and on which monitor.
+    display_mode: (bool, Option<String>),
+    /// The monitors' names and when they were last asked for.
+    monitors: (Vec<String>, Option<Instant>),
     render_size: (u32, u32),
     last_world_present: Option<Instant>,
     frame_interval: f32,
@@ -121,7 +125,94 @@ pub fn fit_window(requested: PhysicalSize<u32>, monitor: PhysicalSize<u32>) -> P
         (f64::from(requested.height) * scale).floor().max(1.) as u32,
     )
 }
+/// The monitor called `name`, among `names`: its place in the list.
+pub fn monitor_index(names: &[String], name: Option<&str>) -> Option<usize> {
+    name.and_then(|name| names.iter().position(|n| n == name))
+}
+
+/// Where a window of `window` size sits centred on a monitor at `at` of
+/// `size`, kept on it when larger.
+pub fn centred_on(
+    at: winit::dpi::PhysicalPosition<i32>,
+    size: PhysicalSize<u32>,
+    window: PhysicalSize<u32>,
+) -> winit::dpi::PhysicalPosition<i32> {
+    let half = |monitor: u32, window: u32| ((i64::from(monitor) - i64::from(window)) / 2).max(0);
+    winit::dpi::PhysicalPosition::new(
+        (i64::from(at.x) + half(size.width, window.width)) as i32,
+        (i64::from(at.y) + half(size.height, window.height)) as i32,
+    )
+}
+
+/// The monitor named `name` among those `monitors` offers.
+pub fn find_monitor(
+    monitors: impl Iterator<Item = winit::monitor::MonitorHandle>,
+    name: Option<&str>,
+) -> Option<winit::monitor::MonitorHandle> {
+    let name = name?;
+    monitors
+        .into_iter()
+        .find(|m| m.name().as_deref() == Some(name))
+}
+
 impl Display {
+    /// The monitors by name, and the one the window is on, refreshed at
+    /// most every two seconds (the Graphics tab's Monitor row).
+    pub fn monitors(&mut self) -> (Vec<String>, Option<usize>) {
+        let stale = self
+            .monitors
+            .1
+            .is_none_or(|at| at.elapsed().as_secs_f32() > 2.);
+        if stale {
+            self.monitors = (
+                self.window
+                    .available_monitors()
+                    .enumerate()
+                    .map(|(i, m)| m.name().unwrap_or_else(|| format!("Monitor {}", i + 1)))
+                    .collect(),
+                Some(Instant::now()),
+            );
+        }
+        let current = self
+            .window
+            .current_monitor()
+            .and_then(|m| m.name())
+            .and_then(|name| monitor_index(&self.monitors.0, Some(&name)));
+        (self.monitors.0.clone(), current)
+    }
+    /// Put the window in the display mode the settings ask for, when they
+    /// changed since it was last applied: borderless fullscreen or a window,
+    /// on the chosen monitor (or where it is).
+    pub fn apply_display_mode(&mut self, fullscreen: bool, monitor: Option<&str>) {
+        if self.display_mode.0 == fullscreen && self.display_mode.1.as_deref() == monitor {
+            return;
+        }
+        self.set_display_mode(fullscreen, monitor);
+    }
+    /// [`Display::apply_display_mode`] now, whatever was applied before
+    /// (F11 and the fullscreen button, which follow the window's own state).
+    pub fn set_display_mode(&mut self, fullscreen: bool, monitor: Option<&str>) {
+        self.display_mode = (fullscreen, monitor.map(str::to_owned));
+        let target = find_monitor(self.window.available_monitors(), monitor);
+        if fullscreen {
+            let on = target.or_else(|| self.window.current_monitor());
+            self.window
+                .set_fullscreen(Some(winit::window::Fullscreen::Borderless(on)));
+        } else {
+            if self.window.fullscreen().is_some() {
+                self.window.set_fullscreen(None);
+            }
+            let elsewhere =
+                target.filter(|t| self.window.current_monitor().and_then(|m| m.name()) != t.name());
+            if let Some(t) = elsewhere {
+                self.window.set_outer_position(centred_on(
+                    t.position(),
+                    t.size(),
+                    self.window.outer_size(),
+                ));
+            }
+        }
+    }
     pub fn new(window: Arc<Window>, settings: &mut crate::ui::Settings) -> Result<Self> {
         let ins = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
         let surface = ins.create_surface(window.clone())?;
@@ -263,6 +354,8 @@ impl Display {
             depth,
             post,
             output: 0,
+            display_mode: (settings.fullscreen, settings.monitor.clone()),
+            monitors: (Vec::new(), None),
             render_size,
             last_world_present: None,
             frame_interval: 0.,
@@ -755,6 +848,42 @@ impl Display {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Round 17: the chosen monitor is found by name, a window opens
+    /// centred on it, and the choice survives a save.
+    #[test]
+    fn the_display_mode_finds_and_centres_on_the_chosen_monitor() {
+        let names = ["DP-1".to_owned(), "HDMI-A-1".to_owned()];
+        assert_eq!(monitor_index(&names, Some("HDMI-A-1")), Some(1));
+        assert_eq!(monitor_index(&names, Some("gone")), None);
+        assert_eq!(monitor_index(&names, None), None);
+        let at = winit::dpi::PhysicalPosition::new(1920, 0);
+        let centred = centred_on(
+            at,
+            PhysicalSize::new(2560, 1440),
+            PhysicalSize::new(1200, 720),
+        );
+        assert_eq!((centred.x, centred.y), (1920 + 680, 360));
+        // A window larger than the monitor stays on it, from its corner.
+        let big = centred_on(
+            at,
+            PhysicalSize::new(800, 600),
+            PhysicalSize::new(1200, 720),
+        );
+        assert_eq!((big.x, big.y), (1920, 0));
+        let mut settings = crate::ui::Settings {
+            fullscreen: true,
+            ..Default::default()
+        };
+        settings.monitor = Some("HDMI-A-1".into());
+        let saved = serde_json::to_string(&settings).unwrap();
+        let read: crate::ui::Settings = serde_json::from_str(&saved).unwrap();
+        assert!(read.fullscreen);
+        assert_eq!(read.monitor.as_deref(), Some("HDMI-A-1"));
+        // No choice: nothing written, so older builds read the same file.
+        let plain = serde_json::to_string(&crate::ui::Settings::default()).unwrap();
+        assert!(!plain.contains("\"monitor\""));
+    }
 
     /// An error nothing caught reaches the crash net instead of panicking,
     /// and dropping the device is not a fault.

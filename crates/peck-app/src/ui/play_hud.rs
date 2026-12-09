@@ -271,7 +271,11 @@ fn riding_hud(p: Panel<'_>, screen: Rect, scale: f32, m: Menu<'_>) -> Option<Cho
         && s.own.speed() >= joust_from
         && rival_ahead
     {
-        let hint = format!("Hold {}  ·  Lower the beak", m.settings.key(7));
+        let hint = format!(
+            "{}  ·  Lower the beak",
+            m.settings
+                .verb(crate::controls::PECK, m.settings.key(crate::controls::PECK))
+        );
         let painter = p.ui.painter();
         let text = painter.layout_no_wrap(
             hint,
