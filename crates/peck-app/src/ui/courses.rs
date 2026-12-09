@@ -86,18 +86,30 @@ impl Course {
     }
 }
 
-fn level_note(level: Level) -> &'static str {
-    match level {
-        Level::Rookie => "Speed gates ask 3 m/s less. A two-thirds egg breaks a rockfall.",
-        Level::Club => "Speed gates ask 1.5 m/s less. Rockfalls want most of a full egg.",
-        Level::Pro => "Full speed at every gate. Only a fully charged egg breaks a rockfall.",
+/// What `level` changes on `course`: the gorges have speed gates and
+/// rockfalls; the Gallery has neither, only targets and bumps.
+fn level_note(course: Course, level: Level) -> &'static str {
+    match (course, level) {
+        (Course::Gallery, Level::Rookie) => {
+            "Targets stand 30% longer, and only a hard bump is a crash."
+        }
+        (Course::Gallery, Level::Club) => "Targets stand 10% longer, and a firm bump is a crash.",
+        (Course::Gallery, Level::Pro) => {
+            "Targets drop at their quickest, and any solid bump is a crash."
+        }
+        (_, Level::Rookie) => "Speed gates ask 3 m/s less. A two-thirds egg breaks a rockfall.",
+        (_, Level::Club) => "Speed gates ask 1.5 m/s less. Rockfalls want most of a full egg.",
+        (_, Level::Pro) => "Full speed at every gate. Only a fully charged egg breaks a rockfall.",
     }
 }
 
-fn twist_note(twist: RunTwist) -> &'static str {
+fn twist_note(course: Course, twist: RunTwist) -> &'static str {
     match twist {
         RunTwist::None => "The standard run.",
         RunTwist::EggsOnly => "The laser scores nothing: every target needs an egg.",
+        RunTwist::OneShot if course == Course::Gallery => {
+            "The Gallery has no rockfalls: One shot rides as the standard run."
+        }
         RunTwist::OneShot => "A weak egg on a rockfall ends the run.",
         RunTwist::Glass => "Any bump or crash ends the run.",
     }
@@ -161,7 +173,30 @@ pub(super) fn courses_menu(p: &mut Panel<'_>, screen: Rect, base: f32, m: &Menu)
     let mut selected = None;
     let inset = x + 39.;
     let list_w = 250.;
-    // The course list: choosing the picked one again rides it.
+    // The course list: choosing the picked one again rides it. Its names
+    // share one size, as large as the text size allows with the longest
+    // still inside its row.
+    let page_factor = fonts::factor();
+    let mut factor = page_factor;
+    let widest = |factor: f32| {
+        Course::ALL
+            .iter()
+            .map(|c| {
+                p.ui.painter()
+                    .layout_no_wrap(
+                        c.name().to_owned(),
+                        FontId::new(25. * p.scale * factor, FontFamily::Name("Display".into())),
+                        carbon,
+                    )
+                    .size()
+                    .x
+            })
+            .fold(0., f32::max)
+    };
+    while factor > 1. && widest(factor) > (list_w - 24.) * p.scale {
+        factor = (factor - 0.03).max(1.);
+    }
+    fonts::set(factor);
     for (i, course) in Course::ALL.into_iter().enumerate() {
         let y = base + 172. + i as f32 * 50.;
         let rect = p.rect(inset, y, list_w, 44.);
@@ -189,9 +224,8 @@ pub(super) fn courses_menu(p: &mut Panel<'_>, screen: Rect, base: f32, m: &Menu)
             p.ui.painter()
                 .rect_filled(p.rect(inset, y, 5., 44.), 0., red);
         }
-        p.text_mid(
-            inset + 16.,
-            y + 22.,
+        p.text_mid_in(
+            (inset + 16., y + 22., Some(list_w - 24.)),
             25.,
             course.name(),
             if on { stock } else { carbon },
@@ -204,6 +238,17 @@ pub(super) fn courses_menu(p: &mut Panel<'_>, screen: Rect, base: f32, m: &Menu)
             selected = Some(Choice::PickCourse(i as u8));
         }
     }
+    fonts::set(page_factor);
+    // The card's rows part further at a larger text size. A card with a
+    // course's level, twist and steering rows fills its panel at Largest,
+    // so it holds that size; the range's and the lap's take Huge.
+    let card_factor = if matches!(picked, Course::Range | Course::Movement) {
+        page_factor
+    } else {
+        page_factor.min(TextSize::Largest.factor())
+    };
+    fonts::set(card_factor);
+    let g = card_factor - 1.;
 
     // The chosen course's card.
     let left = inset + list_w + 20.;
@@ -226,7 +271,7 @@ pub(super) fn courses_menu(p: &mut Panel<'_>, screen: Rect, base: f32, m: &Menu)
         p.ui.painter().galley(p.xy(x, y), galley, colour);
         height
     };
-    let mut y = top + 62.;
+    let mut y = top + 62. + 40. * g;
     y += wrap(p, left + 18., y, card_w - 36., 17., picked.about(), carbon) + 12.;
 
     let setup = settings.course_setup;
@@ -250,8 +295,12 @@ pub(super) fn courses_menu(p: &mut Panel<'_>, screen: Rect, base: f32, m: &Menu)
             red,
             true,
         );
-        y += 30.;
-        let notes = format!("{} {}", level_note(today.level), twist_note(today.twist));
+        y += 30. + 12. * g;
+        let notes = format!(
+            "{} {}",
+            level_note(Course::Daily, today.level),
+            twist_note(Course::Daily, today.twist)
+        );
         y += wrap(p, left + 18., y, card_w - 36., 15., &notes, carbon) + 18.;
     }
     let heading = |p: &Panel<'_>, y: f32, text: &str| {
@@ -274,37 +323,37 @@ pub(super) fn courses_menu(p: &mut Panel<'_>, screen: Rect, base: f32, m: &Menu)
             .iter()
             .map(|l| (l.label(), *l == setup.level, 86.))
             .collect();
-        if let Some(k) = chip_row(p, y + 20., &items) {
+        if let Some(k) = chip_row(p, y + 20. + 10. * g, &items) {
             selected = Some(Choice::SetCourseLevel(k as u8));
         }
         let note_x = left + 18. + 3. * 94. + 6.;
         wrap(
             p,
             note_x,
-            y + 18.,
+            y + 18. + 10. * g,
             left + card_w - 18. - note_x,
             15.,
-            level_note(setup.level),
+            level_note(picked, setup.level),
             carbon,
         );
-        y += 66.;
+        y += 66. + 16. * g;
         heading(p, y, "TWIST");
         let items: Vec<(&str, bool, f32)> = RunTwist::ALL
             .iter()
             .map(|t| (t.label(), *t == setup.twist, 104.))
             .collect();
-        if let Some(k) = chip_row(p, y + 20., &items) {
+        if let Some(k) = chip_row(p, y + 20. + 10. * g, &items) {
             selected = Some(Choice::SetCourseTwist(k as u8));
         }
         p.text(
             left + 18.,
-            y + 56.,
+            y + 56. + 12. * g,
             15.,
-            twist_note(setup.twist),
+            twist_note(picked, setup.twist),
             carbon,
             false,
         );
-        y += 84.;
+        y += 84. + 24. * g;
     }
     if matches!(
         picked,
@@ -316,35 +365,101 @@ pub(super) fn courses_menu(p: &mut Panel<'_>, screen: Rect, base: f32, m: &Menu)
             .iter()
             .map(|s| (steering_name(*s), *s == settings.steering, 128.))
             .collect();
-        if let Some(k) = chip_row(p, y + 20., &items) {
+        if let Some(k) = chip_row(p, y + 20. + 10. * g, &items) {
             selected = Some(Choice::SetSteering(k as u8));
         }
         let drift_x = left + 18. + 3. * 136. + 12.;
         p.text(drift_x, y, 14., "VIEW DRIFTS BACK", green, true);
         let mut at = drift_x;
         for (k, d) in Drift::ALL.into_iter().enumerate() {
-            if chip(p, [at, y + 20., 70., 31.], d.label(), d == settings.drift) {
+            if chip(
+                p,
+                [at, y + 20. + 10. * g, 70., 31.],
+                d.label(),
+                d == settings.drift,
+            ) {
                 selected = Some(Choice::SetDrift(k as u8));
             }
             at += 76.;
         }
         p.text(
             left + 18.,
-            y + 56.,
+            y + 56. + 12. * g,
             15.,
             steering_note(settings.steering),
             carbon,
             false,
         );
     }
+    // The range and the lap: what a run pays, and the lap's gates with
+    // your best lap's time through each.
+    if matches!(picked, Course::Range | Course::Movement) {
+        use crate::progression::{COURSE_BEST_XP, COURSE_DAY_CAP, COURSE_FINISH_XP};
+        heading(p, y, "XP");
+        let run = if picked == Course::Range {
+            "Clearing the range"
+        } else {
+            "A full lap"
+        };
+        let pays = format!(
+            "{run} pays {COURSE_FINISH_XP} XP, and {COURSE_BEST_XP} more for a new best, \
+             up to {COURSE_DAY_CAP} XP from course runs a day."
+        );
+        y += 20. * (1. + g);
+        y += wrap(p, left + 18., y, card_w - 36., 15., &pays, carbon) + 16.;
+    }
+    if picked == Course::Movement {
+        heading(p, y, "THE LAP: SEVEN GATES");
+        let splits = settings.best_splits.filter(|_| settings.best_lap > 0);
+        let column = (card_w - 36.) * 0.5;
+        for (i, (_, _, name)) in GATES.iter().enumerate() {
+            let (gx, gy) = (
+                left + 18. + (i / 4) as f32 * column,
+                y + (24. + (i % 4) as f32 * 26.) * (1. + g),
+            );
+            p.text_in(
+                (gx, gy, column - 90.),
+                17.,
+                &format!("{}  {name}", i + 1),
+                carbon,
+                true,
+            );
+            if let Some(times) = splits {
+                let sector = sector_ticks(&times, i) as f32 / peck_session::HZ as f32;
+                p.text(
+                    gx + column - 84.,
+                    gy + 1.,
+                    15.,
+                    &format!("{sector:.2} s"),
+                    green,
+                    false,
+                );
+            }
+        }
+        let note = if splits.is_some() {
+            "Times are your best lap's, gate by gate; the lap results compare each run to them."
+        } else {
+            "Ride a lap and your time through each gate shows here."
+        };
+        wrap(
+            p,
+            left + 18.,
+            y + (24. + 4. * 26.) * (1. + g) + 6.,
+            card_w - 36.,
+            15.,
+            note,
+            carbon,
+        );
+    }
     // The daily gorge's friends board, in what is left of the card.
     if picked == Course::Daily {
-        let at = y + 92.;
+        let at = y + 92. + 24. * g;
         let bounds = [left + 18., at, card_w - 36., top + 412. - at - 10.];
         if let Some(choice) = super::daily_board::daily_board_card(p, bounds, m) {
             selected = Some(choice);
         }
     }
+    fonts::set(page_factor);
     // What you've won here.
     let best: Option<Vec<String>> = match picked.map() {
         Some(map) => Some(
@@ -363,22 +478,33 @@ pub(super) fn courses_menu(p: &mut Panel<'_>, screen: Rect, base: f32, m: &Menu)
             "{:.1} s",
             settings.best_range_ticks as f32 / peck_session::HZ as f32
         )]),
+        None if picked == Course::Movement && settings.best_lap > 0 => Some(vec![format!(
+            "Lap  {:.2} s",
+            settings.best_lap as f32 / peck_session::HZ as f32
+        )]),
+        None if matches!(picked, Course::Range | Course::Movement) => {
+            Some(vec!["No time yet".to_owned()])
+        }
         _ => None,
     };
     if let Some(best) = best {
         let y = base + 482.;
         line(p, inset, y, list_w);
+        // Three rows between the list and Back hold Largest text at most.
+        let held = page_factor.min(TextSize::Largest.factor());
+        fonts::set(held);
         p.text(inset + 4., y + 10., 14., "YOUR BEST", green, true);
         for (k, row) in best.iter().enumerate() {
             p.text(
                 inset + 4.,
-                y + 32. + k as f32 * 22.,
+                y + 10. + 22. * held + k as f32 * 22. * held,
                 17.,
                 row,
                 carbon,
                 false,
             );
         }
+        fonts::set(page_factor);
     }
 
     let ride = format!("Ride {}", picked.name());

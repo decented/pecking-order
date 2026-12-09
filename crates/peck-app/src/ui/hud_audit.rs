@@ -1053,10 +1053,17 @@ type DeathField = (Vec<ScoreEntry>, Vec<KillRecord>);
 /// recap's tally), then the first frames down. Returns the last frame
 /// down's drawing, its context, the frame and its [`DeathField`].
 fn death_frames(size: (f32, f32)) -> (Drawn, egui::Context, Snapshot, DeathField) {
+    death_frames_with(size, &Settings::default())
+}
+
+/// [`death_frames`] drawn with `settings`.
+fn death_frames_with(
+    size: (f32, f32),
+    settings: &Settings,
+) -> (Drawn, egui::Context, Snapshot, DeathField) {
     let (rules, victim, death) = first_death();
     let mut game = Game::new(rules, 11);
     let mut log = peck_session::KillLog::default();
-    let settings = Settings::default();
     MATCH_CTX.with(|c| *c.borrow_mut() = None);
     let ctx = audit_context();
     MATCH_CTX.with(|c| *c.borrow_mut() = Some(ctx.clone()));
@@ -1077,7 +1084,7 @@ fn death_frames(size: (f32, f32)) -> (Drawn, egui::Context, Snapshot, DeathField
             &frame,
             &scores,
             log.records(),
-            &settings,
+            settings,
             Default::default(),
             AccountView::default(),
         )
@@ -1145,6 +1152,68 @@ fn the_death_recap_fits_the_hud_at_two_sizes() {
     }
 }
 
+/// The font size of `text` as painted in `drawn`.
+fn font_size(drawn: &Drawn, text: &str) -> Option<f32> {
+    fn walk(shape: &egui::Shape, text: &str, out: &mut Option<f32>) {
+        match shape {
+            egui::Shape::Text(t) if t.galley.text() == text => {
+                *out = t.galley.job.sections.first().map(|s| s.format.font_id.size);
+            }
+            egui::Shape::Vec(v) => v.iter().for_each(|s| walk(s, text, out)),
+            _ => {}
+        }
+    }
+    let mut out = None;
+    for clipped in &drawn.shapes {
+        walk(&clipped.shape, text, &mut out);
+    }
+    out
+}
+
+/// Round 18: Larger match HUD sets the death recap at the menu text size
+/// (never below Large); without it the recap stands still whatever the
+/// size. At Huge, the recap still fits the HUD at both sizes.
+#[test]
+fn larger_match_hud_sets_the_death_recap_at_the_text_size() {
+    const LINE: &str = "Damage in the last 3 s";
+    let size_at = |large_hud: bool, text: TextSize, size: (f32, f32)| {
+        let mut s = Settings::default();
+        s.accessibility.large_hud = large_hud;
+        s.accessibility.text_size = text;
+        let (drawn, ctx, ..) = death_frames_with(size, &s);
+        (
+            font_size(&drawn, LINE).expect("the damage rows"),
+            drawn,
+            ctx,
+        )
+    };
+    let plain = size_at(false, TextSize::Standard, (1280., 720.)).0;
+    assert_eq!(plain, size_at(false, TextSize::Huge, (1280., 720.)).0);
+    let large = size_at(true, TextSize::Standard, (1280., 720.)).0;
+    let huge = size_at(true, TextSize::Huge, (1280., 720.)).0;
+    let k = TextSize::Huge.factor() / TextSize::Large.factor();
+    assert!((huge - large * k).abs() < 0.01, "{large} → {huge}");
+    for size in [(1280., 720.), (660., 440.)] {
+        let (_, drawn, ctx) = size_at(true, TextSize::Huge, size);
+        assert_eq!(drawn.load.overlaps, 0, "{size:?}: {:?}", drawn.load);
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(size.0, size.1));
+        let panels = super::notify::hud_panels(&ctx);
+        for (i, a) in panels.iter().enumerate() {
+            assert!(
+                screen.expand(0.5).contains_rect(*a),
+                "{size:?}: {a:?} off screen"
+            );
+            for b in &panels[i + 1..] {
+                let both = a.intersect(*b);
+                assert!(
+                    !(both.is_positive() && both.area() > 1.),
+                    "{size:?}: panels {a:?} and {b:?} overlap"
+                );
+            }
+        }
+    }
+}
+
 /// The death recap in a standard match: `death-recap.png` (1280×720) and
 /// `death-recap-small.png` (660×440).
 /// `PECK_CAPTURE_DIR=dir cargo test --release -p pecking-order capture_death_recap -- --ignored`
@@ -1153,12 +1222,22 @@ fn the_death_recap_fits_the_hud_at_two_sizes() {
 fn capture_death_recap() -> Result<(), Box<dyn std::error::Error>> {
     let dir = std::path::PathBuf::from(std::env::var("PECK_CAPTURE_DIR")?);
     std::fs::create_dir_all(&dir)?;
-    let settings = Settings::default();
-    for (name, size) in [
-        ("death-recap.png", (1280u32, 720u32)),
-        ("death-recap-small.png", (660, 440)),
+    let mut large = Settings::default();
+    large.accessibility.large_hud = true;
+    large.accessibility.text_size = TextSize::Huge;
+    for (name, size, settings) in [
+        ("death-recap.png", (1280u32, 720u32), Settings::default()),
+        ("death-recap-small.png", (660, 440), Settings::default()),
+        // Round 18: Larger match HUD with Huge text.
+        ("death-recap-large-huge.png", (1280, 720), large.clone()),
+        (
+            "death-recap-large-huge-small.png",
+            (660, 440),
+            large.clone(),
+        ),
     ] {
-        let (_, ctx, frame, (scores, kills)) = death_frames((size.0 as f32, size.1 as f32));
+        let (_, ctx, frame, (scores, kills)) =
+            death_frames_with((size.0 as f32, size.1 as f32), &settings);
         let mut shot = hud_shot(&dir, name, Page::Play, Some(&frame), &settings);
         shot.3.scores = &scores;
         shot.3.kills = &kills;

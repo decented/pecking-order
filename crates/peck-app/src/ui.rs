@@ -466,6 +466,16 @@ impl Accessibility {
     fn toggles(&self, index: usize) -> bool {
         self.toggles & (1 << index) != 0
     }
+    /// The text factor of the riding HUD's reading cards (the death recap,
+    /// the notice and challenge chips): Larger match HUD sets them at the
+    /// menu text size, and never below Large; otherwise they stand still.
+    pub fn reading_factor(&self) -> f32 {
+        if self.large_hud {
+            self.text_size.factor().max(TextSize::Large.factor())
+        } else {
+            1.
+        }
+    }
 }
 
 /// The menu text size steps.
@@ -475,15 +485,23 @@ pub enum TextSize {
     Standard,
     Large,
     Largest,
+    /// Half as large again, for low vision.
+    Huge,
 }
 
 impl TextSize {
-    pub const ALL: [TextSize; 3] = [TextSize::Standard, TextSize::Large, TextSize::Largest];
+    pub const ALL: [TextSize; 4] = [
+        TextSize::Standard,
+        TextSize::Large,
+        TextSize::Largest,
+        TextSize::Huge,
+    ];
     pub fn factor(self) -> f32 {
         match self {
             TextSize::Standard => 1.,
             TextSize::Large => 1.12,
             TextSize::Largest => 1.25,
+            TextSize::Huge => 1.5,
         }
     }
 }
@@ -1287,8 +1305,20 @@ impl Panel<'_> {
     /// [`Panel::text`] with its glyphs centred on `mid` (panel units), for a
     /// row too short to leave the face's line spacing around it.
     fn text_mid(&self, x: f32, mid: f32, size: f32, text: &str, color: Color32, display: bool) {
+        self.text_mid_in((x, mid, None), size, text, color, display);
+    }
+    /// [`Panel::text_mid`] within `width` panel units where it can.
+    fn text_mid_in(
+        &self,
+        (x, mid, width): (f32, f32, Option<f32>),
+        size: f32,
+        text: &str,
+        color: Color32,
+        display: bool,
+    ) {
         let painter = self.ui.painter();
-        let galley = self.line_galley(x, size, text, color, display, None);
+        let room = width.map(|w| w * self.scale);
+        let galley = self.line_galley(x, size, text, color, display, room);
         let at = pos2(
             self.xy(x, 0.).x,
             self.xy(0., mid).y - galley.mesh_bounds.center().y,
@@ -1308,15 +1338,26 @@ impl Panel<'_> {
         display: bool,
         width: f32,
     ) {
-        let font = fonts::new(
-            size * self.scale,
-            if display {
-                FontFamily::Name("Display".into())
-            } else {
-                FontFamily::Proportional
-            },
-        );
+        let family = if display {
+            FontFamily::Name("Display".into())
+        } else {
+            FontFamily::Proportional
+        };
         let painter = self.ui.painter();
+        // A larger text size gives back its growth before the text is cut,
+        // as a label does.
+        let mut factor = fonts::factor();
+        let mut font = FontId::new(size * self.scale * factor, family.clone());
+        while factor > 1.
+            && painter
+                .layout_no_wrap(format!("{text}{suffix}"), font.clone(), color)
+                .size()
+                .x
+                > width * self.scale
+        {
+            factor = (factor - 0.03).max(1.);
+            font = FontId::new(size * self.scale * factor, family.clone());
+        }
         let tail = painter.layout_no_wrap(suffix.to_owned(), font.clone(), color);
         let tail_width = tail.size().x;
         let head = fitted(
@@ -2175,6 +2216,7 @@ fn paint_menu(ui: &mut Ui, m: Menu<'_>) -> Option<Choice> {
         account: m.account,
         in_play: m.settings.alerts_in_play,
         large_hud: m.settings.accessibility.large_hud,
+        reading: m.settings.accessibility.reading_factor(),
         reduce_motion: m.settings.accessibility.reduce_motion,
         system: m.system,
     };
@@ -2689,10 +2731,19 @@ fn paint_page_body(ui: &mut Ui, m: Menu<'_>) -> Option<Choice> {
                             key(6)
                         );
                         let look = s.verb(LOOK_AROUND, key(LOOK_AROUND));
+                        // Cruise: Run forward is a tap, so the list says so.
+                        let cruise =
+                            s.press(crate::controls::RUN_FORWARD) == crate::controls::Press::Cruise;
                         if s.controller_active {
                             let (steer, aim) = s.controller_sticks.names();
                             [
-                                format!("{steer}  •  Steer     {aim}  •  Aim"),
+                                if cruise {
+                                    format!(
+                                        "{steer}  •  Steer, full push cruises     {aim}  •  Aim"
+                                    )
+                                } else {
+                                    format!("{steer}  •  Steer     {aim}  •  Aim")
+                                },
                                 format!(
                                     "{}  •  Fire / charge     {}  •  Cycle weapon",
                                     key(PRIMARY_FIRE),
@@ -2717,14 +2768,24 @@ fn paint_page_body(ui: &mut Ui, m: Menu<'_>) -> Option<Choice> {
                             ]
                         } else {
                             [
-                                format!(
-                                    "{} {} {} {}  •  {}",
-                                    key(0),
-                                    key(2),
-                                    key(1),
-                                    key(3),
-                                    movement_label(m.frame.map_or(s.twists, |s| s.twists))
-                                ),
+                                {
+                                    let moves = format!(
+                                        "{} {} {} {}  •  {}",
+                                        key(0),
+                                        key(2),
+                                        key(1),
+                                        key(3),
+                                        movement_label(m.frame.map_or(s.twists, |s| s.twists))
+                                    );
+                                    if cruise {
+                                        format!(
+                                            "{moves}       {}",
+                                            s.verb(crate::controls::RUN_FORWARD, key(0))
+                                        )
+                                    } else {
+                                        moves
+                                    }
+                                },
                                 format!(
                                     "Mouse  •  Aim       {}  •  Fire / charge",
                                     key(PRIMARY_FIRE)
@@ -2853,6 +2914,10 @@ fn paint_page_body(ui: &mut Ui, m: Menu<'_>) -> Option<Choice> {
                         egui::Id::new("binding instructions"),
                         hint,
                     );
+                    // The bindings list's 21-high rows hold Largest text at
+                    // most; the rest of the page takes Huge.
+                    let page_factor = fonts::factor();
+                    fonts::set(page_factor.min(TextSize::Largest.factor()));
                     for (i, (action, _)) in KEYS.iter().enumerate() {
                         let y = base + 172. + i as f32 * 21.;
                         let rect = p.rect(40., y, 346., 21.);
@@ -2913,6 +2978,7 @@ fn paint_page_body(ui: &mut Ui, m: Menu<'_>) -> Option<Choice> {
                             true,
                         );
                         if m.binding.is_none() && response.clicked() {
+                            fonts::set(page_factor);
                             return Some(Choice::Bind(i));
                         }
                         if m.binding.is_none()
@@ -2921,9 +2987,11 @@ fn paint_page_body(ui: &mut Ui, m: Menu<'_>) -> Option<Choice> {
                                 input.consume_key(egui::Modifiers::NONE, egui::Key::Delete)
                             })
                         {
+                            fonts::set(page_factor);
                             return Some(Choice::ClearBinding(i));
                         }
                     }
+                    fonts::set(page_factor);
                     // The footer's two buttons, as wide as the room before
                     // the gamepad card allows, so no label is cut short.
                     let footer = controls_footer();
@@ -4372,14 +4440,31 @@ fn rider_name_field(p: &mut Panel<'_>, y: f32, settings: &mut Settings, account:
             false,
         );
     }
+    // A larger text size takes the field's margin first, and keeps to its
+    // 30-high row.
+    let mut font = fonts::proportional(17. * p.scale);
+    let row = |font: &FontId| {
+        p.ui.painter()
+            .layout_no_wrap("Ag".into(), font.clone(), PAPER)
+            .size()
+            .y
+    };
+    while row(&font) > 28. * p.scale && font.size > 17. * p.scale {
+        font.size = (font.size - 0.5 * p.scale).max(17. * p.scale);
+    }
+    let margin_y = if fonts::factor() > 1. {
+        ((30. * p.scale - row(&font)) * 0.5).clamp(0., 5. * p.scale)
+    } else {
+        5. * p.scale
+    };
     let field = p.ui.put(
         p.rect(40., y + 20., 305., 30.),
         egui::TextEdit::singleline(&mut settings.rider_name)
             .char_limit(RIDER_NAME_LIMIT)
-            .font(fonts::proportional(17. * p.scale))
+            .font(font)
             .background_color(widgets::SLATE)
             .text_color(PAPER)
-            .margin(vec2(9., 5.) * p.scale)
+            .margin(vec2(9. * p.scale, margin_y))
             .hint_text("Name your rider"),
     );
     pad_keyboard::attach(
@@ -4440,7 +4525,7 @@ fn accessibility_menu(
         (
             &mut options.large_hud,
             "Larger match HUD",
-            "Enlarges the speed, health, equipment and race information while riding.",
+            "Enlarges the speed, health, equipment and race information while riding; the death recap and riding notices take the menu text size.",
         ),
     ];
     // 73 a row; a larger menu text size takes what it needs, and the list
@@ -4558,6 +4643,7 @@ fn motor_options(
                     (TextSize::Standard, "Standard"),
                     (TextSize::Large, "Large"),
                     (TextSize::Largest, "Largest"),
+                    (TextSize::Huge, "Huge"),
                 ],
                 |title| format!("{title} menu text"),
                 &widgets::ON_INK,
@@ -5171,6 +5257,29 @@ fn chip_response(
         size -= 0.5;
         galley = painter.layout_no_wrap(label.to_owned(), font(size), ink);
     }
+    // Chips of one width in one column share a label size, as buttons do:
+    // the largest every label there fits at, as last frame measured.
+    let column = (
+        rect.left().round() as i32,
+        rect.width().round() as i32,
+        rect.height().round() as i32,
+    );
+    let cap = p.ui.data(|data| {
+        data.get_temp::<ButtonColumns>(button_columns(false))
+            .and_then(|columns| columns.get(&column).copied())
+    });
+    let own = size;
+    if let Some(cap) = cap.filter(|&cap| cap < size) {
+        size = cap;
+        galley = painter.layout_no_wrap(label.to_owned(), font(size), ink);
+    }
+    p.ui.data_mut(|data| {
+        let shared = data
+            .get_temp_mut_or_default::<ButtonColumns>(button_columns(true))
+            .entry(column)
+            .or_insert(own);
+        *shared = shared.min(own);
+    });
     let left = if w <= h {
         rect.center().x - galley.size().x * 0.5
     } else {
@@ -10333,6 +10442,74 @@ fn capture_round16_access() -> Result<(), Box<dyn std::error::Error>> {
     pad.settings.controller_active = true;
     let mut garage = vec![(dir.join("garage-search-pad-keyboard.png"), 1280, 720, pad)];
     let result = capture_menus(&mut garage);
+    TEST_PAD_KEYBOARD.with(|k| k.set(false));
+    result
+}
+
+/// Round 18: a room invite card and row and the pad keyboard at Standard
+/// and Huge text; the Movement course and Gallop Gallery cards; Pause's
+/// controls with Cruise on.
+/// `PECK_CAPTURE_DIR=/some/dir cargo test --release -p pecking-order capture_round18_text -- --ignored`
+#[cfg(test)]
+#[test]
+#[ignore = "requires a GPU and PECK_CAPTURE_DIR"]
+fn capture_round18_text() -> Result<(), Box<dyn std::error::Error>> {
+    use account::tests::shot;
+    let dir = std::path::PathBuf::from(std::env::var("PECK_CAPTURE_DIR")?);
+    std::fs::create_dir_all(&dir)?;
+    let invite = || AccountView {
+        name: Some("Alex Rider".into()),
+        invites: vec![InviteRow {
+            from: "Sam".into(),
+            code: "KMTRWX".into(),
+        }],
+        social: SocialView {
+            hellos: vec!["Kit".into()],
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let mut shots = Vec::new();
+    for text in [TextSize::Standard, TextSize::Huge] {
+        for (w, h) in [(1280, 720), (660, 440)] {
+            for (name, page) in [("invite-card", Page::Home), ("invite-row", Page::Garage)] {
+                let mut s = shot(page, invite());
+                s.settings.accessibility.text_size = text;
+                let file = format!("{name}-{text:?}-{w}x{h}.png").to_lowercase();
+                shots.push((dir.join(file), w, h, s));
+            }
+        }
+        for (name, pick) in [("movement", 5), ("gallery", 3)] {
+            let mut s = shot(Page::Courses, AccountView::default());
+            s.settings.accessibility.text_size = text;
+            s.settings.course_pick = pick;
+            if name == "movement" {
+                s.settings.best_lap = 41 * peck_session::HZ;
+                s.settings.best_splits = Some([300, 700, 1150, 1500, 1800, 2160, 2460]);
+            }
+            let file = format!("course-{name}-{text:?}-1280x720.png").to_lowercase();
+            shots.push((dir.join(file), 1280, 720, s));
+        }
+    }
+    let (live, scores, ..) = menu_audit::matches();
+    let mut pause = shot(Page::Pause, AccountView::default());
+    pause.frame = Some(live);
+    pause.scores = scores;
+    pause.settings.accessibility.cruise = true;
+    shots.push((dir.join("pause-cruise-1280x720.png"), 1280, 720, pause));
+    capture_menus(&mut shots)?;
+    TEST_PAD_KEYBOARD.with(|k| k.set(true));
+    let mut pads = Vec::new();
+    for text in [TextSize::Standard, TextSize::Huge] {
+        for (w, h) in [(1280, 720), (660, 440)] {
+            let mut s = shot(Page::Join, AccountView::default());
+            s.settings.controller_active = true;
+            s.settings.accessibility.text_size = text;
+            let file = format!("pad-keyboard-{text:?}-{w}x{h}.png").to_lowercase();
+            pads.push((dir.join(file), w, h, s));
+        }
+    }
+    let result = capture_menus(&mut pads);
     TEST_PAD_KEYBOARD.with(|k| k.set(false));
     result
 }

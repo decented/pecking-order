@@ -8,7 +8,64 @@
 //!   for an invite, or a way to the Friends page for the rest.
 //!
 //! Home's account button carries the count ([`waiting`]).
+//!
+//! On the menu pages it all follows the menu text size; while riding, the
+//! chips follow it only under Larger match HUD
+//! ([`Accessibility::reading_factor`]).
 use super::*;
+
+/// `text` on one line in `family`, `size` pixels at the standard text size
+/// times this frame's text size, giving back that growth (never below the
+/// standard size) to fit `room` pixels. Returns the galley and the factor
+/// it kept.
+fn fit_line(
+    painter: &egui::Painter,
+    text: &str,
+    size: f32,
+    family: FontFamily,
+    color: Color32,
+    room: f32,
+) -> (std::sync::Arc<egui::Galley>, f32) {
+    let mut factor = fonts::factor();
+    loop {
+        let galley = painter.layout_no_wrap(
+            text.to_owned(),
+            FontId::new(size * factor, family.clone()),
+            color,
+        );
+        if factor <= 1. || galley.size().x <= room {
+            return (galley, factor);
+        }
+        factor = (factor - 0.03).max(1.);
+    }
+}
+
+/// The rows' and cards' measures at the frame's text size: a taller
+/// row or card puts the larger lines one under another.
+struct Measures {
+    /// The body line's top, below the small heading.
+    body: f32,
+    /// The buttons' top, on a card.
+    buttons: f32,
+    /// A row's or card's height.
+    height: f32,
+}
+fn row_measures() -> Measures {
+    let k = fonts::factor();
+    Measures {
+        body: 5. + 16. * k,
+        buttons: 5.,
+        height: 12. + 38. * k,
+    }
+}
+fn card_measures() -> Measures {
+    let k = fonts::factor();
+    Measures {
+        body: 8. + 17. * k,
+        buttons: 8. + 38. * k,
+        height: 52. + 38. * k,
+    }
+}
 
 /// How long the in-play chip shows after the newest item arrives.
 pub(super) const CHIP_SECONDS: f32 = 6.;
@@ -80,7 +137,7 @@ pub(super) fn results_rows_height(a: &AccountView) -> f32 {
         return 0.;
     }
     let shown = n.min(2) as f32;
-    24. + shown * 58. + if n > 2 { 22. } else { 0. } + 8.
+    24. + shown * (row_measures().height + 8.) + if n > 2 { 22. } else { 0. } + 8.
 }
 
 /// Where the chip was drawn this frame, for the tests.
@@ -110,6 +167,8 @@ pub(super) struct Frame<'a> {
     /// Settings › Gameplay: show the chip (and chime) while riding.
     pub in_play: bool,
     pub large_hud: bool,
+    /// The chips' text factor while riding.
+    pub reading: f32,
     /// Accessibility: no fades.
     pub reduce_motion: bool,
     /// The game's own notices: the last session crashed, sound moved.
@@ -146,22 +205,34 @@ pub(super) fn layer(ui: &mut Ui, f: Frame<'_>) -> Option<Choice> {
         origin: screen.min,
         scale,
     };
+    // The menu pages' text size is already this frame's; riding, the
+    // chips take Larger match HUD's.
+    let outer = fonts::factor();
+    if f.page == Page::Play {
+        fonts::set(f.reading);
+    }
+    let chosen = layer_items(&mut p, screen, &f, &all);
+    fonts::set(outer);
+    chosen
+}
+
+fn layer_items(p: &mut Panel<'_>, screen: Rect, f: &Frame<'_>, all: &[Item<'_>]) -> Option<Choice> {
     let chosen = if card_page(f.page) {
-        cards(&mut p, screen, &all, f.system.crashed)
+        cards(p, screen, all, f.system.crashed)
     } else if all.is_empty() {
         None
     } else {
-        item_layer(&mut p, screen, &f, &all)
+        item_layer(p, screen, f, all)
     };
     if let Some((text, age)) = f
         .system
         .challenge
         .filter(|_| f.in_play && f.page == Page::Play)
     {
-        challenge_chip(&mut p, screen, text, age, f.reduce_motion);
+        challenge_chip(p, screen, text, age, f.reduce_motion);
     }
     if let Some((text, age)) = f.system.audio {
-        quiet_chip(&mut p, screen, f.page, text, age);
+        quiet_chip(p, screen, f.page, text, age);
     }
     chosen
 }
@@ -207,12 +278,15 @@ fn challenge_chip(p: &mut Panel<'_>, screen: Rect, text: &str, age: f32, reduce_
     };
     let scale = p.scale;
     let painter = p.ui.painter().clone();
-    let galley = painter.layout_no_wrap(
-        text.to_owned(),
-        FontId::proportional(16. * scale),
+    let (galley, k) = fit_line(
+        &painter,
+        text,
+        16. * scale,
+        FontFamily::Proportional,
         PAPER.gamma_multiply(fade),
+        screen.width() - 60. * scale,
     );
-    let size = vec2(galley.size().x + 44. * scale, 30. * scale);
+    let size = vec2(galley.size().x + 44. * scale, 30. * scale * k);
     let rect = Rect::from_center_size(
         pos2(screen.center().x, screen.top() + 12. * scale + size.y * 0.5),
         size,
@@ -339,12 +413,15 @@ fn quiet_chip(p: &mut Panel<'_>, screen: Rect, page: Page, text: &str, age: f32)
     let fade = (AUDIO_SECONDS - age).clamp(0., 1.);
     let scale = p.scale;
     let painter = p.ui.painter().clone();
-    let galley = painter.layout_no_wrap(
-        text.to_owned(),
-        FontId::proportional(15. * scale),
+    let (galley, k) = fit_line(
+        &painter,
+        text,
+        15. * scale,
+        FontFamily::Proportional,
         PAPER.gamma_multiply(fade),
+        screen.width() - 46. * scale,
     );
-    let size = vec2(galley.size().x + 30. * scale, 28. * scale);
+    let size = vec2(galley.size().x + 30. * scale, 28. * scale * k);
     let mut rect = Rect::from_center_size(
         pos2(screen.center().x, screen.top() + 12. * scale + size.y * 0.5),
         size,
@@ -412,12 +489,15 @@ fn chip(p: &mut Panel<'_>, screen: Rect, page: Page, all: &[Item<'_>], age: f32)
     }
     let scale = p.scale;
     let painter = p.ui.painter().clone();
-    let galley = painter.layout_no_wrap(
-        line.clone(),
-        FontId::proportional(17. * scale),
+    let (galley, k) = fit_line(
+        &painter,
+        &line,
+        17. * scale,
+        FontFamily::Proportional,
         PAPER.gamma_multiply(fade),
+        screen.width() - 50. * scale,
     );
-    let size = vec2(galley.size().x + 34. * scale, 34. * scale);
+    let size = vec2(galley.size().x + 34. * scale, 34. * scale * k);
     let mut rect = Rect::from_center_size(
         pos2(screen.center().x, screen.top() + 12. * scale + size.y * 0.5),
         size,
@@ -487,13 +567,15 @@ fn rows(
     let bottom = screen.height() / p.scale - 24.;
     let shown = all.len().min(2);
     let from_top = top.is_some();
-    let top = top.unwrap_or(bottom - shown as f32 * 58.);
+    let m = row_measures();
+    let step = m.height + 8.;
+    let top = top.unwrap_or(bottom - shown as f32 * step);
     let mut chosen = None;
     if all.len() > shown {
         p.text(
             left,
             if from_top {
-                top + shown as f32 * 58.
+                top + shown as f32 * step
             } else {
                 top - 22.
             },
@@ -504,11 +586,11 @@ fn rows(
         );
     }
     for (row, item) in all.iter().take(shown).enumerate() {
-        let y = top + row as f32 * 58.;
-        let bounds = p.rect(left, y, w, 50.);
+        let y = top + row as f32 * step;
+        let bounds = p.rect(left, y, w, m.height);
         p.ui.painter().rect_filled(bounds, 3., INK);
         p.ui.painter()
-            .rect_filled(p.rect(left, y, 5., 50.), 2., MINT);
+            .rect_filled(p.rect(left, y, 5., m.height), 2., MINT);
         let (head, text) = match item {
             Item::Invite(..) => ("ROOM INVITE", format!("from {}", item.name())),
             Item::Request(_) => (
@@ -520,14 +602,16 @@ fn rows(
         p.text(left + 16., y + 5., 12., head, MINT, true);
         let painter =
             p.ui.painter()
-                .with_clip_rect(p.rect(left, y, w - 140., 50.));
-        painter.text(
-            p.xy(left + 16., y + 21.),
-            Align2::LEFT_TOP,
+                .with_clip_rect(p.rect(left, y, w - 140., m.height));
+        let (galley, _) = fit_line(
+            &painter,
             &text,
-            FontId::proportional(18. * p.scale),
+            18. * p.scale,
+            FontFamily::Proportional,
             PAPER,
+            (w - 156.) * p.scale,
         );
+        painter.galley(p.xy(left + 16., y + m.body), galley, PAPER);
         p.announce(bounds, egui::Id::new(("notify row", row)), &item.spoken());
         let bx = left + w - 132.;
         match *item {
@@ -587,16 +671,18 @@ fn cards(p: &mut Panel<'_>, screen: Rect, all: &[Item<'_>], crashed: bool) -> Op
     let w = 340.;
     let left = screen.width() / p.scale - w - 24.;
     let bottom = screen.height() / p.scale - 24.;
+    let m = card_measures();
+    let step = m.height + 8.;
     // The crash card takes the bottom slot.
     let first = usize::from(crashed);
     if crashed {
-        chosen = crash_card(p, left, bottom - 98., w);
+        chosen = crash_card(p, left, bottom - step, w);
     }
     let count = shown.len().min(3 - first);
     if shown.len() > count {
         p.text(
             left,
-            bottom - (first + count) as f32 * 98. - 20.,
+            bottom - (first + count) as f32 * step - 20.,
             14.,
             &format!("+{} more waiting", shown.len() - count),
             PAPER,
@@ -604,8 +690,9 @@ fn cards(p: &mut Panel<'_>, screen: Rect, all: &[Item<'_>], crashed: bool) -> Op
         );
     }
     for (slot, item) in shown.into_iter().take(count).enumerate() {
-        let y = bottom - (first + slot) as f32 * 98. - 98.;
-        p.ui.painter().rect_filled(p.rect(left, y, w, 90.), 3., INK);
+        let y = bottom - (first + slot) as f32 * step - step;
+        p.ui.painter()
+            .rect_filled(p.rect(left, y, w, m.height), 3., INK);
         let (head, title) = match item {
             Item::Invite(..) => ("ROOM INVITE", format!("{} invited you", item.name())),
             Item::Request(_) => (
@@ -615,16 +702,9 @@ fn cards(p: &mut Panel<'_>, screen: Rect, all: &[Item<'_>], crashed: bool) -> Op
             Item::Added(_) => ("FRIENDS", format!("{} added you", item.name())),
         };
         p.text(left + 14., y + 8., 13., head, MINT, true);
-        let painter = p.ui.painter().with_clip_rect(p.rect(left, y, w - 8., 90.));
-        painter.text(
-            p.xy(left + 14., y + 25.),
-            Align2::LEFT_TOP,
-            &title,
-            FontId::new(18. * p.scale, FontFamily::Name("Display".into())),
-            PAPER,
-        );
+        title_line(p, (left, y, w), m.body, &title);
         p.announce(
-            p.rect(left, y, w, 90.),
+            p.rect(left, y, w, m.height),
             egui::Id::new(("invite", slot)),
             &item.spoken(),
         );
@@ -647,7 +727,7 @@ fn cards(p: &mut Panel<'_>, screen: Rect, all: &[Item<'_>], crashed: bool) -> Op
         } else {
             "open"
         };
-        if p.button_with_id(id(join), left + 14., y + 46., 150., first_label, true)
+        if p.button_with_id(id(join), left + 14., y + m.buttons, 150., first_label, true)
             .clicked()
         {
             chosen = Some(first);
@@ -657,8 +737,15 @@ fn cards(p: &mut Panel<'_>, screen: Rect, all: &[Item<'_>], crashed: bool) -> Op
         } else {
             "later"
         };
-        if p.button_with_id(id(dismiss), left + 174., y + 46., 150., second_label, false)
-            .clicked()
+        if p.button_with_id(
+            id(dismiss),
+            left + 174.,
+            y + m.buttons,
+            150.,
+            second_label,
+            false,
+        )
+        .clicked()
         {
             match second {
                 Some(c) => chosen = Some(c),
@@ -675,22 +762,35 @@ fn cards(p: &mut Panel<'_>, screen: Rect, all: &[Item<'_>], crashed: bool) -> Op
     chosen
 }
 
+/// A card's title line, in the display face, at `body` below its top:
+/// a long name gives back the text size's growth before it is cut.
+fn title_line(p: &Panel<'_>, (left, y, w): (f32, f32, f32), body: f32, title: &str) {
+    let m = card_measures();
+    let painter =
+        p.ui.painter()
+            .with_clip_rect(p.rect(left, y, w - 8., m.height));
+    let (galley, _) = fit_line(
+        &painter,
+        title,
+        18. * p.scale,
+        FontFamily::Name("Display".into()),
+        PAPER,
+        (w - 22.) * p.scale,
+    );
+    painter.galley(p.xy(left + 14., y + body), galley, PAPER);
+}
+
 /// The card after a crash: Open crash folder and Dismiss.
 fn crash_card(p: &mut Panel<'_>, left: f32, y: f32, w: f32) -> Option<Choice> {
-    p.ui.painter().rect_filled(p.rect(left, y, w, 90.), 3., INK);
+    let m = card_measures();
     p.ui.painter()
-        .rect_filled(p.rect(left, y, 5., 90.), 2., COPPER);
+        .rect_filled(p.rect(left, y, w, m.height), 3., INK);
+    p.ui.painter()
+        .rect_filled(p.rect(left, y, 5., m.height), 2., COPPER);
     p.text(left + 14., y + 8., 13., "LAST TIME", COPPER, true);
-    let painter = p.ui.painter().with_clip_rect(p.rect(left, y, w - 8., 90.));
-    painter.text(
-        p.xy(left + 14., y + 25.),
-        Align2::LEFT_TOP,
-        "The game closed unexpectedly",
-        FontId::new(18. * p.scale, FontFamily::Name("Display".into())),
-        PAPER,
-    );
+    title_line(p, (left, y, w), m.body, "The game closed unexpectedly");
     p.announce(
-        p.rect(left, y, w, 90.),
+        p.rect(left, y, w, m.height),
         egui::Id::new("crash notice"),
         "Pecking Order closed unexpectedly last time. A crash report was saved.",
     );
@@ -698,7 +798,7 @@ fn crash_card(p: &mut Panel<'_>, left: f32, y: f32, w: f32) -> Option<Choice> {
     if p.button_with_id(
         egui::Id::new("open crash folder"),
         left + 14.,
-        y + 46.,
+        y + m.buttons,
         176.,
         "Open crash folder",
         true,
@@ -710,7 +810,7 @@ fn crash_card(p: &mut Panel<'_>, left: f32, y: f32, w: f32) -> Option<Choice> {
     if p.button_with_id(
         egui::Id::new("dismiss crash"),
         left + 200.,
-        y + 46.,
+        y + m.buttons,
         124.,
         "Dismiss",
         false,

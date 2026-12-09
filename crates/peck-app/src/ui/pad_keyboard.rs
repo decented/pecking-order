@@ -373,6 +373,17 @@ const GAP: f32 = 4.;
 /// The header's height: the field's name and what's typed.
 const HEADER: f32 = 58.;
 
+/// The panel's scale: the page's times the menu text size, giving back
+/// growth (never below the page's) so a panel of `size` units fits inside
+/// `screen`.
+fn text_scale(page: f32, size: egui::Vec2, screen: Rect) -> f32 {
+    let room = screen.shrink(4. * page).size();
+    (page * super::fonts::factor())
+        .min(room.x / size.x)
+        .min(room.y / size.y)
+        .max(page)
+}
+
 /// Where the panel goes: below the field, else above it, else beside it,
 /// always inside the screen and never over the field.
 fn place(field: Rect, size: egui::Vec2, screen: Rect, scale: f32) -> Rect {
@@ -500,11 +511,17 @@ pub(super) fn attach(
             break;
         }
     }
-    // The keys under a pointer or a finger.
-    let scale = p.scale;
+    // The keys under a pointer or a finger, all of it at the menu text
+    // size, as large as the screen leaves room for.
     let (size, key_size) = measures(field.layout);
     let screen = p.ui.clip_rect();
-    let panel = place(response.rect, size * scale, screen, scale);
+    let mut scale = text_scale(p.scale, size, screen);
+    let mut panel = place(response.rect, size * scale, screen, scale);
+    // Larger, it may only fit over the field: smaller again until it doesn't.
+    while scale > p.scale && panel.intersects(response.rect) {
+        scale = (scale - 0.03 * p.scale).max(p.scale);
+        panel = place(response.rect, size * scale, screen, scale);
+    }
     open.panel = panel;
     if !done && !closed {
         let clicked = paint_panel(&ctx, panel, scale, key_size, &rows, &open, text, field);
@@ -1053,6 +1070,72 @@ mod tests {
                 );
                 assert!(!open.panel.intersects(field), "{w}x{h} covers its field");
             }
+        }
+    }
+
+    /// The glyph height of `text` as painted in `out` (the tallest, if
+    /// painted more than once).
+    pub(in crate::ui) fn ink_height(out: &egui::FullOutput, text: &str) -> f32 {
+        fn walk(shape: &egui::Shape, text: &str, best: &mut f32) {
+            match shape {
+                egui::Shape::Text(t) if t.galley.text() == text => {
+                    *best = best.max(t.galley.mesh_bounds.height());
+                }
+                egui::Shape::Vec(v) => v.iter().for_each(|s| walk(s, text, best)),
+                _ => {}
+            }
+        }
+        let mut best = 0f32;
+        for clipped in &out.shapes {
+            walk(&clipped.shape, text, &mut best);
+        }
+        best
+    }
+
+    /// Round 18: the keyboard follows the menu text size: its letters stand
+    /// taller by the size's factor, and it still fits the screen and leaves
+    /// its field clear.
+    #[test]
+    fn the_pad_keyboard_grows_with_the_menu_text_size() {
+        let height = |text: TextSize, w: f32, h: f32| {
+            let couch = Couch::new(w, h);
+            // Glyphs measured finer than whole pixels.
+            couch.ctx.set_pixels_per_point(8.);
+            let mut join = shot(Page::Join, AccountView::default());
+            join.settings.controller_active = true;
+            join.settings.accessibility.text_size = text;
+            couch.focus_field(&mut join);
+            let out = couch.frame(&mut join, Vec::new());
+            let open = couch.open();
+            let field = couch
+                .ctx
+                .memory(|m| m.focused())
+                .and_then(|id| couch.ctx.read_response(id))
+                .expect("focused field")
+                .rect;
+            assert!(couch.screen.contains_rect(open.panel), "{text:?} {w}x{h}");
+            assert!(
+                !open.panel.intersects(field),
+                "{text:?} {w}x{h} covers its field"
+            );
+            (
+                ink_height(&out, "ROOM CODE OR INVITE"),
+                ink_height(&out, "Done"),
+            )
+        };
+        let standard = height(TextSize::Standard, 1280., 720.);
+        for text in [TextSize::Largest, TextSize::Huge] {
+            let grown = height(text, 1280., 720.);
+            for (a, b) in [(standard.0, grown.0), (standard.1, grown.1)] {
+                assert!(a > 0., "{text:?}: nothing measured");
+                assert!(
+                    (b - a * text.factor()).abs() <= 0.5,
+                    "{text:?}: {a} → {b}, want ×{}",
+                    text.factor()
+                );
+            }
+            // The smallest screen: smaller again, but on screen and clear.
+            height(text, 660., 440.);
         }
     }
 
