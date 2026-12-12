@@ -1,0 +1,74 @@
+name: Extended validation
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: 0
+
+jobs:
+  balance:
+    name: Standard balance and Ride difficulty
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Build the design probe
+        run: cargo build --locked --release -p peck-session --example design
+      - name: Check match pace and weapon balance
+        shell: bash
+        env:
+          PROBE: speed
+        run: target/release/examples/design 2>&1 | tee balance.log
+      - name: Check every step of the newcomer ramp
+        if: ${{ !cancelled() }}
+        shell: bash
+        env:
+          PROBE: ramp
+        run: target/release/examples/design 2>&1 | tee ramp.log
+      - name: Cross-check the ramp on twelve further seeds
+        if: ${{ !cancelled() }}
+        shell: bash
+        env:
+          PROBE: ramp-wide
+        run: target/release/examples/design 2>&1 | tee ramp-wide.log
+      - uses: actions/upload-artifact@v4
+        if: ${{ !cancelled() }}
+        with:
+          name: ride-balance
+          path: |
+            balance.log
+            ramp.log
+            ramp-wide.log
+
+  network:
+    name: Ten-minute standard rules network matrix
+    runs-on: ubuntu-latest
+    timeout-minutes: 180
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Build the soak harness
+        run: cargo build --locked --release -p peck-session --example soak
+      - name: Run each shaped room in isolation
+        env:
+          SOAK_BIN: target/release/examples/soak
+          SOAK_SEATS: 8 16
+          SOAK_RULES: standard
+          SOAK_LINKS: clean rtt50 rtt100 loss jitter cap
+          SOAK_SECONDS: '600'
+          SOAK_JOBS: '1'
+          SOAK_RECORD_DIR: ${{ runner.temp }}/peck-soak-records
+        run: bash tools/soak.sh
+      - uses: actions/upload-artifact@v4
+        if: ${{ !cancelled() }}
+        with:
+          name: network-soak
+          path: reports/network/

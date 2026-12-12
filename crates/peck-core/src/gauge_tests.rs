@@ -58,7 +58,7 @@ fn the_gauge_shows_the_damage_a_shot_lands_at_every_speed() {
             r.vel = Vec3::Z * speed;
             let mut beam_until = 0;
             let tier = breakaway::rider_tier(&mut beam_until, &r, g.tick_no, g.schema);
-            let shown = shot_damage(&r, weapon, tier, g.speed_hits_on());
+            let shown = shot_damage(g.schema, &r, weapon, tier, g.speed_hits_on());
             // Below a trot nothing fires, the laser or the peck.
             assert_eq!(
                 shown,
@@ -73,7 +73,7 @@ fn the_gauge_shows_the_damage_a_shot_lands_at_every_speed() {
         r.vel = Vec3::Z * speed;
         let mut beam_until = 0;
         let tier = breakaway::rider_tier(&mut beam_until, &r, g.tick_no, g.schema);
-        let (damage, refire) = shot_damage(&r, Weapon::Laser, tier, true).unwrap();
+        let (damage, refire) = shot_damage(g.schema, &r, Weapon::Laser, tier, true).unwrap();
         f32::from(damage) * HZ as f32 / f32::from(refire)
     };
     assert!(per_second(12.) < per_second(19.) && per_second(19.) <= per_second(24.));

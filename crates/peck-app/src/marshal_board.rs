@@ -1,20 +1,45 @@
 //! Double-sided track marshal boards use fixed pickup locations as their destinations.
 use super::{Vertex, beam, graphics, quad, tri};
 use glam::{Vec2, Vec3};
-use peck_session::{ArenaId, Item};
+use peck_session::{ArenaId, Item, Snapshot};
 
 const INK: [f32; 3] = [0.10, 0.13, 0.12];
 const CREAM: [f32; 3] = [0.99, 0.94, 0.77];
 
-pub(super) fn draw(out: &mut Vec<Vertex>, map: ArenaId, index: usize, sign: Vec3, damage: u8) {
+fn destination(map: ArenaId, pad: usize, sign: Vec3, weapon_crates: bool) -> (Item, Vec3) {
+    let pads = map.pads();
+    let (item, at) = pads[pad];
+    if !weapon_crates || item == Item::Health {
+        return (item, at);
+    }
+    pads.iter()
+        .copied()
+        .filter(|(item, _)| *item == Item::Health)
+        .min_by(|(_, a), (_, b)| {
+            a.distance_squared(sign)
+                .total_cmp(&b.distance_squared(sign))
+        })
+        .expect("arenas with marshal boards have health pads")
+}
+
+fn draw(
+    out: &mut Vec<Vertex>,
+    map: ArenaId,
+    index: usize,
+    sign: Vec3,
+    damage: u8,
+    weapon_crates: bool,
+) {
     let (pads, enamel, trim) = match map {
-        ArenaId::Coop => ([0, 1, 7, 4, 2, 3], [0.10, 0.36, 0.35], [0.88, 0.45, 0.17]),
+        ArenaId::Coop | ArenaId::CoopXl => {
+            ([0, 1, 7, 4, 2, 3], [0.10, 0.36, 0.35], [0.88, 0.45, 0.17])
+        }
         ArenaId::RedGorge => ([0, 3, 7, 8, 4, 2], [0.55, 0.21, 0.105], [0.86, 0.65, 0.34]),
         ArenaId::Thornwatch => ([2, 3, 4, 7, 6, 0], [0.21, 0.29, 0.17], [0.83, 0.69, 0.32]),
         // The Gallery's own boards name its sections instead.
         ArenaId::Gallery | ArenaId::GorgeRun | ArenaId::Narrows => return,
     };
-    let (item, target) = map.pads()[pads[index]];
+    let (item, target) = destination(map, pads[index], sign, weapon_crates);
     let centre = graphics(sign);
     let foot = centre - Vec3::Y * 1.89;
     let posts = [-0.99, 0.99];
@@ -206,7 +231,7 @@ pub(super) fn draw(out: &mut Vec<Vertex>, map: ArenaId, index: usize, sign: Vec3
 
 pub(super) struct Boards {
     device: wgpu::Device,
-    shape: Option<(ArenaId, [u8; 6])>,
+    shape: Option<(ArenaId, [u8; 6], bool)>,
     mesh: Option<(wgpu::Buffer, u32)>,
 }
 impl Boards {
@@ -217,9 +242,11 @@ impl Boards {
             mesh: None,
         }
     }
-    pub fn update(&mut self, map: ArenaId, damage: [u8; 6]) {
+    pub fn update(&mut self, frame: &Snapshot) {
         use wgpu::util::DeviceExt;
-        let levels = damage.map(|d| {
+        let map = frame.arena.map;
+        let weapon_crates = crate::pickups::weapon_crate_rules(frame);
+        let levels = frame.arena.sign_damage.map(|d| {
             if d >= 90 {
                 90
             } else if d >= 45 {
@@ -228,16 +255,17 @@ impl Boards {
                 0
             }
         });
-        if self.shape == Some((map, levels)) {
+        let shape = Some((map, levels, weapon_crates));
+        if self.shape == shape {
             return;
         }
         let mut vertices = Vec::new();
         for (i, sign) in map.signs().iter().enumerate() {
-            draw(&mut vertices, map, i, *sign, levels[i]);
+            draw(&mut vertices, map, i, *sign, levels[i], weapon_crates);
         }
+        self.shape = shape;
         // The Gallery has no marshal boards.
         if vertices.is_empty() {
-            self.shape = Some((map, levels));
             self.mesh = None;
             return;
         }
@@ -248,13 +276,36 @@ impl Boards {
                 contents: bytemuck::cast_slice(&vertices),
                 usage: wgpu::BufferUsages::VERTEX,
             });
-        self.shape = Some((map, levels));
         self.mesh = Some((buffer, vertices.len() as u32));
     }
     pub fn draw(&self, pass: &mut wgpu::RenderPass<'_>) {
         if let Some((mesh, count)) = &self.mesh {
             pass.set_vertex_buffer(0, mesh.slice(..));
             pass.draw(0..*count, 0..1);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn boards_that_point_to_weapon_pads_redirect_to_the_nearest_health_pad() {
+        for map in ArenaId::ALL {
+            let sign = map.signs()[0];
+            for (index, &(item, at)) in map.pads().iter().enumerate() {
+                assert_eq!(destination(map, index, sign, false), (item, at));
+                let (shown, target) = destination(map, index, sign, true);
+                assert_eq!(shown, Item::Health);
+                if item == Item::Health {
+                    assert_eq!(target, at);
+                } else {
+                    assert!(map.pads().contains(&(shown, target)));
+                    assert!(map.pads().iter().all(|&(item, at)| item != Item::Health
+                        || target.distance_squared(sign) <= at.distance_squared(sign)));
+                }
+            }
         }
     }
 }

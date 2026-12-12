@@ -466,7 +466,7 @@ pub(super) fn dust(out: &mut Vec<Vertex>, fall: &FallPath, age: u32, detail: u8)
     let colour = match fall.map {
         ArenaId::Thornwatch | ArenaId::Gallery => [0.63, 0.57, 0.37],
         ArenaId::RedGorge | ArenaId::GorgeRun | ArenaId::Narrows => [0.84, 0.62, 0.45],
-        ArenaId::Coop => [0.89, 0.72, 0.52],
+        ArenaId::Coop | ArenaId::CoopXl => [0.89, 0.72, 0.52],
     };
     for impact in &fall.trajectory().impacts {
         let since = age as i32 - i32::from(impact.tick);

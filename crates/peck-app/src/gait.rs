@@ -14,7 +14,7 @@ pub fn loose_bird_id(object: u32) -> u64 {
 pub struct Faceoffs(Vec<([u64; 2], f32)>);
 
 impl Faceoffs {
-    pub fn update(&mut self, frame: Option<&peck_session::Snapshot>) {
+    pub fn update(&mut self, frame: Option<&peck_session::Snapshot>, use_travel: bool) {
         use peck_session::{Remote, Vec3};
         let mut next = Vec::new();
         if let Some(s) = frame {
@@ -33,7 +33,8 @@ impl Faceoffs {
                         continue;
                     }
                     let heading = |r: Remote| {
-                        let (x, z) = (f32::from(r.yaw) / 10430.378).sin_cos();
+                        let yaw = if use_travel { r.heading } else { r.yaw };
+                        let (x, z) = (f32::from(yaw) / 10430.378).sin_cos();
                         Vec3::new(x, 0., z)
                     };
                     let (a_dir, b_dir) = (heading(a), heading(b));
@@ -82,6 +83,7 @@ pub struct Stride {
     run_mix: f32,
     stance: f32,
     cadence: f32,
+    swing_timing: f32,
 }
 
 impl Stride {
@@ -97,15 +99,52 @@ impl Stride {
             run_mix,
             stance,
             cadence,
+            swing_timing: 0.,
         }
     }
+
+    pub fn for_breed(mut self, style: MountStyle, reduce_motion: bool) -> Self {
+        if !reduce_motion {
+            self.swing_timing = style.swing_timing * self.run_mix;
+        }
+        self
+    }
+
     fn authored_phase(self) -> f32 {
         let half = (self.phase * 2.).floor() * 0.5;
         let p = self.phase - half;
         half + if p < self.stance {
             p * AUTHORED_STANCE / self.stance
         } else {
-            AUTHORED_STANCE + (p - self.stance) * (0.5 - AUTHORED_STANCE) / (0.5 - self.stance)
+            let flight_time = p - self.stance;
+            let flight = 0.5 - self.stance;
+            let swing = flight_time / flight;
+            // Change how quickly the foot recovers in the air while preserving its
+            // planted sweep and the timing of the next ground contact.
+            let authored_flight = 0.5 - AUTHORED_STANCE;
+            AUTHORED_STANCE
+                + flight_time * authored_flight / flight
+                + self.swing_timing * swing * (1. - swing) * authored_flight
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+pub struct MountStyle {
+    swing_timing: f32,
+    pub rider_weight: f32,
+}
+
+impl MountStyle {
+    pub fn for_livery(livery: u64) -> Self {
+        let (swing_timing, rider_weight) = match peck_session::Appearance::unpack(livery).breed {
+            1 => (-0.30, 1.22), // Salt Heron settles longer into each step.
+            2 => (0.26, 0.81),  // Cinder Runner snaps its feet through with less rider sway.
+            _ => (0., 1.),
+        };
+        Self {
+            swing_timing,
+            rider_weight,
         }
     }
 }
@@ -359,6 +398,7 @@ mod tests {
         )
         .snapshot(1001)
         .unwrap();
+        s.version = peck_session::ARENA_CONTROL_VERSION - 1;
         s.own.pos = Vec3::new(0., 0., -16.);
         s.own.yaw = 0;
         let mut rival = Rider::spawn(2, 0);
@@ -368,13 +408,42 @@ mod tests {
         for x in [0., 0.05, -0.04] {
             rival.pos.x = x;
             s.others = vec![Remote::from_rider(2, rival, s.tick)];
-            faceoffs.update(Some(&s));
+            faceoffs.update(Some(&s), false);
             assert!(faceoffs.bend(s.id) > 0.20);
             assert_eq!(faceoffs.bend(s.id), faceoffs.bend(2));
         }
         rival.yaw = 0;
         s.others[0] = Remote::from_rider(2, rival, s.tick);
-        faceoffs.update(Some(&s));
+        faceoffs.update(Some(&s), false);
+        assert_eq!(faceoffs.bend(s.id), 0.);
+    }
+
+    #[test]
+    fn arena_passing_cue_follows_the_approach_while_riders_look_sideways() {
+        use peck_session::{Game, Remote, Rider, Rules, Twists};
+        let mut s = Game::new(
+            Rules {
+                bots: 2,
+                ..Rules::default()
+            },
+            1,
+        )
+        .snapshot(1001)
+        .unwrap();
+        s.version = peck_session::ARENA_CONTROL_VERSION;
+        s.twists = Twists::STANDARD;
+        s.own.pos = Vec3::new(0., 0., -16.);
+        s.own.vel = 12. * Vec3::Z;
+        s.own.yaw = 16384;
+        let mut rival = Rider::spawn(2, 0);
+        rival.pos = s.own.pos + Vec3::Z * 1.72;
+        rival.vel = -12. * Vec3::Z;
+        rival.yaw = 16384;
+        s.others = vec![Remote::from_rider(2, rival, s.tick)];
+        let mut faceoffs = Faceoffs::default();
+        faceoffs.update(Some(&s), true);
+        assert!(faceoffs.bend(s.id) > 0.20);
+        faceoffs.update(Some(&s), false);
         assert_eq!(faceoffs.bend(s.id), 0.);
     }
     // Blender's long toe ends here relative to its rest knuckle (glTF Y up, +Z forward).
@@ -522,5 +591,33 @@ mod tests {
         let b = g.advance(17, 2000. + 1. / 60., 22., 0.65);
         assert!((b.phase - a.phase).rem_euclid(1.) < 0.08);
         assert_eq!(g.advance(17, 2000. + 1. / 60., 22., 0.65).phase, b.phase);
+    }
+
+    #[test]
+    fn breed_stride_varies_in_flight_with_fixed_foot_contacts() {
+        let salt = MountStyle::for_livery(1);
+        let cinder = MountStyle::for_livery(2);
+        let mut stride = Stride::new(24., 0.65);
+        for phase in [
+            0.,
+            stride.stance * 0.5,
+            stride.stance,
+            0.5,
+            0.5 + stride.stance,
+        ] {
+            stride.phase = phase;
+            let phase = stride.authored_phase();
+            for style in [salt, cinder] {
+                assert!((stride.for_breed(style, false).authored_phase() - phase).abs() < 1e-6);
+            }
+        }
+
+        stride.phase = (stride.stance + 0.5) * 0.5;
+        let normal = stride.authored_phase();
+        assert!(stride.for_breed(salt, false).authored_phase() < normal - 0.01);
+        assert!(stride.for_breed(cinder, false).authored_phase() > normal + 0.01);
+        for style in [salt, cinder] {
+            assert_eq!(stride.for_breed(style, true).authored_phase(), normal);
+        }
     }
 }

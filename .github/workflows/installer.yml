@@ -1,0 +1,75 @@
+name: Windows installer
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          submodules: false
+      - name: Extract NSIS without installing system packages
+        run: |
+          sudo apt-get update
+          apt-get download nsis nsis-common
+          for package in nsis*.deb; do dpkg-deb -x "$package" compiler; done
+      - name: Build disposable setups with and without the optional license
+        run: |
+          export NSISDIR="$PWD/compiler/usr/share/nsis"
+          mkdir -p checks/legacy docs-fixture
+          cp tools/test-windows-installer.ps1 checks/
+          cp LICENSE docs-fixture/LICENSE.txt
+          cp assets/fonts/OFL.txt docs-fixture/Barlow-LICENSE.txt
+          echo optional > docs-fixture/600B-Character-LICENSE.txt
+          echo candidate > game.exe
+          cp docs-fixture/{LICENSE,Barlow-LICENSE}.txt checks/legacy/
+          cp tools/windows-installer.nsi fixture.nsi
+          # Only the temporary script accepts inert replacements for these three files.
+          fixture() {
+            echo "legacy $1" > "checks/legacy/$1"
+            hash=$(sha256sum "checks/legacy/$1" | cut -d' ' -f1)
+            sed -i "/$2/s/[0-9a-f]\{64\}/$hash/" fixture.nsi
+            grep -q "$hash" fixture.nsi
+          }
+          fixture pecking-order.exe 'ACTION} "pecking-order.exe"'
+          fixture Uninstall.exe 'define LEGACY_UNINSTALL_HASH'
+          fixture 600B-Character-LICENSE.txt 'define LEGACY_CHARACTER_LICENSE_HASH'
+          build() {
+            compiler/usr/bin/makensis -WX -V2 -DVERSION=0.9.62 -DGAME="$PWD/game.exe" \
+              -DICON="$NSISDIR/Contrib/Graphics/Icons/modern-install.ico" \
+              -DDOCS="$PWD/docs-fixture" -DOUT="$PWD/checks/$1-Setup.exe" "${@:2}" fixture.nsi
+          }
+          build club
+          build council -DWITH_CHARACTER_LICENSE
+      - uses: actions/upload-artifact@v4
+        with:
+          name: installer-fixtures
+          path: checks/
+          retention-days: 1
+
+  verify:
+    needs: build
+    runs-on: windows-latest
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        variant: [club, council]
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: installer-fixtures
+      - name: Install, upgrade and remove in a fresh runner profile
+        shell: pwsh
+        run: .\test-windows-installer.ps1 -Setup .\${{ matrix.variant }}-Setup.exe -LegacyFixture .\legacy

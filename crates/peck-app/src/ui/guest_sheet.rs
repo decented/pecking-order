@@ -1,20 +1,22 @@
 //! A couch guest's own controls sheet ("P2 controls"): their invert,
-//! stick sensitivity, aim assist, steering, drift, hold-or-toggle choices and
+//! stick sensitivity, aim assist, response curves, hold-or-toggle choices and
 //! pad buttons. It opens with Start on that guest's pad, in their part of
 //! the screen, and their pad works it; player 1's settings stay as they are.
+use super::options::{
+    Axis, DEADZONE_HINT, RESET_STICKS, RESPONSE_HINT, VERTICAL_HINT, focus_in_pass,
+};
 use super::*;
 use crate::controls::{self, PadControls};
-use crate::steering::{Drift, Scheme};
 use gilrs::Button;
 
 /// One line of the sheet.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Row {
     Invert,
-    Sensitivity,
+    Slider(Axis),
     Assist,
-    Steering,
-    Drift,
+    Swap,
+    ResetSticks,
     /// Hold or toggle for this action.
     Hold(usize),
     Cruise,
@@ -28,10 +30,16 @@ enum Row {
 fn rows() -> Vec<Row> {
     let mut out = vec![
         Row::Invert,
-        Row::Sensitivity,
+        Row::Slider(Axis::Sensitivity),
         Row::Assist,
-        Row::Steering,
-        Row::Drift,
+        Row::Slider(Axis::Vertical),
+        Row::Slider(Axis::MoveResponse),
+        Row::Slider(Axis::AimResponse),
+        Row::Slider(Axis::MoveDeadzone),
+        Row::Slider(Axis::AimDeadzone),
+        Row::Slider(Axis::Rumble),
+        Row::Swap,
+        Row::ResetSticks,
     ];
     out.extend(controls::TOGGLEABLE.iter().map(|&a| Row::Hold(a)));
     out.push(Row::Cruise);
@@ -40,8 +48,6 @@ fn rows() -> Vec<Row> {
     out
 }
 
-const SENSITIVITY: std::ops::RangeInclusive<f32> = 0.2..=3.0;
-const SENSITIVITY_STEP: f32 = 0.05;
 /// How far a stick goes to step the cursor once, and back to step again.
 const STICK_STEP: f32 = 0.6;
 const STICK_REST: f32 = 0.3;
@@ -77,7 +83,7 @@ impl GuestSheet {
         }
     }
 
-    /// One frame of this guest's pad: its button changes and steering
+    /// One frame of this guest's pad: its button changes and movement
     /// stick. Returns `false` when the sheet closes.
     pub fn pad(
         &mut self,
@@ -161,15 +167,16 @@ impl GuestSheet {
 
     /// Move or act; `false` closes the sheet.
     fn nav(&mut self, nav: Nav, mine: &mut PadControls, p1: &PadControls) -> bool {
-        let rows = rows();
-        let row = rows[self.row.min(rows.len() - 1)];
+        let visible = rows();
+        let row = visible[self.row];
+        self.follow = true;
         let way = |forward: bool| if forward { 1 } else { -1 };
         match nav {
             Nav::Back => return false,
             Nav::Up | Nav::Down => {
-                let n = rows.len() as i32;
+                let n = visible.len() as i32;
                 self.row = (self.row as i32 + way(nav == Nav::Down)).rem_euclid(n) as usize;
-                self.follow = true;
+                self.note = None;
             }
             Nav::Left | Nav::Right => adjust(row, way(nav == Nav::Right), mine),
             Nav::Press => match row {
@@ -178,48 +185,48 @@ impl GuestSheet {
                     self.note = None;
                 }
                 Row::SameAsP1 => {
-                    *mine = p1.clone();
-                    self.note = Some("Set as player 1's.".into());
+                    self.copy_p1(mine, p1);
                 }
                 Row::Done => return false,
-                Row::Sensitivity => {}
+                Row::Slider(_) => {}
+                Row::ResetSticks => self.reset_sticks(mine),
                 _ => adjust(row, 1, mine),
             },
         }
         true
     }
+
+    fn reset_sticks(&mut self, mine: &mut PadControls) {
+        mine.sticks = Default::default();
+        self.note = Some("Stick tuning reset.".into());
+    }
+
+    fn copy_p1(&mut self, mine: &mut PadControls, p1: &PadControls) {
+        *mine = p1.clone();
+        self.note = Some("Set as player 1's.".into());
+    }
 }
 
 /// Step `row`'s value one way (`1` or `-1`); a two-way choice flips.
 fn adjust(row: Row, way: i32, mine: &mut PadControls) {
-    let cycle = |at: usize, n: usize| (at as i32 + way).rem_euclid(n as i32) as usize;
     match row {
         Row::Invert => mine.invert_y = !mine.invert_y,
         Row::Assist => mine.aim_assist = !mine.aim_assist,
         Row::Cruise => mine.cruise = !mine.cruise,
         Row::Hold(action) => mine.toggles ^= 1 << action,
-        Row::Sensitivity => {
-            let next = mine.sensitivity + way as f32 * SENSITIVITY_STEP;
-            // Whole steps, so repeated presses land on round values.
-            mine.sensitivity = ((next / SENSITIVITY_STEP).round() * SENSITIVITY_STEP)
-                .clamp(*SENSITIVITY.start(), *SENSITIVITY.end());
-        }
-        Row::Steering => {
-            let at = Scheme::ALL.iter().position(|s| *s == mine.steering);
-            mine.steering = Scheme::ALL[cycle(at.unwrap_or(0), 3)];
-        }
-        Row::Drift => {
-            let at = Drift::ALL.iter().position(|d| *d == mine.drift);
-            mine.drift = Drift::ALL[cycle(at.unwrap_or(0), 3)];
-        }
-        Row::Bind(_) | Row::SameAsP1 | Row::Done => {}
+        Row::Slider(axis) => axis.adjust(way, &mut mine.sensitivity, &mut mine.sticks),
+        Row::Swap => mine.sticks.swapped = !mine.sticks.swapped,
+        Row::ResetSticks | Row::Bind(_) | Row::SameAsP1 | Row::Done => {}
     }
 }
 
 /// The sheet's size for a player's part of the window: a size up from the
 /// menus', as their HUD is.
 fn sheet_scale(size: egui::Vec2) -> f32 {
-    (interface_scale(size, false) * 1.4).min(1.3)
+    (interface_scale(size, false) * 1.4)
+        .min(1.3)
+        .min(size.x / 420.)
+        .min(size.y / 240.)
 }
 
 /// Paint each open sheet in its player's part of the window (`parts`, as
@@ -300,6 +307,22 @@ fn sheet_body(
     );
     let title_size = title.size();
     painter.galley(inner.min, title, MINT);
+    let choices = rows();
+    // A controller user has no hover cue. Keep the position visible even
+    // when a binding confirmation replaces the navigation tip.
+    let position = painter.layout_no_wrap(
+        format!("{} / {}", sheet.row + 1, choices.len()),
+        fonts::proportional(15. * scale),
+        PAPER,
+    );
+    if title_size.x + position.size().x + 12. * scale <= inner.width() {
+        let top = inner.top() + (title_size.y - position.size().y).max(0.) * 0.5;
+        painter.galley(
+            pos2(inner.right() - position.size().x, top),
+            position,
+            PAPER,
+        );
+    }
     let (line, tint) = match (&sheet.note, sheet.listening) {
         (_, Some(action)) => (
             format!(
@@ -331,10 +354,16 @@ fn sheet_body(
     let mut open = true;
     let follow = std::mem::take(&mut sheet.follow);
     ui.scope_builder(egui::UiBuilder::new().max_rect(body), |ui| {
+        let scroll = &mut ui.spacing_mut().scroll;
+        scroll.dormant_background_opacity = 0.5;
+        scroll.dormant_handle_opacity = 1.;
+        scroll.floating_width = (4. * scale).max(2.);
         egui::ScrollArea::vertical()
             .id_salt("guest controls rows")
             .auto_shrink([false, false])
             .max_height(body.height())
+            .min_scrolled_height(0.)
+            .animated(false)
             .show(ui, |ui| {
                 // Room around the rows for the cursor's frame, and for the
                 // scroll bar on the right.
@@ -347,7 +376,7 @@ fn sheet_body(
                     })
                     .show(ui, |ui| {
                         ui.spacing_mut().item_spacing.y = 4. * scale;
-                        for (i, row) in rows().into_iter().enumerate() {
+                        for (i, row) in choices.into_iter().enumerate() {
                             if let Row::Hold(_) | Row::Bind(_) | Row::SameAsP1 = row {
                                 let first = match row {
                                     Row::Hold(a) => a == controls::TOGGLEABLE[0],
@@ -358,11 +387,20 @@ fn sheet_body(
                                     widgets::rule(ui, scale);
                                 }
                             }
+                            let hint = match row {
+                                Row::Slider(Axis::Vertical) => Some(VERTICAL_HINT),
+                                Row::Slider(Axis::MoveResponse) => Some(RESPONSE_HINT),
+                                Row::Slider(Axis::MoveDeadzone) => Some(DEADZONE_HINT),
+                                _ => None,
+                            };
+                            if let Some(text) = hint {
+                                widgets::paragraph(ui, scale, text, PAPER);
+                            }
                             if row == Row::Done {
                                 // Done sits beside Same as player 1's.
                                 continue;
                             }
-                            let here = sheet.row;
+                            let before = focus_in_pass(ui);
                             let response = ui.scope(|ui| {
                                 if row == Row::SameAsP1 {
                                     return ui
@@ -380,9 +418,25 @@ fn sheet_body(
                                 (false, false, Rect::NOTHING)
                             });
                             let (same, done, same_rect) = response.inner;
+                            let focused = focus_in_pass(ui)
+                                .filter(|id| Some(*id) != before)
+                                .and_then(|id| ui.ctx().read_response(id))
+                                .filter(|r| r.gained_focus());
+                            let pointer = response.response.contains_pointer()
+                                && ui.input(|i| i.pointer.any_pressed());
+                            let point = if pointer {
+                                ui.input(|i| i.pointer.interact_pos())
+                            } else {
+                                focused.as_ref().map(|r| r.rect.center())
+                            };
+                            if let Some(point) = point {
+                                let on_done = row == Row::SameAsP1 && !same_rect.contains(point);
+                                sheet.row = i + usize::from(on_done);
+                                sheet.note = None;
+                            }
+                            let here = sheet.row;
                             if same {
-                                *mine = p1.clone();
-                                sheet.note = Some("Set as player 1's.".into());
+                                sheet.copy_p1(mine, p1);
                             }
                             if done {
                                 open = false;
@@ -414,7 +468,11 @@ fn sheet_body(
                                     Stroke::new(2. * scale, MINT),
                                     egui::StrokeKind::Outside,
                                 );
-                                if follow {
+                                if follow
+                                    || (focused.is_some()
+                                        && !pointer
+                                        && ui.input(|i| i.pointer.delta() == egui::Vec2::ZERO))
+                                {
                                     ui.scroll_to_rect(full.expand(4. * scale), None);
                                 }
                             }
@@ -469,32 +527,21 @@ fn paint_row(ui: &mut Ui, scale: f32, row: Row, sheet: &mut GuestSheet, mine: &m
                 look,
             );
         }
-        Row::Steering => {
-            let options: Vec<_> = Scheme::ALL
-                .iter()
-                .map(|s| (*s, courses::steering_short(*s)))
-                .collect();
+        Row::Swap => {
             widgets::choices(
                 ui,
                 scale,
                 label,
-                &mut mine.steering,
-                &options,
-                a11y("Steering"),
+                &mut mine.sticks.swapped,
+                &on_off,
+                a11y("Swap sticks"),
                 look,
             );
         }
-        Row::Drift => {
-            let options: Vec<_> = Drift::ALL.iter().map(|d| (*d, d.label())).collect();
-            widgets::choices(
-                ui,
-                scale,
-                label,
-                &mut mine.drift,
-                &options,
-                a11y("View drift"),
-                look,
-            );
+        Row::ResetSticks => {
+            if widgets::button(ui, scale, RESET_STICKS, true) {
+                sheet.reset_sticks(mine);
+            }
         }
         Row::Hold(action) => {
             let mut toggled = mine.toggles & (1 << action) != 0;
@@ -511,36 +558,26 @@ fn paint_row(ui: &mut Ui, scale: f32, row: Row, sheet: &mut GuestSheet, mine: &m
                 mine.toggles ^= 1 << action;
             }
         }
-        Row::Sensitivity => {
+        Row::Slider(axis) => {
             ui.horizontal(|ui| {
-                let (rect, _) = ui.allocate_exact_size(
-                    vec2(
-                        label_width * scale - ui.spacing().item_spacing.x,
-                        28. * scale,
-                    ),
-                    egui::Sense::hover(),
-                );
-                let galley = ui.painter().layout_no_wrap(
+                let width = label_width * scale - ui.spacing().item_spacing.x;
+                let galley = fit_layout(
+                    ui.painter(),
                     row_name(row).to_owned(),
                     fonts::proportional(15. * scale),
                     MINT,
+                    width,
+                );
+                let (rect, _) = ui.allocate_exact_size(
+                    vec2(width, galley.size().y.max(28. * scale)),
+                    egui::Sense::hover(),
                 );
                 ui.painter().galley(
                     pos2(rect.left(), rect.center().y - galley.size().y * 0.5),
                     galley,
                     MINT,
                 );
-                widgets::slider(
-                    ui,
-                    scale,
-                    "Stick aim sensitivity",
-                    false,
-                    &mut mine.sensitivity,
-                    SENSITIVITY,
-                    f64::from(SENSITIVITY_STEP),
-                    |v| format!("{v:.2}×"),
-                    look,
-                );
+                axis.slider(ui, scale, &mut mine.sensitivity, &mut mine.sticks, false);
             });
         }
         Row::Bind(action) => bind_row(ui, scale, action, sheet, mine),
@@ -551,10 +588,13 @@ fn paint_row(ui: &mut Ui, scale: f32, row: Row, sheet: &mut GuestSheet, mine: &m
 fn row_name(row: Row) -> &'static str {
     match row {
         Row::Invert => "Invert look",
-        Row::Sensitivity => "Stick aim",
+        Row::Slider(Axis::Sensitivity) => "Stick aim",
         Row::Assist => "Aim assist",
-        Row::Steering => "Steering",
-        Row::Drift => "View drift",
+        Row::Slider(Axis::MoveDeadzone) => "Move deadzone",
+        Row::Slider(Axis::Vertical) => "Vertical scale",
+        Row::Slider(axis) => axis.label(),
+        Row::Swap => "Swap sticks",
+        Row::ResetSticks => RESET_STICKS,
         Row::Cruise => "Cruise",
         Row::Hold(action) | Row::Bind(action) => controls::KEYS[action].0,
         Row::SameAsP1 => "Same as P1",
@@ -642,7 +682,7 @@ pub(super) mod tests {
         for _ in 0..5 {
             sheet.pad(&[], glam::vec2(0., -1.), &mut mine, &PadControls::default());
         }
-        assert_eq!(rows()[sheet.row], Row::Sensitivity);
+        assert_eq!(rows()[sheet.row], Row::Slider(Axis::Sensitivity));
         press(&mut sheet, Button::DPadRight, &mut mine);
         assert!((mine.sensitivity - 1.05).abs() < 1e-4);
         // To Fire / charge's button, and bind it to RB.
@@ -671,7 +711,94 @@ pub(super) mod tests {
         assert_eq!(mine, PadControls::default());
     }
 
-    /// A sheet open for the menu audit: P2's, the cursor on Fire's button.
+    #[test]
+    fn guest_pad_tunes_each_axis_and_resets_only_its_sticks() {
+        let mut sheet = GuestSheet::open();
+        let mut mine = PadControls::default();
+        for row in rows() {
+            assert_eq!(rows()[sheet.row], row);
+            match row {
+                Row::Slider(axis) => {
+                    let before = mine.clone();
+                    press(&mut sheet, Button::DPadRight, &mut mine);
+                    assert_ne!(mine, before, "{axis:?}");
+                    press(&mut sheet, Button::DPadLeft, &mut mine);
+                    assert_eq!(mine, before, "{axis:?}");
+                    press(&mut sheet, Button::DPadRight, &mut mine);
+                }
+                Row::Invert | Row::Assist | Row::Swap => {
+                    press(&mut sheet, Button::South, &mut mine);
+                }
+                Row::ResetSticks => {
+                    assert!(mine.sticks.swapped);
+                    assert_eq!(mine.sticks.vertical_scale, 1.05);
+                    assert_eq!(mine.sticks.move_response, 1.05);
+                    assert_eq!(mine.sticks.aim_response, 1.75);
+                    assert_eq!(mine.sticks.steering_deadzone, 0.19);
+                    assert_eq!(mine.sticks.aim_deadzone, 0.17);
+                    assert_eq!(mine.sticks.rumble, 0.71);
+                    let mut expected = mine.clone();
+                    expected.sticks = Default::default();
+                    press(&mut sheet, Button::South, &mut mine);
+                    assert_eq!(mine, expected);
+                    return;
+                }
+                _ => unreachable!(),
+            }
+            press(&mut sheet, Button::DPadDown, &mut mine);
+        }
+        panic!("Missing reset row");
+    }
+
+    #[test]
+    fn tiny_guest_sheet_scrolls_to_each_pad_slider_and_reset() {
+        let ctx = options::tuning_context();
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(330., 220.));
+        let mut sheet = GuestSheet::open();
+        let mut mine = PadControls::default();
+        let p1 = PadControls::default();
+        for (index, row) in rows().into_iter().enumerate() {
+            assert_eq!(sheet.row, index);
+            let mut paint = || {
+                ctx.run_ui(
+                    egui::RawInput {
+                        screen_rect: Some(screen),
+                        ..Default::default()
+                    },
+                    |ui| {
+                        paint_sheet(ui, screen, 2, TextSize::Huge, &mut sheet, &mut mine, &p1);
+                    },
+                )
+            };
+            let _ = paint();
+            let update = paint().platform_output.accesskit_update.unwrap();
+            let label = match row {
+                Row::Slider(axis) => Some(axis.label()),
+                Row::ResetSticks => Some(RESET_STICKS),
+                _ => None,
+            };
+            if let Some(label) = label {
+                let (id, _) = update
+                    .nodes
+                    .iter()
+                    .find(|(_, node)| node.label() == Some(label))
+                    .unwrap();
+                let visible = ctx.viewport(|v| {
+                    v.prev_pass
+                        .widgets
+                        .layers()
+                        .flat_map(|(_, widgets)| widgets.iter())
+                        .any(|w| {
+                            w.id.accesskit_id() == *id && w.interact_rect.contains_rect(w.rect)
+                        })
+                });
+                assert!(visible, "{label} was clipped");
+            }
+            press(&mut sheet, Button::DPadDown, &mut mine);
+        }
+    }
+
+    /// A sheet open for the menu audit: P2's, the cursor on Aim assist.
     pub(in crate::ui) fn audit_sheet() -> (GuestSheet, PadControls) {
         let mut mine = PadControls {
             invert_y: true,

@@ -7,6 +7,81 @@ pub(super) fn gadget_colour(gadget: peck_session::Gadget) -> Color32 {
     Color32::from_rgb((r * 255.) as u8, (g * 255.) as u8, (b * 255.) as u8)
 }
 
+pub(super) fn held_gadget_row(p: &Panel<'_>, s: &Snapshot, slots: Rect, use_key: &str) -> Rect {
+    let Some(b) = s
+        .breakaway
+        .filter(|b| s.own.kit.foot_ticks == 0 && b.gadget() != peck_session::Gadget::None)
+    else {
+        return slots;
+    };
+    let gadget = b.gadget();
+    let swapping = gadget_swap_crate(s, gadget).is_some();
+    let (verb, action) = match (swapping, gadget) {
+        (true, _) => ("TAP", "SWAP GADGET"),
+        (_, peck_session::Gadget::Hook) => ("HOLD", "HOOK WALL"),
+        (_, peck_session::Gadget::Lasso) => ("TAP", "LASSO RIDER"),
+        (_, peck_session::Gadget::Rod) => ("TAP", "CALL EMP"),
+        (_, peck_session::Gadget::HotEgg) => ("TAP", "PLANT HOT EGG"),
+        (_, peck_session::Gadget::None) => return slots,
+    };
+    let control = if use_is_bound(use_key) {
+        format!("{verb} {use_key}")
+    } else {
+        "BIND USE".to_owned()
+    };
+    let action = format!("  •  {action}  ·  {} LEFT", b.uses);
+    let row = Rect::from_min_size(
+        slots.left_top() - vec2(0., 26. * p.scale),
+        vec2(slots.width(), 23. * p.scale),
+    );
+    p.ui.painter().rect_filled(row, 2., gadget_colour(gadget));
+    let origin = p.xy(0., 0.);
+    p.fit_text_level(
+        (row.left() - origin.x) / p.scale + 6.,
+        (row.center().y - origin.y) / p.scale,
+        13.,
+        (&control, &action),
+        INK,
+        true,
+        row.width() / p.scale - 12.,
+    );
+    slots.union(row)
+}
+
+const CRATE_SWAP_REACH: f32 = 2.8;
+
+fn crate_in_reach(at: glam::Vec3, rider: glam::Vec3) -> bool {
+    let to = at - rider;
+    to.with_y(0.).length_squared() < CRATE_SWAP_REACH * CRATE_SWAP_REACH && to.y.abs() < 3.
+}
+
+fn use_is_bound(key: &str) -> bool {
+    !matches!(key, "" | "Unbound" | "Use")
+}
+
+fn gadget_swap_crate(s: &Snapshot, held: peck_session::Gadget) -> Option<u32> {
+    if s.version < LOADOUT_VERSION
+        || s.version >= CRATE_WEAPONS_VERSION
+        || s.own.kit.foot_ticks > 0
+        || s.own.hp <= 0
+        || s.own.dead > 0
+        || held == peck_session::Gadget::None
+    {
+        return None;
+    }
+    s.arena
+        .objects
+        .iter()
+        .filter(|o| {
+            o.kind == peck_session::ObjectKind::Crate
+                && o.velocity[1] == 0
+                && crate_in_reach(peck_session::unpack(o.xyz), s.own.pos)
+        })
+        // The server takes the first eligible crate in drop order.
+        .map(|o| o.id)
+        .min()
+}
+
 /// The held gadget's prompt shows for this long after the gadget (or its use
 /// count) changes, ticks…
 const GADGET_PROMPT_TICKS: u32 = 3 * 60;
@@ -19,9 +94,15 @@ const GADGET_FADE_TICKS: u32 = 30;
 /// three seconds after it changes and while a rival is in reach, then it
 /// fades, so it doesn't sit under the sight for a whole match. `held` is the
 /// gadget's code and use count.
-pub(super) fn gadget_prompt(ctx: &egui::Context, tick: u32, held: (u8, u8), in_range: bool) -> f32 {
+pub(super) fn gadget_prompt(
+    ctx: &egui::Context,
+    seat: u64,
+    tick: u32,
+    held: (u8, u8),
+    in_range: bool,
+) -> f32 {
     // What was held, the last tick seen, and the tick the prompt shows until.
-    let id = egui::Id::new("gadget prompt");
+    let id = egui::Id::new(("gadget prompt", seat));
     let until = ctx.data_mut(|d| {
         let (was, last, until) =
             d.get_temp_mut_or_insert_with(id, || (held, tick, tick + GADGET_PROMPT_TICKS));
@@ -155,7 +236,10 @@ pub(super) fn breakaway_hud(
         Some(project),
         s,
         m.aim,
-        (m.settings.key(6), prompt),
+        (
+            m.settings.gadget_binding(s.version).unwrap_or("Unbound"),
+            prompt,
+        ),
         crate_labels(s, m.settings.newcomer()),
     );
 }
@@ -168,6 +252,12 @@ pub(super) fn crate_labels(s: &peck_session::Snapshot, newcomer: bool) -> usize 
         (true, false) => 1,
         (true, true) => 0,
     }
+}
+
+/// Signed direction of travel relative to the sight, including sideways movement.
+fn heading_offset(rider: &peck_session::Rider, aim: glam::Vec3) -> Option<f32> {
+    let line = crate::steering::heading(rider)?;
+    Some(crate::steering::wrap(line - aim.x.atan2(aim.z)))
 }
 
 /// The Breakaway HUD inside `screen`, for the main player or a split-screen
@@ -188,7 +278,16 @@ pub(super) fn overlay(
     let Some(b) = s.breakaway else {
         return;
     };
-    let mounted = s.own.kit.foot_ticks == 0 && s.own.hp > 0;
+    let mounted = s.own.kit.foot_ticks == 0 && s.own.hp > 0 && s.own.dead == 0;
+    let modern = s.version >= LOADOUT_VERSION;
+    let swap_crate = gadget_swap_crate(s, b.gadget());
+    // Replace the existing sight label only during a blocked trigger press.
+    // A held beam can still fire briefly after dropping below a trot.
+    let blocked = s.own.prev & peck_session::FIRE != 0
+        && s.version >= peck_session::ARMED_VERSION
+        && !b.beam
+        && s.own.speed() < peck_session::PULSE_SPEED;
+    let speed_hint = || format!("TROT TO FIRE · {:.0} m/s", peck_session::PULSE_SPEED);
     // Laser Eyes: a ring round the sight, its level and what's left.
     if mounted && s.own.kit.handheld() == Weapon::Laser {
         let tier = match peck_session::LaserTier::at(s.own.speed()) {
@@ -237,6 +336,8 @@ pub(super) fn overlay(
         }
         let label = if s.own.overheat > 0 {
             "EMPTY · RUN TO REFILL".to_owned()
+        } else if blocked {
+            speed_hint()
         } else {
             word.to_owned()
         };
@@ -282,7 +383,9 @@ pub(super) fn overlay(
         if charge > 0. {
             arc(charge, colour, if full { 5. } else { 3. } * scale);
         }
-        let label = if cold {
+        let label = if blocked {
+            speed_hint()
+        } else if cold {
             "RUN TO FIRE".to_owned()
         } else if full {
             "FULL EGG · BIG BLAST".to_owned()
@@ -301,20 +404,20 @@ pub(super) fn overlay(
         );
     }
     // The heading strip: where the bird runs against where you look.
-    if mounted && let Some(line) = crate::steering::heading(&s.own) {
-        let look = aim.x.atan2(aim.z);
-        let off = crate::steering::wrap(line - look);
+    if mounted && let Some(off) = heading_offset(&s.own, aim) {
         let span = 2.1_f32;
-        let half = 150. * scale;
-        let y = screen.bottom() - 128. * scale;
+        // Leave the right side free for the loadout, even with a large HUD.
+        let half = (screen.width() * 0.5 - 360. * scale).clamp(45. * scale, 150. * scale);
+        let y = screen.bottom()
+            - if modern && project.is_none() {
+                190.
+            } else {
+                128.
+            } * scale;
         let mid = pos2(screen.center().x, y);
         let strip = Rect::from_center_size(mid, vec2(half * 2. + 12. * scale, 14. * scale));
         HudLoad::panel(painter.ctx(), strip);
-        painter.rect_filled(
-            strip,
-            3.,
-            INK.gamma_multiply(0.55),
-        );
+        painter.rect_filled(strip, 3., INK.gamma_multiply(0.55));
         for k in -4..=4 {
             let x = mid.x + half * (k as f32 * 0.5) / span;
             let tall = if k == 0 { 6. } else { 3. } * scale;
@@ -376,13 +479,17 @@ pub(super) fn overlay(
                             || to.normalize_or_zero().dot(aim.normalize_or_zero()) > 0.9)
                 })
                 .count();
-            near >= if gadget == peck_session::Gadget::Rod { 2 } else { 1 }
+            near >= if gadget == peck_session::Gadget::Rod {
+                2
+            } else {
+                1
+            }
         });
-        gadget_prompt(painter.ctx(), s.tick, (b.gadget, b.uses), in_range)
+        gadget_prompt(painter.ctx(), s.id, s.tick, (b.gadget, b.uses), in_range)
     } else {
         0.
     };
-    if shown > 0. && prompt {
+    if shown > 0. && prompt && swap_crate.is_none() {
         let mut faded = painter.clone();
         faded.multiply_opacity(shown);
         let painter = &faded;
@@ -391,10 +498,20 @@ pub(super) fn overlay(
         } else {
             String::new()
         };
+        let control = if use_is_bound(use_key) {
+            use_key
+        } else {
+            "Bind Use"
+        };
+        let offset = if centre.y + 110. * scale <= screen.bottom() - 174. * scale {
+            72.
+        } else {
+            -90.
+        };
         let rect = plate(
             painter,
-            centre + vec2(0., 72. * scale),
-            format!("{use_key}  ·  {}{uses}", gadget.name().to_uppercase()),
+            centre + vec2(0., offset * scale),
+            format!("{control}  ·  {}{uses}", gadget.name().to_uppercase()),
             14. * scale,
             gadget_colour(gadget),
             INK,
@@ -455,51 +572,105 @@ pub(super) fn overlay(
         let db = (peck_session::unpack(b.xyz) - s.own.pos)
             .with_y(0.)
             .length_squared();
-        da.total_cmp(&db)
+        (swap_crate == Some(b.id))
+            .cmp(&(swap_crate == Some(a.id)))
+            .then_with(|| da.total_cmp(&db))
     });
+    // Keep clear of the speed and grip panels along the bottom.
+    let edge = Rect::from_min_max(
+        screen.min + vec2(90., 40.) * scale,
+        screen.max - vec2(90., if modern { 207. } else { 110. }) * scale,
+    );
+    let mut occupied = Rect::NOTHING;
     for o in crates.into_iter().take(crate_labels) {
         let gadget = peck_session::Gadget::from_code(o.yaw.clamp(0, 8) as u8);
-        let at = peck_session::unpack(o.xyz) + glam::Vec3::Y * 3.;
+        let crate_pos = peck_session::unpack(o.xyz);
+        let at = crate_pos + glam::Vec3::Y * 3.;
         let distance = (at - s.own.pos).with_y(0.).length();
-        let colour = gadget_colour(gadget);
-        // Keep clear of the speed and grip panels along the bottom.
-        let edge = Rect::from_min_max(
-            screen.min + vec2(90., 40.) * scale,
-            screen.max - vec2(90., 110.) * scale,
-        );
-        let point = project
+        let weapon = (s.version >= CRATE_WEAPONS_VERSION)
+            .then(|| o.crate_weapon())
+            .flatten();
+        let (name, colour) = match weapon {
+            Some(weapon) => {
+                let item = match weapon {
+                    Weapon::Egg => Item::Egg,
+                    Weapon::Seed => Item::Seed,
+                    Weapon::Zap => Item::Zap,
+                    _ => continue,
+                };
+                let [r, g, b] = crate::equipment::pit_color(item);
+                (
+                    weapon.name(),
+                    Color32::from_rgb((r * 255.) as u8, (g * 255.) as u8, (b * 255.) as u8),
+                )
+            }
+            None => (gadget.name(), gadget_colour(gadget)),
+        };
+        let name = name.to_uppercase();
+        let kind = if weapon.is_some() {
+            "WEAPON CRATE"
+        } else if s.version >= CRATE_WEAPONS_VERSION {
+            "GADGET CRATE"
+        } else {
+            "CRATE"
+        };
+        let text = if modern {
+            if swap_crate == Some(o.id) {
+                if !use_is_bound(use_key) {
+                    format!("{name} CRATE  ·  Bind Use to swap")
+                } else {
+                    format!("{name} CRATE  ·  {use_key} to swap")
+                }
+            } else if o.velocity[1] < 0 {
+                format!("{name} {kind}  ·  Falling  ·  {distance:.0} m")
+            } else {
+                format!("{name} {kind}  ·  {distance:.1} m")
+            }
+        } else if mounted && b.gadget() != peck_session::Gadget::None && distance < 12. {
+            format!("GADGET FULL  ·  {use_key}")
+        } else {
+            format!("{name}  {distance:.0} m")
+        };
+        let layout = |size: f32| {
+            let galley = painter.layout_no_wrap(
+                text.clone(),
+                FontId::new(size * scale, FontFamily::Name("Display".into())),
+                INK,
+            );
+            let plate_size = galley.size() + vec2(14., 6.) * (size * scale / 15.);
+            (galley, plate_size)
+        };
+        let (galley, size) = layout(13.);
+        let projected = project
             .and_then(|project| project(at))
-            .filter(|pt| edge.contains(*pt));
-        let text = format!("{}  {distance:.0} m", gadget.name().to_uppercase());
-        HudLoad::world_label(painter, true, || match point {
-            Some(point) => plate(painter, point, text, 13. * scale, colour, INK),
-            None => {
-                // Off screen: an arrow at the edge, pointing the way.
-                let look = aim.with_y(0.).normalize_or_zero();
-                let to = (at - s.own.pos).with_y(0.).normalize_or_zero();
-                let right = glam::Vec3::new(look.z, 0., -look.x);
-                let (x, y) = (to.dot(right), -to.dot(look));
-                let size = 12. * scale;
-                let galley = painter.layout_no_wrap(
-                    text,
-                    FontId::new(size, FontFamily::Name("Display".into())),
-                    INK,
-                );
-                let marker = edge_marker(
-                    edge,
-                    vec2(x, y),
-                    galley.size() + vec2(14., 6.) * (size / 15.),
-                    scale,
-                );
+            .map(|point| Rect::from_center_size(point, size))
+            .filter(|plate| edge.contains_rect(*plate));
+        let (galley, plate, arrow) = if let Some(plate) = projected {
+            (galley, plate, None)
+        } else {
+            let look = aim.with_y(0.).normalize_or_zero();
+            let to = (at - s.own.pos).with_y(0.).normalize_or_zero();
+            let right = glam::Vec3::new(look.z, 0., -look.x);
+            let (galley, size) = layout(12.);
+            let marker = edge_marker(edge, vec2(to.dot(right), -to.dot(look)), size, scale);
+            (galley, marker.plate, Some(marker.arrow))
+        };
+        let bounds = arrow.map_or(plate, |points| plate.union(Rect::from_points(&points)));
+        if !edge.expand(0.01).contains_rect(bounds) || occupied.intersects(bounds) {
+            continue;
+        }
+        occupied = bounds;
+        HudLoad::world_label(painter, true, || {
+            if let Some(arrow) = arrow {
                 painter.add(egui::Shape::convex_polygon(
-                    marker.arrow.to_vec(),
+                    arrow.to_vec(),
                     colour,
                     Stroke::NONE,
                 ));
-                painter.rect_filled(marker.plate, 3., colour);
-                painter.galley(marker.plate.center() - galley.size() * 0.5, galley, INK);
-                marker.plate.union(Rect::from_points(&marker.arrow))
             }
+            painter.rect_filled(plate, 3., colour);
+            painter.galley(plate.center() - galley.size() * 0.5, galley, INK);
+            bounds
         });
     }
 }
@@ -507,6 +678,24 @@ pub(super) fn overlay(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn heading_strip_tracks_strafing_and_wraps_across_the_yaw_boundary() {
+        use glam::Vec3;
+        let mut bird = peck_session::Rider::spawn(1, 0);
+        bird.kit.foot_ticks = 0;
+        bird.hp = 100;
+        bird.vel = Vec3::ZERO;
+        assert_eq!(heading_offset(&bird, Vec3::Z), None);
+        for side in [-1., 1.] {
+            bird.vel = Vec3::X * side * 20.;
+            let offset = heading_offset(&bird, Vec3::Z).unwrap();
+            assert!((offset - side * std::f32::consts::FRAC_PI_2).abs() < 1e-5);
+        }
+        bird.vel = Vec3::new(0.1, 0., -10.);
+        let offset = heading_offset(&bird, Vec3::new(-0.01, 0., -1.)).unwrap();
+        assert!((offset + 0.02).abs() < 1e-5);
+    }
 
     /// Round 17: an off-screen crate's arrow never covers its name, and the
     /// plate and arrow stay inside the edge, in 16 directions round the

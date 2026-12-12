@@ -1,24 +1,24 @@
-Hold W to run and steer with A / D. The bird turns like a car: wider the faster it runs. Ride 220 m at a trot or faster, round the oval. 40% done.
-Hold W to run and steer with A / D. The bird turns like a car: wider the faster it runs. Ride 220 m at a trot or faster, round the oval. 40% done.
-Hold W to run and steer with A / D. The bird turns like a car: wider the faster it runs. Ride 220 m at a trot or faster, round the oval. 40% done.
-Turn in early for the bends: the faster you run, the wider the bird turns. Only the oval counts, not the service lane outside the bank.
-Hold W to run and steer with A / D. The bird turns like a car: wider the faster it runs. Ride 220 m at a trot or faster, round the oval. 40% done.
-Turn in early for the bends: the faster you run, the wider the bird turns. Only the oval counts, not the service lane outside the bank.
-Hold W to run and steer with A / D. The bird turns like a car: wider the faster it runs. Ride 220 m at a trot or faster, round the oval. 40% done.
+Hold W to run. Strafe with A / D. Aim freely with the mouse. Ride 220 m round the oval at a trot or faster. 40% done.
+Hold W to run. Strafe with A / D. Aim freely with the mouse. Ride 220 m round the oval at a trot or faster. 40% done.
+Hold W to run. Strafe with A / D. Aim freely with the mouse. Ride 220 m round the oval at a trot or faster. 40% done.
+Turn in early. Momentum carries you wide. Stay on the oval, inside the service lane.
+Hold W to run. Strafe with A / D. Aim freely with the mouse. Ride 220 m round the oval at a trot or faster. 40% done.
+Turn in early. Momentum carries you wide. Stay on the oval, inside the service lane.
+Hold W to run. Strafe with A / D. Aim freely with the mouse. Ride 220 m round the oval at a trot or faster. 40% done.
 That egg was only 30% charged. Keep running until it glows before you fire.
-Hold W to run and steer with A / D. The bird turns like a car: wider the faster it runs. Ride 220 m at a trot or faster, round the oval. 40% done.
+Hold W to run. Strafe with A / D. Aim freely with the mouse. Ride 220 m round the oval at a trot or faster. 40% done.
 That egg was only 30% charged. Keep running until it glows before you fire.
 You're in the service lane, outside the oval. Follow SPRING TO ARENA onto a spring deck: it throws you back over the bank, where the Rookie waits.
 You're in the service lane, outside the oval. Follow SPRING TO ARENA onto a spring deck: it throws you back over the bank, where the Rookie waits.
-Hold W to run and steer with A / D. The bird turns like a car: wider the faster it runs. Ride 220 m at a trot or faster, round the oval. 40% done.
-Hold W to run and steer with A / D. The bird turns like a car: wider the faster it runs. Ride 220 m at a trot or faster, round the oval. 40% done.
-Hold W to run and steer with A / D. The bird turns like a car: wider the faster it runs. Ride 220 m at a trot or faster, round the oval. 40% done.
-Turn in early for the bends: the faster you run, the wider the bird turns. Only the oval counts, not the service lane outside the bank.
-Hold W to run and steer with A / D. The bird turns like a car: wider the faster it runs. Ride 220 m at a trot or faster, round the oval. 40% done.
-Turn in early for the bends: the faster you run, the wider the bird turns. Only the oval counts, not the service lane outside the bank.
-Hold W to run and steer with A / D. The bird turns like a car: wider the faster it runs. Ride 220 m at a trot or faster, round the oval. 40% done.
+Hold W to run. Strafe with A / D. Aim freely with the mouse. Ride 220 m round the oval at a trot or faster. 40% done.
+Hold W to run. Strafe with A / D. Aim freely with the mouse. Ride 220 m round the oval at a trot or faster. 40% done.
+Hold W to run. Strafe with A / D. Aim freely with the mouse. Ride 220 m round the oval at a trot or faster. 40% done.
+Turn in early. Momentum carries you wide. Stay on the oval, inside the service lane.
+Hold W to run. Strafe with A / D. Aim freely with the mouse. Ride 220 m round the oval at a trot or faster. 40% done.
+Turn in early. Momentum carries you wide. Stay on the oval, inside the service lane.
+Hold W to run. Strafe with A / D. Aim freely with the mouse. Ride 220 m round the oval at a trot or faster. 40% done.
 That egg was only 30% charged. Keep running until it glows before you fire.
-Hold W to run and steer with A / D. The bird turns like a car: wider the faster it runs. Ride 220 m at a trot or faster, round the oval. 40% done.
+Hold W to run. Strafe with A / D. Aim freely with the mouse. Ride 220 m round the oval at a trot or faster. 40% done.
 That egg was only 30% charged. Keep running until it glows before you fire.
 You're in the service lane, outside the oval. Follow SPRING TO ARENA onto a spring deck: it throws you back over the bank, where the Rookie waits.
 You're in the service lane, outside the oval. Follow SPRING TO ARENA onto a spring deck: it throws you back over the bank, where the Rookie waits.
@@ -118,81 +118,45 @@ Take the Rookie out: shoot it at speed, egg it or joust it. Fire: Left click. Be
 That egg was only 30% charged. Keep running until it glows before you fire.
 You're in the service lane, outside the oval. Follow SPRING TO ARENA onto a spring deck: it throws you back over the bank, where the Rookie waits.
 You're in the service lane, outside the oval. Follow SPRING TO ARENA onto a spring deck: it throws you back over the bank, where the Rookie waits.
-Steer the bird | W A S D | The mouse looks; hold Left Alt to look freely, V to recentre. Turns widen with speed.
+Arena FPS | W A S D | Strafe with momentum. Aim freely with the mouse. Hold Left Alt to coast and look around. V to recentre.
 Speed kills | Left click | Below a trot nothing fires. Ride at a gallop to fire steadily: the faster you ride, the harder every hit lands.
 Crates and the EMP | F | Gadgets drop far from the fight. Pick one up, then press F (Use) to fire it. Crowd slowly and the EMP comes: ride out.
-Steer the bird | W A S D | The mouse looks; hold Left Alt to look freely, V to recentre. Turns widen with speed.
-Speed kills | Left click | Below a trot nothing fires. Ride at a gallop to fire steadily: the faster you ride, the harder every hit lands.
-Crates and the EMP | F | Gadgets drop far from the fight. Pick one up, then press F (Use) to fire it. Crowd slowly and the EMP comes: ride out.
-Steer the bird | W A S D | The bird runs where you look. Hold Left Alt to look around without turning.
-Speed kills | Left click | Below a trot nothing fires. Ride at a gallop to fire steadily: the faster you ride, the harder every hit lands.
-Crates and the EMP | F | Gadgets drop far from the fight. Pick one up, then press F (Use) to fire it. Crowd slowly and the EMP comes: ride out.
-Steer the bird | W A S D | The mouse looks; hold Left Alt to look freely, V to recentre. Turns widen with speed.
-Speed kills | Left click | Below a trot nothing fires. Ride at a gallop to fire steadily: the faster you ride, the harder every hit lands.
-Crates and the EMP | F | Gadgets drop far from the fight. Pick one up, then press F (Use) to fire it. Crowd slowly and the EMP comes: ride out.
-Steer the bird | W A S D | The mouse looks; hold Left Alt to look freely, V to recentre. Turns widen with speed.
-Speed kills | Left click | Below a trot nothing fires. Ride at a gallop to fire steadily: the faster you ride, the harder every hit lands.
-Crates and the EMP | F | Gadgets drop far from the fight. Pick one up, then press F (Use) to fire it. Crowd slowly and the EMP comes: ride out.
-Steer the bird | W A S D | The bird runs where you look. Hold Left Alt to look around without turning.
+Arena FPS | W A S D | Strafe with momentum. Aim freely with the mouse. Hold Left Alt to coast and look around. V to recentre.
 Speed kills | Left click | Below a trot nothing fires. Ride at a gallop to fire steadily: the faster you ride, the harder every hit lands.
 Crates and the EMP | F | Gadgets drop far from the fight. Pick one up, then press F (Use) to fire it. Crowd slowly and the EMP comes: ride out.
 Peck | Q | From the saddle, face a close rival with any weapon. Left click also pecks with Laser Eyes.
 Remount | Space or F | Get beside your ostrich and remount for full health.
 Swap weapon | Hold F | When both slots are full, hold Use as you move over a different weapon.
-Peck | Q | From the saddle, face a close rival with any weapon. Left click also pecks with Laser Eyes.
-Remount | Space or F | Get beside your ostrich and remount for full health.
-Swap weapon | Hold F | When both slots are full, hold Use as you move over a different weapon.
-Peck | Q | From the saddle, face a close rival with any weapon. Left click also pecks with Laser Eyes.
-Remount | Space or F | Get beside your ostrich and remount for full health.
-Swap weapon | Hold F | When both slots are full, hold Use as you move over a different weapon.
 Peck and joust | Tap or hold Q | Tap to peck a close rival. Hold to lower the beak, then ride through a rival at a trot or faster to joust them off.
 Remount | Space or F | Get beside your ostrich and remount for full health.
 Swap weapon | Hold F | When both slots are full, hold Use as you move over a different weapon.
-Peck and joust | Tap or hold Q | Tap to peck a close rival. Hold to lower the beak, then ride through a rival at a trot or faster to joust them off.
-Remount | Space or F | Get beside your ostrich and remount for full health.
-Swap weapon | Hold F | When both slots are full, hold Use as you move over a different weapon.
-Peck and joust | Tap or hold Q | Tap to peck a close rival. Hold to lower the beak, then ride through a rival at a trot or faster to joust them off.
-Remount | Space or F | Get beside your ostrich and remount for full health.
-Swap weapon | Hold F | When both slots are full, hold Use as you move over a different weapon.
-Steer the bird | W A S D | The mouse looks; hold Left Alt to look freely, V to recentre. Turns widen with speed.
-Speed kills | Left click | Below a trot nothing fires. At a trot the eyes fire in bursts, at a gallop they fire steadily, and running grows an egg until it glows.
-Crates and the EMP | F | Gadgets drop far from the fight. Pick one up, then press F (Use) to fire it. Crowd slowly and the EMP comes: ride out.
-Steer the bird | W A S D | The mouse looks; hold Left Alt to look freely, V to recentre. Turns widen with speed.
-Speed kills | Left click | Below a trot nothing fires. At a trot the eyes fire in bursts, at a gallop they fire steadily, and running grows an egg until it glows.
-Crates and the EMP | F | Gadgets drop far from the fight. Pick one up, then press F (Use) to fire it. Crowd slowly and the EMP comes: ride out.
-Steer the bird | W A S D | The bird runs where you look. Hold Left Alt to look around without turning.
+Arena FPS | W A S D | Strafe with momentum. Aim freely with the mouse. Hold Left Alt to coast and look around. V to recentre.
 Speed kills | Left click | Below a trot nothing fires. At a trot the eyes fire in bursts, at a gallop they fire steadily, and running grows an egg until it glows.
 Crates and the EMP | F | Gadgets drop far from the fight. Pick one up, then press F (Use) to fire it. Crowd slowly and the EMP comes: ride out.
 Peck and joust | Tap or hold Q | Tap to peck a close rival. Hold to lower the beak, then ride through a rival at a trot or faster to joust them off.
 Remount | Space or F | Get beside your ostrich and remount for full health.
 Bunting | F | Any pad hands you a kit. Press Use in the saddle to string a line ahead. Slide under a line, or hop it.
-Peck and joust | Tap or hold Q | Tap to peck a close rival. Hold to lower the beak, then ride through a rival at a trot or faster to joust them off.
-Remount | Space or F | Get beside your ostrich and remount for full health.
-Bunting | F | Any pad hands you a kit. Press Use in the saddle to string a line ahead. Slide under a line, or hop it.
-Peck and joust | Tap or hold Q | Tap to peck a close rival. Hold to lower the beak, then ride through a rival at a trot or faster to joust them off.
-Remount | Space or F | Get beside your ostrich and remount for full health.
-Bunting | F | Any pad hands you a kit. Press Use in the saddle to string a line ahead. Slide under a line, or hop it.
-Hold Left stick to run and steer with Left stick. The bird turns like a car: wider the faster it runs. Ride 220 m at a trot or faster, round the oval. 40% done.
-Hold Left stick to run and steer with Left stick. The bird turns like a car: wider the faster it runs. Ride 220 m at a trot or faster, round the oval. 40% done.
-Hold Left stick to run and steer with Left stick. The bird turns like a car: wider the faster it runs. Ride 220 m at a trot or faster, round the oval. 40% done.
-Turn in early for the bends: the faster you run, the wider the bird turns. Only the oval counts, not the service lane outside the bank.
-Hold Left stick to run and steer with Left stick. The bird turns like a car: wider the faster it runs. Ride 220 m at a trot or faster, round the oval. 40% done.
-Turn in early for the bends: the faster you run, the wider the bird turns. Only the oval counts, not the service lane outside the bank.
-Hold Left stick to run and steer with Left stick. The bird turns like a car: wider the faster it runs. Ride 220 m at a trot or faster, round the oval. 40% done.
+Left stick moves and strafes. Right stick aims freely. Ride 220 m round the oval at a trot or faster. 40% done.
+Left stick moves and strafes. Right stick aims freely. Ride 220 m round the oval at a trot or faster. 40% done.
+Left stick moves and strafes. Right stick aims freely. Ride 220 m round the oval at a trot or faster. 40% done.
+Turn in early. Momentum carries you wide. Stay on the oval, inside the service lane.
+Left stick moves and strafes. Right stick aims freely. Ride 220 m round the oval at a trot or faster. 40% done.
+Turn in early. Momentum carries you wide. Stay on the oval, inside the service lane.
+Left stick moves and strafes. Right stick aims freely. Ride 220 m round the oval at a trot or faster. 40% done.
 That egg was only 30% charged. Keep running until it glows before you fire.
-Hold Left stick to run and steer with Left stick. The bird turns like a car: wider the faster it runs. Ride 220 m at a trot or faster, round the oval. 40% done.
+Left stick moves and strafes. Right stick aims freely. Ride 220 m round the oval at a trot or faster. 40% done.
 That egg was only 30% charged. Keep running until it glows before you fire.
 You're in the service lane, outside the oval. Follow SPRING TO ARENA onto a spring deck: it throws you back over the bank, where the Rookie waits.
 You're in the service lane, outside the oval. Follow SPRING TO ARENA onto a spring deck: it throws you back over the bank, where the Rookie waits.
-Hold Left stick to run and steer with Left stick. The bird turns like a car: wider the faster it runs. Ride 220 m at a trot or faster, round the oval. 40% done.
-Hold Left stick to run and steer with Left stick. The bird turns like a car: wider the faster it runs. Ride 220 m at a trot or faster, round the oval. 40% done.
-Hold Left stick to run and steer with Left stick. The bird turns like a car: wider the faster it runs. Ride 220 m at a trot or faster, round the oval. 40% done.
-Turn in early for the bends: the faster you run, the wider the bird turns. Only the oval counts, not the service lane outside the bank.
-Hold Left stick to run and steer with Left stick. The bird turns like a car: wider the faster it runs. Ride 220 m at a trot or faster, round the oval. 40% done.
-Turn in early for the bends: the faster you run, the wider the bird turns. Only the oval counts, not the service lane outside the bank.
-Hold Left stick to run and steer with Left stick. The bird turns like a car: wider the faster it runs. Ride 220 m at a trot or faster, round the oval. 40% done.
+Left stick moves and strafes. Right stick aims freely. Ride 220 m round the oval at a trot or faster. 40% done.
+Left stick moves and strafes. Right stick aims freely. Ride 220 m round the oval at a trot or faster. 40% done.
+Left stick moves and strafes. Right stick aims freely. Ride 220 m round the oval at a trot or faster. 40% done.
+Turn in early. Momentum carries you wide. Stay on the oval, inside the service lane.
+Left stick moves and strafes. Right stick aims freely. Ride 220 m round the oval at a trot or faster. 40% done.
+Turn in early. Momentum carries you wide. Stay on the oval, inside the service lane.
+Left stick moves and strafes. Right stick aims freely. Ride 220 m round the oval at a trot or faster. 40% done.
 That egg was only 30% charged. Keep running until it glows before you fire.
-Hold Left stick to run and steer with Left stick. The bird turns like a car: wider the faster it runs. Ride 220 m at a trot or faster, round the oval. 40% done.
+Left stick moves and strafes. Right stick aims freely. Ride 220 m round the oval at a trot or faster. 40% done.
 That egg was only 30% charged. Keep running until it glows before you fire.
 You're in the service lane, outside the oval. Follow SPRING TO ARENA onto a spring deck: it throws you back over the bank, where the Rookie waits.
 You're in the service lane, outside the oval. Follow SPRING TO ARENA onto a spring deck: it throws you back over the bank, where the Rookie waits.
@@ -292,57 +256,21 @@ Take the Rookie out: shoot it at speed, egg it or joust it. Fire: RT. Beak: hold
 That egg was only 30% charged. Keep running until it glows before you fire.
 You're in the service lane, outside the oval. Follow SPRING TO ARENA onto a spring deck: it throws you back over the bank, where the Rookie waits.
 You're in the service lane, outside the oval. Follow SPRING TO ARENA onto a spring deck: it throws you back over the bank, where the Rookie waits.
-Steer the bird | Left stick | The right stick looks; hold LB to look freely, LS to recentre. Turns widen with speed.
+Arena FPS | Left stick | Strafe with momentum. Aim freely with the Right stick. Hold LB to coast and look around. LS to recentre.
 Speed kills | RT | Below a trot nothing fires. Ride at a gallop to fire steadily: the faster you ride, the harder every hit lands.
 Crates and the EMP | X | Gadgets drop far from the fight. Pick one up, then press X (Use) to fire it. Crowd slowly and the EMP comes: ride out.
-Steer the bird | Left stick | The right stick looks; hold LB to look freely, LS to recentre. Turns widen with speed.
-Speed kills | RT | Below a trot nothing fires. Ride at a gallop to fire steadily: the faster you ride, the harder every hit lands.
-Crates and the EMP | X | Gadgets drop far from the fight. Pick one up, then press X (Use) to fire it. Crowd slowly and the EMP comes: ride out.
-Steer the bird | Left stick | The bird runs where you look. Hold LB to look around without turning.
-Speed kills | RT | Below a trot nothing fires. Ride at a gallop to fire steadily: the faster you ride, the harder every hit lands.
-Crates and the EMP | X | Gadgets drop far from the fight. Pick one up, then press X (Use) to fire it. Crowd slowly and the EMP comes: ride out.
-Steer the bird | Left stick | The right stick looks; hold LB to look freely, LS to recentre. Turns widen with speed.
-Speed kills | RT | Below a trot nothing fires. Ride at a gallop to fire steadily: the faster you ride, the harder every hit lands.
-Crates and the EMP | X | Gadgets drop far from the fight. Pick one up, then press X (Use) to fire it. Crowd slowly and the EMP comes: ride out.
-Steer the bird | Left stick | The right stick looks; hold LB to look freely, LS to recentre. Turns widen with speed.
-Speed kills | RT | Below a trot nothing fires. Ride at a gallop to fire steadily: the faster you ride, the harder every hit lands.
-Crates and the EMP | X | Gadgets drop far from the fight. Pick one up, then press X (Use) to fire it. Crowd slowly and the EMP comes: ride out.
-Steer the bird | Left stick | The bird runs where you look. Hold LB to look around without turning.
+Arena FPS | Left stick | Strafe with momentum. Aim freely with the Right stick. Hold LB to coast and look around. LS to recentre.
 Speed kills | RT | Below a trot nothing fires. Ride at a gallop to fire steadily: the faster you ride, the harder every hit lands.
 Crates and the EMP | X | Gadgets drop far from the fight. Pick one up, then press X (Use) to fire it. Crowd slowly and the EMP comes: ride out.
 Peck | RB | From the saddle, face a close rival with any weapon. RT also pecks with Laser Eyes.
 Remount | A or X | Get beside your ostrich and remount for full health.
 Swap weapon | Hold X | When both slots are full, hold Use as you move over a different weapon.
-Peck | RB | From the saddle, face a close rival with any weapon. RT also pecks with Laser Eyes.
-Remount | A or X | Get beside your ostrich and remount for full health.
-Swap weapon | Hold X | When both slots are full, hold Use as you move over a different weapon.
-Peck | RB | From the saddle, face a close rival with any weapon. RT also pecks with Laser Eyes.
-Remount | A or X | Get beside your ostrich and remount for full health.
-Swap weapon | Hold X | When both slots are full, hold Use as you move over a different weapon.
 Peck and joust | Tap or hold RB | Tap to peck a close rival. Hold to lower the beak, then ride through a rival at a trot or faster to joust them off.
 Remount | A or X | Get beside your ostrich and remount for full health.
 Swap weapon | Hold X | When both slots are full, hold Use as you move over a different weapon.
-Peck and joust | Tap or hold RB | Tap to peck a close rival. Hold to lower the beak, then ride through a rival at a trot or faster to joust them off.
-Remount | A or X | Get beside your ostrich and remount for full health.
-Swap weapon | Hold X | When both slots are full, hold Use as you move over a different weapon.
-Peck and joust | Tap or hold RB | Tap to peck a close rival. Hold to lower the beak, then ride through a rival at a trot or faster to joust them off.
-Remount | A or X | Get beside your ostrich and remount for full health.
-Swap weapon | Hold X | When both slots are full, hold Use as you move over a different weapon.
-Steer the bird | Left stick | The right stick looks; hold LB to look freely, LS to recentre. Turns widen with speed.
+Arena FPS | Left stick | Strafe with momentum. Aim freely with the Right stick. Hold LB to coast and look around. LS to recentre.
 Speed kills | RT | Below a trot nothing fires. At a trot the eyes fire in bursts, at a gallop they fire steadily, and running grows an egg until it glows.
 Crates and the EMP | X | Gadgets drop far from the fight. Pick one up, then press X (Use) to fire it. Crowd slowly and the EMP comes: ride out.
-Steer the bird | Left stick | The right stick looks; hold LB to look freely, LS to recentre. Turns widen with speed.
-Speed kills | RT | Below a trot nothing fires. At a trot the eyes fire in bursts, at a gallop they fire steadily, and running grows an egg until it glows.
-Crates and the EMP | X | Gadgets drop far from the fight. Pick one up, then press X (Use) to fire it. Crowd slowly and the EMP comes: ride out.
-Steer the bird | Left stick | The bird runs where you look. Hold LB to look around without turning.
-Speed kills | RT | Below a trot nothing fires. At a trot the eyes fire in bursts, at a gallop they fire steadily, and running grows an egg until it glows.
-Crates and the EMP | X | Gadgets drop far from the fight. Pick one up, then press X (Use) to fire it. Crowd slowly and the EMP comes: ride out.
-Peck and joust | Tap or hold RB | Tap to peck a close rival. Hold to lower the beak, then ride through a rival at a trot or faster to joust them off.
-Remount | A or X | Get beside your ostrich and remount for full health.
-Bunting | X | Any pad hands you a kit. Press Use in the saddle to string a line ahead. Slide under a line, or hop it.
-Peck and joust | Tap or hold RB | Tap to peck a close rival. Hold to lower the beak, then ride through a rival at a trot or faster to joust them off.
-Remount | A or X | Get beside your ostrich and remount for full health.
-Bunting | X | Any pad hands you a kit. Press Use in the saddle to string a line ahead. Slide under a line, or hop it.
 Peck and joust | Tap or hold RB | Tap to peck a close rival. Hold to lower the beak, then ride through a rival at a trot or faster to joust them off.
 Remount | A or X | Get beside your ostrich and remount for full health.
 Bunting | X | Any pad hands you a kit. Press Use in the saddle to string a line ahead. Slide under a line, or hop it.

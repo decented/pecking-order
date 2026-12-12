@@ -1,14 +1,16 @@
 //! A fixed sun casts the stadium's architecture onto the track. Baked when the arena changes.
 use super::{DEPTH, Vertex};
 use glam::{Mat4, Vec3};
-use wgpu::util::DeviceExt;
+use peck_session::ArenaId;
 
 pub(super) fn sun_direction() -> Vec3 {
     Vec3::new(-0.58, 0.68, -0.52).normalize()
 }
-pub(super) fn sunlight() -> Mat4 {
+pub(super) fn sunlight(map: ArenaId) -> Mat4 {
     let sun = sun_direction();
-    Mat4::orthographic_rh(-142., 142., -154., 154., 1., 462.)
+    // Keep the far corners of XL inside the atlas at the same sun angle.
+    let width = map.scale_xz(Vec3::X * 142.).x;
+    Mat4::orthographic_rh(-width, width, -154., 154., 1., 462.)
         * Mat4::look_at_rh(sun * 222., Vec3::ZERO, Vec3::Y)
 }
 /// One sun atlas shared by every arena. Only the arena on screen needs its shadows, so the
@@ -18,6 +20,7 @@ pub(super) struct Sunlight {
     pub sampler: wgpu::Sampler,
     pipeline: wgpu::RenderPipeline,
     group: wgpu::BindGroup,
+    sun: wgpu::Buffer,
 }
 impl Sunlight {
     pub(super) fn new(d: &wgpu::Device) -> Self {
@@ -38,10 +41,11 @@ impl Sunlight {
                 view_formats: &[],
             })
             .create_view(&Default::default());
-        let sun = d.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+        let sun = d.create_buffer(&wgpu::BufferDescriptor {
             label: Some("Sun projection"),
-            contents: bytemuck::cast_slice(&sunlight().to_cols_array()),
-            usage: wgpu::BufferUsages::UNIFORM,
+            size: 64,
+            mapped_at_creation: false,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
         });
         let code = d.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("Stadium shadow caster"),
@@ -114,6 +118,7 @@ impl Sunlight {
             sampler,
             pipeline,
             group,
+            sun,
         }
     }
     /// Render the shadow casters of one arena into the atlas.
@@ -121,9 +126,15 @@ impl Sunlight {
         &self,
         d: &wgpu::Device,
         q: &wgpu::Queue,
+        map: ArenaId,
         mesh: &wgpu::Buffer,
         vertices: std::ops::Range<u32>,
     ) {
+        q.write_buffer(
+            &self.sun,
+            0,
+            bytemuck::cast_slice(&sunlight(map).to_cols_array()),
+        );
         let (depth, pipeline, group) = (&self.depth, &self.pipeline, &self.group);
         let mut enc = d.create_command_encoder(&Default::default());
         {

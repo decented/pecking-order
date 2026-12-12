@@ -94,7 +94,7 @@ fn survey(schema: u8) -> Vec<(ArenaId, u64, u64, u32)> {
 #[test]
 #[ignore = "slow survey; run to compare rules versions"]
 fn survey_wedges_by_version() {
-    for schema in [VERSION - 1, VERSION] {
+    for schema in [GLANCE_VERSION - 1, GLANCE_VERSION] {
         let wedged = survey(schema);
         println!("v{schema}: {} wedged runs of 96: {wedged:?}", wedged.len());
     }

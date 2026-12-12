@@ -1,8 +1,8 @@
 use crate::sound_cues::{self, MenuPad, Moments, Sting, UiCue};
 use crate::{scene::Viewpoint, ui::Settings};
 use peck_session::{
-    ArenaId, BLAST_TICKS, HZ, KillRecord, MATCH_TICKS, Medal, ObjectKind, ObjectView, ScoreEntry,
-    Snapshot, Vec3, Weapon, medals,
+    Appearance, ArenaId, BLAST_TICKS, BREEDS, HZ, KillRecord, MATCH_TICKS, Medal, ObjectKind,
+    ObjectView, ScoreEntry, Snapshot, Vec3, Weapon, medals,
 };
 use rodio::{Decoder, Sink, Source, buffer::SamplesBuffer};
 use std::{
@@ -339,6 +339,27 @@ macro_rules! clip_loop {
     };
 }
 
+const HOOF_PCM: &[u8] = include_bytes!("../../../assets/audio/hoof.pcm");
+const LANDING_PCM: &[u8] = include_bytes!("../../../assets/audio/track-landing.pcm");
+
+fn mounted_variants(bytes: &[u8]) -> [Clip; BREEDS] {
+    const RATE: u32 = 24_000;
+    let original = samples(bytes);
+    // Copper Kite keeps the original. Salt Heron has less low body, and
+    // Cinder Runner keeps the body and softens the higher crack of the contact.
+    [(1., 1.), (0.76, 0.98), (1., 0.72)].map(|(body_gain, attack_gain)| {
+        let mut body = 0.;
+        let shaped = original
+            .iter()
+            .map(|&sample| {
+                body += 0.14 * (sample - body);
+                sample * attack_gain + body * (body_gain - attack_gain)
+            })
+            .collect();
+        SamplesBuffer::new(1, RATE, oneshot(shaped, RATE))
+    })
+}
+
 /// Variants recorded for every weapon's fire sound.
 const FIRE_VARIANTS: usize = 5;
 const FIRE_RATE: u32 = 48000;
@@ -375,9 +396,8 @@ fn ui_clip(cue: UiCue) -> Option<usize> {
 
 /// Indices into `Sound::effects`.
 const BLAST: usize = 0;
-const HOOF: usize = 1;
-const BUCK: usize = 2;
-const BELL: usize = 3;
+const BUCK: usize = 1;
+const BELL: usize = 2;
 
 /// Draw a variant in `0..count` that differs from `last`.
 fn next_variant(state: &mut u32, last: Option<usize>, count: usize) -> usize {
@@ -1126,13 +1146,12 @@ fn redline_whine(s: &Snapshot) -> (f32, f32) {
         .unwrap_or((0., 0.))
 }
 
-/// The crowd and ambience an arena uses: the Gallery borrows Thornwatch's,
-/// the Gorge Run Red Gorge's.
+/// The two Coops share a crowd and ambience, as do each venue and its courses.
 fn venue_index(map: ArenaId) -> usize {
     match map {
-        ArenaId::Gallery => ArenaId::Thornwatch as usize,
-        ArenaId::GorgeRun | ArenaId::Narrows => ArenaId::RedGorge as usize,
-        map => map as usize,
+        ArenaId::Coop | ArenaId::CoopXl => ArenaId::Coop as usize,
+        ArenaId::Thornwatch | ArenaId::Gallery => ArenaId::Thornwatch as usize,
+        ArenaId::RedGorge | ArenaId::GorgeRun | ArenaId::Narrows => ArenaId::RedGorge as usize,
     }
 }
 fn nearest_stand(map: ArenaId, from: Vec3) -> Option<Vec3> {
@@ -1142,10 +1161,11 @@ fn nearest_stand(map: ArenaId, from: Vec3) -> Option<Vec3> {
             .into_iter()
             .min_by(|a, b| a.distance(from).total_cmp(&b.distance(from)));
     }
-    if map != ArenaId::Coop {
+    if !matches!(map, ArenaId::Coop | ArenaId::CoopXl) {
         return None;
     }
-    let (a, b) = COOP_STAND;
+    let a = map.scale_xz(COOP_STAND.0);
+    let b = map.scale_xz(COOP_STAND.1);
     let along = ((from - a).dot(b - a) / (b - a).length_squared()).clamp(0., 1.);
     Some(a + (b - a) * along)
 }
@@ -1156,7 +1176,11 @@ fn crowd_stereo(map: ArenaId, view: Viewpoint, focus: Option<Vec3>) -> ([f32; 2]
     let Some(target) = nearest_stand(map, focus.unwrap_or(view.position)).or(focus) else {
         return ([1.; 2], 11000);
     };
-    let lean = if map == ArenaId::Coop { 0.5 } else { 0.3 };
+    let lean = if matches!(map, ArenaId::Coop | ArenaId::CoopXl) {
+        0.5
+    } else {
+        0.3
+    };
     let (levels, cutoff) = stereo(target - view.position, view.yaw, 0.);
     let leaned = levels.map(|level| 1. - lean + lean * level);
     let power = ((leaned[0] * leaned[0] + leaned[1] * leaned[1]) / 2.).sqrt();
@@ -1403,11 +1427,19 @@ impl AirSounds {
         (flap, self.landing.observe(rider))
     }
 }
+
+fn step_contact(previous: &mut Option<usize>, planted: Option<usize>, landing: f32) -> bool {
+    let last = std::mem::replace(previous, planted);
+    // A landing covers the first plant, even if this frame is observed again.
+    landing == 0. && planted.is_some() && planted != last
+}
+
 #[derive(Clone, Copy)]
 struct Footfall {
     id: u64,
     pos: Vec3,
     speed: f32,
+    breed: usize,
 }
 #[derive(Default)]
 struct NearbySteps([Option<(u64, usize)>; 3]);
@@ -1431,6 +1463,7 @@ impl NearbySteps {
                 id: r.id,
                 pos: r.position(),
                 speed: f32::from(r.speed) / 7.,
+                breed: Appearance::unpack(r.livery).breed,
             });
         // The jockey can hear their ostrich even when two opponents are closer.
         let companion = s
@@ -1447,6 +1480,7 @@ impl NearbySteps {
                 id: crate::gait::loose_bird_id(o.id),
                 pos: peck_session::unpack(o.xyz),
                 speed: f32::from(o.velocity[0]).hypot(f32::from(o.velocity[2])),
+                breed: Appearance::unpack(o.livery).breed,
             })
             .filter(|bird| {
                 bird.speed > 2.
@@ -1642,7 +1676,7 @@ pub struct Sound {
     bus: Bus,
     fire: [[Clip; FIRE_VARIANTS]; 6],
     variants: Variants,
-    effects: [Clip; 4],
+    effects: [Clip; 3],
     /// The interface cues, by [`ui_clip`], and when each last sounded.
     ui: [Clip; 6],
     /// Lead taken, lead lost, last frag, final minute; then won and lost.
@@ -1669,7 +1703,8 @@ pub struct Sound {
     bird_call: Clip,
     return_call: ReturnCall,
     honks: Honks,
-    landing: Clip,
+    hoof: [Clip; BREEDS],
+    landing: [Clip; BREEDS],
     boot: Clip,
     spring: Clip,
     spring_rising: bool,
@@ -1823,7 +1858,7 @@ impl Sound {
                 fire_set!("sling"),
             ],
             variants: Variants::new(),
-            effects: [clip!("blast"), clip!("hoof"), clip!("buck"), clip!("bell")],
+            effects: [clip!("blast"), clip!("buck"), clip!("bell")],
             ui: [
                 sound_cues::ui_focus(),
                 sound_cues::ui_slider(),
@@ -1860,7 +1895,8 @@ impl Sound {
             bird_call: clip!("return-call"),
             return_call: ReturnCall::default(),
             honks: Honks::default(),
-            landing: clip!("track-landing"),
+            hoof: mounted_variants(HOOF_PCM),
+            landing: mounted_variants(LANDING_PCM),
             boot: clip!("jockey-step"),
             spring: clip!("return-spring"),
             spring_rising: false,
@@ -2264,14 +2300,14 @@ impl Sound {
                 K::EmpBlast if distance < 120. => {
                     let near = 1. - (distance / 120.).min(1.);
                     self.in_world(&self.boom, levels, cutoff, effects * (0.4 + 0.6 * near), 1.);
-                    self.in_world(&self.effects[0], levels, cutoff, effects * near, 0.6);
+                    self.in_world(&self.effects[BLAST], levels, cutoff, effects * near, 0.6);
                 }
                 K::Lasso | K::Hook if distance < 50. => {
                     self.in_world(&self.flap, levels, cutoff, effects * 0.8, 1.9);
                     self.in_world(&self.rack, levels, cutoff, effects * 0.6, 1.3);
                 }
                 K::Crate if distance < 140. => {
-                    self.in_world(&self.landing, levels, cutoff, effects * 0.9, 0.7);
+                    self.in_world(&self.landing[0], levels, cutoff, effects * 0.9, 0.7);
                 }
                 _ => {}
             }
@@ -2321,7 +2357,7 @@ impl Sound {
             };
             self.in_world(&self.impact, levels, cutoff, effects * close, 0.68);
             self.in_world(
-                &self.effects[2],
+                &self.effects[BUCK],
                 levels,
                 cutoff,
                 effects * close * 0.8,
@@ -2426,6 +2462,7 @@ impl Sound {
         }
         self.spring_rising = rising;
         let on_foot = s.own.kit.foot_ticks > 0;
+        let breed = Appearance::unpack(s.own.livery).breed;
         if !on_foot && self.foot > 0 {
             // Mounting has its own contact sound.
             self.motion.landing = Default::default();
@@ -2438,7 +2475,7 @@ impl Sound {
             let (clip, pitch) = if on_foot {
                 (&self.boot, 1. - landing * 0.28)
             } else {
-                (&self.landing, 1.11 - landing * 0.23)
+                (&self.landing[breed], 1.11 - landing * 0.23)
             };
             let _ = self
                 .bus
@@ -2506,25 +2543,22 @@ impl Sound {
                 arena_stereo(s.arena.map, view, runner.pos + Vec3::Y * 0.15, 0.055);
             let pace = (runner.speed / 22.).clamp(0.25, 1.);
             self.in_world(
-                &self.effects[HOOF],
+                &self.hoof[runner.breed],
                 levels,
                 cutoff,
                 effects * 0.70 * pace * (1. - distance / 20.),
                 0.95 + (runner.id % 5) as f32 * 0.025,
             );
         }
-        let planted_side = strides.rider_foot(s);
-        let contact = planted_side.is_some() && planted_side != self.planted_side;
-        self.planted_side = planted_side;
-        if contact {
+        if step_contact(&mut self.planted_side, strides.rider_foot(s), landing) {
             let pitch = 0.96 + (s.tick % 7) as f32 * 0.025;
             if !on_foot {
                 self.effect(
-                    &self.effects[HOOF],
+                    &self.hoof[breed],
                     effects * (speed / 23.).clamp(0.15, 0.75),
                     pitch,
                 );
-            } else if landing == 0. {
+            } else {
                 let gain = effects * (speed * 0.066).clamp(0.12, 0.40);
                 let _ = self
                     .bus
@@ -2897,6 +2931,67 @@ mod tests {
     }
 
     #[test]
+    fn mounted_contact_variants_keep_the_onset_and_mix_headroom() {
+        for bytes in [HOOF_PCM, LANDING_PCM] {
+            let [copper, salt, cinder] = mounted_variants(bytes).map(|clip| {
+                assert_eq!(clip.sample_rate(), 24_000);
+                assert_eq!(clip.channels(), 1);
+                clip.collect::<Vec<_>>()
+            });
+            assert!(copper.iter().copied().eq(pcm(bytes, 24_000)));
+            let peak = |clip: &[f32]| clip.iter().map(|x| x.abs()).fold(0., f32::max);
+            let energy = |clip: &[f32]| clip.iter().map(|x| x * x).sum::<f32>();
+            let brightness = |clip: &[f32]| {
+                let edge_energy: f32 = clip.windows(2).map(|x| (x[1] - x[0]).powi(2)).sum();
+                edge_energy / energy(clip)
+            };
+            let onset = |clip: &[f32]| clip.iter().position(|x| x.abs() > 0.02).unwrap();
+            for clip in [&salt, &cinder] {
+                assert_eq!(clip.len(), copper.len());
+                assert_eq!(clip[0], 0.);
+                assert_eq!(clip[clip.len() - 1], 0.);
+                assert!(onset(clip).abs_diff(onset(&copper)) <= 4);
+                assert!(peak(clip) <= peak(&copper));
+                assert!(energy(clip) <= energy(&copper));
+            }
+            assert!(energy(&salt) < energy(&cinder));
+            assert!(brightness(&salt) > brightness(&copper));
+            assert!(brightness(&cinder) < brightness(&copper));
+        }
+    }
+
+    #[test]
+    fn a_mounted_landing_covers_the_plant_then_strafing_keeps_the_stride() {
+        let mut s = peck_session::Exhibition::new().frame().unwrap();
+        s.own.hp = 100;
+        s.own.kit.foot_ticks = 0;
+        s.own.crouched = false;
+        s.own.yaw = 0;
+        s.own.grounded = false;
+        s.own.vel = Vec3::X * 8. - Vec3::Y * 10.;
+        let mut motion = AirSounds::default();
+        let mut strides = crate::gait::Strides::default();
+        let mut previous = None;
+        strides.plant(s.id, 0., 0);
+        let (_, landing) = motion.observe(&s.own);
+        let planted = strides.rider_foot(&s);
+        assert!(!step_contact(&mut previous, planted, landing));
+
+        s.own.grounded = true;
+        s.own.vel.y = 0.;
+        let (_, landing) = motion.observe(&s.own);
+        assert!(landing > 0.);
+        let planted = strides.rider_foot(&s);
+        assert!(!step_contact(&mut previous, planted, landing));
+        let (_, landing) = motion.observe(&s.own);
+        assert_eq!(landing, 0.);
+        assert!(!step_contact(&mut previous, planted, landing));
+        strides.plant(s.id, 0.2, 1);
+        assert!(step_contact(&mut previous, strides.rider_foot(&s), 0.));
+        assert!(!step_contact(&mut previous, strides.rider_foot(&s), 0.));
+    }
+
+    #[test]
     fn shots_change_ears_when_the_listener_turns() {
         let shot = clip!("fire-seed-0", FIRE_RATE);
         let mut example = Vec::new();
@@ -2954,10 +3049,19 @@ mod tests {
         rider.vel = Vec3::Z * 14.;
         rider.grounded = true;
         rider.crouched = false;
-        s.others = vec![
-            Remote::from_rider(5, rider, 0),
-            Remote::from_rider(11, rider, 0),
-        ];
+        rider.livery = Appearance {
+            breed: 1,
+            ..Default::default()
+        }
+        .pack();
+        let salt = Remote::from_rider(5, rider, 0);
+        rider.livery = Appearance {
+            breed: 2,
+            headwear: 1,
+            ..Default::default()
+        }
+        .pack();
+        s.others = vec![salt, Remote::from_rider(11, rider, 0)];
         let mut steps = NearbySteps::default();
         let mut strides = crate::gait::Strides::default();
         let mut counts = [0; 2];
@@ -2967,7 +3071,9 @@ mod tests {
             }
             s.others.reverse();
             for step in steps.observe(&s, &strides).into_iter().flatten() {
-                counts[usize::from(step.id == 11)] += 1;
+                let index = usize::from(step.id == 11);
+                assert_eq!(step.breed, index + 1);
+                counts[index] += 1;
             }
             assert!(steps.observe(&s, &strides).iter().all(Option::is_none));
         }
@@ -3109,7 +3215,11 @@ mod tests {
             xyz: [3 * 128, 0, -24 * 128],
             yaw: 0,
             life_left: 0,
-            livery: 0,
+            livery: Appearance {
+                breed: 2,
+                ..Default::default()
+            }
+            .pack(),
         };
         let mut steps = NearbySteps::default();
         let mut strides = crate::gait::Strides::default();
@@ -3133,7 +3243,10 @@ mod tests {
                     f32::from(speed),
                     0.65,
                 );
-                count += steps.observe(&s, &strides).into_iter().flatten().count();
+                for step in steps.observe(&s, &strides).into_iter().flatten() {
+                    assert_eq!(step.breed, 2);
+                    count += 1;
+                }
                 assert!(steps.observe(&s, &strides).iter().all(Option::is_none));
             }
             assert_eq!(count > 0, audible);
@@ -3472,7 +3585,7 @@ mod tests {
                     position: Vec3::new(0., 1.8, 0.),
                     yaw: 0,
                 };
-                let map = [ArenaId::Coop, ArenaId::RedGorge, ArenaId::Thornwatch][arena];
+                let map = ArenaId::ORIGINAL[arena];
                 let source = reaction_source(map, &behind, view).unwrap();
                 assert_eq!(source.channels(), 2);
                 let first: Vec<f32> = source.take(MUSIC_RATE as usize).collect();
@@ -3880,6 +3993,10 @@ mod tests {
         );
         let stand = nearest_stand(ArenaId::Coop, Vec3::new(0., 0., 200.)).unwrap();
         assert_eq!(stand.z, 40.);
+        let xl = ArenaId::CoopXl;
+        assert_eq!(venue_index(xl), venue_index(ArenaId::Coop));
+        let far = nearest_stand(xl, Vec3::new(0., 0., 200.)).unwrap();
+        assert!(far.distance(xl.scale_xz(stand)) < 1e-4);
         assert!(nearest_stand(ArenaId::Thornwatch, Vec3::ZERO).is_none());
         // In Red Gorge the crowd leans toward the nearest rodeo bleacher.
         let north_east = nearest_stand(ArenaId::RedGorge, Vec3::new(60., 0., -95.)).unwrap();

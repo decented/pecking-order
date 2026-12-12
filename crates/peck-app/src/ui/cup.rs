@@ -219,14 +219,10 @@ pub(super) fn cup_card(p: &mut Panel<'_>, screen: Rect, base: f32, m: Menu<'_>) 
                 true,
             );
         } else {
-            let arena = peck_session::ArenaId::ALL
-                .iter()
-                .position(|&a| a == cup.next_map(def))
-                .unwrap_or(0);
             p.text_in(
                 (28., base + 424., 375.),
                 17.,
-                crate::cup::LINES[arena],
+                arena_briefing(cup.next_map(def)),
                 INK,
                 true,
             );

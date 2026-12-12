@@ -23,7 +23,8 @@ fn version_names_the_build_and_its_rules() {
         let (code, out) = run(arg);
         assert_eq!(code, 0, "{arg}: {out}");
         assert!(out.contains(env!("CARGO_PKG_VERSION")), "{arg}: {out}");
-        assert!(out.contains("rules 60"), "{arg}: {out}");
+        let rules = format!("rules {}", peck_session::VERSION);
+        assert!(out.contains(&rules), "{arg}: {out}");
     }
 }
 

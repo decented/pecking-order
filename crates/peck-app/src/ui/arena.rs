@@ -126,7 +126,7 @@ pub(super) fn arena_menu(
     );
     p.text(25., base + 48., 48., "CHOOSE ARENA", INK, true);
     // The two hint lines between the heading and the cards, and the
-    // cards' 70-high title and subtitle, hold Largest text at most; the
+    // cards' title and subtitle, hold Largest text at most; the
     // rest of the page takes Huge.
     let page_factor = fonts::factor();
     fonts::set(page_factor.min(TextSize::Largest.factor()));
@@ -156,14 +156,20 @@ pub(super) fn arena_menu(
     let rules_open =
         p.ui.data(|data| data.get_temp::<bool>(rules_open_id).unwrap_or(false));
     let ids = ArenaId::ALL.map(|arena| egui::Id::new(("arena-card", arena as u8)));
+    // Match cards are contiguous, but the course IDs precede XL in the enum.
+    let current = ArenaId::ALL
+        .iter()
+        .position(|&arena| arena == m.settings.map)
+        .unwrap_or(0);
     let (mut selected, launch_key) = if rules_open {
-        (m.settings.map as usize, false)
+        (current, false)
     } else {
-        arena_keyboard(p.ui, &ids, m.settings.map as usize)
+        arena_keyboard(p.ui, &ids, current)
     };
-    let cards = ArenaId::ALL.map(|arena| {
-        let i = arena as usize;
-        let rect = p.rect(27., base + 146. + i as f32 * 83., 336., 70.);
+    const CARD_HEIGHT: f32 = 57.;
+    let card_y = |i: usize| base + 146. + i as f32 * (CARD_HEIGHT + 7.);
+    let cards: [_; ArenaId::ALL.len()] = std::array::from_fn(|i| {
+        let rect = p.rect(27., card_y(i), 336., CARD_HEIGHT);
         let sense = if rules_open {
             egui::Sense::hover()
         } else {
@@ -182,11 +188,12 @@ pub(super) fn arena_menu(
             "Banked stadium",
             "Canyon riverbed",
             "Savannah relay station",
+            "Extra-wide banked stadium",
         ])
         .enumerate()
         .filter(|_| !rules_open)
     {
-        let y = base + 146. + i as f32 * 83.;
+        let y = card_y(i);
         let hot = i == selected;
         let (rect, response) = &cards[i];
         response.widget_info(|| {
@@ -207,7 +214,7 @@ pub(super) fn arena_menu(
         p.ui.painter().rect_filled(*rect, 2., bg);
         if hot {
             p.ui.painter()
-                .rect_filled(p.rect(27., y, 5., 70.), 0., ORANGE);
+                .rect_filled(p.rect(27., y, 5., CARD_HEIGHT), 0., ORANGE);
         }
         if response.has_focus() {
             p.ui.painter().rect_stroke(
@@ -219,11 +226,11 @@ pub(super) fn arena_menu(
         }
         // The title over its subtitle, the two centred in the card.
         p.text_stack(
-            (y + 35., Some(70.)),
+            (y + CARD_HEIGHT * 0.5, Some(CARD_HEIGHT)),
             &[
                 (
                     41.,
-                    30.,
+                    26.,
                     arena.title(),
                     if hot { PAPER } else { INK },
                     true,
@@ -247,7 +254,7 @@ pub(super) fn arena_menu(
         p.text_in(
             (28., base + 402., 351.),
             16.,
-            crate::cup::LINES[selected],
+            arena_briefing(m.settings.map),
             INK,
             true,
         );
@@ -261,7 +268,7 @@ pub(super) fn arena_menu(
         (base + 550., base + 600.)
     };
     if m.page == Page::SkirmishSelect {
-        combat_basics(p, screen, m.settings, None);
+        combat_basics(p, screen, m.settings, None, false);
         rules_line(p, base + 426., false, m.settings);
         p.text(28., base + 482., 16., "Opponents", INK, true);
         widgets::slider_at(
@@ -708,22 +715,36 @@ pub(super) fn room_rules_label(
 }
 
 /// A hosted room's lobby before the countdown: the next match's arena as
-/// three chips, at `y` across `width`.
+/// four chips, at `y` across `width`.
 pub(super) fn lobby_arena(p: &mut Panel<'_>, y: f32, width: f32, settings: &mut Settings) {
     use peck_session::ArenaId;
     let scale = p.scale;
     let rect = p.rect(40., y, width, 30.);
     let mut row = p.ui.new_child(egui::UiBuilder::new().max_rect(rect));
-    let arenas = ArenaId::ALL.map(|arena| (arena, arena.title()));
-    widgets::choices(
-        &mut row,
-        scale,
-        None,
-        &mut settings.map,
-        &arenas,
-        |label| format!("Next arena, {label}"),
-        &widgets::ON_INK,
-    );
+    // Keep the row inside the 297-unit lobby column, with full spoken names.
+    let arenas = ArenaId::ALL.map(|arena| {
+        let label = match arena {
+            ArenaId::Coop => "Coop",
+            ArenaId::RedGorge => "Gorge",
+            ArenaId::CoopXl => "Coop XL",
+            _ => arena.title(),
+        };
+        (arena, label)
+    });
+    held_at_largest(|| {
+        widgets::choices(
+            &mut row,
+            scale,
+            None,
+            &mut settings.map,
+            &arenas,
+            |label| {
+                let (arena, _) = arenas.iter().find(|(_, text)| *text == label).unwrap();
+                format!("Next arena, {}", arena.title())
+            },
+            &widgets::ON_INK,
+        );
+    });
 }
 
 /// A hosted room's house rules, in its lobby: the mode, the twists, the

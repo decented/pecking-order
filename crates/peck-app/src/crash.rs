@@ -648,7 +648,8 @@ mod tests {
             .find(|text| text.contains("thread 'crash-test' panicked"))
             .expect("a crash-<time>.txt report");
         assert!(text.contains(env!("CARGO_PKG_VERSION")), "{text}");
-        assert!(text.contains("rules 60"), "{text}");
+        let rules = format!("rules {}", peck_session::VERSION);
+        assert!(text.contains(&rules), "{text}");
         assert!(text.contains("test crash with room code"), "{text}");
         assert!(text.contains("Page: Join · link: internet"), "{text}");
         let backtrace = text

@@ -302,7 +302,7 @@ pub(super) fn resolve(map: ArenaId, seats: &mut BTreeMap<u64, Seat>, objects: &m
     }
 }
 
-pub(super) fn predict(world: &ArenaView, rider: &mut Rider, others: &[Remote]) {
+pub(super) fn predict(world: &ArenaView, rider: &mut Rider, others: &[Remote], breakaway: bool) {
     let map = world.map;
     let mut a = Body::rider(rider);
     for other in others.iter().filter(|r| r.hp > 0) {
@@ -310,7 +310,16 @@ pub(super) fn predict(world: &ArenaView, rider: &mut Rider, others: &[Remote]) {
         if let Some((normal, overlap)) = a.contact(b)
             && !a.separated_by_wall(map, b)
         {
-            a.velocity -= normal * a.velocity.dot(normal).max(0.) * 0.5;
+            // The authority exchanges relative momentum. A moving leader
+            // should only absorb the speed at which we are catching up.
+            let away = if breakaway {
+                other
+                    .travel()
+                    .map_or(0., |(dir, speed)| dir.dot(normal).max(0.) * speed)
+            } else {
+                0.
+            };
+            a.velocity -= normal * (a.velocity.dot(normal) - away).max(0.) * 0.5;
             a.push(map, -normal, overlap * 0.5, false);
         }
     }

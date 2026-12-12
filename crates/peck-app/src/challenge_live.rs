@@ -1,5 +1,5 @@
-//! The week's challenges while riding: each time the kill log grows or the
-//! rider's speed crosses a whole metre per second, the match so far is
+//! When the kill log grows, eligible frags change or the rider's speed
+//! crosses a whole metre per second, the match so far is
 //! previewed ([`Progress::preview`], which saves nothing), and a challenge
 //! that moved queues a small chip ("Take Revenge twice · 1 / 2"), or on
 //! completion "… · Done · +125 XP". The chips show one at a time at the top
@@ -19,8 +19,9 @@ pub struct Chip {
 
 #[derive(Default)]
 pub struct LiveChallenges {
-    /// The kill log's length and the whole m/s last previewed at.
-    seen: Option<(usize, u32)>,
+    /// Log and standings can arrive separately. Only eligible frags matter
+    /// for the preview, so riding another metre doesn't trigger a refresh.
+    seen: Option<(usize, u32, u32)>,
     /// The challenges as last previewed.
     last: Option<[ChallengeView; ACTIVE]>,
     queue: VecDeque<Chip>,
@@ -42,7 +43,11 @@ impl LiveChallenges {
         records: usize,
         now: u64,
     ) -> Vec<Chip> {
-        let key = (records, summary.peak_speed.max(0.) as u32);
+        let key = (
+            records,
+            summary.new_frags(),
+            summary.peak_speed.max(0.) as u32,
+        );
         if self.seen == Some(key) {
             return Vec::new();
         }
@@ -148,6 +153,44 @@ mod tests {
             .expect("such a week")
     }
 
+    #[test]
+    fn a_live_distance_score_never_queues_a_frag_chip() {
+        use peck_session::{ClientView, Game, Rules, Twists};
+        let game = Game::new(
+            Rules {
+                bots: 2,
+                twists: Twists(Twists::NOBODY_DIES | Twists::FURTHEST_RUN),
+                ..Default::default()
+            },
+            5,
+        );
+        let mut view = ClientView::default();
+        view.latest = game.snapshot(1001);
+        view.scores.extend(game.scores().map(|row| (row.id, row)));
+        view.scores.get_mut(&1001).unwrap().frags = 3100;
+        let now = (0..600u64)
+            .map(|w| 1_700_000_000 + w * 604_800)
+            .find(|&t| {
+                selection(iso_week(t))
+                    .iter()
+                    .any(|&i| POOL[i].rule == Rule::Frags)
+            })
+            .unwrap();
+        let progress = Progress::default();
+        let mut live = LiveChallenges::default();
+        let summary = MatchSummary::from_view(&view, 0., None).unwrap().live();
+        assert!(live.observe(&progress, &summary, 0, now).is_empty());
+        view.kills.merge([rec(1, 1001, 1002, Weapon::Laser)]);
+        let summary = MatchSummary::from_view(&view, 0., None).unwrap().live();
+        let chips = live.observe(&progress, &summary, 1, now);
+        assert!(
+            chips
+                .iter()
+                .any(|chip| chip.text == "Frag 30 riders  ·  1 / 30")
+        );
+        assert_eq!(progress.xp, 0);
+    }
+
     /// Two Revenge medals in the kill log: the preview reads 2 / 2 and
     /// completes, and award() on the same summary agrees.
     #[test]
@@ -246,6 +289,11 @@ mod tests {
             .expect("such a week");
         let mut live = LiveChallenges::default();
         assert!(live.observe(&progress, &so_far(&[]), 0, now).is_empty());
+        // The event can precede the reliable score. The latter must refresh
+        // the preview even with the same log length and peak speed.
+        let mut early = so_far(&one);
+        early.frags = 0;
+        assert!(live.observe(&progress, &early, 1, now).is_empty());
         let chips = live.observe(&progress, &so_far(&one), 1, now);
         assert_eq!(chips.len(), 1, "{chips:?}");
         assert_eq!(chips[0].text, "Frag 30 riders  ·  1 / 30");

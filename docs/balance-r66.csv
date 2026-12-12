@@ -1,0 +1,17 @@
+rules,profile,skill,arena,laser,scoring_hits,laser_pct,jousts,joust_pct,egg_pickups,ammo_gains,carrying_pct,selected_pct
+66,standard,Club,Coop,316,500,63.2,54,10.8,126,126,17.3,6.7
+66,standard,Club,RedGorge,236,457,51.6,58,12.7,148,148,23.5,9.1
+66,standard,Club,Thornwatch,235,431,54.5,43,10.0,121,121,19.1,8.0
+66,standard,Club,CoopXl,257,471,54.6,82,17.4,152,152,19.4,7.6
+66,standard,Rookie,Coop,83,242,34.3,26,10.7,133,133,30.5,11.4
+66,standard,Rookie,RedGorge,66,212,31.1,17,8.0,120,120,31.2,11.0
+66,standard,Rookie,Thornwatch,80,228,35.1,20,8.8,126,126,31.1,10.1
+66,standard,Rookie,CoopXl,68,250,27.2,38,15.2,149,149,32.2,11.6
+66,standard,Pro,Coop,293,455,64.4,49,10.8,121,121,18.0,7.4
+66,standard,Pro,RedGorge,204,422,48.3,42,10.0,156,156,25.1,9.9
+66,standard,Pro,Thornwatch,277,444,62.4,46,10.4,129,129,20.5,8.7
+66,standard,Pro,CoopXl,250,444,56.3,72,16.2,145,145,21.4,8.8
+66,no-joust,Club,Coop,287,407,70.5,0,0.0,102,102,17.2,6.9
+66,no-joust,Club,RedGorge,215,387,55.6,0,0.0,131,131,24.2,8.6
+66,no-joust,Club,Thornwatch,300,448,67.0,0,0.0,119,119,15.6,6.4
+66,no-joust,Club,CoopXl,301,457,65.9,0,0.0,153,153,21.4,8.3

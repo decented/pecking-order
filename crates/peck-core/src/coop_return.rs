@@ -1,5 +1,5 @@
 //! Spring decks in the service apron behind the Coop's banked oval.
-use crate::{Rider, Vec3, arena};
+use crate::{ArenaId, Rider, Vec3};
 pub const HALF_WIDTH: f32 = 2.5;
 pub const HALF_DEPTH: f32 = 1.35;
 
@@ -29,16 +29,38 @@ pub const LIP: f32 = 61.6;
 pub const SPRING_IN: f32 = 8.;
 pub const SPRING_ALONG: f32 = 13.;
 
+pub(crate) fn has_oval(map: ArenaId) -> bool {
+    matches!(map, ArenaId::Coop | ArenaId::CoopXl)
+}
+
+/// Measure the oval and its ramps in the original Coop's coordinates.
+/// Deck footprints, rider speeds and collision sweeps stay in world metres.
+pub(crate) fn local(map: ArenaId, pos: Vec3) -> Vec3 {
+    if map == ArenaId::CoopXl {
+        pos / map.scale_xz(Vec3::ONE)
+    } else {
+        pos
+    }
+}
+
+pub fn decks_on(map: ArenaId) -> [Vec3; 8] {
+    DECKS.map(|deck| map.scale_xz(deck))
+}
+
 pub(crate) fn radial(pos: Vec3) -> Vec3 {
     Vec3::new(pos.x, 0., pos.z - pos.z.clamp(-43., 43.))
 }
 
 pub fn inward(deck: Vec3) -> Vec3 {
-    -radial(deck).normalize()
+    inward_on(ArenaId::Coop, deck)
 }
 
-fn nearest(pos: Vec3) -> Vec3 {
-    DECKS
+pub fn inward_on(map: ArenaId, deck: Vec3) -> Vec3 {
+    -map.scale_xz(radial(local(map, deck))).normalize()
+}
+
+fn nearest(map: ArenaId, pos: Vec3) -> Vec3 {
+    decks_on(map)
         .into_iter()
         .min_by(|a, b| {
             pos.distance_squared(*a)
@@ -48,12 +70,21 @@ fn nearest(pos: Vec3) -> Vec3 {
 }
 
 pub fn return_deck(pos: Vec3) -> Option<Vec3> {
-    (pos.y < 4.65 && radial(pos).length_squared() > LIP * LIP).then(|| nearest(pos))
+    return_deck_on(ArenaId::Coop, pos)
+}
+
+pub fn return_deck_on(map: ArenaId, pos: Vec3) -> Option<Vec3> {
+    (has_oval(map) && pos.y < 4.65 && radial(local(map, pos)).length_squared() > LIP * LIP)
+        .then(|| nearest(map, pos))
 }
 
 /// Allow for the distance a mounted rider will travel while reacting to the HUD.
 pub fn guided_return_deck(rider: &Rider) -> Option<Vec3> {
-    let deck = return_deck(rider.pos)?;
+    guided_return_deck_on(ArenaId::Coop, rider)
+}
+
+pub fn guided_return_deck_on(map: ArenaId, rider: &Rider) -> Option<Vec3> {
+    let deck = return_deck_on(map, rider.pos)?;
     let motion = rider.vel.with_y(0.);
     if rider.kit.foot_ticks != 0
         || motion.length_squared() < 36.
@@ -61,7 +92,10 @@ pub fn guided_return_deck(rider: &Rider) -> Option<Vec3> {
     {
         return Some(deck);
     }
-    Some(nearest(rider.pos + motion.clamp_length_max(20.) * 0.55))
+    Some(nearest(
+        map,
+        rider.pos + motion.clamp_length_max(20.) * 0.55,
+    ))
 }
 
 /// The oval's racing line sits about this far out from the end-bend centres.
@@ -70,21 +104,26 @@ const RACING_LINE: f32 = 50.;
 /// For the HUD only: a point back on the racing line when a mounted rider's
 /// heading will carry them over the oval's outer lip within the next 2.5 s.
 pub fn turn_in_point(rider: &Rider) -> Option<Vec3> {
+    turn_in_point_on(ArenaId::Coop, rider)
+}
+
+pub fn turn_in_point_on(map: ArenaId, rider: &Rider) -> Option<Vec3> {
     let motion = rider.vel.with_y(0.);
-    let out = radial(rider.pos);
-    if rider.kit.foot_ticks != 0
+    let out = radial(local(map, rider.pos));
+    if !has_oval(map)
+        || rider.kit.foot_ticks != 0
         || rider.pos.y > 6.5
-        || return_deck(rider.pos).is_some()
+        || return_deck_on(map, rider.pos).is_some()
         || motion.length_squared() < 36.
         || out.length_squared() < 45. * 45.
-        || out.dot(motion) <= 0.
+        || out.dot(local(map, motion)) <= 0.
     {
         return None;
     }
-    let ahead = (rider.pos + motion * 2.5).with_y(0.);
+    let ahead = local(map, rider.pos + motion * 2.5).with_y(0.);
     let reach = radial(ahead);
     (reach.length_squared() > LIP * LIP)
-        .then(|| ahead - reach.normalize() * (reach.length() - RACING_LINE))
+        .then(|| map.scale_xz(ahead - reach.normalize() * (reach.length() - RACING_LINE)))
 }
 
 /// A tight turn at riding speed can carry the rider in a circle around the pad.
@@ -100,13 +139,17 @@ pub fn ease_onto_deck(rider: &Rider, heading: Vec3, deck: Vec3) -> bool {
 
 /// Give the HUD a point on the apron when riding straight at the deck would hit the bank.
 pub fn approach_waypoint(pos: Vec3, deck: Vec3) -> Option<Vec3> {
+    approach_waypoint_on(ArenaId::Coop, pos, deck)
+}
+
+pub fn approach_waypoint_on(map: ArenaId, pos: Vec3, deck: Vec3) -> Option<Vec3> {
     let start = pos.with_y(0.3);
     let travel = deck.with_y(start.y) - start;
-    let (t, normal) = crate::ArenaId::Coop.trace(start, travel, crate::RADIUS, crate::HEIGHT)?;
+    let (t, normal) = map.trace(start, travel, crate::RADIUS, crate::HEIGHT)?;
     let turn = start + travel * t + normal * 3.;
     // Leave a rider's width between the turn and the perimeter rail.
-    let limit_x = arena::HALF_WIDTH - 1.1;
-    let limit_z = arena::HALF_LENGTH - 1.1;
+    let limit_x = map.half_width() - 1.1;
+    let limit_z = map.half_length() - 1.1;
     Some(Vec3::new(
         turn.x.clamp(-limit_x, limit_x),
         0.,
@@ -117,15 +160,19 @@ pub fn approach_waypoint(pos: Vec3, deck: Vec3) -> Option<Vec3> {
 /// When chasing a loose ostrich on the apron, walk around an intervening live
 /// spring. The jockey only needs to reach the saddle from one side.
 pub fn chase_waypoint(rider: &Rider, bird: Vec3) -> Option<Vec3> {
-    let deck = return_deck(rider.pos)?;
-    if rider.kit.foot_ticks == 0 || return_deck(bird).is_none() || rider.pos.y > 1. {
+    chase_waypoint_on(ArenaId::Coop, rider, bird)
+}
+
+pub fn chase_waypoint_on(map: ArenaId, rider: &Rider, bird: Vec3) -> Option<Vec3> {
+    let deck = return_deck_on(map, rider.pos)?;
+    if rider.kit.foot_ticks == 0 || return_deck_on(map, bird).is_none() || rider.pos.y > 1. {
         return None;
     }
     let from = rider.pos.with_y(0.);
     if from.distance_squared(deck) > 16. * 16. {
         return None;
     }
-    let forward = inward(deck);
+    let forward = inward_on(map, deck);
     let side = forward.cross(Vec3::Y);
     let bed_depth = half_depth(deck);
     let crosses = |a: Vec3, b: Vec3| {
@@ -149,7 +196,7 @@ pub fn chase_waypoint(rider: &Rider, bird: Vec3) -> Option<Vec3> {
     }
     let clear = |a: Vec3, b: Vec3| {
         !crosses(a, b)
-            && crate::ArenaId::Coop
+            && map
                 .trace(a + Vec3::Y * 0.12, b - a, crate::RADIUS, 1.5)
                 .is_none()
     };
@@ -204,22 +251,28 @@ fn foot_overlaps_deck(pos: Vec3, deck: Vec3, forward: Vec3, depth: f32) -> bool 
 
 /// `along_oval`: a mounted Breakaway bird from rules v60, which a spring
 /// throws onto the racing line running along the oval ([`SPRING_ALONG`]).
-pub(crate) fn move_rider(r: &mut Rider, takeoff: Option<Vec3>, schema: u8, along_oval: bool) {
+pub(crate) fn move_rider(
+    map: ArenaId,
+    r: &mut Rider,
+    takeoff: Option<Vec3>,
+    schema: u8,
+    along_oval: bool,
+) {
     // The service apron is playable. Crossing the actual safety net or falling
     // below the foundation instead returns the rider to the closest spring.
     if r.pos.y < -3.
-        || r.pos.x.abs() > arena::HALF_WIDTH + 0.12
-        || r.pos.z.abs() > arena::HALF_LENGTH + 0.12
+        || r.pos.x.abs() > map.half_width() + 0.12
+        || r.pos.z.abs() > map.half_length() + 0.12
     {
-        r.pos = nearest(r.pos) + Vec3::Y * 0.01;
+        r.pos = nearest(map, r.pos) + Vec3::Y * 0.01;
         r.vel = Vec3::ZERO;
         r.grounded = true;
     }
-    if r.pos.y > 6.5 || radial(r.pos).length_squared() < 60. * 60. {
+    if r.pos.y > 6.5 || radial(local(map, r.pos)).length_squared() < 60. * 60. {
         return;
     }
-    let deck = nearest(r.pos);
-    let forward = inward(deck);
+    let deck = nearest(map, r.pos);
+    let forward = inward_on(map, deck);
     let (side, along) = deck_offset(r.pos, deck, forward);
     let depth = if schema >= 29 {
         half_depth(deck)
@@ -261,7 +314,7 @@ pub(crate) fn move_rider(r: &mut Rider, takeoff: Option<Vec3>, schema: u8, along
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{ArenaId, Input, move_on};
+    use crate::{Input, move_on};
 
     #[test]
     fn turn_in_warns_before_an_unsteered_grid_start_leaves_the_oval() {
@@ -394,32 +447,35 @@ mod tests {
 
     #[test]
     fn each_deck_returns_mounted_and_dismounted_riders_without_input_or_lost_health() {
-        for deck in DECKS {
-            let forward = inward(deck);
-            let side = forward.cross(Vec3::Y);
-            for foot in [0, 240] {
-                for offset in [-2.35, 0., 2.35] {
-                    let mut rider = Rider::spawn(1, 0);
-                    rider.pos = deck + side * offset + Vec3::Y * 0.02;
-                    rider.vel = Vec3::ZERO;
-                    rider.hp = 13;
-                    rider.kit.foot_ticks = foot;
-                    let mut peak = 0.0f32;
-                    let mut landed = None;
-                    for tick in 1..=180 {
-                        move_on(ArenaId::Coop, &mut rider, Input::default(), false);
-                        peak = peak.max(rider.pos.y);
-                        if peak > 5. && rider.grounded && rider.vel.y <= 0.5 {
-                            landed = Some(tick);
-                            break;
+        for map in [ArenaId::Coop, ArenaId::CoopXl] {
+            for deck in decks_on(map) {
+                assert_eq!(return_deck_on(map, deck), Some(deck));
+                let forward = inward_on(map, deck);
+                let side = forward.cross(Vec3::Y);
+                for foot in [0, 240] {
+                    for offset in [-2.35, 0., 2.35] {
+                        let mut rider = Rider::spawn(1, 0);
+                        rider.pos = deck + side * offset + Vec3::Y * 0.02;
+                        rider.vel = Vec3::ZERO;
+                        rider.hp = 13;
+                        rider.kit.foot_ticks = foot;
+                        let mut peak = 0.0f32;
+                        let mut landed = None;
+                        for tick in 1..=180 {
+                            move_on(map, &mut rider, Input::default(), false);
+                            peak = peak.max(rider.pos.y);
+                            if peak > 5. && rider.grounded && rider.vel.y <= 0.5 {
+                                landed = Some(tick);
+                                break;
+                            }
                         }
+                        assert!(
+                            landed.is_some() && radial(local(map, rider.pos)).length() < 59.,
+                            "deck {deck}, foot {foot}, offset {offset}, end {}, peak {peak}, landed {landed:?}",
+                            rider.pos
+                        );
+                        assert_eq!(rider.hp, 13);
                     }
-                    assert!(
-                        landed.is_some() && radial(rider.pos).length() < 59.,
-                        "deck {deck}, foot {foot}, offset {offset}, end {}, peak {peak}, landed {landed:?}",
-                        rider.pos
-                    );
-                    assert_eq!(rider.hp, 13);
                 }
             }
         }
@@ -602,6 +658,29 @@ mod tests {
                 }
                 assert!(saw_spring && rider.vel.y > 15.);
             }
+        }
+    }
+
+    #[test]
+    fn xl_uses_the_outer_rail_and_warns_at_the_scaled_bends() {
+        let map = ArenaId::CoopXl;
+        for axis in [Vec3::X, Vec3::NEG_Z] {
+            let mut rider = Rider::spawn(1, 0);
+            let centre = if axis == Vec3::X { 0. } else { 43. };
+            let at = |radius| map.scale_xz(axis * (centre + radius));
+            rider.pos = at(56.);
+            rider.vel = axis * 12.;
+            assert!(return_deck_on(map, rider.pos).is_none());
+            let turn = turn_in_point_on(map, &rider).unwrap();
+            assert!(turn.distance(at(RACING_LINE)) < 0.001);
+            let inside = rider.pos;
+            move_rider(map, &mut rider, None, crate::VERSION, false);
+            assert_eq!(rider.pos, inside);
+            rider.pos = at(69.);
+            let deck = return_deck_on(map, rider.pos).unwrap();
+            move_rider(map, &mut rider, None, crate::VERSION, false);
+            assert_eq!(rider.pos, deck + Vec3::Y * 0.01);
+            assert!(rider.vel.y > 15.);
         }
     }
 

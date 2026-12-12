@@ -5,8 +5,76 @@ use std::collections::VecDeque;
 const RAW: u8 = 0;
 const COMPRESSED: u8 = 1;
 const WITH_REFERENCE: u8 = 2;
+// Live peers negotiate the same rules version before receiving snapshots.
+// Rules 66 adds a bitmap followed by changed bytes in ascending order.
+// Send it only against a confirmed basis, on the same frames that would
+// already depend on that basis. Recordings store the unmodified game data.
+const SPARSE_REFERENCE: u8 = 3;
 const MAX_REFERENCE_AGE: u32 = 32;
 pub(crate) const MAX_PAYLOAD: usize = 1023;
+const MAX_SPARSE_BODY: usize = 2 + MAX_PAYLOAD.div_ceil(8) + MAX_PAYLOAD;
+
+fn encode_sparse<'a>(
+    bytes: &[u8],
+    reference: &[u8],
+    out: &'a mut [u8; MAX_SPARSE_BODY],
+) -> Option<&'a [u8]> {
+    if bytes.len() > MAX_PAYLOAD {
+        return None;
+    }
+    let mask_end = 2 + bytes.len().div_ceil(8);
+    out[..2].copy_from_slice(&(bytes.len() as u16).to_le_bytes());
+    out[2..mask_end].fill(0);
+    let mut written = mask_end;
+    for (group, chunk) in bytes.chunks(8).enumerate() {
+        let offset = group * 8;
+        let base = reference.get(offset..offset + chunk.len());
+        let mut mask = 0;
+        if let Some(base) = base {
+            if chunk == base {
+                continue;
+            }
+            for (i, (&byte, &old)) in chunk.iter().zip(base).enumerate() {
+                if byte != old {
+                    mask |= 1 << i;
+                    out[written] = byte;
+                    written += 1;
+                }
+            }
+        } else {
+            for (i, &byte) in chunk.iter().enumerate() {
+                if byte != reference.get(offset + i).copied().unwrap_or(0) {
+                    mask |= 1 << i;
+                    out[written] = byte;
+                    written += 1;
+                }
+            }
+        }
+        out[group + 2] = mask;
+    }
+    Some(&out[..written])
+}
+
+fn decode_sparse(data: &[u8], reference: &[u8], out: &mut [u8; MAX_PAYLOAD]) -> Option<usize> {
+    let (length, data) = data.split_at_checked(2)?;
+    let length = u16::from_le_bytes(length.try_into().ok()?) as usize;
+    let out = out.get_mut(..length)?;
+    let (masks, mut values) = data.split_at_checked(length.div_ceil(8))?;
+    let common = length.min(reference.len());
+    out[..common].copy_from_slice(&reference[..common]);
+    out[common..].fill(0);
+    for (group, &mask) in masks.iter().enumerate() {
+        let mut mask = mask;
+        while mask != 0 {
+            let bit = mask.trailing_zeros() as usize;
+            let (value, tail) = values.split_first()?;
+            *out.get_mut(group * 8 + bit)? = *value;
+            values = tail;
+            mask &= mask - 1;
+        }
+    }
+    values.is_empty().then_some(length)
+}
 
 #[derive(Default)]
 pub(crate) struct History {
@@ -45,10 +113,15 @@ impl History {
         let size = match tag {
             RAW => return Some(body),
             COMPRESSED => block::decompress_into(body, buffer).ok()?,
-            WITH_REFERENCE => {
+            WITH_REFERENCE | SPARSE_REFERENCE => {
                 let (prefix, compressed) = body.split_at_checked(size_of::<u32>())?;
                 let tick = u32::from_le_bytes(prefix.try_into().ok()?);
-                block::decompress_into_with_dict(compressed, buffer, self.get(tick)?).ok()?
+                let reference = self.get(tick)?;
+                if tag == SPARSE_REFERENCE {
+                    decode_sparse(compressed, reference, buffer)?
+                } else {
+                    block::decompress_into_with_dict(compressed, buffer, reference).ok()?
+                }
             }
             _ => return None,
         };
@@ -73,10 +146,20 @@ impl Encoder {
         if let Some((ack, reference)) = baseline {
             let compressed = block::compress_with_dict(&snapshot, reference);
             if size_of::<u32>() + compressed.len() < standalone.len().min(snapshot.len()) {
-                let mut packet = Vec::with_capacity(1 + size_of::<u32>() + compressed.len());
-                packet.push(WITH_REFERENCE);
+                // Keep the same independent frames as the existing encoder.
+                let mut scratch = [0; MAX_SPARSE_BODY];
+                let (tag, body) = if 2 + snapshot.len().div_ceil(8) < compressed.len()
+                    && let Some(sparse) = encode_sparse(&snapshot, reference, &mut scratch)
+                    && sparse.len() < compressed.len()
+                {
+                    (SPARSE_REFERENCE, sparse)
+                } else {
+                    (WITH_REFERENCE, compressed.as_slice())
+                };
+                let mut packet = Vec::with_capacity(1 + size_of::<u32>() + body.len());
+                packet.push(tag);
                 packet.extend_from_slice(&ack.to_le_bytes());
-                packet.extend_from_slice(&compressed);
+                packet.extend_from_slice(body);
                 self.history.remember(tick, snapshot);
                 return packet;
             }
@@ -98,6 +181,129 @@ impl Encoder {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sparse_reference_only_wins_on_size_and_handles_new_lengths() {
+        let mut encoder = Encoder::default();
+        let mut receiver = History::default();
+        let mut state = 0x71b3_c29fu32;
+        let reference: Vec<u8> = (0..MAX_PAYLOAD - 4)
+            .map(|_| {
+                state ^= state << 13;
+                state ^= state >> 17;
+                state ^= state << 5;
+                state as u8
+            })
+            .collect();
+        let first = encoder.packet(1, None, reference.clone());
+        assert_ne!(first[0], SPARSE_REFERENCE);
+        receiver.remember(1, reference.clone());
+
+        let mut buffer = [0; MAX_PAYLOAD];
+        for (tick, len) in [(5, MAX_PAYLOAD), (7, MAX_PAYLOAD - 10)] {
+            let mut snapshot = reference.clone();
+            snapshot.resize(len, 0);
+            for (i, byte) in snapshot.iter_mut().enumerate().step_by(3) {
+                if i % 64 < 48 {
+                    *byte ^= 0x5a;
+                }
+            }
+            let packet = encoder.packet(tick, Some(1), snapshot.clone());
+            let lz4 = block::compress_with_dict(&snapshot, &reference);
+            assert_eq!(packet[0], SPARSE_REFERENCE);
+            assert!(packet.len() < 1 + size_of::<u32>() + lz4.len());
+            assert!(packet.len() <= MAX_PAYLOAD + 1);
+            assert_eq!(
+                receiver.expand(&packet, &mut buffer),
+                Some(snapshot.as_slice())
+            );
+            assert!(History::default().expand(&packet, &mut buffer).is_none());
+            assert!(
+                receiver
+                    .expand(&packet[..packet.len() - 1], &mut buffer)
+                    .is_none()
+            );
+        }
+
+        for (tick, ack) in [(33, Some(33)), (34, Some(1)), (70, Some(7))] {
+            let packet = encoder.packet(tick, ack, reference.clone());
+            assert!(matches!(packet[0], RAW | COMPRESSED));
+            assert_eq!(
+                receiver.expand(&packet, &mut buffer),
+                Some(reference.as_slice())
+            );
+        }
+    }
+
+    #[test]
+    fn sparse_reference_rejects_bad_lengths_masks_and_literals() {
+        let mut out = [0; MAX_PAYLOAD];
+        for body in [
+            &[0, 4][..],      // Too large.
+            &[9, 0, 0],       // Missing mask byte.
+            &[1, 0, 0b10, 8], // Bit outside the last group.
+            &[1, 0, 1],       // Missing literal.
+            &[1, 0, 0, 8],    // Unexpected literal.
+        ] {
+            assert!(decode_sparse(body, &[5], &mut out).is_none());
+        }
+        assert_eq!(decode_sparse(&[9, 0, 0, 0], &[7], &mut out), Some(9));
+        assert_eq!(&out[..9], &[7, 0, 0, 0, 0, 0, 0, 0, 0]);
+    }
+
+    #[test]
+    fn full_field_snapshots_fit_the_payload_and_datagram_budgets() -> crate::Result<()> {
+        use peck_core::{
+            Game, Rules, Twists,
+            authority::{Authority, Command, Delivery, Event, Player, PlayerId, Time},
+            encode,
+        };
+
+        let rules = Rules {
+            seats: 48,
+            twists: Twists::STANDARD,
+            ..Rules::default()
+        };
+        let mut game = Game::new(rules, 42);
+        let time = Time::at_tick(1, HZ)?;
+        for id in 1..=u64::from(rules.seats) {
+            game.on_event(
+                time,
+                Event::Joined(Player {
+                    id: PlayerId(id),
+                    identity: None,
+                    metadata: vec![],
+                }),
+            )?;
+        }
+
+        let commands = game.tick(time)?;
+        assert!(encode(&game.broadcast_frame(1).unwrap()).len() > MAX_PAYLOAD);
+        let mut snapshots = 0;
+        for command in commands {
+            if let Command::Send {
+                bytes,
+                delivery: Delivery::Lossy,
+                ..
+            } = command
+            {
+                assert!(bytes.len() <= MAX_PAYLOAD);
+                let packet = Encoder::default().packet(1, None, bytes.clone());
+                assert!(packet.len() <= 1024);
+                let mut buffer = [0; MAX_PAYLOAD];
+                assert_eq!(
+                    History::default().expand(&packet, &mut buffer),
+                    Some(bytes.as_slice())
+                );
+                let mut client = crate::ClientView::default();
+                client.receive_wire(&packet);
+                assert_eq!(client.latest.unwrap().tick, 1);
+                snapshots += 1;
+            }
+        }
+        assert_eq!(snapshots, rules.seats);
+        Ok(())
+    }
 
     #[test]
     fn a_missing_packet_does_not_become_a_reference_and_stale_acknowledgements_recover() {

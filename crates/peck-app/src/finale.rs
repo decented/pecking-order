@@ -904,7 +904,7 @@ pub struct Finale {
     reduced: bool,
     changed: bool,
     queued_skip: bool,
-    sites: [Option<Site>; 5],
+    sites: [Option<Site>; ArenaId::CoopXl as usize + 1],
     lounge: Option<Snapshot>,
 }
 
@@ -1653,8 +1653,9 @@ mod tests {
 
     #[test]
     fn every_arena_has_a_flat_open_podium_with_the_riders_on_the_ground() {
+        let mut finale = Finale::default();
         for map in ArenaId::ALL {
-            let site = Site::find(map);
+            let site = finale.site(map);
             let mut demo = Exhibition::new();
             demo.step().unwrap();
             let mut base = demo.frame().unwrap();

@@ -637,7 +637,7 @@ fn overlapping_drops_choose_the_closest_weapon_the_rider_can_collect() {
 
 #[test]
 fn holding_use_on_approach_swaps_once_until_released() {
-    for schema in [14, VERSION] {
+    for schema in [14, 62] {
         let mut game = duel();
         game.schema = schema;
         let rider = game.seats.get_mut(&1).unwrap();
@@ -733,6 +733,9 @@ fn every_grid_start_has_room_for_a_rolling_rider() {
     for map in ArenaId::ALL {
         for id in 1..=16 {
             let r = Rider::spawn_for(map, id, 0);
+            if map == ArenaId::CoopXl {
+                assert_eq!(r.pos, map.scale_xz(Rider::spawn(id, 0).pos));
+            }
             assert!((r.speed() - 8.).abs() < 0.001);
             let dir = Input {
                 yaw: r.yaw,
@@ -1440,7 +1443,7 @@ fn a_shot_at_a_loose_bird_beside_a_rail_starts_a_chase() {
             let mut game = duel();
             game.rules.map = map;
             step(&mut game);
-            let start = Vec3::new(x, 0.006, z);
+            let start = map.scale_xz(Vec3::new(x, 0.006, z));
             game.field
                 .add(weapons::object(ObjectKind::Bird, 2, start, Vec3::ZERO, 0));
             game.shoot(weapons::Shot {
@@ -1460,7 +1463,7 @@ fn a_shot_at_a_loose_bird_beside_a_rail_starts_a_chase() {
             let end = game.field.objects.last().unwrap().pos;
             let ran = (end - start).with_y(0.).length();
             assert!(ran > 4.5, "{map:?} from {start:?} ran {ran:.3} m");
-            assert!(end.x.abs() < 68. && end.z.abs() < 109.);
+            assert!(end.x.abs() < map.half_width() && end.z.abs() < map.half_length());
         }
     }
 }
@@ -1848,6 +1851,7 @@ fn from_v39_a_direct_egg_unseats_and_a_frag_drops_every_loaded_slot() {
                 weapon: Weapon::Seed,
                 ammo: 5,
             },
+            Slot::default(),
         ];
         seat.r.kit.selected = 1;
         g.field.objects.clear();
@@ -1951,4 +1955,50 @@ fn an_egg_flies_through_a_shielded_rider_without_bursting() {
     // A direct egg on the rival behind: from v39 it always unseats.
     let behind = g.rider(3).unwrap();
     assert_eq!((behind.hp, behind.kit.foot_ticks > 0), (1, true));
+}
+
+#[test]
+fn rules_63_standard_collects_all_three_pads_and_cycles_the_full_kit() {
+    for map in [ArenaId::Coop, ArenaId::RedGorge, ArenaId::Thornwatch] {
+        let mut game = duel();
+        game.schema = INVENTORY_VERSION;
+        game.rules.map = map;
+        game.rules.twists = Twists::STANDARD;
+        game.twists = Some(Twists::STANDARD);
+        game.started = Some(0);
+        game.tick_no = 1000;
+        game.run_breakaway();
+        for item in [Item::Seed, Item::Egg, Item::Zap] {
+            let (_, pos) = map.pads().iter().find(|(kind, _)| *kind == item).unwrap();
+            put(&mut game, 1, *pos);
+            game.interact(&[]);
+            assert_eq!(
+                game.rider(1).unwrap().kit.handheld(),
+                item.weapon().unwrap()
+            );
+        }
+        let mut kit = game.snapshot(1).unwrap().own.kit;
+        assert_eq!(kit.selected, 3);
+        assert_eq!(decode::<Loadout>(&encode(&kit), 128), Some(kit));
+        for expected in [Weapon::Laser, Weapon::Seed, Weapon::Egg, Weapon::Zap] {
+            kit.choose(0, true);
+            assert_eq!(kit.handheld(), expected);
+        }
+        kit.choose(1, false);
+        kit.choose(4, false);
+        assert_eq!(kit.handheld(), Weapon::Zap);
+        kit.slots[2].ammo = 1;
+        let top_up = Slot {
+            weapon: Weapon::Zap,
+            ammo: 4,
+        };
+        assert_eq!(kit.collect(top_up, false), Some(Slot::default()));
+        assert_eq!(kit.slots[2], top_up);
+        assert_eq!(kit.collect(top_up, false), None);
+        let mut legacy = kit;
+        legacy.slots[2] = Slot::default();
+        let old_slots = [legacy.slots[0], legacy.slots[1]];
+        assert!(encode(&legacy).starts_with(&encode(&old_slots)));
+        assert_eq!(encode(&legacy).len(), encode(&kit).len());
+    }
 }

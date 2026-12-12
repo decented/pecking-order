@@ -6,6 +6,7 @@
 //! simulation wrote it, so it replays the same with or without one. A
 //! recording made before cards existed gets one the first time the library
 //! lists it, worked out by replaying it to the end.
+use crate::progression::{MatchSummary, ScoreUnit};
 use crate::viewer::ReplayKind;
 use serde::{Deserialize, Serialize};
 use std::{
@@ -29,6 +30,14 @@ pub struct ReplayResult {
     pub won: bool,
     /// Team Frag: `won` is the side's result, and the place isn't shown.
     pub team: bool,
+    /// Older sidecars only recorded a rider's personal tie in `tied`.
+    #[serde(default)]
+    pub team_draw: bool,
+    /// Older sidecars stored the scoreboard value in `frags` alone.
+    #[serde(default)]
+    pub score: Option<u32>,
+    #[serde(default)]
+    pub unit: ScoreUnit,
     pub frags: u32,
     /// Medals earned, counting repeats.
     pub medals: u32,
@@ -60,15 +69,24 @@ impl ReplayMeta {
         };
         let mut parts = Vec::new();
         if r.team {
-            parts.push(if r.won { "Won" } else { "Lost" }.to_owned());
+            let outcome = if r.team_draw {
+                "Draw"
+            } else if r.won {
+                "Won"
+            } else {
+                "Lost"
+            };
+            parts.push(outcome.to_owned());
         } else if r.field > 1 {
             let tie = if r.tied { "=" } else { "" };
             parts.push(format!("{tie}{} of {}", ordinal(r.place), r.field));
         }
-        parts.push(match r.frags {
-            1 => "1 frag".to_owned(),
-            n => format!("{n} frags"),
-        });
+        let score = r.score.unwrap_or(r.frags);
+        let unit = match r.unit {
+            ScoreUnit::Metres => "m",
+            other => other.label(score == 1),
+        };
+        parts.push(format!("{score} {unit}"));
         match r.medals {
             0 => {}
             1 => parts.push("1 medal".into()),
@@ -99,7 +117,25 @@ pub fn sidecar(recording: &Path) -> PathBuf {
 
 pub fn read_meta(recording: &Path) -> Option<ReplayMeta> {
     let bytes = fs::read(sidecar(recording)).ok()?;
-    serde_json::from_slice(&bytes).ok()
+    let mut meta: ReplayMeta = serde_json::from_slice(&bytes).ok()?;
+    // A legacy House rules card doesn't identify the twist. Consult the
+    // recording header only, never guess from the size of the score.
+    if let Some(result) = &mut meta.result
+        && result.score.is_none()
+        && matches!(
+            meta.mode.as_deref(),
+            Some("House rules" | "Team Frag") | None
+        )
+        && let Ok(track) = peck_session::Playback::open(recording)
+    {
+        result.unit = ScoreUnit::for_twists(track.game.twists());
+        result.score = Some(result.frags);
+        if result.unit == ScoreUnit::Metres {
+            // This card never recorded a separate elimination count.
+            result.frags = 0;
+        }
+    }
+    Some(meta)
 }
 
 /// Write `meta` beside `recording`, whole or not at all.
@@ -131,16 +167,39 @@ pub fn unix_now() -> u64 {
         .map_or(0, |d| d.as_secs())
 }
 
-/// Remove a recording and its card: the player's confirmed Delete, or the
-/// trim. Only `.peck` files.
+/// Remove a recording after the player's confirmed Delete. Card failures
+/// are reported separately so callers can remove the deleted replay from view.
 pub fn delete_recording(recording: &Path) -> std::io::Result<()> {
+    let (_, card) = delete_recording_parts(recording, &mut |path| fs::remove_file(path))?;
+    report_card_error(&sidecar(recording), card);
+    Ok(())
+}
+
+/// The outer result covers the recording, the inner one its card.
+/// The flag records whether this call removed the recording.
+fn delete_recording_parts(
+    recording: &Path,
+    remove: &mut impl FnMut(&Path) -> std::io::Result<()>,
+) -> std::io::Result<(bool, std::io::Result<()>)> {
     if recording.extension().is_none_or(|ext| ext != "peck") {
         return Err(std::io::Error::other("not a recording"));
     }
-    fs::remove_file(recording)?;
-    match fs::remove_file(sidecar(recording)) {
-        Err(error) if error.kind() != std::io::ErrorKind::NotFound => Err(error),
-        _ => Ok(()),
+    let removed = match remove(recording) {
+        Ok(()) => true,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
+        Err(error) => return Err(error),
+    };
+    Ok((removed, remove(&sidecar(recording))))
+}
+
+fn report_card_error(card: &Path, outcome: std::io::Result<()>) {
+    if let Err(error) = outcome
+        && error.kind() != std::io::ErrorKind::NotFound
+    {
+        crate::diag!(
+            "replays: could not remove orphan card {}: {error}",
+            card.display()
+        );
     }
 }
 
@@ -193,7 +252,15 @@ pub fn remove_unreadable(folder: &Path, unreadable: &Unreadable) -> usize {
         .paths
         .iter()
         .filter(|path| path.parent() == Some(folder) && !readable(path))
-        .filter(|path| delete_recording(path).is_ok())
+        .filter(|path| {
+            let Ok((removed, card)) =
+                delete_recording_parts(path, &mut |path| fs::remove_file(path))
+            else {
+                return false;
+            };
+            report_card_error(&sidecar(path), card);
+            removed
+        })
         .count()
 }
 
@@ -271,6 +338,18 @@ pub fn trim(folder: &Path, keep: &[&str]) -> usize {
 }
 
 pub fn trim_to(folder: &Path, keep: &[&str], max_files: usize, max_bytes: u64) -> usize {
+    trim_with(folder, keep, max_files, max_bytes, |path| {
+        fs::remove_file(path)
+    })
+}
+
+fn trim_with(
+    folder: &Path,
+    keep: &[&str],
+    max_files: usize,
+    max_bytes: u64,
+    mut remove: impl FnMut(&Path) -> std::io::Result<()>,
+) -> usize {
     let Ok(entries) = fs::read_dir(folder) else {
         return 0;
     };
@@ -278,11 +357,26 @@ pub fn trim_to(folder: &Path, keep: &[&str], max_files: usize, max_bytes: u64) -
         .flatten()
         .filter_map(|entry| {
             let path = entry.path();
+            let file_name = entry.file_name();
+            let name = file_name.to_str()?;
+            // Retry orphan cards from earlier deletions, even within the limits.
+            if let Some(recording_name) =
+                name.strip_suffix(".json").filter(|n| n.ends_with(".peck"))
+            {
+                let recording = folder.join(recording_name);
+                if !keep.contains(&recording_name)
+                    && fs::symlink_metadata(&recording)
+                        .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound)
+                    && read_meta(&recording).is_some_and(|card| !card.derived && !card.starred)
+                {
+                    report_card_error(&path, remove(&path));
+                }
+                return None;
+            }
             if path.extension().is_none_or(|ext| ext != "peck") {
                 return None;
             }
             let meta = entry.metadata().ok().filter(fs::Metadata::is_file)?;
-            let name = path.file_name()?.to_str()?;
             // Older recordings stay out of the trim altogether.
             let card = read_meta(&path).filter(|m| !m.derived)?;
             let starred = keep.contains(&name) || card.starred;
@@ -303,10 +397,14 @@ pub fn trim_to(folder: &Path, keep: &[&str], max_files: usize, max_bytes: u64) -
         if count <= max_files && bytes <= max_bytes {
             break;
         }
-        if delete_recording(&h.path).is_ok() {
-            count -= 1;
-            bytes = bytes.saturating_sub(h.bytes);
-            removed += 1;
+        match delete_recording_parts(&h.path, &mut remove) {
+            Ok((deleted, card)) => {
+                count -= 1;
+                bytes = bytes.saturating_sub(h.bytes);
+                removed += usize::from(deleted);
+                report_card_error(&sidecar(&h.path), card);
+            }
+            Err(error) => crate::diag!("replays: could not trim {}: {error}", h.path.display()),
         }
     }
     removed
@@ -339,6 +437,7 @@ pub fn derive_meta(recording: &Path, keep_going: impl Fn() -> bool) -> Option<Re
         return Some(meta);
     }
     let mut log = peck_session::KillLog::default();
+    log.merge(track.game.kill_records().copied());
     let mut tick = 0u32;
     while track.advance().unwrap_or(false) {
         log.merge(track.game.kill_records().copied());
@@ -351,28 +450,37 @@ pub fn derive_meta(recording: &Path, keep_going: impl Fn() -> bool) -> Option<Re
     if track.game.outcome().is_none() {
         return Some(meta);
     }
-    let scores: Vec<_> = track.game.scores().collect();
-    let summary = crate::progression::MatchSummary::new(rules.map, me, &scores, log.records(), 0.)?;
-    meta.result = Some(ReplayResult::from_summary(
-        &summary,
-        rules.mode == peck_session::Mode::Cake,
-    ));
+    let summary = MatchSummary::from_game(&track.game, me, log.records(), 0.)?;
+    meta.result = Some(ReplayResult::from_standings(&summary, track.game.scores()));
     Some(meta)
 }
 
 impl ReplayResult {
-    /// From the match's summary. King of the Cake places by cake points,
-    /// which the summary's caller sets.
-    pub fn from_summary(summary: &crate::progression::MatchSummary, cake_unplaced: bool) -> Self {
+    pub fn from_summary(summary: &MatchSummary) -> Self {
         Self {
-            place: if cake_unplaced { 0 } else { summary.place },
-            field: if cake_unplaced { 0 } else { summary.field },
+            place: summary.place,
+            field: summary.field,
             tied: summary.tied,
             won: summary.won,
             team: summary.team_match,
+            team_draw: false,
+            score: Some(summary.score),
+            unit: summary.unit,
             frags: summary.frags,
             medals: summary.medals.iter().map(|(_, n)| n).sum(),
         }
+    }
+
+    pub fn from_standings(
+        summary: &MatchSummary,
+        scores: impl IntoIterator<Item = peck_session::ScoreEntry>,
+    ) -> Self {
+        let mut result = Self::from_summary(summary);
+        if result.team && !result.won {
+            let (mint, copper) = peck_session::team_totals(scores);
+            result.team_draw = mint == copper;
+        }
+        result
     }
 }
 
@@ -510,6 +618,74 @@ mod tests {
         );
         assert!(!records.join("match-3.peck").exists());
         assert!(records.join("match-4.peck").exists());
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn trim_counts_deleted_recordings_with_orphan_cards_and_retries_only_the_card() {
+        for (tag, max_files, max_bytes) in [("count", 2, u64::MAX), ("bytes", usize::MAX, 12)] {
+            let dir = folder(tag);
+            let records = dir.join("records");
+            let starred = records.join("starred.peck");
+            let oldest = records.join("oldest.peck");
+            let next = records.join("next.peck");
+            for (i, path) in [&starred, &oldest, &next].into_iter().enumerate() {
+                fs::write(path, b"replay").unwrap();
+                write_meta(
+                    path,
+                    &ReplayMeta {
+                        starred: i == 0,
+                        ..Default::default()
+                    },
+                )
+                .unwrap();
+                aged(path, 100 + i as u64);
+            }
+            let orphan = sidecar(&oldest);
+            let removed = trim_with(&records, &[], max_files, max_bytes, |path| {
+                if path == orphan {
+                    return Err(std::io::ErrorKind::PermissionDenied.into());
+                }
+                fs::remove_file(path)
+            });
+            assert_eq!(removed, 1);
+            assert!(!oldest.exists());
+            assert!(orphan.exists());
+            assert!(starred.exists() && sidecar(&starred).exists());
+            assert!(next.exists() && sidecar(&next).exists());
+
+            let mut retried = Vec::new();
+            let removed = trim_with(&records, &[], max_files, max_bytes, |path| {
+                retried.push(path.to_path_buf());
+                fs::remove_file(path)
+            });
+            assert_eq!(removed, 0);
+            assert_eq!(retried.as_slice(), std::slice::from_ref(&orphan));
+            assert!(!orphan.exists());
+            fs::remove_dir_all(dir).unwrap();
+        }
+    }
+
+    #[test]
+    fn trim_leaves_the_card_when_the_recording_cannot_be_deleted() {
+        let dir = folder("failed-recording");
+        let records = dir.join("records");
+        let first = records.join("first.peck");
+        let next = records.join("next.peck");
+        for (i, path) in [&first, &next].into_iter().enumerate() {
+            fs::write(path, b"replay").unwrap();
+            write_meta(path, &ReplayMeta::default()).unwrap();
+            aged(path, 100 + i as u64);
+        }
+        let removed = trim_with(&records, &[], 1, u64::MAX, |path| {
+            if path == first {
+                return Err(std::io::ErrorKind::PermissionDenied.into());
+            }
+            fs::remove_file(path)
+        });
+        assert_eq!(removed, 1);
+        assert!(first.exists() && sidecar(&first).exists());
+        assert!(!next.exists() && !sidecar(&next).exists());
         fs::remove_dir_all(dir).unwrap();
     }
 
@@ -669,6 +845,157 @@ mod tests {
             delete_recording(&sidecar(&path)).is_err(),
             "only recordings"
         );
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn team_cards_distinguish_a_side_draw_from_a_personal_tie() {
+        use peck_session::{ArenaId, ScoreEntry, Twists};
+        let dir = folder("team-draw");
+        let path = dir.join("records").join("match-1.peck");
+        let mut scores = [
+            ScoreEntry {
+                id: 1,
+                frags: 2,
+                team: 1,
+                rider: 0,
+            },
+            ScoreEntry {
+                id: 2,
+                frags: 1,
+                team: 1,
+                rider: 0,
+            },
+            ScoreEntry {
+                id: 3,
+                frags: 3,
+                team: 2,
+                rider: 0,
+            },
+            ScoreEntry {
+                id: 4,
+                frags: 0,
+                team: 2,
+                rider: 0,
+            },
+        ];
+        for (other_score, expected) in [(0, "Draw"), (2, "Lost")] {
+            scores[3].frags = other_score;
+            let summary = MatchSummary::from_standings(
+                ArenaId::Coop,
+                1,
+                &scores,
+                &[],
+                0.,
+                Twists::STANDARD,
+                None,
+            )
+            .unwrap();
+            let meta = ReplayMeta {
+                result: Some(ReplayResult::from_standings(&summary, scores)),
+                ..Default::default()
+            };
+            write_meta(&path, &meta).unwrap();
+            assert_eq!(
+                read_meta(&path).unwrap().result_line(),
+                format!("{expected}  ·  2 frags")
+            );
+        }
+        fs::write(
+            sidecar(&path),
+            br#"{"result":{"place":2,"field":4,"tied":true,"won":false,"team":true,"frags":2,"medals":0}}"#,
+        )
+        .unwrap();
+        assert_eq!(read_meta(&path).unwrap().result_line(), "Lost  ·  2 frags");
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn legacy_house_cards_use_the_recorded_rules_and_preserve_keep() {
+        use peck_session::Twists;
+        let dir = folder("legacy-units");
+        for (name, twists, label) in [
+            ("classic.peck", Twists(0), "3100 frags"),
+            (
+                "throws.peck",
+                Twists(Twists::NOBODY_DIES),
+                "3100 knock-offs",
+            ),
+            (
+                "run.peck",
+                Twists(Twists::NOBODY_DIES | Twists::FURTHEST_RUN),
+                "3100 m",
+            ),
+        ] {
+            let path = record(
+                &dir,
+                name,
+                Rules {
+                    twists,
+                    ..Default::default()
+                },
+                1,
+            );
+            fs::write(
+                sidecar(&path),
+                br#"{"mode":"House rules","starred":true,"result":{"place":1,"field":8,
+                    "tied":false,"won":true,"team":false,"frags":3100,"medals":0}}"#,
+            )
+            .unwrap();
+            let card = read_meta(&path).unwrap();
+            assert!(card.starred);
+            assert_eq!(card.result_line(), format!("1st of 8  ·  {label}"));
+            write_meta(&path, &card).unwrap();
+            assert_eq!(read_meta(&path), Some(card));
+        }
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn derived_distance_result_matches_the_recorded_finish() {
+        use peck_session::{ClientView, Input, KillLog, Twists};
+        let dir = folder("derive-distance");
+        let rules = Rules {
+            bots: 2,
+            seats: 3,
+            twists: Twists(Twists::NOBODY_DIES | Twists::FURTHEST_RUN),
+            ..Default::default()
+        };
+        let mut runner = Runner::new(&dir, rules, 5).unwrap();
+        runner.events.push(Action::Join(1));
+        let mut client = ClientView::default();
+        let mut log = KillLog::default();
+        while runner.game.outcome().is_none() && runner.game.tick_no < 60 * 60 * 15 {
+            if runner.game.tick_no < 120 {
+                let bytes = client.packet(Input {
+                    forward: 127,
+                    ..Default::default()
+                });
+                runner.events.push(Action::Input(1, bytes));
+            }
+            runner.step().unwrap();
+            log.merge(runner.game.kill_records().copied());
+        }
+        runner.flush().unwrap();
+        assert!(runner.game.outcome().is_some());
+        let score = runner.game.rider(1).unwrap().score as u32;
+        let knocks = log
+            .records()
+            .iter()
+            .filter(|r| r.is_frag() && r.killer == 1 && r.victim != 1)
+            .count();
+        let path = runner.path.clone();
+        drop(runner);
+        let card = derive_meta(&path, || true).unwrap();
+        let result = card.result.unwrap();
+        assert_eq!(
+            (result.score, result.unit),
+            (Some(score), ScoreUnit::Metres)
+        );
+        assert_eq!(result.frags, knocks as u32);
+        assert!(card.result_line().contains(&format!("{score} m")));
+        write_meta(&path, &card).unwrap();
+        assert_eq!(read_meta(&path), Some(card));
         fs::remove_dir_all(dir).unwrap();
     }
 

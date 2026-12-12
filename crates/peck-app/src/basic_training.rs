@@ -133,15 +133,16 @@ pub enum Hint {
     Lane,
 }
 
-/// Where a collected weapon sits: pickups are not equipped on their own, so the
-/// rider has to select them before firing.
+/// Where a collected weapon sits and whether the rider needs to select it.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct Equip {
-    /// The control action that selects it: 13 for the first pickup slot, 14 for the second.
+    /// The control action that selects this pickup slot.
     pub action: usize,
     /// It is already in hand.
     pub selected: bool,
 }
+
+const PICKUP_ACTIONS: [usize; 3] = [13, 14, crate::controls::THIRD_PICKUP];
 
 /// What the HUD needs to draw this tick.
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -153,7 +154,7 @@ pub struct Objective {
     pub cleared: Option<(Step, u32)>,
     /// The pause menu offers to skip this step.
     pub can_skip: bool,
-    /// A world position to mark: the egg launcher's stand in step 3, the
+    /// A world position to mark: the egg launcher's crate in step 3, the
     /// Rookie in steps 2, 4 and 5 ([`Objective::marker_label`]).
     pub marker: Option<Vec3>,
     /// Step 3, once the launcher is collected: how to bring it into hand.
@@ -167,7 +168,7 @@ impl Objective {
     /// What the HUD calls [`Objective::marker`].
     pub fn marker_label(&self) -> &'static str {
         if self.step == Step::Egg {
-            "WEAPON PAD"
+            "EGG CRATE"
         } else {
             "ROOKIE"
         }
@@ -181,8 +182,8 @@ struct Mark {
     pos: Vec3,
     speed: f32,
     mounted: bool,
-    charge: u8,
-    slots: [Slot; 2],
+    egg_charge: u8,
+    slots: [Slot; 3],
 }
 impl Mark {
     fn of(s: &Snapshot) -> Self {
@@ -191,33 +192,49 @@ impl Mark {
             pos: s.own.pos,
             speed: s.own.speed(),
             mounted: s.own.kit.foot_ticks == 0 && s.own.hp > 0 && s.own.dead == 0,
-            charge: s.own.kit.charge,
+            egg_charge: if s.own.kit.handheld() == Weapon::Egg {
+                s.own.kit.charge
+            } else {
+                0
+            },
             slots: s.own.kit.slots,
         }
     }
 }
 
-/// A weapon the rider collected between two marks: a new weapon in a slot, or
-/// more ammunition for one already held.
-fn collected(before: &[Slot; 2], after: &[Slot; 2]) -> Option<Weapon> {
-    before
-        .iter()
-        .zip(after)
-        .find(|(old, new)| {
-            new.ammo > 0 && (old.weapon != new.weapon || old.ammo == 0 || new.ammo > old.ammo)
-        })
-        .map(|(_, new)| new.weapon)
+/// Whether the rider gained a loaded Egg Launcher or refilled one they held.
+fn collected_egg(before: &[Slot; 3], after: &[Slot; 3]) -> bool {
+    before.iter().zip(after).any(|(old, new)| {
+        new.weapon == Weapon::Egg
+            && new.ammo > 0
+            && (old.weapon != new.weapon || new.ammo > old.ammo)
+    })
 }
 
-/// The nearest stand with the egg launcher ready on it. Under speed kills
-/// the other stands stay empty, so this is where the egg is.
+/// Nearest collectible Egg crate, or the legacy stand in earlier matches.
 pub fn pad_marker(s: &Snapshot) -> Option<Vec3> {
+    if crate::pickups::weapon_crate_rules(s) {
+        return s
+            .arena
+            .objects
+            .iter()
+            .filter(|o| o.crate_weapon() == Some(Weapon::Egg) && o.velocity[1] == 0)
+            .map(|o| peck_session::unpack(o.xyz))
+            .min_by(|a, b| {
+                a.distance_squared(s.own.pos)
+                    .total_cmp(&b.distance_squared(s.own.pos))
+            });
+    }
     s.arena
         .map
         .pads()
         .iter()
         .zip(s.arena.timers)
-        .filter(|((item, _), timer)| *timer == 0 && item.weapon() == Some(Weapon::Egg))
+        .filter(|((item, _), timer)| {
+            *timer == 0
+                && item.weapon() == Some(Weapon::Egg)
+                && crate::pickups::pad_collectible(s, *item)
+        })
         .map(|((_, at), _)| *at)
         .min_by(|a, b| {
             a.distance_squared(s.own.pos)
@@ -362,7 +379,7 @@ impl Training {
                 Phase::Fire(weapon) => {
                     if fresh_shot && own.kit.last_weapon == weapon {
                         // The shot leaves with the charge it had a tick before.
-                        let charge = prev.charge.max(own.kit.charge);
+                        let charge = prev.egg_charge;
                         if charge >= EGG_CHARGED {
                             true
                         } else {
@@ -382,7 +399,7 @@ impl Training {
                     }
                 }
                 Phase::Main => {
-                    if collected(&prev.slots, &mark.slots) == Some(Weapon::Egg) {
+                    if collected_egg(&prev.slots, &mark.slots) {
                         self.phase = Phase::Fire(Weapon::Egg);
                         self.since = now.tick;
                         self.began = now.tick;
@@ -422,13 +439,15 @@ impl Training {
                 .iter()
                 .position(|slot| slot.weapon == weapon && slot.ammo > 0)
                 .map(|i| Equip {
-                    action: 13 + i,
+                    action: PICKUP_ACTIONS[i],
                     selected: usize::from(now.own.kit.selected) == i + 1,
                 }),
             _ => None,
         };
         let progress = match (step, self.phase) {
-            (Step::Steer, _) => Some((self.ridden.min(STEER_DISTANCE) / STEER_DISTANCE * 100.) as u8),
+            (Step::Steer, _) => {
+                Some((self.ridden.min(STEER_DISTANCE) / STEER_DISTANCE * 100.) as u8)
+            }
             (Step::Egg, Phase::Fire(_)) if equip.is_some_and(|e| e.selected) => {
                 Some(now.own.kit.charge.min(100))
             }
@@ -455,8 +474,10 @@ impl Training {
 }
 
 /// Whether a slot holds `weapon` with ammunition.
-fn holds(slots: &[Slot; 2], weapon: Weapon) -> bool {
-    slots.iter().any(|slot| slot.weapon == weapon && slot.ammo > 0)
+fn holds(slots: &[Slot; 3], weapon: Weapon) -> bool {
+    slots
+        .iter()
+        .any(|slot| slot.weapon == weapon && slot.ammo > 0)
 }
 
 #[cfg(test)]
@@ -473,7 +494,7 @@ mod tests {
         s.own.hp = 100;
         s.own.dead = 0;
         s.own.kit.foot_ticks = 0;
-        s.own.kit.slots = [Slot::default(); 2];
+        s.own.kit.slots = [Slot::default(); 3];
         s.own.kit.selected = 0;
         s.own.kit.last_weapon = Weapon::Laser;
         s.own.kit.charge = 0;
@@ -681,8 +702,60 @@ mod tests {
         assert!(t.objective(&frame(112)).unwrap().marker.is_some());
     }
 
+    #[test]
+    fn the_egg_lesson_finds_the_third_slot_when_multiple_pickups_arrive_together() {
+        let mut t = at(2);
+        let mut s = frame(110);
+        s.own.kit.slots = [
+            Slot {
+                weapon: Weapon::Seed,
+                ammo: 4,
+            },
+            Slot {
+                weapon: Weapon::Zap,
+                ammo: 2,
+            },
+            Slot {
+                weapon: Weapon::Egg,
+                ammo: 3,
+            },
+        ];
+        s.own.kit.selected = 2;
+        s.own.kit.charge = 100;
+        assert_eq!(t.observe(&s, &[]), None);
+        let o = t.objective(&s).unwrap();
+        assert_eq!(o.phase, Phase::Fire(Weapon::Egg));
+        assert_eq!(
+            o.equip,
+            Some(Equip {
+                action: crate::controls::THIRD_PICKUP,
+                selected: false,
+            })
+        );
+        assert_eq!(o.progress, None);
+
+        s.tick += 1;
+        s.own.kit.selected = 3;
+        s.own.kit.charge = 0;
+        s.own.kit.slots[2].ammo -= 1;
+        s.own.kit.last_weapon = Weapon::Egg;
+        s.own.shot = s.tick;
+        assert_eq!(t.observe(&s, &[]), None);
+        assert_eq!(t.objective(&s).unwrap().hint, Some(Hint::Weak(0)));
+
+        s.tick += 1;
+        s.own.kit.charge = EGG_CHARGED;
+        t.observe(&s, &[]);
+        assert_eq!(t.objective(&s).unwrap().progress, Some(EGG_CHARGED));
+        s.tick += 1;
+        s.own.kit.charge = 0;
+        s.own.kit.slots[2].ammo -= 1;
+        s.own.shot = s.tick;
+        assert_eq!(t.observe(&s, &[]), Some(Step::Egg));
+    }
+
     /// Steps 2, 4 and 5 need the Rookie, so the objective marks it, named
-    /// ROOKIE; step 1 marks nothing and step 3 marks the egg launcher's pad.
+    /// ROOKIE; step 1 marks nothing and step 3 marks the egg launcher's crate.
     #[test]
     fn the_rookie_is_marked_in_the_steps_that_need_it() {
         let rookie = Vec3::new(30., 0., -12.);
@@ -698,7 +771,7 @@ mod tests {
         assert_eq!(steer.step, Step::Steer);
         assert_eq!(steer.marker, None);
         let egg = at(2).objective(&with_rookie(112)).unwrap();
-        assert_eq!(egg.marker_label(), "WEAPON PAD");
+        assert_eq!(egg.marker_label(), "EGG CRATE");
         assert_ne!(egg.marker, Some(at_rookie));
         for (index, step) in [(1, Step::RunToFire), (3, Step::Joust), (4, Step::Frag)] {
             let objective = at(index).objective(&with_rookie(112)).unwrap();
@@ -758,7 +831,10 @@ mod tests {
         assert_eq!(t.observe(&frame(125), &[old]), None);
         // A joust kill is a frag too.
         let frag = record(1, 1001, 130, kill_flags::JOUST);
-        assert_eq!(t.observe(&frame(130), &[rookie, unseat, frag]), Some(Step::Frag));
+        assert_eq!(
+            t.observe(&frame(130), &[rookie, unseat, frag]),
+            Some(Step::Frag)
+        );
         assert!(t.is_complete());
         assert_eq!(t.observe(&frame(131), &[frag]), None);
         assert!(t.objective(&frame(131)).is_none());
@@ -808,6 +884,7 @@ mod tests {
     #[test]
     fn the_egg_step_marks_a_ready_egg_launcher() {
         let mut s = frame(100);
+        s.version = peck_session::INVENTORY_VERSION;
         let marker = pad_marker(&s).expect("an egg launcher");
         assert!(
             s.arena
@@ -866,8 +943,7 @@ mod tests {
     /// cleared, in order, and the tick of each.
     fn play(seed: u64, ticks: u32, start: usize, scripted: bool) -> Vec<(Step, u32)> {
         use peck_session::{
-            Action, ClientView, FIRE, Input, JUMP, MELEE, Offline, Runner, USE,
-            bot_breakaway_input,
+            Action, ClientView, FIRE, Input, JUMP, MELEE, Offline, Runner, USE, bot_breakaway_input,
         };
         let dir =
             std::env::temp_dir().join(format!("peck-train-play-{}-{seed}", std::process::id()));
@@ -972,7 +1048,13 @@ mod tests {
             match t.step() {
                 Some(Step::Egg) => {
                     if let Some(equip) = objective.and_then(|o| o.equip) {
-                        input.slot = (equip.action - 12 + 1) as u8;
+                        input.slot = crate::controls::ride_input(
+                            1 << equip.action,
+                            glam::Vec2::ZERO,
+                            false,
+                            input,
+                        )
+                        .slot;
                         if equip.selected && s.own.kit.charge >= 90 && !shielded {
                             input.buttons = FIRE;
                         }
@@ -981,6 +1063,9 @@ mod tests {
                 Some(Step::Joust) => input.buttons = MELEE,
                 Some(Step::Steer) => {}
                 _ => {
+                    if t.step() == Some(Step::RunToFire) && s.own.kit.selected != 0 {
+                        input.slot = 1;
+                    }
                     if !shielded {
                         input.buttons = FIRE;
                     }
@@ -1006,13 +1091,11 @@ mod tests {
     /// seconds: (world labels left on a panel or card, labels hidden).
     fn newcomer(seed: u64, ticks: u32) -> (Vec<(Step, u32)>, u32, u32, (u32, u32)) {
         use peck_session::{
-            Action, ClientView, FIRE, Input, Offline, Runner, USE, JUMP, bot_breakaway_input,
+            Action, ClientView, FIRE, Input, JUMP, Offline, Runner, USE, bot_breakaway_input,
             coop_return,
         };
-        let dir = std::env::temp_dir().join(format!(
-            "peck-train-newcomer-{}-{seed}",
-            std::process::id()
-        ));
+        let dir =
+            std::env::temp_dir().join(format!("peck-train-newcomer-{}-{seed}", std::process::id()));
         let mut o = Offline {
             runner: Runner::new_optional(&dir, rules(), seed).unwrap(),
             view: ClientView::default(),
@@ -1117,6 +1200,9 @@ mod tests {
             {
                 (input.yaw, input.pitch) = aim(s.own.eye(), rookie.pos + Vec3::Y * 1.2);
                 if t.step() == Some(Step::RunToFire) {
+                    if s.own.kit.selected != 0 {
+                        input.slot = 1;
+                    }
                     input.buttons = FIRE;
                 }
             }

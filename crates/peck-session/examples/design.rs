@@ -12,6 +12,9 @@
 //! `... --example design -- FILE.peck ...` replays recordings instead and
 //! reports human seats and bot seats separately. Bot figures say whether the
 //! rules work; only the human figures say how people play.
+//!
+//! `PROBE=ramp` runs the Ride progression on the original three seeds.
+//! `PROBE=ramp-wide` repeats the checks on twelve independent seeds.
 use peck_session::{authority::*, *};
 use std::collections::BTreeMap;
 use std::path::Path;
@@ -32,11 +35,25 @@ struct Rider {
     scared_spans: Vec<f32>,
     calm_spans: Vec<f32>,
     mounted: u64,
+    egg_ammo: u8,
     fast: [u64; 3],
+}
+
+/// Launcher pickups come from live pads and fallen riders. An ammo gain
+/// includes top-ups. Laser shots with eggs in reserve are opportunities to
+/// inspect, since the launcher may have been too cold to use.
+#[derive(Default)]
+struct EggUse {
+    mounted: u32,
+    loaded: u32,
+    selected: u32,
+    gains: u32,
+    lasers_with_eggs: u32,
 }
 
 #[derive(Default)]
 struct Tally {
+    eggs: EggUse,
     matches: u32,
     minutes: Vec<f32>,
     on_target: u32,
@@ -207,6 +224,26 @@ impl Tally {
             if dead && !s.was_dead {
                 s.deaths += 1;
             }
+            if g.rules().twists.speed_kills() {
+                // Firing precedes collection, so use the previous tick's
+                // reserve for a laser shot on the way through a live pad.
+                self.eggs.lasers_with_eggs += u32::from(s.egg_ammo > 0 && r.kit.last_laser == t);
+                let ammo = r
+                    .kit
+                    .slots
+                    .iter()
+                    .find(|slot| slot.weapon == Weapon::Egg && !dead)
+                    .map_or(0, |slot| slot.ammo);
+                self.eggs.gains += u32::from(ammo > s.egg_ammo);
+                s.egg_ammo = ammo;
+                if !foot && !dead {
+                    self.eggs.mounted += 1;
+                    if ammo > 0 {
+                        self.eggs.loaded += 1;
+                        self.eggs.selected += u32::from(r.kit.handheld() == Weapon::Egg);
+                    }
+                }
+            }
             if !foot && !dead {
                 s.mounted += 1;
                 let v = r.speed();
@@ -354,7 +391,9 @@ fn bots_run(twists: Twists, difficulty: u8, label: &str) -> Result<(Tally, Summa
     let mut kills = [0u32; 6];
     let mut shots = [0u32; 6];
     for map in ArenaId::ALL {
-        for (n, seed) in [19u64, 142, 318].into_iter().enumerate() {
+        let (before, fired, jousts) = (kills, shots, tally.jousts);
+        let mut pads = 0;
+        for seed in [19u64, 142, 318] {
             let rules = Rules {
                 map,
                 bots: 8,
@@ -384,7 +423,28 @@ fn bots_run(twists: Twists, difficulty: u8, label: &str) -> Result<(Tally, Summa
             for (k, v) in shots.iter_mut().zip(g.shots) {
                 *k += v;
             }
-            let _ = n;
+            pads += g.pickups[Item::Egg as usize];
+        }
+        if twists.speed_kills() {
+            let eggs = std::mem::take(&mut tally.eggs);
+            let mounted = eggs.mounted.max(1) as f32;
+            let total = kills.iter().sum::<u32>() - before.iter().sum::<u32>();
+            let laser = kills[0] - before[0];
+            let hits = kills[1] - before[1];
+            let throws = shots[1] - fired[1];
+            println!(
+                "{label} {map:?}: laser {laser}/{total} ({:.1}%), jousts {} ({:.1}%), \
+                 egg pads {pads}, ammo gains {}, mounted time carrying {:.1}%, selected {:.1}%, \
+                 lasers with eggs {}, egg scores/throws {hits}/{throws} ({:.1}%)",
+                100. * laser as f32 / total.max(1) as f32,
+                tally.jousts - jousts,
+                100. * (tally.jousts - jousts) as f32 / total.max(1) as f32,
+                eggs.gains,
+                100. * eggs.loaded as f32 / mounted,
+                100. * eggs.selected as f32 / mounted,
+                eggs.lasers_with_eggs,
+                100. * hits as f32 / throws.max(1) as f32,
+            );
         }
     }
     tally.kills = kills;
@@ -425,7 +485,7 @@ struct Race {
     bonus_share: f32,
 }
 
-/// Furthest run: 18 matches, six seeds on each arena, with one bot holding
+/// Furthest run: six seeds on each arena, with one bot holding
 /// its fire throughout.
 fn furthest_run(
     twists: Twists,
@@ -607,13 +667,14 @@ fn recordings(paths: &[String]) -> Result<()> {
 
 /// The newcomer's Ride ramp (round 12): each step's field, with a stand-in
 /// for the newcomer that rides like a Rookie and never attacks. Returns
-/// the stand-in's deaths a minute, the matches that ended on target, and
+/// the stand-in's deaths a minute, matches on target, total matches and
 /// the median match length in minutes.
-fn ramp_step(bots: u8, difficulty: u8, label: &str) -> Result<(f32, u32, f32)> {
+fn ramp_step(bots: u8, difficulty: u8, label: &str, seeds: &[u64]) -> Result<(f32, u32, u32, f32)> {
     let (mut deaths, mut on_target) = (0u32, 0u32);
+    let (mut thrown, mut frags, mut quick, mut immediate) = (0u32, 0u32, 0u32, 0u32);
     let mut minutes = Vec::new();
     for map in ArenaId::ALL {
-        for seed in [19u64, 142, 318] {
+        for &seed in seeds {
             let rules = Rules {
                 map,
                 bots: bots + 1,
@@ -629,8 +690,28 @@ fn ramp_step(bots: u8, difficulty: u8, label: &str) -> Result<(f32, u32, f32)> {
             g.hold_fire(standin);
             g.ride_at(standin, 0);
             let mut was_dead = false;
+            let mut last_event = 0;
+            let mut throws = BTreeMap::new();
             while g.outcome().is_none() && g.tick_no <= MATCH_TICKS {
                 g.tick(Time::at_tick(u64::from(g.tick_no + 1), HZ)?)?;
+                // Count the whole field's follow-ups, including a joust that
+                // knocks off and scores in the same tick. A rider can remount
+                // between observations, so read the event stream in order.
+                let after = last_event;
+                for event in g.kill_records().filter(|k| k.seq > after) {
+                    last_event = event.seq;
+                    if event.flags & kill_flags::UNSEAT != 0 {
+                        throws.insert(event.victim, event.tick);
+                        thrown += u32::from(event.victim == standin);
+                    } else if event.is_frag() {
+                        frags += 1;
+                        if let Some(when) = throws.remove(&event.victim) {
+                            let since = event.tick.saturating_sub(when);
+                            quick += u32::from(since < HZ);
+                            immediate += u32::from(since == 0);
+                        }
+                    }
+                }
                 if let Some(r) = g.rider(standin) {
                     let dead = r.hp <= 0;
                     deaths += u32::from(dead && !was_dead);
@@ -657,29 +738,63 @@ fn ramp_step(bots: u8, difficulty: u8, label: &str) -> Result<(f32, u32, f32)> {
     )
     .frag_target();
     println!(
-        "{label}: first to {target}, {on_target} of {} on target, median {median:.1} min, stand-in dies {rate:.2} a minute",
-        minutes.len()
+        "{label}: first to {target}, {on_target} of {} on target, median {median:.1} min, stand-in dies {rate:.2} a minute, unseated {:.2} a minute, {quick}/{frags} field frags within 1 s ({immediate} same tick)",
+        minutes.len(),
+        thrown as f32 / total
     );
-    Ok((rate, on_target, median))
+    Ok((rate, on_target, minutes.len() as u32, median))
+}
+
+/// Parse the optional field override in full. Silently skipping a misspelt
+/// step would run a different difficulty check, or even zero matches.
+fn parse_ramp(list: &str) -> Result<Vec<(u8, u8)>> {
+    list.split(',')
+        .map(|step| {
+            let (count, level) = step.split_once(':').ok_or("expected bots:difficulty")?;
+            let bots = count.trim().parse::<u8>()?;
+            let difficulty = level.trim().parse::<u8>()?;
+            if !(1..=15).contains(&bots) || !matches!(difficulty, 0..=2 | MIXED_FIELD | MIXED_HEAVY)
+            {
+                return Err(format!("invalid Ride field {step}").into());
+            }
+            Ok((bots, difficulty))
+        })
+        .collect()
+}
+
+#[test]
+fn a_bad_ramp_step_cannot_silently_pass_the_probe() {
+    assert_eq!(parse_ramp("3:0, 4:3").unwrap(), [(3, 0), (4, MIXED_FIELD)]);
+    for bad in [
+        "",
+        "oops",
+        "3:0,",
+        "3:0,4:bad,7:1",
+        "0:1",
+        "16:1",
+        "255:2",
+        "4:4",
+    ] {
+        assert!(parse_ramp(bad).is_err(), "{bad}");
+    }
 }
 
 /// `PROBE=ramp`: the newcomer's Ride ramp, [`RIDE_RAMP`] as the game plays
-/// it. Each step ends on target in at least 8 of 9 matches in 4–8 minutes,
+/// it. Each step allows one timeout and a median of 4–8 minutes,
 /// and the stand-in's deaths rise by at most half a death a minute per step.
-fn ramp() -> Result<()> {
+fn ramp(seeds: &[u64]) -> Result<()> {
     let mut failures = Vec::new();
     let mut last: Option<(f32, String)> = None;
     // RAMP="3:0,5:3,..." tries another ramp without rebuilding the game.
     let ramp: Vec<(u8, u8)> = match std::env::var("RAMP") {
-        Ok(list) => list
-            .split(',')
-            .filter_map(|p| {
-                let (b, d) = p.split_once(':')?;
-                Some((b.trim().parse().ok()?, d.trim().parse().ok()?))
-            })
-            .collect(),
-        Err(_) => RIDE_RAMP.to_vec(),
+        Ok(list) => parse_ramp(&list)?,
+        Err(std::env::VarError::NotPresent) => RIDE_RAMP.to_vec(),
+        Err(error) => return Err(error.into()),
     };
+    println!(
+        "Ride ramp, rules {VERSION}, {} arenas, seeds {seeds:?}",
+        ArenaId::ALL.len()
+    );
     for (step, (bots, difficulty)) in ramp.into_iter().enumerate() {
         let field = match difficulty {
             MIXED_FIELD => "mixed (Rookie, Club in turn)",
@@ -690,9 +805,9 @@ fn ramp() -> Result<()> {
         };
         let label = format!("Ramp step {}: {bots} {field} + newcomer", step + 1);
         let label = label.as_str();
-        let (rate, on_target, median) = ramp_step(bots, difficulty, label)?;
-        if on_target < 8 {
-            failures.push(format!("{label}: {on_target} of 9 on target"));
+        let (rate, on_target, matches, median) = ramp_step(bots, difficulty, label, seeds)?;
+        if on_target + 1 < matches {
+            failures.push(format!("{label}: {on_target} of {matches} on target"));
         }
         if !(4. ..=8.).contains(&median) {
             failures.push(format!("{label}: median {median:.1} min"));
@@ -720,8 +835,12 @@ fn main() -> Result<()> {
         return recordings(&paths);
     }
     // `PROBE=ramp` runs the newcomer's Ride ramp gate.
-    if std::env::var("PROBE").as_deref() == Ok("ramp") {
-        return ramp();
+    match std::env::var("PROBE").as_deref() {
+        Ok("ramp") => return ramp(&[19, 142, 318]),
+        Ok("ramp-wide") => {
+            return ramp(&[53, 211, 610, 3, 85, 105, 377, 503, 750, 808, 990, 1381]);
+        }
+        _ => {}
     }
     let nobody_dies = Twists::default().with(Twists::NOBODY_DIES, true);
     // `PROBE=furthest` runs only the Furthest run matches.
@@ -838,9 +957,9 @@ fn main() -> Result<()> {
     }
 }
 
-/// The standard rules: Club and Pro matches all end on their frag target,
-/// with a median of five to eight minutes; Rookie matches, on the smaller
-/// v58 target, end on it in at least 8 of 9 with a median of four to eight.
+/// Club and Pro matches all end on their frag target with a median of
+/// five to eight minutes. Rookie matches use the smaller v58 target,
+/// allow one timeout and have a median of four to eight minutes.
 /// Riders die, and riding at a gallop or faster wins a larger share of
 /// kills than it takes of riding time.
 fn check_speed_kills(label: &str, difficulty: u8, tally: &Tally, failures: &mut Vec<String>) {

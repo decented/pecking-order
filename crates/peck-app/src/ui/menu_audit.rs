@@ -463,7 +463,7 @@ pub(super) fn newer_room() -> AccountView {
 }
 
 /// A page to audit, with what it shows.
-struct Fixture {
+pub(super) struct Fixture {
     name: String,
     shot: MenuCapture<'static>,
     tab: Option<options::Tab>,
@@ -706,12 +706,26 @@ fn pages() -> Vec<Fixture> {
         ("game-options", options::Tab::Graphics),
         ("game-options-audio", options::Tab::Audio),
         ("game-options-gameplay", options::Tab::Gameplay),
+        ("game-options-controller", options::Tab::Controller),
         ("game-options-house", options::Tab::HouseRules),
     ] {
         let mut f = fixture(name, Page::Advanced, AccountView::default());
         f.tab = Some(tab);
+        if tab == options::Tab::Gameplay {
+            f.shot.settings.mouse_vertical_scale = 2.;
+        }
         out.push(f);
     }
+    // Check the widest stick values and swapped prompts in a split viewport too.
+    let mut pad = fixture("game-options-pad", Page::Advanced, AccountView::default());
+    pad.tab = Some(options::Tab::Controller);
+    let settings = &mut pad.shot.settings;
+    settings.controller_active = true;
+    settings.controller_sticks.swapped = true;
+    settings.controller_sticks.vertical_scale = 2.;
+    settings.controller_sticks.move_response = 2.5;
+    settings.controller_sticks.aim_response = 2.5;
+    out.push(pad);
     // Two monitors: Graphics gains its Monitor row.
     let mut monitors = fixture(
         "game-options-monitors",
@@ -731,6 +745,7 @@ fn pages() -> Vec<Fixture> {
     toggled.shot.settings.accessibility.cruise = true;
     out.push(toggled);
     let mut host_online = fixture("host-internet", Page::HostSelect, AccountView::default());
+    host_online.shot.settings.map = peck_session::ArenaId::CoopXl;
     host_online.shot.settings.lan_online = true;
     host_online.shot.settings.lan_bots = 3;
     out.push(host_online);
@@ -766,6 +781,7 @@ fn pages() -> Vec<Fixture> {
     pause_pad.shot.frame = Some(live);
     pause_pad.shot.scores = live_scores;
     pause_pad.shot.settings.controller_active = true;
+    pause_pad.shot.settings.controller_sticks.swapped = true;
     pause_pad.shot.settings.accessibility.toggles = pause_toggles_mask();
     out.push(pause_pad);
     // Round 19: Basic training begun from Ride's offer, paused: "Leave
@@ -1978,6 +1994,24 @@ fn the_audit_catches_a_cut_label() {
 }
 
 #[test]
+fn the_gadget_binding_clears_the_keyboard_controls_footer() {
+    let mut page = fixture("controls", Page::Controls, AccountView::default());
+    page.shot.settings.accessibility.text_size = TextSize::Huge;
+    let drawn = draw(&mut page, (660., 440.));
+    let footer = drawn
+        .controls
+        .iter()
+        .find(|c| c.label == "Back to settings")
+        .unwrap();
+    let gadget = drawn
+        .controls
+        .iter()
+        .find(|c| c.label.starts_with("Use gadget, Right click"))
+        .unwrap();
+    assert!(gadget.rect.is_positive() && gadget.full.bottom() < footer.full.top());
+}
+
+#[test]
 fn the_audit_catches_a_chip_pushed_into_the_host_button() {
     let mut host = vec![fixture("host", Page::HostSelect, AccountView::default())];
     assert!(audit(&mut host).is_empty());
@@ -2849,6 +2883,38 @@ fn capture_round20_last_death() -> Result<(), Box<dyn std::error::Error>> {
             page.shot.settings.accessibility.text_size = text;
             let file = dir.join(format!("r20-{name}-{text:?}.png"));
             shots.push((file, 1280, 720, page.shot));
+        }
+    }
+    capture_menus(&mut shots)
+}
+
+#[test]
+#[ignore = "requires a graphics adapter and PECK_CAPTURE_DIR"]
+fn capture_review_menus() -> Result<(), Box<dyn std::error::Error>> {
+    let dir = std::path::PathBuf::from(std::env::var("PECK_CAPTURE_DIR")?);
+    std::fs::create_dir_all(&dir)?;
+    let mut demo = peck_session::Exhibition::new();
+    let first = (0..153)
+        .find_map(|_| {
+            demo.step().ok()?;
+            demo.frame().filter(crate::scene::opening_title_visible)
+        })
+        .ok_or("opening never reveals the title")?;
+    let mut intro = fixture("intro", Page::Intro, AccountView::default());
+    intro.shot.frame = Some(Box::leak(Box::new(first)));
+    let mut shots = vec![(dir.join("intro.png"), 1280, 720, intro.shot)];
+    for (w, h, size) in [(1280, 720, TextSize::Standard), (660, 440, TextSize::Huge)] {
+        for (name, page) in [
+            ("home", Page::Home),
+            ("quality", Page::Advanced),
+            ("game-options-gameplay", Page::Advanced),
+            ("game-options-controller", Page::Advanced),
+            ("guide", Page::FieldGuide),
+        ] {
+            let mut f = fixture(name, page, AccountView::default());
+            f.shot.settings.accessibility.text_size = size;
+            GraphicsPreset::Ultra.apply(&mut f.shot.settings);
+            shots.push((dir.join(format!("{name}-{w}.png")), w, h, f.shot));
         }
     }
     capture_menus(&mut shots)

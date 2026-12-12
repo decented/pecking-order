@@ -27,49 +27,39 @@ pub struct Lines {
     pub hint: Option<String>,
 }
 
-/// Run, and steer: the keys or stick that drive the bird under speed kills.
-fn run_and_steer(settings: &Settings) -> (String, String) {
-    if settings.controller_active {
-        let (steer, _) = settings.controller_sticks.names();
-        (settings.key(0).to_owned(), steer.to_owned())
-    } else {
-        (
-            settings.key(0).to_owned(),
-            format!("{} / {}", settings.key(2), settings.key(3)),
-        )
-    }
-}
-
 pub fn lines(settings: &Settings, objective: &Objective) -> Lines {
     let fire = settings.key(crate::controls::PRIMARY_FIRE);
     let peck = settings.key(7);
-    let (run, steer) = run_and_steer(settings);
     // The words for working each key follow the Hold, Toggle and Cruise
-    // settings (Accessibility); with them all on Hold the text is as before.
+    // settings (Accessibility).
     use crate::controls::{PECK, Press, RUN_FORWARD};
+    let run = settings.key(RUN_FORWARD);
     let cruise = settings.press(RUN_FORWARD) == Press::Cruise;
-    let run_verb = settings.verb(RUN_FORWARD, &run);
-    let keep_run = settings.keep(RUN_FORWARD, &run);
+    let run_verb = settings.verb(RUN_FORWARD, run);
+    let keep_run = settings.keep(RUN_FORWARD, run);
     let peck_verb = settings.verb(PECK, peck);
     let hint = objective.hint;
     let step = objective.step;
     let (body, help) = match (step, objective.phase) {
-        (Step::Steer, _) => (
-            format!(
-                "{} The bird turns like a car: wider the faster it runs. Ride {STEER_DISTANCE:.0} m at a trot or faster, round the oval.{}",
-                if cruise {
-                    format!("{run_verb}. Steer with {steer}.")
-                } else {
-                    format!("{run_verb} to run and steer with {steer}.")
-                },
-                objective
-                    .progress
-                    .map(|p| format!(" {p}% done."))
-                    .unwrap_or_default()
-            ),
-            "Turn in early for the bends: the faster you run, the wider the bird turns. Only the oval counts, not the service lane outside the bank."
-                .to_owned(),
-        ),
+        (Step::Steer, _) => {
+            let drive = if settings.controller_active {
+                let (drive, aim) = settings.controller_sticks.names();
+                let start = if cruise { format!("{run_verb}. ") } else { String::new() };
+                format!("{start}{drive} moves and strafes. {aim} aims freely.")
+            } else {
+                let start = if cruise { run_verb } else { format!("{run_verb} to run") };
+                format!(
+                    "{start}. Strafe with {} / {}. Aim freely with the mouse.",
+                    settings.key(2), settings.key(3)
+                )
+            };
+            let progress = objective.progress.map(|p| format!(" {p}% done.")).unwrap_or_default();
+            (
+                format!("{drive} Ride {STEER_DISTANCE:.0} m round the oval at a trot or faster.{progress}"),
+                "Turn in early. Momentum carries you wide. Stay on the oval, inside the service lane."
+                    .to_owned(),
+            )
+        }
         (Step::RunToFire, _) => (
             format!(
                 "Below a trot nothing fires. {keep_run} to stay above {LASER_SPEED:.0} m/s, then hit the Rookie with Laser Eyes: {fire}. The faster you ride, the harder you hit."
@@ -473,10 +463,9 @@ mod tests {
         out
     }
 
-    /// Training teaches the standard game: nothing about strafing or
-    /// weapon pads, which speed kills doesn't have.
+    /// Basic training has no weapon pads or remount lesson.
     #[test]
-    fn no_training_text_mentions_strafing_or_pads() {
+    fn no_training_text_mentions_weapon_pads_or_remounts() {
         for line in every_line() {
             // A controller's "D-pad" is a button, not a weapon pad.
             let lower = line.to_lowercase().replace("d-pad", "dpad");
@@ -484,7 +473,7 @@ mod tests {
                 .split(|c: char| !c.is_alphanumeric())
                 .filter(|w| !w.is_empty())
                 .collect();
-            for banned in ["strafe", "strafing", "pad", "pads", "remount"] {
+            for banned in ["pad", "pads", "remount"] {
                 assert!(!words.contains(&banned), "{banned:?} in {line:?}");
             }
             // The v58 wedge recovery: from v59 a wall glances the bird.
@@ -505,16 +494,18 @@ mod tests {
         }
     }
 
-    /// The pause page during training lists the same game the card
-    /// describes: "Run and steer" in the controls, and the speed-kills
-    /// tips, never the classic "Move and strafe" or "Peck"/"Remount" cards.
+    /// The pause page and training card agree on the active controls.
     #[test]
     fn the_training_pause_card_agrees_with_its_controls_list() {
         let twists = crate::basic_training::rules().twists;
-        assert_eq!(movement_label(twists), "Run and steer");
-        let tips = combat_tips_for(&Settings::default(), twists);
+        assert_eq!(movement_label(twists), "Run and strafe");
+        assert_eq!(movement_label(peck_session::Twists(0)), "Move and strafe");
+        let version = LOADOUT_VERSION - 1;
+        let tips = combat_tips_for(&Settings::default(), twists, version, true);
         let titles: Vec<_> = tips.iter().map(|t| t.title).collect();
-        assert_eq!(titles[0], "Steer the bird", "{titles:?}");
+        assert_eq!(titles[0], "Arena FPS", "{titles:?}");
+        assert!(tips[0].detail.contains("Hold Left Alt"));
+        assert!(tips[0].detail.contains("V to recentre"));
         assert!(titles.contains(&"Speed kills"), "{titles:?}");
         assert!(!titles.contains(&"Remount"), "{titles:?}");
         // A house rule picked for skirmishes doesn't leak into training's card.
@@ -522,8 +513,8 @@ mod tests {
             twists: peck_session::Twists(peck_session::Twists::NOBODY_DIES),
             ..Default::default()
         };
-        let shown = pause_tips(&house, Some(twists));
-        assert_eq!(shown[0].title, "Steer the bird");
+        let shown = pause_tips(&house, Some((twists, version)), true);
+        assert_eq!(shown[0].title, "Arena FPS");
     }
 
     /// The card is drawn on every page an offer can be raised from, and
@@ -555,8 +546,15 @@ mod tests {
 
     #[test]
     fn keyboard_and_mouse_prompts_name_the_bound_keys() {
-        let settings = Settings::default();
+        let mut settings = Settings::default();
+        settings.bindings.assign(0, "ArrowUp".into());
+        settings.bindings.assign(2, "ArrowLeft".into());
+        settings.bindings.assign(3, "ArrowRight".into());
+        settings
+            .bindings
+            .assign(crate::controls::PRIMARY_FIRE, "MouseBack".into());
         let steer = lines(&settings, &objective(Step::Steer, Phase::Main, None));
+        assert!(steer.body.contains("Strafe") && steer.body.contains("mouse"));
         for key in [0, 2, 3] {
             assert!(steer.body.contains(settings.key(key)), "{}", steer.body);
         }
@@ -590,8 +588,16 @@ mod tests {
         );
         let on_keys = lines(&keyboard, &objective(Step::RunToFire, Phase::Main, None)).body;
         assert_ne!(on_pad, on_keys);
-        let steer = lines(&pad, &objective(Step::Steer, Phase::Main, None)).body;
-        assert!(steer.contains(pad.controller_sticks.names().0), "{steer}");
+        for swapped in [false, true] {
+            let mut settings = pad.clone();
+            settings.controller_sticks.swapped = swapped;
+            let (drive, aim) = settings.controller_sticks.names();
+            let body = lines(&settings, &objective(Step::Steer, Phase::Main, None)).body;
+            assert!(
+                body.starts_with(&format!("{drive} moves and strafes. {aim} aims freely.")),
+                "{body}"
+            );
+        }
     }
 
     #[test]
@@ -905,8 +911,7 @@ mod tests {
         assert_eq!(leave_label(home), "Leave training");
     }
 
-    /// Every training line and Combat basics tip for `settings`: on every
-    /// step, phase and hint, and for each rule set and steering scheme.
+    /// Every step, phase and hint, plus Combat basics for each rule set.
     fn taught(settings: &Settings) -> Vec<String> {
         let mut out = Vec::new();
         for step in Step::ALL {
@@ -940,28 +945,20 @@ mod tests {
             Twists(Twists::NOBODY_DIES | Twists::BREAKAWAY),
             Twists(Twists::NOBODY_DIES | Twists::BUNTING),
         ] {
-            for scheme in crate::steering::Scheme::ALL {
-                let s = Settings {
-                    steering: scheme,
-                    ..settings.clone()
-                };
-                for tip in combat_tips_for(&s, twists) {
-                    out.push(format!("{} | {} | {}", tip.title, tip.control, tip.detail));
-                }
+            for tip in combat_tips_for(settings, twists, LOADOUT_VERSION - 1, true) {
+                out.push(format!("{} | {} | {}", tip.title, tip.control, tip.detail));
             }
         }
         out
     }
 
-    /// [`taught`] on keyboard and on a controller with every action held,
-    /// one line each: round 16's words, which Hold keeps byte for byte.
     fn taught_on_hold() -> String {
-        let pad = Settings {
-            controller_active: true,
-            ..Default::default()
-        };
         let mut text = String::new();
-        for settings in [Settings::default(), pad] {
+        for controller_active in [false, true] {
+            let settings = Settings {
+                controller_active,
+                ..Default::default()
+            };
             for line in taught(&settings) {
                 text.push_str(&line);
                 text.push('\n');
@@ -970,16 +967,15 @@ mod tests {
         text
     }
 
-    /// Round 17: with every action on Hold, training and Combat basics say
-    /// exactly what round 16 said, on keyboard and controller.
     #[test]
-    fn with_every_action_held_the_words_are_round_16s() {
+    fn hold_prompts_match_on_keyboard_and_controller() {
         // Line endings as written, whatever a checkout did to them.
-        let golden = include_str!("training_hold_r16.txt").replace("\r\n", "\n");
-        for (i, (now, then)) in taught_on_hold().lines().zip(golden.lines()).enumerate() {
+        let golden = include_str!("training_hold.txt").replace("\r\n", "\n");
+        let actual = taught_on_hold();
+        for (i, (now, then)) in actual.lines().zip(golden.lines()).enumerate() {
             assert_eq!(now, then, "line {}", i + 1);
         }
-        assert_eq!(taught_on_hold(), golden);
+        assert_eq!(actual, golden);
     }
 
     /// The hold, toggle and Cruise choices a rider can make, on keyboard
@@ -1034,7 +1030,7 @@ mod tests {
         assert_eq!(cruise.press(RUN_FORWARD), Press::Cruise);
         let steer = lines(&cruise, &objective(Step::Steer, Phase::Main, None)).body;
         assert!(
-            steer.starts_with("Tap W to cruise, S to stop. Steer with A / D."),
+            steer.starts_with("Tap W to cruise, S to stop. Strafe with A / D."),
             "{steer}"
         );
         let fire = lines(&cruise, &objective(Step::RunToFire, Phase::Main, None)).body;

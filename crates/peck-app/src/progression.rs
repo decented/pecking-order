@@ -19,6 +19,9 @@
 //! | Winning team (Team Frag) | +100 |
 //! | Each completed weekly challenge | its own reward, 100 to 300 |
 //!
+//! Each scoring knock-off pays as one frag under Nobody dies, including
+//! Furthest Run. Metres and cake points only determine the result.
+//!
 //! Retrying a Cup heat never takes XP back. The retry is a completed heat in
 //! its own right and pays its completion, placement and medal XP, but a frag
 //! counts once: frags up to the most already credited for that heat in the
@@ -68,7 +71,7 @@
 //! + wins * 150` XP once, capped at the level-15 threshold.
 use crate::cup::Standing;
 use peck_session::gallery::{Level, RunTwist};
-use peck_session::{ArenaId, GalleryView, KillRecord, Medal, ScoreEntry, Weapon};
+use peck_session::{ArenaId, CakeView, GalleryView, KillRecord, Medal, ScoreEntry, Twists, Weapon};
 use serde::{Deserialize, Serialize};
 
 pub const COMPLETE_XP: u32 = 100;
@@ -433,6 +436,41 @@ impl PlayMode {
     }
 }
 
+/// The wire field is named `frags` even when it holds metres.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ScoreUnit {
+    #[default]
+    Frags,
+    KnockOffs,
+    Metres,
+    CakePoints,
+}
+
+impl ScoreUnit {
+    pub fn for_twists(twists: Twists) -> Self {
+        if twists.furthest_run() {
+            Self::Metres
+        } else if twists.nobody_dies() {
+            Self::KnockOffs
+        } else {
+            Self::Frags
+        }
+    }
+
+    pub fn label(self, singular: bool) -> &'static str {
+        match (self, singular) {
+            (Self::Frags, true) => "frag",
+            (Self::Frags, false) => "frags",
+            (Self::KnockOffs, true) => "knock-off",
+            (Self::KnockOffs, false) => "knock-offs",
+            (Self::Metres, true) => "metre",
+            (Self::Metres, false) => "metres",
+            (Self::CakePoints, true) => "cake point",
+            (Self::CakePoints, false) => "cake points",
+        }
+    }
+}
+
 /// What a finished match gives the progression, from the client's own view
 /// of it. While the match runs, a [`MatchSummary::live`] one previews the
 /// week's challenges.
@@ -454,6 +492,10 @@ pub struct MatchSummary {
     pub field: u8,
     /// Free-for-all: first, alone. Team Frag: the rider's side won.
     pub won: bool,
+    /// Personal score shown on the result card. Cake ranks by exact held ticks.
+    pub score: u32,
+    pub unit: ScoreUnit,
+    /// Eligible eliminations, before any Cup retry deduction.
     pub frags: u32,
     /// The weapon of each of the rider's frags, in order.
     pub frag_weapons: Vec<Weapon>,
@@ -466,7 +508,8 @@ pub struct MatchSummary {
     pub killed_by: Vec<u8>,
 }
 impl MatchSummary {
-    /// The result for rider `me`. `scores` is the final standings.
+    /// Standard match fixtures. Production callers must supply the active rules.
+    #[cfg(test)]
     pub fn new(
         arena: ArenaId,
         me: u64,
@@ -474,23 +517,94 @@ impl MatchSummary {
         records: &[KillRecord],
         peak_speed: f32,
     ) -> Option<Self> {
+        Self::from_standings(
+            arena,
+            me,
+            scores,
+            records,
+            peak_speed,
+            Twists::STANDARD,
+            None,
+        )
+    }
+
+    pub fn from_view(
+        view: &peck_session::ClientView,
+        peak: f32,
+        cake: Option<&CakeView>,
+    ) -> Option<Self> {
+        let frame = view.latest.as_ref()?;
+        let scores: Vec<_> = view.scores.values().copied().collect();
+        Self::from_standings(
+            frame.arena.map,
+            frame.id,
+            &scores,
+            view.kills.records(),
+            peak,
+            frame.twists,
+            cake.or(frame.cake.as_ref()),
+        )
+    }
+
+    pub fn from_game(
+        game: &peck_session::Game,
+        me: u64,
+        records: &[KillRecord],
+        peak: f32,
+    ) -> Option<Self> {
+        let scores: Vec<_> = game.scores().collect();
+        Self::from_standings(
+            game.arena(),
+            me,
+            &scores,
+            records,
+            peak,
+            game.twists(),
+            game.cake_view().as_ref(),
+        )
+    }
+
+    /// Interpret the same standings for live challenges, settlement and playback.
+    pub fn from_standings(
+        arena: ArenaId,
+        me: u64,
+        scores: &[ScoreEntry],
+        records: &[KillRecord],
+        peak_speed: f32,
+        twists: Twists,
+        cake: Option<&CakeView>,
+    ) -> Option<Self> {
         let own = scores.iter().find(|row| row.id == me)?;
-        let standing = Standing::in_field(me, own.frags, scores.iter().copied());
-        let (team_match, won) = match own.team() {
-            Some(team) => {
+        let mut standing = Standing::in_field(me, own.frags, scores.iter().copied());
+        let raw = own.frags.max(0) as u32;
+        let mut score = raw;
+        let mut unit = ScoreUnit::for_twists(twists);
+        let (mode, won) = match (own.team(), cake) {
+            (Some(team), _) => {
                 let (mint, copper) = peck_session::team_totals(scores.iter().copied());
                 let (mine, theirs) = match team {
                     peck_session::Team::Mint => (mint, copper),
                     peck_session::Team::Copper => (copper, mint),
                 };
-                (true, mine > theirs)
+                (PlayMode::TeamFrag, mine > theirs)
             }
-            None => (false, standing.won()),
+            (None, Some(cake)) => {
+                let ticks = cake.held_by(me);
+                standing.place = 1 + cake.held.iter().filter(|(_, t)| *t > ticks).count() as u8;
+                standing.tied = cake.held.iter().any(|&(id, t)| id != me && t == ticks);
+                score = cake.points(me);
+                unit = ScoreUnit::CakePoints;
+                (PlayMode::Cake, standing.won())
+            }
+            (None, None) if twists.standard() => (PlayMode::SpeedKills, standing.won()),
+            (None, None) => (PlayMode::HouseRules, standing.won()),
         };
         let (mut streak, mut best_streak, mut deaths) = (0, 0, 0);
         let mut killed_by = Vec::new();
+        let mut frag_weapons = Vec::new();
         for r in records.iter().filter(|r| r.is_frag()) {
             if r.killer == me && r.victim != me {
+                frag_weapons.push(r.weapon);
                 streak += 1;
                 best_streak = best_streak.max(streak);
             }
@@ -504,26 +618,26 @@ impl MatchSummary {
         }
         Some(Self {
             arena,
-            mode: if team_match {
-                PlayMode::TeamFrag
-            } else {
-                PlayMode::SpeedKills
-            },
+            mode,
             live: false,
             cup_heat: false,
             silver_pace: false,
             credited: 0,
-            team_match,
+            team_match: mode == PlayMode::TeamFrag,
             tied: standing.tied,
             place: standing.place,
             field: standing.field,
             won,
-            frags: u32::from(own.frags.max(0) as u16),
-            frag_weapons: records
-                .iter()
-                .filter(|r| r.is_frag() && r.killer == me)
-                .map(|r| r.weapon)
-                .collect(),
+            score,
+            unit,
+            // Furthest Run awards one frag per scoring knock-off in the log.
+            // Other modes already count eliminations in the standings (even Cake).
+            frags: if unit == ScoreUnit::Metres {
+                frag_weapons.len() as u32
+            } else {
+                raw
+            },
+            frag_weapons,
             medals: peck_session::medal_tally(&peck_session::medals(records, me)),
             peak_speed,
             deaths,
@@ -1220,6 +1334,105 @@ mod tests {
         }));
         rows.sort_by_key(|row| (std::cmp::Reverse(row.frags), row.id));
         rows
+    }
+
+    #[test]
+    fn distance_wins_without_paying_for_metres_even_after_reload() {
+        let now = week_with(pool_index("Frag 30 riders"));
+        let mut settings = crate::ui::Settings::default();
+        settings.migrate();
+        let slot = slot_of(&settings.progress, now, pool_index("Frag 30 riders"));
+        let table = scores(3100, &[2900, 2500, 2000, 1700, 800, 600, 200]);
+        let result = MatchSummary::from_standings(
+            ArenaId::Coop,
+            ME,
+            &table,
+            &[],
+            0.,
+            Twists(Twists::NOBODY_DIES | Twists::FURTHEST_RUN),
+            None,
+        )
+        .unwrap();
+        assert_eq!((result.place, result.field, result.won), (1, 8, true));
+        assert_eq!((result.score, result.unit), (3100, ScoreUnit::Metres));
+        assert_eq!(result.frags, 0);
+        let live = result.clone().live();
+        assert_eq!(settings.progress.preview(&live, now)[slot].progress, 0);
+        let settled = crate::settlement::finish(&mut settings, &result, false, now);
+        assert_eq!(settled.report.breakdown.frags, 0);
+        assert_eq!(settled.report.breakdown.placing, WIN_XP);
+        let card = crate::replay_files::ReplayMeta {
+            result: Some(crate::replay_files::ReplayResult::from_summary(&result)),
+            ..Default::default()
+        };
+        assert_eq!(card.result_line(), "1st of 8  ·  3100 m");
+
+        let dir = std::env::temp_dir().join(format!("peck-metres-{}", std::process::id()));
+        crate::profile::save(&dir, &settings).unwrap();
+        let (saved, warning) = crate::profile::load(&dir);
+        std::fs::remove_dir_all(dir).unwrap();
+        assert!(warning.is_empty());
+        assert_eq!((saved.matches, saved.wins, saved.frags), (1, 1, 0));
+        assert_eq!(saved.progress.xp, settled.report.xp_after);
+        assert_eq!(saved.progress.challenges(now)[slot].progress, 0);
+        let tally = saved.career.mode(PlayMode::HouseRules);
+        assert_eq!((tally.played, tally.won, tally.frags), (1, 1, 0));
+        assert_eq!(saved.career.most_frags, 0);
+    }
+
+    #[test]
+    fn only_scoring_knock_offs_pay_in_a_distance_race() {
+        let hit = record(1, 30, Weapon::Laser, 0, 0, 0);
+        let records = [
+            hit,
+            KillRecord {
+                seq: 2,
+                flags: kill_flags::UNSEAT,
+                ..hit
+            },
+            KillRecord {
+                seq: 3,
+                killer: OTHER,
+                victim: ME,
+                ..hit
+            },
+        ];
+        let table = scores(3100, &[3100, 2000]);
+        let result = MatchSummary::from_standings(
+            ArenaId::Coop,
+            ME,
+            &table,
+            &records,
+            0.,
+            Twists(Twists::NOBODY_DIES | Twists::FURTHEST_RUN),
+            None,
+        )
+        .unwrap();
+        assert!(result.tied && !result.won);
+        assert_eq!(result.frag_weapons, [Weapon::Laser]);
+        let now = week_with(pool_index("Frag 30 riders"));
+        let mut settings = crate::ui::Settings::default();
+        let slot = slot_of(&settings.progress, now, pool_index("Frag 30 riders"));
+        let live = result.clone().live();
+        assert_eq!(settings.progress.preview(&live, now)[slot].progress, 1);
+        let settled = crate::settlement::finish(&mut settings, &result, false, now);
+        assert_eq!(settled.report.breakdown.frags, 25);
+        assert_eq!(settings.progress.challenges(now)[slot].progress, 1);
+        assert_eq!(settings.frags, 1);
+        assert_eq!(settings.career.total().frags, 1);
+        assert_eq!(settings.career.weapon(Weapon::Laser), 1);
+        assert_eq!(settings.career.most_frags, 1);
+    }
+
+    #[test]
+    fn the_ride_score_still_pays_even_without_a_log() {
+        let result = MatchSummary::new(ArenaId::Coop, ME, &scores(7, &[6]), &[], 0.).unwrap();
+        let mut settings = crate::ui::Settings::default();
+        let settled = crate::settlement::finish(&mut settings, &result, true, 0);
+        assert_eq!((result.score, result.unit), (7, ScoreUnit::Frags));
+        assert_eq!(settled.report.breakdown.frags, 175);
+        assert!(settled.next_ride.is_some());
+        assert_eq!((settings.frags, settings.career.total().frags), (7, 7));
     }
 
     #[test]

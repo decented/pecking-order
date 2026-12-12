@@ -55,7 +55,7 @@ pub fn data_dir() -> PathBuf {
 }
 /// From v43 the header names the rules version. Versions 40 to 42 all wrote
 /// `PECKRE40`; only v40 was released with it, so that header replays as v40.
-const MAGIC: &[u8; 8] = b"PECKRE60";
+const MAGIC: &[u8; 8] = b"PECKRE66";
 const MAX_FRAME_BYTES: usize = 1024 * 1024;
 
 fn frame_size(bytes: [u8; 4]) -> Result<usize> {
@@ -187,6 +187,187 @@ impl Runner {
 #[cfg(test)]
 mod recorder_tests {
     use super::*;
+
+    #[test]
+    fn club_recordings_keep_the_bot_rules_they_were_written_with() -> Result<()> {
+        let dir = std::env::temp_dir().join(format!("peck-record-club-{}", std::process::id()));
+        let rules = Rules {
+            bots: 8,
+            seats: 8,
+            difficulty: 1,
+            twists: Twists::STANDARD,
+            ..Rules::default()
+        };
+        let mut runner = Runner::new(&dir, rules, 19)?;
+        runner.flush()?;
+        let path = runner.path.clone();
+        drop(runner);
+        let header = fs::read(&path)?;
+        assert_eq!(&header[..8], format!("PECKRE{VERSION}").as_bytes());
+        for (magic, schema) in [(b"PECKRE60", 60), (b"PECKRE61", 61), (b"PECKRE64", 64)] {
+            let mut record = header.clone();
+            record[..8].copy_from_slice(magic);
+            let mut expected = Game::from_recorded_rules(rules, 19, schema)?;
+            let time = Time::at_tick(1, HZ)?;
+            expected.tick_replay(time)?;
+            let frame = encode(&(time.tick, Vec::<Action>::new(), expected.state_hash()?));
+            record.extend_from_slice(&(frame.len() as u32).to_le_bytes());
+            record.extend_from_slice(&frame);
+            fs::write(&path, record)?;
+            assert_eq!(replay(&path)?, 1);
+        }
+        fs::remove_dir_all(dir)?;
+        Ok(())
+    }
+
+    #[test]
+    fn coop_xl_requires_rules_65() -> Result<()> {
+        let dir = std::env::temp_dir().join(format!("peck-record-xl-{}", std::process::id()));
+        let rules = Rules {
+            map: ArenaId::CoopXl,
+            ..Rules::default()
+        };
+        let mut runner = Runner::new(&dir, rules, 19)?;
+        runner.flush()?;
+        let path = runner.path.clone();
+        drop(runner);
+        assert_eq!(Playback::open(&path)?.game.arena(), ArenaId::CoopXl);
+        let mut header = fs::read(&path)?;
+        for magic in [b"PECKRE44", b"PECKRE63", b"PECKRE64"] {
+            header[..8].copy_from_slice(magic);
+            fs::write(&path, &header)?;
+            assert!(Playback::open(&path).is_err());
+        }
+        fs::remove_dir_all(dir)?;
+        Ok(())
+    }
+
+    #[test]
+    fn arena_control_inputs_survive_recording_and_playback() -> Result<()> {
+        let dir = std::env::temp_dir().join(format!("peck-record-arena-{}", std::process::id()));
+        let rules = Rules {
+            twists: Twists::STANDARD,
+            ..Rules::default()
+        };
+        let mut runner = Runner::new(&dir, rules, 19)?;
+        let mut client = crate::ClientView::default();
+        let input = Input {
+            forward: 100,
+            side: 60,
+            slot: ARENA_MOVEMENT | ANALOG_MOVEMENT | 4,
+            ..Input::default()
+        };
+        runner.events.push(Action::Join(1));
+        runner.events.push(Action::Input(1, client.packet(input)));
+        runner.step()?;
+        runner.step()?;
+        runner.flush()?;
+
+        let mut playback = Playback::open(&runner.path)?;
+        assert!(playback.advance()?);
+        assert!(playback.advance()?);
+        assert!(!playback.advance()?);
+        let (last, _) = playback.game.seat_input(1).unwrap();
+        assert_eq!(last.seq, 1);
+        assert_eq!(last.slot, input.slot);
+        drop(playback);
+        drop(runner);
+        fs::remove_dir_all(dir)?;
+        Ok(())
+    }
+
+    #[test]
+    fn a_rules_62_arena_recording_keeps_its_original_hashes() -> Result<()> {
+        // Four complete ticks from a rules 62 couch recording, including an
+        // arena movement input. The hashes were written by the rules 62 build.
+        let path = Path::new(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/tests/fixtures/rules62-arena.peck"
+        ));
+        let mut playback = Playback::open(path)?;
+        while playback.advance()? {}
+        assert_eq!(playback.game.tick_no, 4);
+        let (last, _) = playback.game.seat_input(1).unwrap();
+        assert!(last.seq > 0);
+        assert_eq!(last.slot, ARENA_MOVEMENT);
+        Ok(())
+    }
+
+    #[test]
+    fn a_rules_63_standard_recording_keeps_its_original_hashes() -> Result<()> {
+        // Four complete ticks from a rules 63 couch match with Standard rules.
+        let path = Path::new(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/tests/fixtures/rules63-standard.peck"
+        ));
+        let mut playback = Playback::open(path)?;
+        while playback.advance()? {}
+        assert_eq!(playback.game.tick_no, 4);
+        assert_eq!(playback.game.twists(), Twists::STANDARD);
+        assert_eq!(playback.game.broadcast_frame(1).unwrap().version, 63);
+        assert!(playback.game.seat_input(1).unwrap().0.seq > 0);
+        Ok(())
+    }
+
+    #[test]
+    fn a_rules_65_xl_recording_keeps_its_original_hashes() -> Result<()> {
+        // Synthetic rules 65 match, seed 19, seven Rookie bots and one local
+        // rider sending a movement packet every 30 ticks starting at tick 1.
+        let path = Path::new(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/tests/fixtures/rules65-xl.peck"
+        ));
+        assert_eq!(&fs::read(path)?[..8], b"PECKRE65");
+        let mut playback = Playback::open(path)?;
+        for tick in 1..=120 {
+            assert!(playback.advance()?);
+            assert_eq!(playback.game.tick_no, tick);
+        }
+        assert!(!playback.advance()?);
+        assert_eq!(playback.game.arena(), ArenaId::CoopXl);
+        assert_eq!(playback.game.twists(), Twists::STANDARD);
+        assert_eq!(playback.game.broadcast_frame(1).unwrap().version, 65);
+        assert_eq!(playback.game.seat_input(1).unwrap().0.seq, 4);
+        Ok(())
+    }
+
+    #[test]
+    fn airdrops_survive_recording_and_playback() -> Result<()> {
+        let dir = std::env::temp_dir().join(format!("peck-record-airdrops-{}", std::process::id()));
+        for twists in [
+            Twists::STANDARD,
+            Twists(Twists::BREAKAWAY | Twists::NOBODY_DIES),
+        ] {
+            let rules = Rules {
+                twists,
+                ..Rules::default()
+            };
+            let mut runner = Runner::new(&dir, rules, 19)?;
+            runner.events.extend([Action::Join(1), Action::Join(2)]);
+            // Advance past the first scheduled drop, while the crates are falling.
+            for _ in 0..9 * HZ {
+                runner.step()?;
+            }
+            runner.flush()?;
+
+            let live = runner.game.broadcast_frame(1).unwrap();
+            assert!(
+                live.arena
+                    .objects
+                    .iter()
+                    .any(|o| o.kind == ObjectKind::Crate),
+                "{twists:?}"
+            );
+            let mut playback = Playback::open(&runner.path)?;
+            while playback.advance()? {}
+            assert_eq!(playback.game.tick_no, live.tick);
+            let replayed = playback.game.broadcast_frame(1).unwrap();
+            assert_eq!(replayed.version, VERSION);
+            assert_eq!(encode(&replayed.arena), encode(&live.arena));
+        }
+        fs::remove_dir_all(dir)?;
+        Ok(())
+    }
 
     #[test]
     fn desktop_simulation_continues_when_a_recording_cannot_be_created() -> Result<()> {
@@ -453,6 +634,12 @@ impl Playback {
         let mut magic = [0; 8];
         file.read_exact(&mut magic)?;
         if &magic != MAGIC
+            && &magic != b"PECKRE65"
+            && &magic != b"PECKRE64"
+            && &magic != b"PECKRE63"
+            && &magic != b"PECKRE62"
+            && &magic != b"PECKRE61"
+            && &magic != b"PECKRE60"
             && &magic != b"PECKRE59"
             && &magic != b"PECKRE58"
             && &magic != b"PECKRE51"
@@ -518,9 +705,15 @@ impl Playback {
             .into());
         }
         // v38 added the match mode to the header's rules; v40 added King of
-        // the Cake; v44 added the twists. v45 to v60 kept the v44 layout.
+        // the Cake; v44 added the twists. v45 to v66 kept the v44 layout.
         let (rules, seed): (Rules, u64) = if [
             MAGIC,
+            b"PECKRE65",
+            b"PECKRE64",
+            b"PECKRE63",
+            b"PECKRE62",
+            b"PECKRE61",
+            b"PECKRE60",
             b"PECKRE59",
             b"PECKRE58",
             b"PECKRE51",
@@ -595,6 +788,12 @@ impl Playback {
                 b"PECKRE51" => 57,
                 b"PECKRE58" => 58,
                 b"PECKRE59" => 59,
+                b"PECKRE60" => 60,
+                b"PECKRE61" => 61,
+                b"PECKRE62" => 62,
+                b"PECKRE63" => 63,
+                b"PECKRE64" => 64,
+                b"PECKRE65" => 65,
                 _ => VERSION,
             },
         )?;

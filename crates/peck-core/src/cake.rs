@@ -80,11 +80,12 @@ const EVENT_WINDOW: usize = 16;
 pub fn cake_spawns(map: ArenaId) -> [Vec3; 3] {
     match map {
         // The south infield, the north infield and the gap beside the bridge.
-        ArenaId::Coop => [
+        ArenaId::Coop | ArenaId::CoopXl => [
             Vec3::new(0., 0., -42.),
             Vec3::new(0., 0., 34.),
             Vec3::new(0., 0., -8.),
-        ],
+        ]
+        .map(|pos| map.scale_xz(pos)),
         // The wash below the rock span, the river bend and the north flats.
         ArenaId::RedGorge => [
             Vec3::new(8., 0., 6.),
@@ -334,7 +335,7 @@ impl Game {
                 && self.tick_no < cake.dropped_at + CAKE_IMMUNITY_TICKS)
     }
     /// The carrier fires only the starter: force its selection before the
-    /// trigger. Returns the input with the equipment choice cleared.
+    /// trigger, keeping the movement flags on the input.
     pub(super) fn restrain_carrier(&mut self, id: u64, mut input: Input, edge: u8) -> (Input, u8) {
         if self.cake_carrier() != Some(id) {
             return (input, edge);
@@ -343,7 +344,7 @@ impl Game {
             seat.r.kit.selected = 0;
             seat.r.kit.charge = 0;
         }
-        input.slot = (input.slot & ANALOG_MOVEMENT) | 1;
+        input.slot = (input.slot & (ANALOG_MOVEMENT | ARENA_MOVEMENT)) | 1;
         (input, edge & !CYCLE)
     }
     /// Bots look for the carrier on their own perception ticks, and a carrying

@@ -21,11 +21,9 @@ pub fn choice_cue(choice: Choice) -> Option<UiCue> {
         | RemoveUnreadable | StopReconnecting => UiCue::Back,
         // Flipping an option or a transport control.
         Fullscreen | ReplayToggle | ReplaySpeed | ReplayCamera | ReplayKillerView | ReplayPhoto
-        | RideCamera | SteeringScheme | DriftBack | CourseLevel | CourseTwist | CoursePair
-        | SetCourseLevel(_) | SetCourseTwist(_) | SetSteering(_) | SetDrift(_) | PickCourse(_)
-        | RelayTab(_) | RelayMove(..) | GiveReturnPasses(_) | InvitePicker | ListPublicly(_)
-        | DailyBoard(_)
-        | KeepRecording(_) => UiCue::Toggle,
+        | RideCamera | CourseLevel | CourseTwist | CoursePair | SetCourseLevel(_)
+        | SetCourseTwist(_) | PickCourse(_) | RelayTab(_) | RelayMove(..) | GiveReturnPasses(_)
+        | InvitePicker | ListPublicly(_) | DailyBoard(_) | KeepRecording(_) => UiCue::Toggle,
         // Stepping through a replay.
         ReplayNext | ReplayRewind | ReplaySeek(_) | ReplayFight(_) => UiCue::Slider,
         ReplayFrame(_) | ReplayScrub { .. } | ReconnectAudio => return None,
@@ -235,8 +233,6 @@ mod tests {
             ReplayPhotoSave,
             ReplayClip,
             RideCamera,
-            SteeringScheme,
-            DriftBack,
             CourseLevel,
             CourseTwist,
             CoursePair,
@@ -245,8 +241,6 @@ mod tests {
             PickCourse(0),
             SetCourseLevel(0),
             SetCourseTwist(0),
-            SetSteering(0),
-            SetDrift(0),
             RideCourse,
             ReconnectAudio,
             OpenCrashFolder,
@@ -391,7 +385,7 @@ mod tests {
             (Friends, UiCue::Confirm),
             (Host, UiCue::Confirm),
             (Fullscreen, UiCue::Toggle),
-            (SetSteering(1), UiCue::Toggle),
+            (SetCourseLevel(1), UiCue::Toggle),
             (ReplayToggle, UiCue::Toggle),
             (ReplaySeek(5), UiCue::Slider),
         ] {

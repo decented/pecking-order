@@ -74,7 +74,7 @@ impl Course {
             }
             Self::Gallery => {
                 "The fairground assault course: a figure-eight of pop-up targets and bunting. A \
-                 calm place to try the steering choices."
+                 calm place to practise strafing while keeping a target in sight."
             }
             Self::Range => {
                 "Target practice from the saddle. Knock down every board as quickly as you can."
@@ -112,34 +112,6 @@ fn twist_note(course: Course, twist: RunTwist) -> &'static str {
         }
         RunTwist::OneShot => "A weak egg on a rockfall ends the run.",
         RunTwist::Glass => "Any bump or crash ends the run.",
-    }
-}
-
-fn steering_note(scheme: crate::steering::Scheme) -> &'static str {
-    use crate::steering::Scheme;
-    match scheme {
-        Scheme::Keys => "A and D turn the bird and the view turns with it.",
-        Scheme::SteadyAim => "A and D turn the bird; the crosshair stays on its target.",
-        Scheme::LookToSteer => "The bird runs where you look.",
-    }
-}
-
-/// A steering scheme's name, short enough for a half-width button.
-pub fn steering_short(scheme: crate::steering::Scheme) -> &'static str {
-    use crate::steering::Scheme;
-    match scheme {
-        Scheme::Keys => "Keys",
-        Scheme::SteadyAim => "Steady",
-        Scheme::LookToSteer => "Look",
-    }
-}
-
-fn steering_name(scheme: crate::steering::Scheme) -> &'static str {
-    use crate::steering::Scheme;
-    match scheme {
-        Scheme::Keys => "Keys steer",
-        Scheme::SteadyAim => "Steady aim",
-        Scheme::LookToSteer => "Look to steer",
     }
 }
 
@@ -246,7 +218,7 @@ pub(super) fn courses_menu(p: &mut Panel<'_>, screen: Rect, base: f32, m: &Menu)
     }
     fonts::set(page_factor);
     // The card's rows part further at a larger text size. A card with a
-    // course's level, twist and steering rows fills its panel at Largest,
+    // course's level, twist and riding tips fills its panel at Largest,
     // so it holds that size; the range's and the lap's take Huge.
     let card_factor = if matches!(picked, Course::Range | Course::Movement) {
         page_factor
@@ -365,36 +337,25 @@ pub(super) fn courses_menu(p: &mut Panel<'_>, screen: Rect, base: f32, m: &Menu)
         picked,
         Course::Gorge | Course::Narrows | Course::Gallery | Course::Daily
     ) {
-        use crate::steering::{Drift, Scheme};
-        heading(p, y, "STEERING");
-        let items: Vec<(&str, bool, f32)> = Scheme::ALL
-            .iter()
-            .map(|s| (steering_name(*s), *s == settings.steering, 128.))
-            .collect();
-        if let Some(k) = chip_row(p, y + 20. + 10. * g, &items) {
-            selected = Some(Choice::SetSteering(k as u8));
-        }
-        let drift_x = left + 18. + 3. * 136. + 12.;
-        p.text(drift_x, y, 14., "VIEW DRIFTS BACK", green, true);
-        let mut at = drift_x;
-        for (k, d) in Drift::ALL.into_iter().enumerate() {
-            if chip(
-                p,
-                [at, y + 20. + 10. * g, 70., 31.],
-                d.label(),
-                d == settings.drift,
-            ) {
-                selected = Some(Choice::SetDrift(k as u8));
-            }
-            at += 76.;
-        }
-        p.text(
-            left + 18.,
-            y + 56. + 12. * g,
-            15.,
-            steering_note(settings.steering),
+        heading(p, y, "ARENA FPS");
+        let room = card_w - 36.;
+        p.text_in(
+            (left + 18., y + 22. + 10. * g, room),
+            16.,
+            "Strafe to stay on course while you aim. Look around lets your bird coast.",
             carbon,
             false,
+        );
+        p.text_in(
+            (left + 18., y + 48. + 20. * g, room),
+            15.,
+            &format!(
+                "Look around  ·  {}        Recentre view  ·  {}",
+                settings.key(crate::steering::LOOK_AROUND),
+                settings.key(crate::steering::RECENTRE),
+            ),
+            green,
+            true,
         );
     }
     // The range and the lap: what a run pays, and the lap's gates with

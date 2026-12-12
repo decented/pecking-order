@@ -14,6 +14,33 @@ pub const DEFAULT_WINDOW_SIZE: LogicalSize<f64> = LogicalSize::new(1200., 720.);
 /// Small allocator blocks. The default reserves 128 to 256 MiB blocks, so a few MiB over a
 /// block boundary doubled the reservation; on an iGPU that memory is taken from system RAM.
 pub const MEMORY: wgpu::MemoryHints = wgpu::MemoryHints::MemoryUsage;
+#[derive(Default)]
+struct Views {
+    drawn: bool,
+    emissive: bool,
+}
+
+impl Views {
+    fn record(&mut self, emissive: bool) {
+        self.drawn = true;
+        self.emissive |= emissive;
+    }
+}
+
+#[test]
+fn every_view_can_light_the_frame_and_the_next_frame_starts_clean() {
+    for n in 2..=4 {
+        for bright in 0..n {
+            let mut views = Views::default();
+            for i in 0..n {
+                views.record(i == bright);
+            }
+            assert!(std::mem::take(&mut views).emissive);
+            assert!(!views.drawn && !views.emissive);
+        }
+    }
+}
+
 pub struct Display {
     pub window: Arc<Window>,
     instance: wgpu::Instance,
@@ -64,9 +91,10 @@ pub struct Display {
     /// height as fractions. The whole window unless split-screen is on.
     pub viewport: [f32; 4],
     /// World views already drawn this frame by `draw_view`.
-    views_drawn: u8,
+    views: Views,
+    pub split_active: bool,
 }
-fn depth(d: &wgpu::Device, w: u32, h: u32) -> wgpu::TextureView {
+pub(crate) fn depth(d: &wgpu::Device, w: u32, h: u32) -> wgpu::TextureView {
     d.create_texture(&wgpu::TextureDescriptor {
         label: Some("depth"),
         size: wgpu::Extent3d {
@@ -376,7 +404,8 @@ impl Display {
             recommended_graphics,
             refresh_millihertz,
             viewport: [0., 0., 1., 1.],
-            views_drawn: 0,
+            views: Views::default(),
+            split_active: false,
         })
     }
     /// Look again at the monitor the window is on (after a move or resize).
@@ -510,6 +539,7 @@ impl Display {
             self.render_size = size;
             self.depth = depth(&self.d, size.0, size.1);
         }
+        self.post.set_viewport(self.viewport);
         self.post.configure(&self.d, &self.q, size, settings);
         self.prepare_view(f, clock, settings, camera);
     }
@@ -551,7 +581,7 @@ impl Display {
                     depth_slice: None,
                     resolve_target: None,
                     ops: wgpu::Operations {
-                        load: if self.views_drawn == 0 {
+                        load: if !self.views.drawn {
                             wgpu::LoadOp::Clear(wgpu::Color {
                                 r: 0.67,
                                 g: 0.79,
@@ -579,14 +609,18 @@ impl Display {
                 (w * width).round().min(width - px).max(1.),
                 (h * height).round().min(height - py).max(1.),
             );
+            if px >= width || py >= height {
+                return;
+            }
             pass.set_viewport(px, py, pw, ph, 0., 1.);
             pass.set_scissor_rect(px as u32, py as u32, pw as u32, ph as u32);
             scene.draw(&mut pass);
         }
         self.q.submit([enc.finish()]);
-        self.views_drawn = self.views_drawn.saturating_add(1);
+        self.views.record(scene.emissive());
     }
     pub fn draw(&mut self, output: egui::FullOutput, draw_world: bool) {
+        let views = std::mem::take(&mut self.views);
         self.state
             .handle_platform_output(&self.window, output.platform_output);
         let jobs = self.ctx.tessellate(output.shapes, output.pixels_per_point);
@@ -637,11 +671,10 @@ impl Display {
                 },
             })
         };
-        let views_drawn = std::mem::take(&mut self.views_drawn);
         if let Some(scene) = self.scene.as_ref().filter(|_| draw_world)
             && let Some(world) = self.post.target()
         {
-            if views_drawn == 0 {
+            if !views.drawn {
                 let mut pass = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
                     label: Some("arena"),
                     color_attachments: &[attachment(
@@ -665,8 +698,13 @@ impl Display {
                 });
                 scene.draw(&mut pass);
             }
-            self.post
-                .resolve(&mut enc, &self.q, &target, scene.emissive(), None);
+            self.post.resolve(
+                &mut enc,
+                &self.q,
+                &target,
+                views.emissive || (!views.drawn && scene.emissive()),
+                None,
+            );
         }
         // A clip frame is the world alone: copy it before the HUD goes on.
         let grab = self.grab_world.take().map(|width| {

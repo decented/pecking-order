@@ -14,10 +14,20 @@ version=${1:?usage: tools/publish-apt.sh VERSION}
 root=$(cd "$(dirname "$0")/.." && pwd)
 deb=$root/dist/pecking-order_${version}_amd64.deb
 [ -f "$deb" ] || { echo "missing $deb: run tools/package.sh first" >&2; exit 1; }
+[[ $(dpkg-deb --field "$deb" Package) == pecking-order &&
+   $(dpkg-deb --field "$deb" Version) == "$version" &&
+   $(dpkg-deb --field "$deb" Architecture) == amd64 ]] || {
+    echo 'Package metadata does not match this release' >&2
+    exit 1
+}
 export GNUPGHOME=${PECK_APT_GNUPG:-$HOME/.local/opt/peck-apt/gnupg}
-key=$(gpg --list-secret-keys --with-colons | awk -F: '/^fpr/{print $10; exit}')
-[ -n "$key" ] || { echo "no signing key in $GNUPGHOME" >&2; exit 1; }
+# Existing installs trust this published primary key. Never select another
+# key just because it appears first in the developer's keyring.
+key=1DC08EA47BEA6E408D8888CE4891C0213B8DEB0F
+gpg --batch --list-secret-keys "$key" >/dev/null
 remote=$(git -C "$root" remote get-url origin)
+expected=${PECK_APT_EXPECTED:-$(git ls-remote --exit-code "$remote" refs/heads/gh-pages | cut -f1)}
+[[ $expected =~ ^[0-9a-f]{40}$ ]] || { echo 'Missing Pages revision' >&2; exit 1; }
 
 site=$(mktemp -d)
 trap 'rm -rf "$site"' EXIT
@@ -42,6 +52,9 @@ gpg --export "$key" > "$apt/pecking-order.gpg"
         -o dists/stable/InRelease dists/stable/Release
     gpg --batch --yes --local-user "$key" --armor --detach-sign \
         -o dists/stable/Release.gpg dists/stable/Release
+    gpgv --keyring "$apt/pecking-order.gpg" dists/stable/InRelease
+    gpgv --keyring "$apt/pecking-order.gpg" dists/stable/Release.gpg dists/stable/Release
+    grep -Fxq "SHA256: $(sha256sum "$deb" | cut -d' ' -f1)" dists/stable/main/binary-amd64/Packages
 )
 
 cat > "$site/index.html" <<'EOF'
@@ -64,5 +77,5 @@ git -C "$site" add -A
 git -C "$site" -c user.name="$(git -C "$root" config user.name)" \
     -c user.email="$(git -C "$root" config user.email)" \
     commit -q -m "apt repository: pecking-order $version"
-git -C "$site" push -q --force "$remote" gh-pages
+git -C "$site" push -q --force-with-lease="refs/heads/gh-pages:$expected" "$remote" gh-pages
 echo "published pecking-order $version to the apt repository"

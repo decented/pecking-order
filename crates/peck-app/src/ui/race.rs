@@ -1,5 +1,9 @@
 use super::*;
 
+pub(super) const CARD_WIDTH: f32 = 390.;
+pub(super) const PROGRESS_WIDTH: f32 = 304.;
+pub(super) const PROGRESS_MARGIN: f32 = 18.;
+
 /// Keep the race programme controls in screen space and crop the match still independently.
 pub(super) fn race_program(
     p: &mut Panel<'_>,
@@ -12,7 +16,7 @@ pub(super) fn race_program(
     let red = Color32::from_rgb(164, 56, 34);
     let green = Color32::from_rgb(49, 95, 86);
     let rule = Color32::from_rgb(160, 151, 122);
-    let left = p.xy(390., 0.).x;
+    let left = p.xy(CARD_WIDTH, 0.).x.min(screen.right());
     if m.world_visible {
         // The arena shows through to the right of the card.
         p.ui.painter().rect_filled(
@@ -24,19 +28,11 @@ pub(super) fn race_program(
         p.ui.painter().rect_filled(screen, 0., stock);
     }
     let art = Rect::from_min_max(pos2(left, screen.top()), screen.max);
-    let aspect = art.width() / art.height();
-    let source_aspect = m.menu_art.aspect_ratio();
-    let half = vec2(
-        (aspect / source_aspect).min(1.),
-        (source_aspect / aspect).min(1.),
-    ) * 0.5;
-    // Keep the racing line and riders' feet in the wider crops.
-    let center = pos2(0.5, 0.50 + (1. - 2. * half.y) * 0.15);
-    if !m.world_visible {
+    if !m.world_visible && art.is_positive() {
         p.ui.painter().image(
             m.menu_art.id(),
             art,
-            Rect::from_min_max(center - half, center + half),
+            still_crop(screen, art, m.menu_art.aspect_ratio()),
             Color32::WHITE,
         );
     }
@@ -88,7 +84,7 @@ pub(super) fn race_program(
             m.settings.map.title().to_uppercase()
         ),
         green,
-        true,
+        false,
     );
     if new_rewards {
         p.text(262., base + 278., 14., "NEW REWARD", red, true);
@@ -243,7 +239,7 @@ pub(super) fn race_program(
         selected = Some(Choice::ServiceRecord);
     }
     if let Some(notice) = m.update
-        && update_chip(p, notice)
+        && update_chip(p, screen, notice)
     {
         selected = Some(Choice::DownloadUpdate);
     }
@@ -266,11 +262,37 @@ pub(super) fn race_program(
     selected
 }
 
+fn still_crop(screen: Rect, art: Rect, source_aspect: f32) -> Rect {
+    let (left, right) = home_backdrop_gap((art.left() - screen.left()) / screen.width());
+    let target = pos2(
+        screen.left() + (left + right) * screen.width() * 0.5,
+        screen.center().y,
+    );
+    // The foreground rider in the Coop still, between the rider's visor and the bird's eyes.
+    let anchor = vec2(0.62, 0.58);
+    // Keep covering the arena side of the screen as the portrait shifts left.
+    let width = ((target.x - art.left()) / anchor.x)
+        .max((art.right() - target.x) / (1. - anchor.x))
+        .max((target.y - art.top()) * source_aspect / anchor.y)
+        .max((art.bottom() - target.y) * source_aspect / (1. - anchor.y));
+    let size = vec2(width, width / source_aspect);
+    let origin = target - anchor * size;
+    let uv = |point: Pos2| {
+        let at = (point - origin) / size;
+        pos2(at.x.clamp(0., 1.), at.y.clamp(0., 1.))
+    };
+    Rect::from_min_max(uv(art.min), uv(art.max))
+}
+
 /// Home's quiet "a newer version is out" chip, over the art at the top left.
 /// Its Download opens the release page; an apt install is told to run its
 /// software updates instead. True when Download is pressed.
-fn update_chip(p: &mut Panel<'_>, notice: &crate::update::Notice) -> bool {
-    let (x, y, w) = (406., 18., 330.);
+fn update_chip(p: &mut Panel<'_>, screen: Rect, notice: &crate::update::Notice) -> bool {
+    let (x, y) = (CARD_WIDTH + 16., 18.);
+    let w = (screen.width() / p.scale - x - 276.).min(330.);
+    if w < 180. {
+        return false;
+    }
     let title = format!("Pecking Order {} is out", notice.version);
     let h = if notice.apt { 52. } else { 40. };
     p.ui.painter().rect_filled(p.rect(x, y, w, h), 3., INK);
@@ -342,4 +364,131 @@ fn home_label_size(p: &Panel<'_>, titles: &[&str], room: f32) -> f32 {
         size -= 0.5;
     }
     size
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn context() -> (egui::Context, egui::TextureHandle) {
+        let ctx = egui::Context::default();
+        let mut fonts = egui::FontDefinitions::default();
+        fonts.font_data.insert(
+            "barlow".into(),
+            std::sync::Arc::new(egui::FontData::from_static(include_bytes!(
+                "../../../../assets/fonts/BarlowCondensed-ExtraBoldItalic.ttf"
+            ))),
+        );
+        fonts
+            .families
+            .insert(FontFamily::Name("Display".into()), vec!["barlow".into()]);
+        ctx.set_fonts(fonts);
+        ctx.enable_accesskit();
+        let blank = ctx.load_texture(
+            "blank",
+            egui::ColorImage::new([1, 1], vec![INK]),
+            Default::default(),
+        );
+        (ctx, blank)
+    }
+
+    fn press(key: egui::Key) -> Vec<egui::Event> {
+        [true, false]
+            .map(|pressed| egui::Event::Key {
+                key,
+                physical_key: Some(key),
+                pressed,
+                repeat: false,
+                modifiers: Default::default(),
+            })
+            .to_vec()
+    }
+
+    fn visible(output: &egui::FullOutput, label: &str) -> bool {
+        output.shapes.iter().any(|clipped| {
+            let egui::Shape::Text(text) = &clipped.shape else {
+                return false;
+            };
+            let ink = text.galley.mesh_bounds.translate(text.pos.to_vec2());
+            text.galley.text() == label && clipped.clip_rect.expand(0.5).contains_rect(ink)
+        })
+    }
+
+    #[test]
+    fn compact_home_reveals_unabridged_weekly_objectives_with_menu_focus() {
+        for size in [vec2(660., 440.), vec2(640., 360.)] {
+            let (ctx, blank) = context();
+            let screen = Rect::from_min_size(Pos2::ZERO, size);
+            let mut shot = account::tests::shot(Page::Home, AccountView::default());
+            shot.settings.accessibility.text_size = TextSize::Huge;
+            let progress = &shot.settings.progress;
+            shot.now = (0..27)
+                .map(|week| 1_765_324_800 + week * 604_800)
+                .max_by_key(|&now| {
+                    progress
+                        .challenges(now)
+                        .map(|view| view.def.name.len())
+                        .iter()
+                        .sum::<usize>()
+                })
+                .unwrap();
+            let objectives = progress.challenges(shot.now).map(|view| view.def.name);
+            let next = crate::level_rewards::next_line(progress.level());
+            let start = paint_page(&ctx, screen, &mut shot, &blank);
+            assert!(visible(&start, &next));
+            assert!(visible(&start, "Service record"));
+            assert!(objectives.iter().all(|label| !visible(&start, label)));
+
+            let toggle = egui::Id::new("home weekly challenges expanded");
+            for _ in 0..24 {
+                if ctx.memory(|memory| memory.has_focus(toggle)) {
+                    break;
+                }
+                paint_page_with(&ctx, screen, &mut shot, &blank, press(egui::Key::Tab));
+            }
+            assert!(ctx.memory(|memory| memory.has_focus(toggle)));
+            // The desktop translates pad A into the same Enter event.
+            paint_page_with(&ctx, screen, &mut shot, &blank, press(egui::Key::Enter));
+            let expanded = paint_page(&ctx, screen, &mut shot, &blank);
+            assert!(visible(&expanded, "Hide weekly challenges"));
+            assert!(visible(&expanded, &next));
+            assert!(visible(&expanded, "Service record"));
+            for label in objectives {
+                assert!(visible(&expanded, label), "{size:?} clipped {label}");
+            }
+            assert!(ctx.memory(|memory| memory.has_focus(toggle)));
+        }
+    }
+
+    #[test]
+    fn the_opening_skip_remains_visible_at_huge_text() {
+        let (ctx, blank) = context();
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(660., 440.));
+        let mut shot = account::tests::shot(Page::Intro, AccountView::default());
+        shot.settings.accessibility.text_size = TextSize::Huge;
+        shot.settings.accessibility.reduce_motion = true;
+        for (pad, label) in [
+            (false, "Skip opening   [Space]"),
+            (true, "Skip opening   [A]"),
+        ] {
+            shot.settings.controller_active = pad;
+            let output = paint_page(&ctx, screen, &mut shot, &blank);
+            assert!(visible(&output, label));
+        }
+    }
+
+    #[test]
+    fn home_still_leaves_the_visor_and_eyes_between_the_cards() {
+        for size in [vec2(1280., 720.), vec2(660., 440.), vec2(640., 360.)] {
+            let screen = Rect::from_min_size(Pos2::ZERO, size);
+            let card = CARD_WIDTH * interface_scale(size, false);
+            let art = Rect::from_min_max(pos2(card, 0.), screen.max);
+            let uv = still_crop(screen, art, 1280. / 1152.);
+            let (left, right) = home_backdrop_gap(card / size.x);
+            for portrait_x in [0.565, 0.657] {
+                let x = art.left() + art.width() * (portrait_x - uv.left()) / uv.width();
+                assert!((left..right).contains(&(x / size.x)), "{size:?} {x}");
+            }
+        }
+    }
 }

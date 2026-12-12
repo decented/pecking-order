@@ -39,6 +39,8 @@ enum Link {
 pub struct Guest {
     /// None only for the QA guest that `PECK_QA_GUEST` adds.
     pub pad: Option<GamepadId>,
+    /// Local player number, retained until this guest leaves.
+    pub number: usize,
     /// This player's rider and colours, varied from the main player's.
     pub livery: u64,
     link: Link,
@@ -51,6 +53,9 @@ pub struct Guest {
     controls: controls::RideControls,
     drive: Vec2,
     look: Vec2,
+    pad_ready: bool,
+    /// A disconnect can be followed by a new sample before the next tick.
+    neutral_tick: bool,
     assist: aim_assist::Assist,
     rumble: rumble::Watch,
     /// This player's camera state in the shared scene.
@@ -61,6 +66,10 @@ pub struct Guest {
 }
 
 impl Guest {
+    pub fn slot(&self) -> usize {
+        self.number - 2
+    }
+
     /// Join as local player `number` (2 to 4), looking unlike the main player.
     pub fn join(
         data: &Path,
@@ -92,6 +101,7 @@ impl Guest {
         };
         Ok(Self {
             pad,
+            number,
             livery,
             link,
             yaw: 0.,
@@ -103,6 +113,8 @@ impl Guest {
             controls: Default::default(),
             drive: Vec2::ZERO,
             look: Vec2::ZERO,
+            pad_ready: false,
+            neutral_tick: false,
             assist: Default::default(),
             rumble: Default::default(),
             view: Default::default(),
@@ -231,6 +243,7 @@ impl Guest {
     /// Take this pad's sticks and button changes for the frame, read with
     /// this player's own controller settings.
     pub fn read_pad(&mut self, pad: &gamepad::Other, mine: &controls::PadControls, practice: bool) {
+        self.pad_ready = true;
         self.drive = pad.drive;
         self.look = pad.look;
         let latches = mine.latches();
@@ -241,12 +254,16 @@ impl Guest {
         }
     }
 
-    /// Let go of the sticks and every button, latches too: this player's
-    /// controls sheet has the pad.
+    /// Clear input when the pad disconnects or the controls sheet takes it.
     pub fn release_pad(&mut self) {
+        self.pad_ready = false;
+        self.neutral_tick = true;
         self.drive = Vec2::ZERO;
         self.look = Vec2::ZERO;
         self.controls = Default::default();
+        self.steering = Default::default();
+        self.assist.reset();
+        self.held_forward = false;
     }
 
     /// Run one simulation tick: turn the look stick into aim, with this
@@ -269,6 +286,9 @@ impl Guest {
         if !self.aligned {
             return;
         }
+        let neutral_tick = std::mem::take(&mut self.neutral_tick);
+        let accepts_input = riding && (self.pad.is_none() || self.pad_ready);
+        let riding = accepts_input && !neutral_tick;
         if riding && self.look != Vec2::ZERO {
             let targets = if mine.aim_assist {
                 let scores: Vec<_> = c.scores.values().copied().collect();
@@ -295,6 +315,7 @@ impl Guest {
             livery: self.livery,
             ..Default::default()
         };
+        let mut actions = 0;
         let input = if riding {
             if let Some(own) = c.latest.as_ref().map(|s| s.own) {
                 self.controls
@@ -302,23 +323,21 @@ impl Guest {
             }
             let latches = mine.latches();
             let drive = self.controls.cruise_stick(self.drive, latches);
-            controls::ride_input(self.controls.next_tick(), drive, false, aim)
+            actions = self.controls.next_tick();
+            controls::ride_input(actions, drive, false, aim)
         } else {
-            self.controls.settle();
+            // A quick reconnect may already have supplied a new button edge.
+            if !accepts_input {
+                self.controls.settle();
+            }
             aim
         };
-        if self.look != Vec2::ZERO {
-            self.steering.looked();
-        }
-        let own = crate::breakaway_rider(Some(c)).filter(|_| riding);
-        let look = self.controls.held(crate::steering::LOOK_AROUND);
-        let recentre = self.controls.held(crate::steering::RECENTRE);
+        let own = crate::breakaway_rider(Some(c));
+        let pressed = |action: usize| actions & (1 << action) != 0;
         let input = self.steering.tick(
-            mine.steering,
-            mine.drift,
             own.as_ref(),
-            look,
-            recentre,
+            pressed(crate::steering::LOOK_AROUND),
+            pressed(crate::steering::RECENTRE),
             &mut self.yaw,
             &mut self.pitch,
             input,
@@ -394,4 +413,187 @@ fn align(
     };
     *spawn_tick = rider.spawn_tick;
     *aligned = true;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use gilrs::Button;
+    use peck_session::{DT, Exhibition, FIRE, Inputs, JUMP, Twists, Vec3, decode};
+
+    fn tick_input(guest: &mut Guest, mine: &controls::PadControls) -> Input {
+        guest.tick(mine, true, DT);
+        let packet = guest.view().unwrap().unacknowledged().unwrap();
+        decode::<Inputs>(&packet, 1024).unwrap().frames[0]
+    }
+
+    fn assert_neutral(input: Input, movement: u8) {
+        assert_eq!(
+            (input.forward, input.side, input.buttons, input.slot),
+            (0, 0, 0, movement)
+        );
+    }
+
+    #[test]
+    fn guest_side_look_preserves_the_analog_drive_in_each_seat() {
+        let dir = std::env::temp_dir().join(format!("peck-guest-arena-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mine = controls::PadControls::default();
+        for (slot, side) in [(0, 1.), (1, -1.)] {
+            let mut guest =
+                Guest::join(&dir, None, &Door::Local(2 + slot as u64), 0, slot + 2).unwrap();
+            let mut snapshot = Exhibition::new().frame().unwrap();
+            snapshot.twists = Twists::STANDARD;
+            snapshot.own.yaw = (-16384. * side) as i16;
+            snapshot.own.vel = Vec3::Z * 24.;
+            let Link::Local { view, .. } = &mut guest.link else {
+                unreachable!()
+            };
+            view.latest = Some(snapshot);
+            guest.drive = Vec2::new(side, 0.);
+            let i = tick_input(&mut guest, &mine);
+            assert_eq!((i.forward, i.side), (0, (127. * side) as i8));
+            assert!(i.analog_movement() && i.slot & peck_session::ARENA_MOVEMENT != 0);
+            let right = Vec3::new(i.yaw_rad().cos(), 0., -i.yaw_rad().sin());
+            assert!((right * side - Vec3::Z).length() < 0.001);
+        }
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn identical_raw_sticks_produce_each_guests_own_drive_and_pitch() {
+        let dir = std::env::temp_dir();
+        for number in 2..=4 {
+            let swapped = number == 3;
+            let mine = controls::PadControls {
+                invert_y: swapped,
+                aim_assist: false,
+                sticks: gamepad::Sticks {
+                    swapped,
+                    steering_deadzone: 0.,
+                    aim_deadzone: 0.,
+                    move_response: if swapped { 2. } else { 1. },
+                    aim_response: 1.,
+                    vertical_scale: if number == 4 { 2. } else { 0.5 },
+                    rumble: if swapped { 0. } else { 1. },
+                },
+                ..Default::default()
+            };
+            let saved = serde_json::to_string(&mine).unwrap();
+            let restored: controls::PadControls = serde_json::from_str(&saved).unwrap();
+            assert_eq!(restored, mine);
+            let id = serde_json::from_str::<GamepadId>(&number.to_string()).unwrap();
+            let mut guest =
+                Guest::join(&dir, Some(id), &Door::Local(number as u64), 0, number).unwrap();
+            let mut snapshot = Exhibition::new().frame().unwrap();
+            snapshot.twists = Twists::STANDARD;
+            snapshot.own.yaw = 0;
+            snapshot.own.pitch = 0;
+            let Link::Local { view, .. } = &mut guest.link else {
+                unreachable!()
+            };
+            view.latest = Some(snapshot);
+            let (drive, look) = mine.sticks.apply(Vec2::Y * 0.5, -Vec2::Y * 0.5);
+            guest.read_pad(
+                &gamepad::Other {
+                    id,
+                    drive,
+                    look,
+                    buttons: vec![],
+                },
+                &mine,
+                false,
+            );
+            let input = tick_input(&mut guest, &mine);
+            assert_eq!(input.forward, if swapped { -32 } else { 64 });
+            assert_eq!((input.side, input.yaw), (0, 0));
+            let tilt = if number == 4 { -1. } else { -0.25 };
+            assert_eq!(input.pitch, (tilt * 1.9 * DT * 20860.75) as i16);
+            assert!(input.analog_movement() && input.slot & peck_session::ARENA_MOVEMENT != 0);
+        }
+    }
+
+    #[test]
+    fn disconnect_sends_neutral_input_and_clears_latches_on_both_links() {
+        let dir = std::env::temp_dir().join(format!("peck-guest-input-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        for (lan, twists) in [false, true]
+            .into_iter()
+            .flat_map(|lan| [Twists::STANDARD, Twists(0)].map(|twists| (lan, twists)))
+        {
+            let door = if lan {
+                Door::Dial("127.0.0.1:9".parse().unwrap(), String::new())
+            } else {
+                Door::Local(2)
+            };
+            let movement = if twists.breakaway() {
+                peck_session::ARENA_MOVEMENT
+            } else {
+                0
+            };
+            let id = serde_json::from_str::<GamepadId>("1").unwrap();
+            let mut guest = Guest::join(&dir, Some(id), &door, 0, 2).unwrap();
+            let mut snapshot = Exhibition::new().frame().unwrap();
+            snapshot.twists = twists;
+            snapshot.own.pos = Vec3::new(52., 0.001, -22.);
+            snapshot.own.yaw = 8192;
+            snapshot.own.vel = Vec3::Z * 30.;
+            let mut coasting = snapshot.own;
+            match &mut guest.link {
+                Link::Local { view, .. } => view.latest = Some(snapshot),
+                Link::Joined(client) => {
+                    client.id = Some(snapshot.id);
+                    client.view.latest = Some(snapshot);
+                }
+                Link::Searching(..) => unreachable!(),
+            }
+            let mine = controls::PadControls {
+                cruise: true,
+                toggles: 1 << controls::PRIMARY_FIRE,
+                ..Default::default()
+            };
+            let mut pad = gamepad::Other {
+                id,
+                drive: Vec2::new(0.5, 1.),
+                look: Vec2::new(0.5, 0.),
+                buttons: vec![(Button::RightTrigger2, true)],
+            };
+            guest.read_pad(&pad, &mine, false);
+            let held = tick_input(&mut guest, &mine);
+            assert!(held.forward > 0 && held.side != 0);
+            assert_eq!(held.buttons & FIRE, FIRE);
+            assert!(guest.cruising());
+
+            guest.release_pad();
+            for _ in 0..2 {
+                let input = tick_input(&mut guest, &mine);
+                assert_neutral(input, movement);
+                assert_eq!((input.yaw, input.pitch), (held.yaw, held.pitch));
+                if twists.breakaway() {
+                    peck_session::move_breakaway_on(
+                        peck_session::ArenaId::Coop,
+                        &mut coasting,
+                        input,
+                        false,
+                    );
+                }
+            }
+            if twists.breakaway() {
+                assert!((29.7..30.).contains(&coasting.speed()));
+            }
+            assert!(!guest.cruising());
+
+            // A fresh press can arrive before the tick that clears the old pad.
+            guest.release_pad();
+            pad.drive = Vec2::ZERO;
+            pad.look = Vec2::ZERO;
+            pad.buttons = vec![(Button::South, true), (Button::South, false)];
+            guest.read_pad(&pad, &mine, false);
+            assert_neutral(tick_input(&mut guest, &mine), movement);
+            let returned = tick_input(&mut guest, &mine);
+            assert_eq!(returned.forward, 0);
+            assert_eq!(returned.buttons & (JUMP | FIRE), JUMP);
+        }
+        let _ = std::fs::remove_dir_all(dir);
+    }
 }

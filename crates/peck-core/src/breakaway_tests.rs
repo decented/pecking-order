@@ -157,6 +157,7 @@ fn a_fast_crowd_is_left_alone() {
 #[test]
 fn crates_fall_far_from_the_action_and_a_rider_takes_one() {
     let mut game = game();
+    game.schema = INVENTORY_VERSION;
     for (id, x) in [(1, 0.), (2, 6.), (3, 12.)] {
         place(&mut game, id, FIELD + Vec3::X * x, Vec3::Z * 22.);
     }
@@ -192,6 +193,121 @@ fn crates_fall_far_from_the_action_and_a_rider_takes_one() {
         .filter(|o| o.kind == ObjectKind::Crate)
         .count();
     assert_eq!(left, 1);
+}
+
+fn falling_crate(game: &mut Game) -> (u32, Vec3, Gadget) {
+    run(game, 1);
+    let object = game
+        .field
+        .objects
+        .iter()
+        .find(|o| o.kind == ObjectKind::Crate)
+        .unwrap();
+    (
+        object.id,
+        object.pos - Vec3::Y * CRATE_DROP_HEIGHT,
+        Gadget::from_code(object.yaw as u8),
+    )
+}
+
+#[test]
+fn a_fresh_use_at_a_landed_crate_swaps_instead_of_firing_from_inventory_rules() {
+    for schema in [INVENTORY_VERSION - 1, INVENTORY_VERSION] {
+        let mut game = game();
+        game.schema = schema;
+        let (object, ground, incoming) = falling_crate(&mut game);
+        run(&mut game, CRATE_FALL_TICKS - 1);
+        place(&mut game, 1, ground, Vec3::ZERO);
+        give(&mut game, 1, Gadget::Rod);
+
+        press_use(&mut game, 1);
+
+        // Under older rules the rod fires first, then the empty slot takes the crate.
+        assert_eq!(game.gadget(1), incoming);
+        assert_eq!(game.seats[&1].gear.unwrap().uses, incoming.uses());
+        assert!(!game.field.objects.iter().any(|o| o.id == object));
+        assert_eq!(
+            game.field
+                .objects
+                .iter()
+                .any(|o| o.kind == ObjectKind::EmpWarning && o.owner == 1),
+            schema < INVENTORY_VERSION
+        );
+    }
+}
+
+#[test]
+fn a_falling_crate_does_not_take_precedence_over_gadget_use() {
+    let mut game = game();
+    game.schema = INVENTORY_VERSION;
+    let (object, ground, _) = falling_crate(&mut game);
+    place(&mut game, 1, ground, Vec3::ZERO);
+    give(&mut game, 1, Gadget::Rod);
+
+    press_use(&mut game, 1);
+
+    assert_eq!(game.gadget(1), Gadget::None);
+    assert!(game.field.objects.iter().any(|o| o.id == object));
+    assert!(
+        game.field
+            .objects
+            .iter()
+            .any(|o| o.kind == ObjectKind::EmpWarning && o.owner == 1)
+    );
+}
+
+#[test]
+fn swapping_requires_a_fresh_press_while_mounted() {
+    let mut game = game();
+    game.schema = INVENTORY_VERSION;
+    let (object, ground, incoming) = falling_crate(&mut game);
+    run(&mut game, CRATE_FALL_TICKS);
+    place(&mut game, 1, ground, Vec3::ZERO);
+    give(&mut game, 1, Gadget::Rod);
+    let seat = game.seats.get_mut(&1).unwrap();
+    seat.r.kit.foot_ticks = 1;
+    seat.last.buttons = USE;
+    run(&mut game, 1);
+    assert_eq!(game.gadget(1), Gadget::Rod);
+    assert!(game.field.objects.iter().any(|o| o.id == object));
+
+    game.seats.get_mut(&1).unwrap().r.kit.foot_ticks = 0;
+    run(&mut game, 2);
+    assert_eq!(game.gadget(1), Gadget::Rod);
+    assert!(game.field.objects.iter().any(|o| o.id == object));
+
+    game.seats.get_mut(&1).unwrap().last.buttons = 0;
+    run(&mut game, 1);
+    press_use(&mut game, 1);
+    assert_eq!(game.gadget(1), incoming);
+    assert!(!game.field.objects.iter().any(|o| o.id == object));
+}
+
+#[test]
+fn breakaway_leaves_weapon_pad_timers_alone_from_inventory_rules() {
+    for schema in [
+        CHARGED_VERSION - 1,
+        INVENTORY_VERSION - 1,
+        INVENTORY_VERSION,
+    ] {
+        let mut game = game();
+        game.schema = schema;
+        game.field.pads.fill(42);
+
+        run(&mut game, 1);
+
+        for (i, (item, _)) in game.rules.map.pads().iter().enumerate() {
+            let suppressed = schema < INVENTORY_VERSION
+                && item.weapon().is_some()
+                && (schema < CHARGED_VERSION || *item != Item::Egg);
+            let expected = if suppressed {
+                game.tick_no + 60 * HZ
+            } else {
+                42
+            };
+            assert_eq!(game.field.pads[i], expected, "schema {schema}, pad {i}");
+        }
+    }
 }
 
 #[test]
@@ -787,7 +903,7 @@ fn running_grows_the_egg_and_a_full_one_bursts_wider() {
 
 #[test]
 fn egg_pads_come_back_from_v55() {
-    for (schema, open) in [(54, false), (VERSION, true)] {
+    for (schema, open) in [(54, false), (INVENTORY_VERSION, true), (VERSION, false)] {
         let mut g = game();
         g.schema = schema;
         run(&mut g, 1);
@@ -843,7 +959,7 @@ fn under_speed_kills_a_galloping_rider_hits_harder_and_riders_die() {
 
 #[test]
 fn a_rider_takes_the_egg_launcher_off_its_pad_from_v57() {
-    for (schema, takes) in [(SPEED_KILLS_VERSION - 1, false), (VERSION, true)] {
+    for (schema, takes) in [(SPEED_KILLS_VERSION - 1, false), (INVENTORY_VERSION, true)] {
         let mut g = game();
         g.schema = schema;
         run(&mut g, 1);
@@ -868,4 +984,144 @@ fn a_rider_takes_the_egg_launcher_off_its_pad_from_v57() {
             .any(|s| s.weapon == Weapon::Egg && s.ammo > 0);
         assert_eq!(held, takes, "v{schema}");
     }
+}
+
+#[test]
+fn crate_snapshot_stops_descending_on_the_first_collectible_tick() {
+    let mut g = game();
+    let (id, _, _) = falling_crate(&mut g);
+    let falling = |g: &Game| {
+        g.snapshot(1)
+            .unwrap()
+            .arena
+            .objects
+            .iter()
+            .find(|o| o.id == id)
+            .unwrap()
+            .velocity[1]
+            < 0
+    };
+    assert!(falling(&g));
+    run(&mut g, CRATE_FALL_TICKS - 1);
+    assert!(falling(&g));
+    run(&mut g, 1);
+    assert!(!falling(&g));
+}
+
+#[test]
+fn standard_weapons_only_arrive_by_air_and_keep_the_gadget() {
+    for map in ArenaId::ALL {
+        let mut g = speed_kills();
+        g.rules.map = map;
+        give(&mut g, 1, Gadget::Hook);
+        for (item, pos) in map.pads() {
+            if item.weapon().is_some() {
+                place(&mut g, 1, *pos, Vec3::ZERO);
+                g.interact(&[]);
+                assert_eq!(g.rider(1).unwrap().kit.selected, 0);
+            }
+        }
+        run(&mut g, 1);
+        let snap = g.snapshot(1).unwrap();
+        let drops: Vec<_> = snap
+            .arena
+            .objects
+            .iter()
+            .filter_map(|o| {
+                Some((
+                    o.crate_weapon()?,
+                    unpack(o.xyz) - Vec3::Y * CRATE_DROP_HEIGHT,
+                ))
+            })
+            .collect();
+        assert_eq!(drops.len(), 3);
+        assert_ne!(drops[0].0, drops[1].0);
+        assert!(drops[0].1.distance(drops[1].1) > 30.);
+        let (weapon, at) = drops[0];
+        place(&mut g, 1, at, Vec3::ZERO);
+        run(&mut g, CRATE_FALL_TICKS - 1);
+        assert_eq!(g.rider(1).unwrap().kit.selected, 0);
+        run(&mut g, 1);
+        assert_eq!(g.rider(1).unwrap().kit.handheld(), weapon);
+        assert_eq!(g.gadget(1), Gadget::Hook);
+        assert_eq!(g.pickups[..3].iter().sum::<u32>(), 1);
+        let rider = &mut g.seats.get_mut(&1).unwrap().r;
+        rider.kit.foot_ticks = 30;
+        rider.hp = 1;
+        g.damage(2, 1, 10, false, Weapon::Laser, at, true);
+        assert!(g.rider(1).unwrap().dead > 0);
+        assert!(
+            !g.field
+                .objects
+                .iter()
+                .any(|o| o.kind.dropped_weapon().is_some())
+        );
+    }
+}
+
+#[test]
+fn full_ammo_does_not_waste_a_crate_and_later_refills_without_switching() {
+    let mut g = speed_kills();
+    run(&mut g, 1);
+    let snap = g.snapshot(1).unwrap();
+    let o = snap
+        .arena
+        .objects
+        .iter()
+        .find(|o| o.crate_weapon().is_some())
+        .unwrap();
+    let weapon = o.crate_weapon().unwrap();
+    let ammo = Balance::current().ammo(weapon);
+    let pos = unpack(o.xyz) - Vec3::Y * CRATE_DROP_HEIGHT;
+    place(&mut g, 1, pos, Vec3::ZERO);
+    let kit = &mut g.seats.get_mut(&1).unwrap().r.kit;
+    kit.collect(Slot { weapon, ammo }, false);
+    kit.choose(1, false);
+    run(&mut g, CRATE_FALL_TICKS);
+    assert!(g.field.objects.iter().any(|v| v.id == o.id));
+    g.seats.get_mut(&1).unwrap().r.kit.slots[0].ammo -= 1;
+    run(&mut g, 1);
+    let kit = g.rider(1).unwrap().kit;
+    assert_eq!(kit.slots[0].ammo, ammo);
+    assert_eq!(kit.selected, 0);
+    assert!(!g.field.objects.iter().any(|v| v.id == o.id));
+}
+
+#[test]
+fn riding_over_a_gadget_replaces_or_refills_without_pressing_use() {
+    for full in [false, true] {
+        let mut g = speed_kills();
+        let (id, at, incoming) = falling_crate(&mut g);
+        let old = Gadget::ALL.into_iter().find(|g| *g != incoming).unwrap();
+        give(&mut g, 1, if full { incoming } else { old });
+        place(&mut g, 1, at, Vec3::ZERO);
+        run(&mut g, CRATE_FALL_TICKS);
+        assert_eq!(g.gadget(1), incoming);
+        assert_eq!(g.field.objects.iter().any(|o| o.id == id), full);
+        if full {
+            g.seats.get_mut(&1).unwrap().gear.as_mut().unwrap().uses -= 1;
+            run(&mut g, 1);
+            assert!(!g.field.objects.iter().any(|o| o.id == id));
+        }
+        assert_eq!(g.seats[&1].gear.unwrap().uses, incoming.uses());
+    }
+}
+
+#[test]
+fn the_mount_button_cannot_spend_a_gadget_on_the_remount_tick() {
+    let mut g = speed_kills();
+    let at = Vec3::new(0., 0.001, -32.);
+    place(&mut g, 1, at - Vec3::Z * 1.4, Vec3::ZERO);
+    give(&mut g, 1, Gadget::Rod);
+    let seat = g.seats.get_mut(&1).unwrap();
+    seat.r.kit.foot_ticks = 60;
+    seat.r.hp = 1;
+    seat.last.buttons = USE;
+    g.field
+        .add(weapons::object(ObjectKind::Bird, 1, at, Vec3::ZERO, 0));
+    g.tick(Time::at_tick(u64::from(g.tick_no + 1), HZ).unwrap())
+        .unwrap();
+    assert_eq!(g.rider(1).unwrap().kit.foot_ticks, 0);
+    assert_eq!(g.gadget(1), Gadget::Rod);
+    assert_eq!(g.emp_record().0, 0);
 }

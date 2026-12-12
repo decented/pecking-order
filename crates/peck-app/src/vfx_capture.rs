@@ -408,7 +408,7 @@ fn hdr_bloom_keeps_calm_frames_and_widens_laser_halos() -> Result<()> {
             Camera::Rider(None),
         ),
     ];
-    for map in [ArenaId::Coop, ArenaId::RedGorge, ArenaId::Thornwatch] {
+    for map in ArenaId::ALL {
         let mut overview = calm.clone();
         overview.arena.map = map;
         for (tier, settings) in [("Low", &low), ("High", &high)] {
@@ -711,6 +711,7 @@ fn capture_preset_views() -> Result<()> {
         crate::ui::GraphicsPreset::Low,
         crate::ui::GraphicsPreset::Medium,
         crate::ui::GraphicsPreset::High,
+        crate::ui::GraphicsPreset::Ultra,
     ] {
         let mut settings = Settings {
             output: 1,
@@ -746,7 +747,7 @@ fn capture_arenas() -> Result<()> {
         ..Settings::default()
     };
     crate::ui::GraphicsPreset::High.apply(&mut settings);
-    for map in [ArenaId::Coop, ArenaId::RedGorge, ArenaId::Thornwatch] {
+    for map in ArenaId::ALL {
         let mut snap = arena();
         snap.arena.map = map;
         snap.others.clear();
@@ -758,7 +759,7 @@ fn capture_arenas() -> Result<()> {
         for k in 0..8 {
             let a = k as f32 * std::f32::consts::TAU / 8.;
             let radius = if k % 2 == 0 { 25. } else { 50. };
-            let spot = Vec3::new(a.cos() * radius, 0., a.sin() * radius);
+            let spot = map.scale_xz(Vec3::new(a.cos() * radius, 0., a.sin() * radius));
             let Some((t, _)) = map.trace(spot.with_y(40.), Vec3::NEG_Y * 60., 0., 0.) else {
                 continue;
             };
@@ -777,6 +778,7 @@ fn capture_arenas() -> Result<()> {
             (8, Vec3::new(62., 0., 30.), 0.5f32),
             (9, Vec3::new(-62., 0., -40.), -2.2),
         ] {
+            let spot = map.scale_xz(spot);
             if let Some((t, _)) = map.trace(spot.with_y(40.), Vec3::NEG_Y * 60., 0., 0.) {
                 snap.own.pos = spot.with_y(40. - 60. * t + 0.16);
                 snap.own.yaw = ((std::f32::consts::FRAC_PI_2 * yaw.signum() + yaw * 0.3)
@@ -866,6 +868,7 @@ fn capture_wall_wedge() -> Result<()> {
     crate::ui::GraphicsPreset::High.apply(&mut settings);
     for (map, id) in [
         (ArenaId::Coop, 1),
+        (ArenaId::CoopXl, 1),
         (ArenaId::RedGorge, 3),
         (ArenaId::Thornwatch, 2),
         (ArenaId::GorgeRun, 1),
@@ -1003,6 +1006,170 @@ fn capture_kill_punch() -> Result<()> {
     Ok(())
 }
 
+const ARENA_CONTROL_LOOKS: [(&str, f32, f32); 6] = [
+    ("forward", 0., 0.),
+    ("yaw-left-045", -45., 0.),
+    ("yaw-left-090", -90., 0.),
+    ("yaw-left-135", -135., 0.),
+    ("pitch-up-025", 0., 25.),
+    ("pitch-down-025", 0., -25.),
+];
+
+fn arena_control_aim(yaw: f32, pitch: f32) -> Input {
+    Input {
+        yaw: (yaw * (32768. / 180.)).round() as i16,
+        pitch: (pitch * (32768. / 90.)).round() as i16,
+        ..Default::default()
+    }
+}
+
+fn arena_controls_snapshot() -> Snapshot {
+    let game = Game::new(
+        Rules {
+            bots: 1,
+            twists: Twists::STANDARD,
+            ..Default::default()
+        },
+        42,
+    );
+    let mut snap = game.snapshot(1001).expect("arena rider");
+    snap.arena.objects.clear();
+    snap.tick = 600;
+    // Open floor on the south side of The Coop.
+    snap.own.pos = Vec3::new(24., 0.16, -60.);
+    snap.own.vel = Vec3::Z * 24.;
+    snap.own.yaw = 0;
+    snap.own.pitch = 0;
+    snap.own.grounded = true;
+    snap.own.kit = Loadout::default();
+    snap
+}
+
+#[test]
+fn arena_controls_fixture_has_clear_saddle_sightlines() {
+    let snap = arena_controls_snapshot();
+    assert_eq!(snap.arena.map, ArenaId::Coop);
+    assert_eq!(snap.twists, Twists::STANDARD);
+    assert!(snap.breakaway.is_some());
+    assert!(snap.own.grounded && snap.own.hp > 0 && snap.own.dead == 0);
+    assert_eq!(snap.own.kit.foot_ticks, 0);
+    assert_eq!(snap.own.vel, Vec3::Z * 24.);
+    assert!(snap.others.is_empty() && snap.arena.objects.is_empty());
+    let eye = snap.own.eye();
+    for (label, yaw, pitch) in ARENA_CONTROL_LOOKS {
+        let level = arena_control_aim(yaw, 0.).direction();
+        let aim = arena_control_aim(yaw, pitch).direction();
+        for span in [level * 12., aim * 3.] {
+            assert!(
+                snap.arena.map.trace(eye, span, 0., 0.).is_none(),
+                "{label}: cover in the saddle sightline"
+            );
+        }
+    }
+}
+
+/// Compare the same gallop stride from six looks, with an Egg Launcher held to
+/// the side and a chase reference for the bird's travel line.
+#[test]
+#[ignore = "requires a GPU and PECK_CAPTURE_DIR"]
+fn capture_arena_controls() -> Result<()> {
+    let dir = std::path::PathBuf::from(
+        std::env::var_os("PECK_CAPTURE_DIR")
+            .ok_or("set PECK_CAPTURE_DIR for the Arena captures")?,
+    );
+    std::fs::create_dir_all(&dir)?;
+    let mut rig = Rig::new()?;
+    let mut settings = Settings {
+        output: 1,
+        speed_fov: false,
+        ..Settings::default()
+    };
+    crate::ui::GraphicsPreset::High.apply(&mut settings);
+    // Keep world shadows out of same-camera pose comparisons.
+    settings.shadows = 0;
+    let base = arena_controls_snapshot();
+    let save = |label: &str, pixels: &[u8]| -> Result<()> {
+        let path = dir.join(format!("arena-controls-{label}.png"));
+        image::save_buffer(&path, pixels, W, H, image::ColorType::Rgba8)?;
+        println!("{}", path.display());
+        Ok(())
+    };
+    let saddle = |rig: &mut Rig, snap: &Snapshot, aim: Input| -> Result<Vec<u8>> {
+        let (pixels, _, _) = rig.after_with(snap, &settings, Camera::Rider(Some(aim)), false)?;
+        assert!(rig.new.first_person);
+        let eye = rig.new.viewpoint.position;
+        let target = crate::scene::graphics(eye + aim.direction() * 3.);
+        let clip = rig.new.matrix * target.extend(1.);
+        assert!(
+            clip.w > 0. && clip.x.abs().max(clip.y.abs()) < 0.001 * clip.w,
+            "camera missed its input aim {aim:?}"
+        );
+        Ok(pixels)
+    };
+
+    let mut side = None;
+    for (label, yaw, pitch) in ARENA_CONTROL_LOOKS {
+        let aim = arena_control_aim(yaw, pitch);
+        let mut snap = base.clone();
+        snap.own.yaw = aim.yaw;
+        snap.own.pitch = aim.pitch;
+        let pixels = saddle(&mut rig, &snap, aim)?;
+        save(label, &pixels)?;
+        if yaw == -90. {
+            side = Some((snap, aim, pixels, rig.new.matrix));
+        }
+    }
+
+    let (side, aim, reins, side_view) = side.expect("90-degree side look");
+    let mut held = side.clone();
+    held.own.kit.selected = 1;
+    held.own.kit.slots[0] = Slot {
+        weapon: Weapon::Egg,
+        ammo: Balance::at(held.version).ammo(Weapon::Egg),
+    };
+    let item = saddle(&mut rig, &held, aim)?;
+    save("yaw-left-090-held-egg", &item)?;
+    assert!(rig.new.matrix.abs_diff_eq(side_view, 1e-4));
+
+    let (chase, _, _) = rig.after_with(&held, &settings, Camera::Chase, false)?;
+    save("chase-held-egg", &chase)?;
+    let eye = rig.new.viewpoint.position;
+    let rider = held.own.pos + Vec3::Y * 1.4;
+    let clip = rig.new.matrix * crate::scene::graphics(rider).extend(1.);
+    assert!(!rig.new.first_person && eye.z < held.own.pos.z - 4.);
+    assert!(!held.arena.map.occluded(eye, rider));
+    assert!(clip.w > 0. && clip.x.abs().max(clip.y.abs()) < 0.9 * clip.w);
+
+    // Same camera, location and speed. Only the bird's travel direction changes.
+    let mut aligned = side;
+    aligned.own.vel = -Vec3::X * 24.;
+    let aligned = saddle(&mut rig, &aligned, aim)?;
+    assert!(rig.new.matrix.abs_diff_eq(side_view, 1e-4));
+    assert!(
+        mean_difference(&reins, &aligned) > 0.05,
+        "travel change missing"
+    );
+    // At full left the right hand is behind the camera frustum. Turning
+    // towards the hand should bring the equipment back into view.
+    let left_diff = mean_difference(&reins, &item);
+    assert!(
+        left_diff < 0.05,
+        "right hand followed a left look: {left_diff}"
+    );
+    let right = arena_control_aim(65., 0.);
+    let mut bare = base;
+    bare.own.yaw = right.yaw;
+    held.own.yaw = right.yaw;
+    let empty = saddle(&mut rig, &bare, right)?;
+    let right_view = rig.new.matrix;
+    let visible = saddle(&mut rig, &held, right)?;
+    save("yaw-right-065-held-egg", &visible)?;
+    assert!(rig.new.matrix.abs_diff_eq(right_view, 1e-4));
+    let right_diff = mean_difference(&empty, &visible);
+    assert!(right_diff > 0.05, "right hand missing: {right_diff}");
+    Ok(())
+}
+
 /// The slipstream in 3D, through the real scene and post chain: from the
 /// saddle at 24 m/s behind a rival running away 12 m ahead (in the wake), at
 /// 50 m (out of reach) and 12 m off to the side (off-axis). Whether each is
@@ -1115,6 +1282,111 @@ fn capture_slipstream_scene() -> Result<()> {
     Ok(())
 }
 
+#[test]
+#[ignore = "requires a graphics adapter"]
+fn split_filters_keep_the_other_seats_dark() -> Result<()> {
+    let mut rig = Rig::new()?;
+    let mut settings = Settings::default();
+    crate::ui::GraphicsPreset::Ultra.apply(&mut settings);
+    let out = rig.out.create_view(&Default::default());
+    for width in [1., 0.5] {
+        rig.post.set_viewport([0., 0., width, 0.5]);
+        rig.post
+            .configure(&rig.device, &rig.queue, (W, H), &settings);
+        let hdr = rig.post.hdr_texture().unwrap();
+        let mut pixels = vec![0u16; (W * H * 4) as usize];
+        let edge = (W as f32 * width) as u32;
+        for y in H / 2 - 8..H / 2 {
+            for x in edge - 8..edge {
+                let i = ((y * W + x) * 4) as usize;
+                pixels[i..i + 3].fill(0x4800); // 8.0 in binary16
+            }
+        }
+        rig.queue.write_texture(
+            hdr.as_image_copy(),
+            bytemuck::cast_slice(&pixels),
+            wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(W * 8),
+                rows_per_image: None,
+            },
+            hdr.size(),
+        );
+        let mut enc = rig.device.create_command_encoder(&Default::default());
+        assert!(rig.post.resolve(&mut enc, &rig.queue, &out, true, None));
+        rig.queue.submit([enc.finish()]);
+        let frame = rig.read(&rig.out, 4)?;
+        let mut halo = false;
+        for (i, pixel) in frame.as_chunks::<4>().0.iter().enumerate() {
+            let (x, y) = (i as u32 % W, i as u32 / W);
+            if x >= edge || y >= H / 2 {
+                assert_eq!(pixel[0], 0, "glow leaked at {x}, {y}");
+            } else if x < edge - 8 || y < H / 2 - 8 {
+                halo |= pixel[0] > 0;
+            }
+        }
+        assert!(halo, "bright seat must still bloom");
+    }
+    Ok(())
+}
+
+fn range_scene(map: ArenaId, start: Vec3, yaw: f32) -> Option<Snapshot> {
+    let ground = |p: Vec3| {
+        map.trace(p.with_y(30.), Vec3::NEG_Y * 50., 0., 0.)
+            .map(|(t, _)| p.with_y(30. - 50. * t + 0.16))
+    };
+    let mut snap = arena();
+    snap.arena.map = map;
+    let own = ground(start)?;
+    snap.own.pos = own;
+    snap.own.yaw = (yaw / std::f32::consts::PI * 32767.) as _;
+    let ahead = Vec3::new(yaw.sin(), 0., yaw.cos());
+    let side = Vec3::new(ahead.z, 0., -ahead.x);
+    let template = snap.others.pop()?;
+    for (k, (d, s)) in [(15., -3.), (30., 4.), (50., -6.)].into_iter().enumerate() {
+        let p = ground(own + ahead * d + side * s)?;
+        let mut o = template;
+        o.id = 2000 + k as u64;
+        o.livery = k as u64 * 7 + 3;
+        o.xyz = p.to_array().map(|c| (c * 128.) as i16);
+        o.yaw = ((yaw + 1.2 * k as f32) / std::f32::consts::PI * 32767.) as _;
+        snap.others.push(o);
+    }
+    Some(snap)
+}
+
+fn clear_range(map: ArenaId) -> Snapshot {
+    // Check from saddle height before drawing. The capture checks again from
+    // the actual animated camera. Never silently omit a missing rival.
+    for x in [0., 52., -52., 24., -24., 12., -12., 36., -36.] {
+        for z in [-60., -35., -15., 0.] {
+            if let Some(snap) = range_scene(map, Vec3::new(x, 0., z), 0.) {
+                let eye = snap.own.pos + Vec3::Y * 2.;
+                if snap.others.iter().all(|o| {
+                    [0.8, 1.7].into_iter().all(|h| {
+                        map.trace(eye, o.position() + Vec3::Y * h - eye, 0., 0.)
+                            .is_none()
+                    })
+                }) {
+                    return snap;
+                }
+            }
+        }
+    }
+    panic!("No clear range for {map:?}");
+}
+
+#[test]
+fn every_arena_has_three_visible_range_subjects() {
+    for map in ArenaId::ALL {
+        let snap = clear_range(map);
+        assert_eq!(snap.others.len(), 3);
+        for (rider, distance) in snap.others.iter().zip([15., 30., 50.]) {
+            assert!((rider.position().z - snap.own.pos.z - distance).abs() < 0.01);
+        }
+    }
+}
+
 /// Rivals at 15, 30 and 50 m ahead in each match arena, to judge how well a
 /// rider stands out against the ground and the backdrop at range.
 #[test]
@@ -1132,42 +1404,35 @@ fn capture_readability() -> Result<()> {
         ..Settings::default()
     };
     crate::ui::GraphicsPreset::High.apply(&mut settings);
-    let ground = |map: ArenaId, p: Vec3| {
-        map.trace(p.with_y(30.), Vec3::NEG_Y * 50., 0., 0.)
-            .map(|(t, _)| p.with_y(30. - 50. * t + 0.16))
-    };
-    for map in [ArenaId::Coop, ArenaId::RedGorge, ArenaId::Thornwatch] {
+    for map in ArenaId::ALL {
         let name = format!("{map:?}").to_lowercase();
-        for (view, start, yaw) in [
-            (0, Vec3::new(0., 0., -60.), 0f32),
-            (1, Vec3::new(-40., 0., 20.), 1.9),
-        ] {
-            let mut snap = arena();
-            snap.arena.map = map;
-            let Some(own) = ground(map, start) else {
-                continue;
-            };
-            snap.own.pos = own;
-            snap.own.yaw = (yaw / std::f32::consts::PI * 32767.) as _;
-            let ahead = Vec3::new(yaw.sin(), 0., yaw.cos());
-            let side = Vec3::new(ahead.z, 0., -ahead.x);
-            let template = snap.others[0].clone();
-            snap.others.clear();
-            for (k, (d, s)) in [(15., -3.), (30., 4.), (50., -6.)].into_iter().enumerate() {
-                if let Some(p) = ground(map, own + ahead * d + side * s) {
-                    let mut o = template.clone();
-                    o.id = 2000 + k as u64;
-                    o.livery = k as u64 * 7 + 3;
-                    o.xyz = p.to_array().map(|c| (c * 128.) as i16);
-                    o.yaw = ((yaw + 1.2 * k as f32) / std::f32::consts::PI * 32767.) as _;
-                    snap.others.push(o);
-                }
-            }
-            let (frame, _, _) = rig.after(&snap, &settings)?;
-            image::RgbaImage::from_raw(W, H, frame)
-                .ok_or("frame size")?
-                .save(dir.join(format!("read-{name}-{view}.png")))?;
+        let snap = clear_range(map);
+        let (frame, _, _) = rig.after(&snap, &settings)?;
+        let eye = rig.new.viewpoint.position;
+        for rider in &snap.others {
+            let point = rider.position() + Vec3::Y * 1.5;
+            assert!(
+                map.trace(eye, point - eye, 0., 0.).is_none(),
+                "{map:?} occluded"
+            );
+            let clip = rig.new.matrix * crate::scene::graphics(point).extend(1.);
+            assert!(
+                clip.w > 0.
+                    && clip.x.abs().max(clip.y.abs()) < 0.95 * clip.w
+                    && (0.0..=clip.w).contains(&clip.z),
+                "{map:?} off screen"
+            );
         }
+        image::RgbaImage::from_raw(W, H, frame)
+            .ok_or("frame size")?
+            .save(dir.join(format!("read-{name}-clear.png")))?;
+        // The bank and rock wall remain useful examples of occlusion.
+        let blocked = range_scene(map, Vec3::new(-40., 0., 20.), 1.9)
+            .ok_or("missing ground in terrain fixture")?;
+        let (frame, _, _) = rig.after(&blocked, &settings)?;
+        image::RgbaImage::from_raw(W, H, frame)
+            .ok_or("frame size")?
+            .save(dir.join(format!("read-{name}-terrain.png")))?;
     }
     Ok(())
 }

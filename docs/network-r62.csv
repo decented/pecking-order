@@ -1,0 +1,17 @@
+build,seats,profile,seconds,checked_snapshots,p99_age_ms,max_correction_m,max_immediate_correction_m,max_snapshot_bytes,max_wire_bytes,replay_ticks,status
+initial,8,rtt50,60,28680,33.1,1.01,0.00,1009,594,3602,pass
+initial,8,cap,60,6963,216.1,2.36,0.91,1011,621,3617,pass
+initial,16,rtt50,60,57358,32.8,3.27,0.71,1015,710,3603,pass
+initial,16,cap,60,12094,232.9,4.78,1.78,1016,651,3627,fail
+ground forecast,8,rtt50,60,28680,33.4,1.34,0.11,1010,590,3602,pass
+ground forecast,8,cap,60,7412,232.9,2.87,0.48,1009,621,3626,pass
+ground forecast,16,rtt50,60,57348,32.9,2.75,0.54,1015,669,3603,pass
+ground forecast,16,cap,60,11597,249.1,6.67,6.67,1015,674,3628,fail
+bank forecast,8,rtt50,60,28680,33.2,1.46,1.29,1009,601,3602,pass
+bank forecast,8,cap,60,6897,216.4,2.78,0.24,1010,622,3626,pass
+bank forecast,16,rtt50,60,57202,49.0,4.01,1.01,1015,685,3602,fail
+bank forecast,16,cap,60,12338,249.3,4.92,1.92,1015,671,3627,fail
+bank and jump,8,rtt50,60,28632,36.0,3.72,0.72,1011,641,3602,pass
+bank and jump,8,cap,60,7213,216.0,1.44,0.57,1010,609,3626,pass
+bank and jump,16,rtt50,60,57221,49.2,3.25,0.25,1018,684,3603,pass
+bank and jump,16,cap,60,11133,232.9,6.02,6.02,1015,695,3628,fail

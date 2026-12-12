@@ -151,7 +151,7 @@ fn pct(a: u32, b: u32) -> f32 {
 #[test]
 #[ignore = "slow survey; run to compare rules versions"]
 fn survey_lane_and_trot_by_version() {
-    for schema in [VERSION - 1, VERSION] {
+    for schema in [ARENA_VERSION - 1, ARENA_VERSION] {
         for map in [ArenaId::Coop, ArenaId::Thornwatch, ArenaId::RedGorge] {
             let (r, over, worst) = starts(map, schema);
             println!(

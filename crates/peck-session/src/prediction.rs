@@ -8,6 +8,9 @@ pub struct ClientView {
     /// The predicted rider one tick before `predicted`, for drawing between ticks.
     before: Option<Rider>,
     pending: VecDeque<Input>,
+    /// Commands still awaiting a real acknowledgement whose elapsed ticks
+    /// are already represented by a network snapshot with held input.
+    held_ticks: usize,
     sequence: u32,
     motion: RiderPredictor,
     fired_weapon: Option<Weapon>,
@@ -137,6 +140,7 @@ impl ClientView {
         self.pending.push_back(input);
         if self.pending.len() > 160 {
             self.pending.pop_front();
+            self.held_ticks = self.held_ticks.saturating_sub(1);
         }
         self.before = self.predicted;
         if let (Some(r), Some(s)) = (&mut self.predicted, &self.latest)
@@ -147,7 +151,8 @@ impl ClientView {
                 r,
                 input,
                 s.practice,
-                s.tick.saturating_add(self.pending.len() as u32),
+                s.tick
+                    .saturating_add((self.pending.len() - self.held_ticks) as u32),
                 &s.arena,
                 &s.others,
                 &s.allies,
@@ -168,7 +173,7 @@ impl ClientView {
     pub fn input_send_due(&self) -> bool {
         // Four consecutive commands travel in every datagram. On a backed-up
         // link pair commands into one packet while keeping prediction at 60 Hz.
-        self.pending.len() < 12 || self.sequence.is_multiple_of(2)
+        self.pending.len() < INPUT_BURST_LIMIT || self.sequence.is_multiple_of(2)
     }
     pub(crate) fn waiting_for_input_ack(&self) -> bool {
         // Keep the newest command inside the authority's acceptance window
@@ -176,6 +181,10 @@ impl ClientView {
         self.latest
             .as_ref()
             .is_some_and(|s| self.sequence.saturating_sub(s.own.ack) >= 90)
+    }
+    /// Commands awaiting acknowledgement, including the local input lead.
+    pub fn pending_inputs(&self) -> usize {
+        self.pending.len()
     }
     pub fn unacknowledged(&self) -> Option<Vec<u8>> {
         let mut frames = [*self.pending.back()?; 4];
@@ -218,7 +227,9 @@ impl ClientView {
         self.receive_counted(bytes, None);
     }
     fn receive_counted(&mut self, bytes: &[u8], wire_len: Option<usize>) {
-        let Some(mut s) = Snapshot::read(bytes) else {
+        let Some(mut s) = Snapshot::read(bytes)
+            .filter(|s| usize::from(s.own.kit.selected) <= s.own.kit.slots.len())
+        else {
             return;
         };
         s.allies = self.allies_of(s.id);
@@ -252,12 +263,33 @@ impl ClientView {
         while self.pending.front().is_some_and(|i| i.seq <= s.own.ack) {
             self.pending.pop_front();
         }
+        // During an uplink stall the host advances using the last command
+        // without advancing ack. Replaying every missing tick from the newer
+        // pose would run the rider forward twice, then pull it back when the
+        // next packet arrives. Keep the full send queue and at least one
+        // authority burst in the prediction. Fresh taps still go on the wire.
+        self.held_ticks = previous_wire_frame
+            .filter(|prior| {
+                prior.own.ack > 0
+                    && prior.own.ack <= s.own.ack
+                    && prior.own.hp > 0
+                    && s.own.hp > 0
+                    && prior.id == s.id
+                    && prior.arena.map == s.arena.map
+            })
+            .map_or(0, |prior| {
+                let advanced = s.own.ack - prior.own.ack;
+                self.held_ticks
+                    .saturating_add((s.tick - prior.tick) as usize)
+                    .saturating_sub(advanced as usize)
+                    .min(self.pending.len().saturating_sub(INPUT_BURST_LIMIT))
+            });
         self.motion.reconcile(s.own.ack, s.own.hp > 0);
         self.motion.observe_rivals(&s, previous_wire_frame);
         self.immediate_correction = 0.;
         let mut r = s.own;
         if r.hp > 0 && s.outcome.is_none() {
-            for (n, &i) in self.pending.iter().enumerate() {
+            for (n, &i) in self.pending.iter().skip(self.held_ticks).enumerate() {
                 let _ = self.motion.step_with_rivals(
                     &mut r,
                     i,
@@ -490,13 +522,31 @@ impl ClientView {
                 .is_some_and(|last| last.elapsed() >= std::time::Duration::from_millis(800))
     }
     pub fn input_lead(&self) -> u32 {
-        (self.rtt_ms * 0.03).ceil().clamp(0., 12.) as u32 + 2
+        // Extra commands added at startup cannot be taken back. A single
+        // RTT spike must not fill the entire host input queue for the rest
+        // of a round. Allow two ticks for a paired packet, and reserve half
+        // of the authority burst for the real flight time and jitter.
+        let one_way = self.rtt_ms * HZ as f32 / 2000.;
+        (one_way.ceil() as u32).clamp(2, INPUT_BURST_LIMIT as u32 / 2)
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn startup_latency_leaves_room_for_live_commands() {
+        let mut view = ClientView::default();
+        for (ms, ticks) in [(0., 2), (50., 2), (100., 3), (900., 3)] {
+            view.rtt_ms = ms;
+            assert_eq!(view.input_lead(), ticks);
+        }
+        for n in 1..=12 {
+            view.queue_input(Input::default());
+            assert_eq!(view.input_send_due(), n < INPUT_BURST_LIMIT || n % 2 == 0);
+        }
+    }
 
     #[test]
     fn a_lan_view_accepts_only_snapshots_for_its_seat() {
@@ -511,6 +561,126 @@ mod tests {
         first.id += 1;
         view.receive(&encode(&first));
         assert_eq!(view.latest.unwrap().tick, 25);
+    }
+
+    #[test]
+    fn a_lan_view_accepts_the_third_pickup_slot_and_rejects_out_of_range_selection() {
+        let mut snapshot = crate::Exhibition::new().frame().unwrap();
+        let mut view = ClientView::default();
+        snapshot.tick = 25;
+        snapshot.own.kit.slots[2] = Slot {
+            weapon: Weapon::Zap,
+            ammo: 2,
+        };
+        snapshot.own.kit.selected = 3;
+        view.receive(&encode(&snapshot));
+        let kit = view.latest.as_ref().unwrap().own.kit;
+        assert_eq!(kit.slots, snapshot.own.kit.slots);
+        assert_eq!(kit.handheld(), Weapon::Zap);
+
+        snapshot.tick += 1;
+        snapshot.own.kit.selected = 4;
+        view.receive(&encode(&snapshot));
+        assert_eq!(view.latest.unwrap().tick, 25);
+    }
+
+    #[test]
+    fn arena_flags_survive_a_partial_ack_and_reprediction() {
+        let mut s = crate::Exhibition::new().frame().unwrap();
+        s.tick = 20;
+        s.twists = Twists::STANDARD;
+        s.practice = false;
+        s.others.clear();
+        s.own = Rider::spawn(1, 0);
+        let mut view = ClientView::default();
+        view.receive(&encode(&s));
+        view.queue_input(Input {
+            slot: ARENA_MOVEMENT,
+            forward: 127,
+            ..Input::default()
+        });
+        s.own = view.predicted.unwrap();
+        s.own.ack = 1;
+        s.tick += 1;
+
+        let steer = Input {
+            slot: ARENA_MOVEMENT | ANALOG_MOVEMENT | 1,
+            side: 84,
+            ..Input::default()
+        };
+        view.queue_input(steer);
+        assert_eq!(view.pending_inputs(), 2);
+        let predicted = view.predicted.unwrap();
+        view.receive(&encode(&s));
+        assert_eq!(view.pending_inputs(), 1);
+        let packet: Inputs = decode(&view.unacknowledged().unwrap(), 1024).unwrap();
+        assert!(
+            packet
+                .frames
+                .iter()
+                .all(|i| i.seq == 2 && i.slot == steer.slot)
+        );
+        let replayed = view.predicted.unwrap();
+        assert_eq!(replayed.pos, predicted.pos);
+        assert_eq!(replayed.vel, predicted.vel);
+    }
+
+    #[test]
+    fn a_stalled_ack_does_not_move_a_rider_twice_or_drop_the_send_queue() {
+        let wire = |s: &Snapshot| {
+            let mut packet = vec![0];
+            packet.extend(encode(s));
+            packet
+        };
+        let mut s = crate::Exhibition::new().frame().unwrap();
+        s.tick = 300;
+        s.twists = Twists::STANDARD;
+        s.practice = false;
+        s.others.clear();
+        s.arena.objects.clear();
+        s.own = Rider::spawn(s.id, 0);
+        s.own.pos = Vec3::new(52., 0.001, -22.);
+        s.own.vel = Vec3::Z * 23.;
+        s.own.grounded = true;
+        s.own.ack = 270;
+        let mut view = ClientView {
+            sequence: 270,
+            ..Default::default()
+        };
+        view.receive_wire(&wire(&s));
+        let drive = Input {
+            forward: 127,
+            slot: ARENA_MOVEMENT,
+            ..Default::default()
+        };
+        for _ in 0..10 {
+            view.queue_input(drive);
+        }
+        s.own = view.predicted.unwrap();
+        s.own.ack = 270;
+        s.tick += 10;
+        for _ in 0..7 {
+            view.queue_input(drive);
+        }
+        view.queue_input(Input {
+            buttons: JUMP,
+            ..drive
+        });
+        let before = view.predicted.unwrap();
+        view.receive_wire(&wire(&s));
+        assert_eq!(view.held_ticks, 10);
+        assert!(view.predicted.unwrap().pos.distance(before.pos) < 0.01);
+        assert_eq!(view.pending_inputs(), 18);
+        let packet: Inputs = decode(&view.unacknowledged().unwrap(), 1024).unwrap();
+        assert_eq!(packet.frames[0].seq, 288);
+        assert_eq!(packet.frames[0].buttons, JUMP);
+        s.tick += 8;
+        s.own = before;
+        s.own.ack = 288;
+        view.receive_wire(&wire(&s));
+        assert_eq!(view.held_ticks, 0);
+        assert_eq!(view.pending_inputs(), 0);
+        assert!(view.unacknowledged().is_none());
     }
 
     #[test]
@@ -585,6 +755,62 @@ mod tests {
         assert_eq!(view.easing_left, 0.05);
         view.elapse(0.05);
         assert_eq!(view.offset, Vec3::ZERO);
+    }
+
+    #[test]
+    fn delayed_unseat_replays_pending_inputs_and_reports_the_visible_jump() {
+        // Reduced v61 capped-link trace for rider 7. The EMP unseated the rider
+        // at 909. Reconcile the first on-foot snapshot with two delivery delays.
+        let mut mounted = crate::Exhibition::new().frame().unwrap();
+        mounted.tick = 904;
+        mounted.id = 7;
+        mounted.twists = Twists::STANDARD;
+        mounted.others.clear();
+        mounted.own = Rider::spawn(7, 0);
+        mounted.own.ack = 894;
+        mounted.own.yaw = -9922;
+        mounted.own.pos = Vec3::new(-7.0456324, 2.285943, 82.60997);
+        mounted.own.vel = Vec3::new(-4.7254987, -3.1, 8.813049);
+        mounted.own.grounded = false;
+        mounted.own.prev = JUMP;
+        let mut thrown = mounted.clone();
+        thrown.tick = 912;
+        thrown.own.ack = 902;
+        thrown.own.yaw = -9426;
+        thrown.own.pos = Vec3::new(-7.8233433, 2.773066, 82.09009);
+        thrown.own.vel = Vec3::new(-7.936663, 10.442467, -25.213835);
+        thrown.own.hp = 1;
+        thrown.own.kit.foot_ticks = 4;
+
+        // Positions at ticks 917 and 923. The longer delay leaves no easing.
+        for (last_seq, authority, immediate) in [
+            (907, Vec3::new(-8.49, 3.55, 79.99), 2.09),
+            (913, Vec3::new(-9.33, 4.27, 77.47), 8.67),
+        ] {
+            let mut view = ClientView {
+                sequence: mounted.own.ack,
+                ..Default::default()
+            };
+            view.receive(&encode(&mounted));
+            for seq in mounted.own.ack + 1..=last_seq {
+                let t = seq + 3; // Soak input clock for this seat after filling the lead.
+                view.queue_input(Input {
+                    yaw: (t * 62) as i16,
+                    forward: 110,
+                    side: if t < 900 { 72 } else { -72 },
+                    buttons: JUMP | if t == 915 { FIRE } else { 0 },
+                    ..Default::default()
+                });
+            }
+            let before = view.predicted.unwrap().pos;
+            view.receive(&encode(&thrown));
+            let predicted = view.predicted.unwrap().pos;
+            assert!(predicted.distance(authority) < 0.01);
+            assert_eq!(view.correction, before.distance(predicted));
+            assert!((view.immediate_correction() - immediate).abs() < 0.01);
+            let drawn = view.frame().unwrap().own.pos;
+            assert!((before.distance(drawn) - view.immediate_correction()).abs() < 0.001);
+        }
     }
 
     #[test]

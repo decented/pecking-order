@@ -6,9 +6,43 @@ use crate::{
 use peck_session::{authority::*, *};
 use std::time::{Duration, Instant};
 
+const REMATCH_SEED_STRIDE: u64 = 53;
+
+#[derive(Clone, Copy, Default)]
+pub enum RulesProfile {
+    #[default]
+    Standard,
+    Classic,
+}
+
+impl RulesProfile {
+    pub fn parse(name: &str) -> Option<Self> {
+        match name {
+            "standard" => Some(Self::Standard),
+            "classic" => Some(Self::Classic),
+            _ => None,
+        }
+    }
+
+    fn name(self) -> &'static str {
+        match self {
+            Self::Standard => "standard",
+            Self::Classic => "classic",
+        }
+    }
+
+    fn twists(self) -> Twists {
+        match self {
+            Self::Standard => Twists::STANDARD,
+            Self::Classic => Twists(0),
+        }
+    }
+}
+
 pub fn run(
     seconds: u32,
-    rules: Rules,
+    mut rules: Rules,
+    profile: RulesProfile,
     output: (u32, u32),
     scale: Option<f32>,
     high_shadows: bool,
@@ -16,6 +50,7 @@ pub fn run(
     recommended: bool,
     software: bool,
 ) -> Result<()> {
+    rules.twists = profile.twists();
     // WGPU_BACKEND (for example dx12 or vulkan) narrows the backends tried.
     // `software` asks for the CPU fallback adapter (WARP on Windows, llvmpipe
     // on Linux), as on a CI runner with no GPU.
@@ -97,6 +132,20 @@ pub fn run(
         crate::scene::anisotropy(&settings),
     )?;
     let bots = rules.bots;
+    let edition = if option_env!("PECK_COUNCIL_CREDIT").is_some() {
+        "council"
+    } else {
+        "club"
+    };
+    println!(
+        "benchmark profile={} rules_version={VERSION} twists={} edition={edition} adapter={:?} backend={:?} window_1_seed={} window_2_seed={} rematch_seed_stride={REMATCH_SEED_STRIDE}",
+        profile.name(),
+        rules.twists.0,
+        info.name,
+        info.backend,
+        match_seed(1, 1),
+        match_seed(2, 1),
+    );
     println!(
         "{} / {} / {:?} / {}x{} offscreen, {}x{} arena, {}{}{}. {bots} bots on {}. Alternating full-field overview and saddle camera. HDR RGBA16F arena with a {levels}-level bloom chain on frames with emissive combat light. GPU timing covers the arena, bloom and tonemap resolve.",
         info.name,
@@ -127,7 +176,8 @@ pub fn run(
         "window,frames,sim_ticks,matches,peak_simultaneous_blasts,mean_fps,cpu_p50_ms,cpu_p99_ms,gpu_p50_ms,gpu_p99_ms,work_p99_ms,interval_p99_ms,alloc_peak_MiB,reserved_peak_MiB,character_draws_mean,character_triangles_mean,shots_seen,emissive_frames_pct,bloom_frames_pct,arena_p99_ms,bloom_p99_ms,resolve_p99_ms,arena_overview_p99_ms,arena_saddle_p99_ms"
     );
     for window in 1..=2 {
-        let mut game = Game::new(rules, 246 + window);
+        let mut matches = 1;
+        let mut game = benchmark_match(rules, window, matches)?;
         let mut cpu = Vec::new();
         let mut gpu = Vec::new();
         // Per pass: the arena, the bloom chain (between the arena's end and
@@ -142,7 +192,6 @@ pub fn run(
         let mut reserved = 0;
         let mut blast = 0;
         let mut ticks = 0;
-        let mut matches = 1;
         let mut calls = 0u64;
         let mut triangles = 0u64;
         let mut shots = std::collections::HashSet::new();
@@ -157,7 +206,7 @@ pub fn run(
             while ticks < due {
                 if game.outcome().is_some() {
                     matches += 1;
-                    game = Game::new(rules, 246 + window + matches * 53);
+                    game = benchmark_match(rules, window, matches)?;
                 }
                 game.tick(Time::at_tick(u64::from(game.tick_no + 1), HZ)?)?;
                 ticks += 1;
@@ -169,6 +218,9 @@ pub fn run(
                 game.snapshot(1001)
             }
             .ok_or("missing benchmark rider")?;
+            if frame.version != VERSION || frame.twists != rules.twists {
+                return Err("benchmark snapshot rules do not match the selected profile".into());
+            }
             blast = blast.max(
                 frame
                     .arena
@@ -327,6 +379,58 @@ pub fn run(
             p99(&by_camera[0]),
             p99(&by_camera[1]),
         );
+        for match_no in 2..=matches {
+            eprintln!(
+                "benchmark window={window} match={match_no} seed={}",
+                match_seed(window, match_no)
+            );
+        }
     }
     Ok(())
+}
+
+fn match_seed(window: u64, match_no: u64) -> u64 {
+    let offset = if match_no == 1 {
+        0
+    } else {
+        match_no * REMATCH_SEED_STRIDE
+    };
+    246 + window + offset
+}
+
+fn benchmark_match(rules: Rules, window: u64, match_no: u64) -> Result<Game> {
+    let seed = match_seed(window, match_no);
+    let game = Game::new(rules, seed);
+    if game.rules() != rules || game.seed() != seed {
+        return Err("benchmark authority does not match the selected rules and seed".into());
+    }
+    Ok(game)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn named_profiles_reach_the_rendered_snapshots() -> Result<()> {
+        assert_eq!(RulesProfile::default().twists(), Twists::STANDARD);
+        assert!(RulesProfile::parse("unknown").is_none());
+        for (name, twists) in [("standard", Twists::STANDARD), ("classic", Twists(0))] {
+            let profile = RulesProfile::parse(name).unwrap();
+            assert_eq!(profile.name(), name);
+            let rules = Rules {
+                twists: profile.twists(),
+                bots: 3,
+                seats: 3,
+                ..Rules::default()
+            };
+            for (window, match_no, seed) in [(1, 1, 247), (2, 1, 248), (2, 2, 354)] {
+                let game = benchmark_match(rules, window, match_no)?;
+                let snapshot = game.broadcast_frame(1001).unwrap();
+                assert_eq!(game.seed(), seed);
+                assert_eq!((snapshot.version, snapshot.twists), (VERSION, twists));
+            }
+        }
+        Ok(())
+    }
 }

@@ -1,6 +1,79 @@
 use super::*;
 
 #[test]
+fn authority_accepts_input_slot_flags_only_from_their_rules_version() {
+    use crate::authority::{Authority, Delivery, Event, Player, PlayerId, Time};
+
+    let time = Time::at_tick(1, HZ).unwrap();
+    let rider = PlayerId(1);
+    for schema in [34, 35, 61, ARENA_CONTROL_VERSION] {
+        let mut game = Game::from_recorded_rules(Rules::default(), 42, schema).unwrap();
+        game.on_event(
+            time,
+            Event::Joined(Player {
+                id: rider,
+                identity: None,
+                metadata: Vec::new(),
+            }),
+        )
+        .unwrap();
+        let mut newest = 0;
+        for (index, (slot, accepted)) in [
+            (3, true),
+            (ANALOG_MOVEMENT | 2, schema >= 35),
+            (ARENA_MOVEMENT | 2, schema >= ARENA_CONTROL_VERSION),
+            (
+                ANALOG_MOVEMENT | ARENA_MOVEMENT | 2,
+                schema >= ARENA_CONTROL_VERSION,
+            ),
+            (4, false),
+            (ANALOG_MOVEMENT | ARENA_MOVEMENT | 4, false),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let seq = index as u32 + 1;
+            let input = Input {
+                seq,
+                slot,
+                ..Input::default()
+            };
+            game.on_event(
+                time,
+                Event::Message {
+                    player: rider,
+                    delivery: Delivery::Lossy,
+                    bytes: encode(&Inputs {
+                        version: schema,
+                        received: 0,
+                        frames: [input; 4],
+                    }),
+                },
+            )
+            .unwrap();
+            if accepted {
+                newest = seq;
+            }
+            assert_eq!(
+                game.seat_input(1).unwrap().1,
+                newest,
+                "v{schema}, slot {slot}"
+            );
+        }
+    }
+}
+
+#[test]
+fn arena_movement_flags_leave_equipment_selection_intact() {
+    let input = Input {
+        slot: ANALOG_MOVEMENT | ARENA_MOVEMENT | 2,
+        ..Input::default()
+    };
+    assert_eq!(input.equipment_slot(), 2);
+    assert!(input.analog_movement());
+}
+
+#[test]
 fn selecting_snapshot_recipients_preserves_the_match_state_and_packet_bytes() {
     use crate::authority::{Authority, Command, Delivery, Event, Player, PlayerId, Target, Time};
 
