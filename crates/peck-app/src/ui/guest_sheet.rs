@@ -61,6 +61,8 @@ pub struct GuestSheet {
     note: Option<String>,
     /// The stick's last step, by axis, so a push steps once.
     stick: (i8, i8),
+    /// An already deflected stick belongs to the previous screen or pad.
+    waiting_for_rest: bool,
     /// Bring the cursor's row into view on the next paint.
     follow: bool,
 }
@@ -83,6 +85,17 @@ impl GuestSheet {
         }
     }
 
+    pub fn wait_for_neutral(&mut self) {
+        self.waiting_for_rest = true;
+        self.stick = (0, 0);
+    }
+
+    pub fn enter_from(&mut self, stick: glam::Vec2) {
+        if stick.abs().max_element() >= STICK_REST {
+            self.wait_for_neutral();
+        }
+    }
+
     /// One frame of this guest's pad: its button changes and movement
     /// stick. Returns `false` when the sheet closes.
     pub fn pad(
@@ -93,6 +106,13 @@ impl GuestSheet {
         p1: &PadControls,
     ) -> bool {
         let mut open = true;
+        // Buttons, including Back, still work while the stick returns to rest.
+        let stick = if self.waiting_for_rest {
+            self.waiting_for_rest = stick.abs().max_element() >= STICK_REST;
+            glam::Vec2::ZERO
+        } else {
+            stick
+        };
         let step = |value: f32, last: i8| -> (i8, Option<i8>) {
             if value.abs() >= STICK_STEP {
                 let now = value.signum() as i8;
@@ -236,7 +256,17 @@ pub fn paint_guest_sheets(
     parts: &[[f32; 4]],
     sheets: &mut [Option<GuestSheet>],
     settings: &mut Settings,
+    p1_events: &[egui::Event],
 ) {
+    // P1's menus have already handled these events. Leave real keyboard,
+    // pointer and accessibility input available to the focused guest widget.
+    if !p1_events.is_empty() {
+        ui.input_mut(|input| {
+            input.events.retain(|event| {
+                !matches!(event, egui::Event::Key { .. }) || !p1_events.contains(event)
+            });
+        });
+    }
     let full = ui.max_rect();
     let p1 = settings.pad_controls();
     let text_size = settings.accessibility.text_size;
@@ -748,6 +778,72 @@ pub(super) mod tests {
             press(&mut sheet, Button::DPadDown, &mut mine);
         }
         panic!("Missing reset row");
+    }
+
+    #[test]
+    fn the_main_pads_arrow_does_not_adjust_a_focused_guest_slider() {
+        let ctx = options::tuning_context();
+        let mut settings = Settings::default();
+        let mut sheets = [Some(GuestSheet::open())];
+        let parts = [[0., 0., 0.5, 1.], [0.5, 0., 0.5, 1.]];
+        let mut paint = |events: Vec<egui::Event>, from_p1: bool, settings: &mut Settings| {
+            let raw = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1280., 720.))),
+                events: events.clone(),
+                ..Default::default()
+            };
+            ctx.run_ui(raw, |ui| {
+                paint_guest_sheets(
+                    ui,
+                    &parts,
+                    &mut sheets,
+                    settings,
+                    if from_p1 { &events } else { &[] },
+                );
+            })
+        };
+        let _ = paint(vec![], false, &mut settings);
+        let update = paint(vec![], false, &mut settings)
+            .platform_output
+            .accesskit_update
+            .unwrap();
+        let (node, _) = update
+            .nodes
+            .iter()
+            .find(|(_, n)| n.label() == Some(Axis::Sensitivity.label()))
+            .unwrap();
+        let slider = ctx.viewport(|v| {
+            v.prev_pass
+                .widgets
+                .layers()
+                .flat_map(|(_, widgets)| widgets.iter())
+                .find(|w| w.id.accesskit_id() == *node)
+                .unwrap()
+                .id
+        });
+        let tap = |physical_key| {
+            [true, false]
+                .map(|pressed| egui::Event::Key {
+                    key: egui::Key::ArrowRight,
+                    physical_key,
+                    pressed,
+                    repeat: false,
+                    modifiers: egui::Modifiers::NONE,
+                })
+                .to_vec()
+        };
+        ctx.memory_mut(|m| m.request_focus(slider));
+        let before = settings.guest_controls[0].sensitivity;
+        let _ = paint(tap(None), true, &mut settings);
+        assert_eq!(settings.guest_controls[0].sensitivity, before);
+        ctx.memory_mut(|m| m.request_focus(slider));
+        let _ = paint(tap(Some(egui::Key::ArrowRight)), false, &mut settings);
+        assert!((settings.guest_controls[0].sensitivity - before - 0.05).abs() < 1e-5);
+        let sheet = sheets[0].as_mut().unwrap();
+        let mine = &mut settings.guest_controls[0];
+        press(sheet, Button::DPadDown, mine);
+        press(sheet, Button::DPadRight, mine);
+        assert!((mine.sensitivity - before - 0.10).abs() < 1e-5);
     }
 
     #[test]

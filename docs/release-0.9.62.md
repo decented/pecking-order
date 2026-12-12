@@ -11,7 +11,7 @@
 ## Fixes and compatibility
 
 - Distance scores no longer count as knock-offs for rewards. Replay cleanup and recording exports handle failed writes more safely.
-- Controller loss clears held input. Returning guests can reclaim their seats.
+- Controller loss and local pause clear held input. Returning guests can reclaim their seats. Each guest sees their own inventory shortcuts and can adjust settings independently.
 - Multiplayer prediction handles banked surfaces, glancing impacts and delayed input acknowledgements. Use **rules 66** on every host and client. On a constrained connection, a mass throw in a sixteen-player room can still move your predicted position by more than four metres.
 - Windows downloads are unsigned. Linux requires amd64 and glibc 2.39 or newer. Compare the download with `SHA256SUMS-0.9.62.txt` before installing.
 

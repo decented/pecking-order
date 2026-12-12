@@ -661,8 +661,11 @@ fn guest_panels(p: &Panel<'_>, rect: Rect, hud: &GuestHud) {
     ]);
     // Under a frag the joust's plate moves beside the sight.
     let beside = (lane == Some(CentreCue::Frag)).then(|| joust_side(s, hud.camera_yaw));
-    // A plate under the sight (or `side` of it): what to do about the joust
-    // or the wall.
+    let show_slots = s.version >= LOADOUT_VERSION && !s.practice && s.own.hp > 0;
+    let compact = show_slots && w < 750.;
+    // The compact score and health sit above the two-row inventory.
+    // If a reminder would land on either, put it above the sight.
+    let hud_top = rect.bottom() - (pad + if compact { 100. } else { 102. }) * scale;
     let plate = |offset: f32,
                  side: Option<f32>,
                  line: String,
@@ -672,7 +675,15 @@ fn guest_panels(p: &Panel<'_>, rect: Rect, hud: &GuestHud) {
         let size = text.size() + vec2(14., 5.) * scale;
         let back = match side {
             Some(side) => side_slot(rect, centre, size, side, scale),
-            None => Rect::from_center_size(centre + vec2(0., offset * scale), size),
+            None => {
+                let below = centre.y + offset * scale;
+                let y = if below + size.y * 0.5 > hud_top {
+                    centre.y - offset * scale
+                } else {
+                    below
+                };
+                Rect::from_center_size(pos2(centre.x, y), size)
+            }
         };
         let back = back.translate(rect.shrink(4. * scale).clamp(back.center()) - back.center());
         painter.rect_filled(back, 3., fill);
@@ -790,8 +801,6 @@ fn guest_panels(p: &Panel<'_>, rect: Rect, hud: &GuestHud) {
     } else {
         format!("{hp} HP")
     };
-    let show_slots = s.version >= LOADOUT_VERSION && !s.practice && s.own.hp > 0;
-    let compact = show_slots && w < 750.;
     let left = if compact { 20. } else { 204. };
     p.text(
         left,
@@ -1134,6 +1143,59 @@ mod tests {
             walk(&clipped.shape, &mut out);
         }
         out
+    }
+
+    #[test]
+    fn a_guest_joust_prompt_clears_the_score_and_full_inventory() {
+        let (mut frame, scores) = super::super::hud_audit::guest_frame(24.);
+        frame.own.pos = glam::Vec3::ZERO;
+        let mut rider = frame.own;
+        rider.pos = glam::Vec3::Z * 12.;
+        frame.others = vec![peck_session::Remote::from_rider(2, rider, frame.tick)];
+        let gear = frame.breakaway.as_mut().unwrap();
+        gear.gadget = peck_session::Gadget::Hook.code();
+        gear.uses = 4;
+        let mut hud = GuestHud {
+            number: 4,
+            scores,
+            peck_verb: "Hold RB".into(),
+            ..Default::default()
+        };
+        for couched in [false, true] {
+            frame.couched = couched;
+            hud.frame = Some(frame.clone());
+            for size in [vec2(330., 220.), vec2(540., 324.), vec2(640., 360.)] {
+                let part = Rect::from_min_size(Pos2::ZERO, size);
+                let ctx = super::super::hud_audit::audit_context();
+                for large in [false, true] {
+                    let out = ctx.run_ui(
+                        egui::RawInput {
+                            screen_rect: Some(part),
+                            ..Default::default()
+                        },
+                        |ui| guest_hud(ui, part, &hud, split_hud_scale(size, large)),
+                    );
+                    let text = inks(&out.shapes);
+                    let (_, cue) = text
+                        .iter()
+                        .find(|(t, _)| t.contains("Lower the beak") || t == "BEAK DOWN")
+                        .unwrap();
+                    assert!(text.iter().any(|(t, _)| t.contains(" of ")));
+                    assert!(part.contains_rect(*cue));
+                    for (label, ink) in &text {
+                        if label.contains(" of ")
+                            || label.contains("HOOK WALL")
+                            || label.contains(" HP")
+                        {
+                            assert!(
+                                !cue.intersects(*ink),
+                                "{size:?} {large} {cue:?} covers {label} {ink:?}"
+                            );
+                        }
+                    }
+                }
+            }
+        }
     }
 
     #[test]

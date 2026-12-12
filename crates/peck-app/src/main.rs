@@ -3153,6 +3153,7 @@ impl GameApp {
         }
         let lobby = self.page == Page::Waiting;
         let practice = self.mode == Choice::Practice;
+        let local_riding = self.riding_input();
         let mut join = Vec::new();
         let mut leave = Vec::new();
         let mut sheet_closed = false;
@@ -3169,6 +3170,9 @@ impl GameApp {
                     .is_some_and(|id| pad.disconnected_guests.contains(&id))
             {
                 guest.release_pad();
+                if let Some(sheet) = &mut self.guest_sheets[guest.slot()] {
+                    sheet.wait_for_neutral();
+                }
             }
         }
         let keyboard = self
@@ -3200,7 +3204,9 @@ impl GameApp {
                     let fresh = self.guest_sheets[slot].is_none();
                     let sheet = self.guest_sheets[slot].get_or_insert_with(|| {
                         guest.release_pad();
-                        ui::GuestSheet::open()
+                        let mut sheet = ui::GuestSheet::open();
+                        sheet.enter_from(other.drive);
+                        sheet
                     });
                     // The Start that opened it doesn't also close it.
                     if !fresh {
@@ -3217,6 +3223,10 @@ impl GameApp {
                         && pressed(Button::East)
                     {
                         leave.push(guest.number);
+                    } else if guest.local_id().is_some() && !local_riding {
+                        // No local ticks consume button edges while paused. Drop
+                        // them here. LAN guests keep riding through P1's menus.
+                        guest.release_pad();
                     } else {
                         guest.read_pad(other, self.settings.guest_pad(slot), practice);
                     }
@@ -5419,7 +5429,10 @@ impl GameApp {
         {
             ui::arrow_focus(&d.ctx, &mut raw.events);
         }
-        raw.events.append(&mut self.pad_navigation);
+        // Keep the origin of simulated menu keys until the guest sheets
+        // have painted. They share this context but use their own pads.
+        let pad_navigation = std::mem::take(&mut self.pad_navigation);
+        raw.events.extend_from_slice(&pad_navigation);
         ui::pad_keyboard::feed(&d.ctx, self.pad_keys.drain(..));
         let guest_huds: Vec<ui::GuestHud> = if split {
             let settings = &self.settings;
@@ -5684,7 +5697,13 @@ impl GameApp {
             // waiting for the next match, the part they will ride in).
             if self.guest_sheets.iter().any(Option::is_some) {
                 let sheet_parts = guest_sheet_parts(&self.guests, &seated);
-                ui::paint_guest_sheets(u, &sheet_parts, &mut self.guest_sheets, &mut self.settings);
+                ui::paint_guest_sheets(
+                    u,
+                    &sheet_parts,
+                    &mut self.guest_sheets,
+                    &mut self.settings,
+                    &pad_navigation,
+                );
             }
         });
         if let Some(before) = guest_controls_before {
@@ -6944,6 +6963,92 @@ mod guest_seat_tests {
         assert_eq!(app.guests[0].local_id(), Some(2));
         assert_eq!(app.guests[1].pad, Some(id(1)));
         assert_eq!(app.guests[1].local_id(), Some(3));
+        Ok(())
+    }
+
+    #[test]
+    fn local_pause_drops_guest_taps_and_latched_fire_but_accepts_a_fresh_jump() -> Result<()> {
+        let mut app = three_guests()?;
+        app.settings.guest_controls[0] = Default::default();
+        app.settings.guest_controls[0].toggles = 1 << controls::PRIMARY_FIRE;
+        let mine = app.settings.guest_pad(0).clone();
+        let mut frame = peck_session::Exhibition::new().frame().unwrap();
+        frame.tick = 1;
+        frame.id = 2;
+        frame.own.spawn_tick = 0;
+        frame.own.ack = 0;
+        frame.others.clear();
+        app.guests[0].deliver(false, &peck_session::encode(&frame));
+        let tick = |guest: &mut guest::Guest| {
+            guest.tick(&mine, true, DT);
+            let packets = guest.take_outbox();
+            peck_session::decode::<peck_session::Inputs>(&packets[0], 1024)
+                .unwrap()
+                .frames[0]
+        };
+        let mut pad = gamepad::State {
+            others: vec![sample(1, &[]), sample(2, &[]), sample(3, &[])],
+            ..Default::default()
+        };
+        let fire = mine.bindings.button(controls::PRIMARY_FIRE).unwrap();
+        app.page = Page::Pause;
+        for pressed in [true, false] {
+            pad.others[0].buttons = vec![(Button::South, pressed), (fire, pressed)];
+            app.update_guest_pads(Some(id(0)), &mut pad)?;
+        }
+        app.page = Page::Play;
+        pad.others[0].buttons.clear();
+        app.update_guest_pads(Some(id(0)), &mut pad)?;
+        for _ in 0..3 {
+            assert_eq!(tick(&mut app.guests[0]).buttons, 0);
+        }
+        pad.others[0].buttons = vec![(Button::South, true), (Button::South, false)];
+        app.update_guest_pads(Some(id(0)), &mut pad)?;
+        assert_eq!(tick(&mut app.guests[0]).buttons, peck_session::JUMP);
+        assert_eq!(tick(&mut app.guests[0]).buttons, 0);
+        Ok(())
+    }
+
+    #[test]
+    fn guest_stick_must_centre_on_entry_and_pad_handover() -> Result<()> {
+        for swapped in [false, true] {
+            let mut app = three_guests()?;
+            app.page = Page::Play;
+            app.settings.guest_controls[0] = Default::default();
+            app.settings.guest_controls[0].sticks.swapped = swapped;
+            let mut pad = gamepad::State {
+                others: vec![sample(1, &[Button::Start]), sample(2, &[]), sample(3, &[])],
+                ..Default::default()
+            };
+            let before = app.settings.guest_controls[0].clone();
+            let right = glam::Vec2::X;
+            let zero = glam::Vec2::ZERO;
+            let sticks = before.sticks;
+            let (move_stick, _) = if swapped {
+                sticks.apply(zero, right)
+            } else {
+                sticks.apply(right, zero)
+            };
+            assert!(move_stick.x > 0.9);
+            for n in [1, 4] {
+                if n == 4 {
+                    pad.others[0] = sample(4, &[Button::North]);
+                }
+                pad.others[0].drive = move_stick;
+                app.update_guest_pads(Some(id(0)), &mut pad)?;
+                pad.others[0].buttons.clear();
+                for _ in 0..3 {
+                    app.update_guest_pads(Some(id(0)), &mut pad)?;
+                }
+                assert_eq!(app.guests[0].pad, Some(id(n)));
+                assert_eq!(app.settings.guest_controls[0], before);
+            }
+            pad.others[0].drive = zero;
+            app.update_guest_pads(Some(id(0)), &mut pad)?;
+            pad.others[0].drive = move_stick;
+            app.update_guest_pads(Some(id(0)), &mut pad)?;
+            assert!(app.settings.guest_controls[0].invert_y);
+        }
         Ok(())
     }
 

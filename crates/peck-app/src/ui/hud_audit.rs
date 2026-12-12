@@ -1670,7 +1670,7 @@ fn guest_faults(texts: &[Inked], part: Rect) -> Vec<String> {
 
 /// A standard match's frame from the first seat, riding at `speed` m/s
 /// straight down +Z, its rivals stood well behind.
-fn guest_frame(speed: f32) -> (Snapshot, Vec<ScoreEntry>) {
+pub(super) fn guest_frame(speed: f32) -> (Snapshot, Vec<ScoreEntry>) {
     let mut game = Game::new(
         Rules {
             map: ArenaId::Coop,
