@@ -1,4 +1,12 @@
 use super::*;
+// A fifth less starter damage against riders, rounded to a whole point.
+fn crate_laser_damage(schema: u8, damage: i16) -> i16 {
+    if schema >= CRATE_WEAPONS_VERSION {
+        (damage * 4 + 2) / 5
+    } else {
+        damage
+    }
+}
 pub(super) const DIRECT_RANGE: f32 = 140.;
 pub(super) const EGG_GRAVITY: f32 = 13.;
 pub(super) fn push_owner(map: ArenaId, r: &mut Rider, p: Vec3) -> bool {
@@ -123,7 +131,13 @@ pub(super) fn prepare_attack(r: &mut Rider, input: Input, edge: u8, schema: u8) 
 /// the rider's speed ([`hit_scale`]); Laser Eyes grow with speed on their
 /// own. `None` when nothing fires now (under Breakaway below a trot), or
 /// for a weapon whose damage is not one direct hit (eggs and seeds burst).
-pub fn shot_damage(r: &Rider, weapon: Weapon, tier: LaserTier, speed_hits: bool) -> Option<(i16, u8)> {
+pub fn shot_damage(
+    schema: u8,
+    r: &Rider,
+    weapon: Weapon,
+    tier: LaserTier,
+    speed_hits: bool,
+) -> Option<(i16, u8)> {
     if tier == LaserTier::Cold {
         return None;
     }
@@ -138,7 +152,9 @@ pub fn shot_damage(r: &Rider, weapon: Weapon, tier: LaserTier, speed_hits: bool)
         Weapon::Sling => (15, weapon.refire_ticks()),
         _ => return None,
     };
-    let damage = if speed_hits && weapon != Weapon::Laser {
+    let damage = if speed_hits && weapon == Weapon::Laser && tier != LaserTier::Classic {
+        crate_laser_damage(schema, damage)
+    } else if speed_hits && weapon != Weapon::Laser {
         libm::roundf(f32::from(damage) * hit_scale(r.speed())) as i16
     } else {
         damage
@@ -357,9 +373,13 @@ impl Game {
             return;
         }
         let killer = self.rider(owner).filter(|_| owner != target);
+        let crates_only = self.crate_weapons();
         // From v47 under Nobody dies, faster riders hit harder. Laser Eyes
         // already grow with speed.
         let damage = match killer {
+            Some(_) if crates_only && weapon == Weapon::Laser => {
+                crate_laser_damage(self.schema, damage)
+            }
             Some(k) if self.speed_hits_on() && weapon != Weapon::Laser => {
                 libm::roundf(f32::from(damage) * hit_scale(k.speed())) as i16
             }
@@ -467,8 +487,8 @@ impl Game {
             if let Some(eliminator) = &mut seat.eliminator {
                 *eliminator = owner;
             }
-            if self.schema >= SADDLE_RESPAWN_VERSION {
-                // From v39 every loaded slot falls with the jockey.
+            if self.schema >= SADDLE_RESPAWN_VERSION && !crates_only {
+                // From v39 every loaded slot falls with the jockey outside crate-only play.
                 for slot in r.kit.slots {
                     drop_item(
                         self.rules.map,
@@ -479,7 +499,7 @@ impl Game {
                         self.tick_no,
                     );
                 }
-            } else if r.kit.selected > 0 {
+            } else if self.schema < SADDLE_RESPAWN_VERSION && r.kit.selected > 0 {
                 drop_item(
                     self.rules.map,
                     &mut self.field,
@@ -913,6 +933,7 @@ impl Game {
         let any_saddle = self.mischief_on() && self.twists.is_some_and(Twists::any_saddle);
         let bunting = self.bunting_on();
         let breakaway = self.breakaway_on();
+        let crates_only = self.crate_weapons();
         // The run-back cap: from v57 under speed kills too, so a rider the
         // EMP flings far from their bird isn't stranded.
         let bird_returns =
@@ -949,9 +970,11 @@ impl Game {
                 // Breakaway (v52): weapons come by airdrop, not from pads.
                 // The egg pads came back in v55, but until v57 nobody could
                 // take the launcher off them.
-                if breakaway
-                    && item.weapon().is_some()
-                    && !(self.schema >= SPEED_KILLS_VERSION && item == Item::Egg)
+                if item.weapon().is_some()
+                    && (crates_only
+                        || (breakaway
+                            && self.schema < INVENTORY_VERSION
+                            && !(self.schema >= SPEED_KILLS_VERSION && item == Item::Egg)))
                 {
                     continue;
                 }

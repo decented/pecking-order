@@ -1,5 +1,5 @@
 //! The first ten seconds of bot matches under the current rules and the last
-//! version before the opening shield. For every arena, mode and seed it
+//! version before the opening shield. For every original arena, mode and seed it
 //! reports when the first rider was hit and how many riders were unseated or
 //! killed by ten seconds. Fails if the current rules let the median first hit
 //! land before the two-second opening shield runs out.
@@ -38,7 +38,7 @@ fn main() -> Result<()> {
     let mut old_hits = Vec::new();
     let mut new_hits = Vec::new();
     let (mut old_fallen, mut new_fallen) = (Vec::new(), Vec::new());
-    for map in ArenaId::ALL {
+    for map in ArenaId::ORIGINAL {
         for mode in [Mode::FreeForAll, Mode::Teams, Mode::Cake] {
             for seed in [19u64, 142, 318, 77, 5] {
                 let (a, b) = run(map, mode, seed, 42)?;

@@ -8,10 +8,8 @@
 //! - **The EMP.** Riders bunched up and slow for a few seconds bring a siren
 //!   and, [`EMP_WARNING_TICKS`] later, a blast that flings everyone near its
 //!   centre off their birds and takes their gadgets and laser charge.
-//! - **Airdrops.** Weapon pads stay empty. Two crates parachute in at a time,
-//!   as far from the action as the arena allows, each with one gadget:
-//!   the Lasso Worm, the Lightning Rod, the Grappling Hook or the Hot Potato
-//!   Egg. Use (F) fires it.
+//! - **Airdrops.** From v64 each wave carries one gadget and three different
+//!   weapons. Gadget swaps and automatic weapon collection are independent.
 use super::*;
 
 /// The first rules version with [`Twists::BREAKAWAY`].
@@ -99,6 +97,13 @@ const DROP_EVERY: u32 = 25 * HZ;
 pub const CRATE_FALL_TICKS: u32 = 5 * HZ;
 pub const CRATE_DROP_HEIGHT: f32 = 32.;
 /// A landed crate waits this long.
+// Carry the descent in the existing object velocity so clients can tell
+// exactly when a drop has landed, including on elevated platforms.
+const CRATE_DESCENT: Vec3 = Vec3::new(
+    0.,
+    -CRATE_DROP_HEIGHT * HZ as f32 / CRATE_FALL_TICKS as f32,
+    0.,
+);
 const CRATE_LIFE: u32 = 45 * HZ;
 /// At most this many crates are out at once.
 const MAX_CRATES: usize = 4;
@@ -233,7 +238,7 @@ pub(crate) struct Gear {
     pub gadget: Gadget,
     pub uses: u8,
     /// Use was down last tick.
-    using: bool,
+    pub(super) using: bool,
     /// The beam holds until this tick.
     beam_until: u32,
     /// The last EMP that caught this rider.
@@ -285,9 +290,48 @@ struct Emp {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 struct CrateDrop {
     object: u32,
-    gadget: Gadget,
+    // The previous Gadget discriminant was a fixed-width u32 in checkpoints.
+    cargo: CrateCargo,
     ground: Vec3,
     lands: u32,
+}
+
+// Codes 1–4 retain their original gadget meaning in checkpoints and object views.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(transparent)]
+struct CrateCargo(u32);
+
+const WEAPON_WAVE: [Weapon; 3] = [Weapon::Egg, Weapon::Seed, Weapon::Zap];
+const WAVE_PERIOD: u32 = 9 * HZ;
+
+impl CrateCargo {
+    fn weapon(self) -> Option<Weapon> {
+        WEAPON_WAVE.get(self.0.checked_sub(5)? as usize).copied()
+    }
+    fn gadget(self) -> Gadget {
+        Gadget::from_code(self.0 as u8)
+    }
+    fn pickup(self, schema: u8) -> Option<Slot> {
+        let weapon = self.weapon()?;
+        Some(Slot {
+            weapon,
+            ammo: Balance::at(schema).ammo(weapon),
+        })
+    }
+}
+impl ObjectView {
+    pub fn crate_weapon(&self) -> Option<Weapon> {
+        if self.kind != ObjectKind::Crate {
+            return None;
+        }
+        CrateCargo(self.yaw as u32).weapon()
+    }
+}
+
+impl CrateDrop {
+    fn within_reach(&self, pos: Vec3) -> bool {
+        pos.with_y(0.).distance(self.ground.with_y(0.)) < 2.8 && (pos.y - self.ground.y).abs() < 3.
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -384,6 +428,9 @@ fn towards(from: Vec3, to: Vec3) -> [i8; 3] {
 }
 
 impl Game {
+    pub(super) fn crate_weapons(&self) -> bool {
+        self.schema >= CRATE_WEAPONS_VERSION && !self.rules.practice && self.breakaway_on()
+    }
     pub(crate) fn breakaway_on(&self) -> bool {
         // The Gallery rides and fires under Breakaway, with classic hits.
         self.gallery()
@@ -449,12 +496,13 @@ impl Game {
             return;
         }
         let tick = self.tick_no;
-        // Weapon pads stay empty: weapons come by air. From v55 the egg
-        // launcher's pads are back.
-        let eggs = self.schema >= CHARGED_VERSION;
-        for (i, (item, _)) in self.rules.map.pads().iter().enumerate() {
-            if item.weapon().is_some() && !(eggs && *item == Item::Egg) {
-                self.field.pads[i] = self.field.pads[i].max(tick + 60 * HZ);
+        // Before v63, weapons come by air. From v55 the egg launcher's pads are back.
+        if self.schema < INVENTORY_VERSION || self.crate_weapons() {
+            let eggs = self.schema >= CHARGED_VERSION && !self.crate_weapons();
+            for (i, (item, _)) in self.rules.map.pads().iter().enumerate() {
+                if item.weapon().is_some() && !(eggs && *item == Item::Egg) {
+                    self.field.pads[i] = self.field.pads[i].max(tick + 60 * HZ);
+                }
             }
         }
         self.use_gadgets();
@@ -512,20 +560,30 @@ impl Game {
                 gear.hook = None;
             }
             let mut spent = false;
-            if pressed && mounted && gear.uses > 0 {
-                spent = match gear.gadget {
-                    Gadget::None => false,
-                    Gadget::Lasso => self.throw_lasso(id, &r, aim),
-                    Gadget::Rod => self.call_emp(r.pos, Some(id)),
-                    Gadget::Hook => match self.fire_hook(id, &r, aim) {
-                        Some(hook) => {
-                            gear.hook = Some(hook);
-                            true
-                        }
-                        None => false,
-                    },
-                    Gadget::HotEgg => self.plant_egg(id, &r),
-                };
+            if pressed && mounted {
+                if self.schema == INVENTORY_VERSION
+                    && gear.gadget != Gadget::None
+                    && let Some(gadget) = self.take_landed_crate(r.pos)
+                {
+                    gear.gadget = gadget;
+                    gear.uses = gadget.uses();
+                    gear.hook = None;
+                    self.standings_changed = true;
+                } else if gear.uses > 0 {
+                    spent = match gear.gadget {
+                        Gadget::None => false,
+                        Gadget::Lasso => self.throw_lasso(id, &r, aim),
+                        Gadget::Rod => self.call_emp(r.pos, Some(id)),
+                        Gadget::Hook => match self.fire_hook(id, &r, aim) {
+                            Some(hook) => {
+                                gear.hook = Some(hook);
+                                true
+                            }
+                            None => false,
+                        },
+                        Gadget::HotEgg => self.plant_egg(id, &r),
+                    };
+                }
             }
             if spent {
                 gear.uses -= 1;
@@ -940,12 +998,41 @@ impl Game {
         self.standings_changed = true;
     }
 
-    /// Ground the crates can land on: the pads and the grid.
+    /// Ground the crates can land on: pads, grid and the XL racing lines.
     fn drop_sites(&self) -> Vec<Vec3> {
         let map = self.rules.map;
         let mut sites: Vec<Vec3> = map.pads().iter().map(|(_, p)| *p).collect();
         sites.extend((0..16).map(|life| Rider::grid_start(map, 0, life).pos));
+        if map == ArenaId::CoopXl {
+            // Along the banking, between the crash screens on each straight.
+            for x in [-70., 70.] {
+                for z in [-32., 32.] {
+                    let top = Vec3::new(x, 6., z);
+                    let down = Vec3::NEG_Y * 7.;
+                    if let Some((t, _)) = map.trace(top, down, 0., 0.) {
+                        sites.push(top + down * t);
+                    }
+                }
+            }
+        }
         sites
+    }
+
+    fn take_landed_crate(&mut self, pos: Vec3) -> Option<Gadget> {
+        let tick = self.tick_no;
+        let state = self.breakaway.as_mut()?;
+        let objects = &mut self.field.objects;
+        let (drop, object) = state.crates.iter().enumerate().find_map(|(i, c)| {
+            if c.cargo.weapon().is_some() || tick < c.lands || !c.within_reach(pos) {
+                return None;
+            }
+            objects
+                .iter()
+                .position(|o| o.kind == ObjectKind::Crate && o.id == c.object)
+                .map(|object| (i, object))
+        })?;
+        objects.remove(object);
+        Some(state.crates.remove(drop).cargo.gadget())
     }
 
     fn airdrop(&mut self) {
@@ -980,31 +1067,59 @@ impl Game {
                 .find(|o| o.kind == ObjectKind::Crate && o.id == c.object)
             {
                 o.pos = c.ground + Vec3::Y * height;
+                if self.schema >= INVENTORY_VERSION && tick >= c.lands {
+                    o.vel = Vec3::ZERO;
+                }
             }
             if tick < c.lands {
                 continue;
             }
-            let taker = self
-                .seats
-                .iter()
-                .filter(|(_, s)| {
-                    s.r.hp > 0
-                        && s.r.dead == 0
-                        && s.r.kit.foot_ticks == 0
-                        && s.gear.is_some_and(|g| g.gadget == Gadget::None)
-                        && s.r.pos.with_y(0.).distance(c.ground.with_y(0.)) < 2.8
-                        && (s.r.pos.y - c.ground.y).abs() < 3.
-                })
-                .map(|(&id, _)| id)
-                .next();
-            if let Some(id) = taker {
-                if let Some(g) = self.seats.get_mut(&id).and_then(|s| s.gear.as_mut()) {
-                    g.gadget = c.gadget;
-                    g.uses = c.gadget.uses();
+            // First eligible rider wins. Full ammo leaves the crate for another rider.
+            let mut detached = None;
+            let collected = self.seats.values_mut().any(|s| {
+                if s.r.hp <= 0
+                    || s.r.dead != 0
+                    || s.r.kit.foot_ticks != 0
+                    || !c.within_reach(s.r.pos)
+                {
+                    return false;
                 }
-                self.field
-                    .objects
-                    .retain(|o| !(o.kind == ObjectKind::Crate && o.id == c.object));
+                if let Some(slot) = c.cargo.pickup(self.schema) {
+                    return s
+                        .r
+                        .kit
+                        .collect_at(slot, false, Balance::at(self.schema))
+                        .is_some();
+                }
+                if let Some(g) = s.gear.as_mut()
+                    && (g.gadget == Gadget::None || self.schema >= CRATE_WEAPONS_VERSION)
+                {
+                    let incoming = c.cargo.gadget();
+                    if g.gadget == incoming && g.uses >= incoming.uses() {
+                        return false;
+                    }
+                    if g.gadget != incoming {
+                        detached = g.hook.take().map(|h| h.object);
+                    }
+                    g.gadget = incoming;
+                    g.uses = g.gadget.uses();
+                    return true;
+                }
+                false
+            });
+            if collected {
+                if let Some(weapon) = c.cargo.weapon() {
+                    let item = match weapon {
+                        Weapon::Egg => Item::Egg,
+                        Weapon::Seed => Item::Seed,
+                        Weapon::Zap => Item::Zap,
+                        _ => unreachable!(),
+                    };
+                    self.pickups[item as usize] += 1;
+                }
+                self.field.objects.retain(|o| {
+                    Some(o.id) != detached && !(o.kind == ObjectKind::Crate && o.id == c.object)
+                });
                 taken.push(c.object);
                 self.standings_changed = true;
             }
@@ -1020,6 +1135,7 @@ impl Game {
             .crowd()
             .map(|c| c.0)
             .unwrap_or_else(|| riding.iter().copied().sum::<Vec3>() / riding.len().max(1) as f32);
+        let mixed = self.crate_weapons();
         let all_sites = self.drop_sites();
         let state = self.breakaway.get_or_insert_default();
         state.crates.retain(|c| !taken.contains(&c.object));
@@ -1029,8 +1145,12 @@ impl Game {
         if tick < state.next_drop {
             return;
         }
-        state.next_drop = tick + DROP_EVERY;
-        let room = MAX_CRATES.saturating_sub(state.crates.len()).min(2);
+        state.next_drop = tick + if mixed { WAVE_PERIOD } else { DROP_EVERY };
+        let room = if mixed {
+            8usize.saturating_sub(state.crates.len()).min(4)
+        } else {
+            MAX_CRATES.saturating_sub(state.crates.len()).min(2)
+        };
         let drops = state.drops;
         if room == 0 {
             return;
@@ -1049,6 +1169,15 @@ impl Game {
                 .max_by(|a, b| {
                     let score = |p: Vec3| {
                         let away = flat(p, action);
+                        if mixed {
+                            // Spread across the map and keep the previous wave in the spacing calculation.
+                            let gap = chosen
+                                .iter()
+                                .chain(&taken_sites)
+                                .map(|c| flat(p, *c))
+                                .fold(150., f32::min);
+                            return away.min(90.) + 1.5 * gap;
+                        }
                         let apart = chosen.iter().map(|c| flat(p, *c)).fold(0., f32::max);
                         away + 0.6 * apart
                     };
@@ -1061,21 +1190,34 @@ impl Game {
         }
         for (n, ground) in chosen.into_iter().enumerate() {
             let roll = mix(self.seed, u64::from(drops), n as u64);
-            let gadget = Gadget::ALL[(roll % 4) as usize];
+            let cargo = if mixed && n > 0 {
+                // Rotate the weapon order so a given site does not always get the same pickup.
+                CrateCargo(5 + ((self.seed % 3 + u64::from(drops) + n as u64 - 1) % 3) as u32)
+            } else {
+                CrateCargo(u32::from(Gadget::ALL[(roll % 4) as usize].code()))
+            };
             let mut o = weapons::object(
                 ObjectKind::Crate,
                 0,
                 ground + Vec3::Y * CRATE_DROP_HEIGHT,
-                Vec3::ZERO,
-                tick + CRATE_FALL_TICKS + CRATE_LIFE,
+                if self.schema >= INVENTORY_VERSION {
+                    CRATE_DESCENT
+                } else {
+                    Vec3::ZERO
+                },
+                tick + if mixed {
+                    2 * WAVE_PERIOD
+                } else {
+                    CRATE_FALL_TICKS + CRATE_LIFE
+                },
             );
-            o.yaw = i16::from(gadget.code());
+            o.yaw = cargo.0 as i16;
             self.field.add(o);
             let object = self.field.serial;
             let state = self.breakaway.get_or_insert_default();
             state.crates.push(CrateDrop {
                 object,
-                gadget,
+                cargo,
                 ground,
                 lands: tick + CRATE_FALL_TICKS,
             });
@@ -1126,6 +1268,29 @@ impl Game {
                 return Some(r.pos + away * 20.);
             }
         }
+        if self.crate_weapons()
+            && let Some(goal) = state
+                .crates
+                .iter()
+                .filter(|c| c.lands <= self.tick_no + 2 * HZ)
+                .filter(|c| {
+                    let Some(slot) = c.cargo.pickup(self.schema) else {
+                        return false;
+                    };
+                    !r.kit
+                        .slots
+                        .iter()
+                        .any(|s| s.weapon == slot.weapon && s.ammo >= slot.ammo)
+                })
+                .map(|c| c.ground)
+                .filter(|p| p.distance(r.pos) < 60. + 30. * skill as f32)
+                .min_by(|a, b| {
+                    a.distance_squared(r.pos)
+                        .total_cmp(&b.distance_squared(r.pos))
+                })
+        {
+            return Some(goal);
+        }
         if gear.gadget == Gadget::Rod
             && let Some((centre, _, _)) = self.crowd()
         {
@@ -1135,7 +1300,7 @@ impl Game {
             return state
                 .crates
                 .iter()
-                .filter(|c| c.lands <= self.tick_no + 2 * HZ)
+                .filter(|c| c.cargo.weapon().is_none() && c.lands <= self.tick_no + 2 * HZ)
                 .map(|c| c.ground)
                 .filter(|p| p.distance(r.pos) < 60. + 30. * skill as f32)
                 .min_by(|a, b| {
@@ -1170,7 +1335,8 @@ impl Game {
                 let toward = off / distance;
                 // Ahead of us, not so far off our line that turning in
                 // throws the speed away, and running away from us.
-                (toward.dot(line) > if skill > 1 { 0.2 } else { 0.5 } && dir.dot(toward) > 0.3).then_some((distance, o.pos))
+                (toward.dot(line) > if skill > 1 { 0.2 } else { 0.5 } && dir.dot(toward) > 0.3)
+                    .then_some((distance, o.pos))
             })
             .min_by(|a, b| a.0.total_cmp(&b.0))
             .map(|(_, at)| at)
@@ -1221,6 +1387,35 @@ impl Game {
                         .trace(eye, aim * HOOK_RANGE, 0., 0.)
                         .is_some_and(|(t, _)| HOOK_RANGE * t > 10.)
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod xl_tests {
+    use super::*;
+
+    #[test]
+    fn coop_xl_has_four_clear_bank_drops() {
+        let map = ArenaId::CoopXl;
+        let game = Game::new(
+            Rules {
+                map,
+                ..Rules::default()
+            },
+            1,
+        );
+        let sites = game.drop_sites();
+        assert_eq!(sites.len(), 29);
+        for p in &sites[25..] {
+            assert!(p.x.abs() > ArenaId::Coop.half_width());
+            let start = *p + Vec3::Y * 0.15;
+            assert!(map.trace(start, Vec3::NEG_Y * 0.3, 0., 0.).is_some());
+            assert!(
+                map.trace(start, Vec3::Y * CRATE_DROP_HEIGHT, RADIUS, HEIGHT)
+                    .is_none(),
+                "{p:?}"
+            );
         }
     }
 }

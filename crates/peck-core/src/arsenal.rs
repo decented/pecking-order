@@ -90,7 +90,8 @@ pub struct Slot {
 }
 #[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
 pub struct Loadout {
-    pub slots: [Slot; 2],
+    #[serde(with = "inventory_wire")]
+    pub slots: [Slot; 3],
     pub selected: u8,
     pub charge: u8,
     pub last_weapon: Weapon,
@@ -99,6 +100,41 @@ pub struct Loadout {
     pub mounting: u8,
     pub last_laser: u32,
 }
+// Fixed-width bincode stores the first weapon discriminant in four little-endian
+// bytes. Use its spare bytes for the third pickup, so an empty third slot gives
+// exactly the historical checkpoint bytes and snapshots keep their size.
+mod inventory_wire {
+    use super::*;
+    use serde::{Deserializer, Serializer, de::Error};
+
+    pub(super) fn serialize<S: Serializer>(slots: &[Slot; 3], s: S) -> Result<S::Ok, S::Error> {
+        let [a, b, c] = *slots;
+        ([a.weapon as u8, c.weapon as u8, c.ammo, 0u8], a.ammo, b).serialize(s)
+    }
+
+    pub(super) fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<[Slot; 3], D::Error> {
+        let ([first, third, ammo, reserved], count, b) = <([u8; 4], u8, Slot)>::deserialize(d)?;
+        if reserved != 0 {
+            return Err(D::Error::custom("reserved inventory byte"));
+        }
+        let weapon = |code: u8| {
+            crate::decode::<Weapon>(&u32::from(code).to_le_bytes(), 4)
+                .ok_or_else(|| D::Error::custom("unknown pickup"))
+        };
+        Ok([
+            Slot {
+                weapon: weapon(first)?,
+                ammo: count,
+            },
+            b,
+            Slot {
+                weapon: weapon(third)?,
+                ammo,
+            },
+        ])
+    }
+}
+
 impl Loadout {
     /// The jockey has a brief recovery window after ejection or respawning on foot.
     pub fn recovering_on_foot(self) -> bool {
@@ -130,8 +166,7 @@ impl Loadout {
             slot.ammo = (slot.ammo + pickup.ammo).min(capacity);
             return Some(Slot::default());
         }
-        let index = self
-            .slots
+        let index = self.slots[..rules.pickup_slots()]
             .iter()
             .position(|s| s.weapon == Weapon::Laser)
             .or_else(|| swap.then_some(self.selected.saturating_sub(1) as usize))?;
@@ -141,13 +176,14 @@ impl Loadout {
         Some(old)
     }
     pub fn choose(&mut self, slot: u8, cycle: bool) {
+        let count = self.slots.len() as u8 + 1;
         let next = if cycle {
-            (1..=3)
-                .map(|i| (self.selected + i) % 3)
+            (1..=count)
+                .map(|i| (self.selected + i) % count)
                 .find(|s| *s == 0 || self.slots[(*s - 1) as usize].ammo > 0)
         } else {
             slot.checked_sub(1)
-                .filter(|s| *s < 3 && (*s == 0 || self.slots[(*s - 1) as usize].ammo > 0))
+                .filter(|s| *s < count && (*s == 0 || self.slots[(*s - 1) as usize].ammo > 0))
         };
         if let Some(s) = next
             && self.selected != s
@@ -190,6 +226,13 @@ impl Balance {
     /// The rules this build plays live.
     pub const fn current() -> Self {
         Self::at(crate::VERSION)
+    }
+    pub(crate) fn pickup_slots(self) -> usize {
+        if self.schema >= INVENTORY_VERSION {
+            3
+        } else {
+            2
+        }
     }
     /// The v39 saddle respawn and weapon balance.
     fn v39(self) -> bool {

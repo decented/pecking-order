@@ -113,6 +113,13 @@ struct Limb {
 }
 
 impl Limb {
+    fn grip(&self, nodes: &[Mat4]) -> Vec3 {
+        self.tip.map_or_else(
+            || nodes[self.lower].transform_point3(self.lower_dir * self.l2),
+            |tip| nodes[tip].w_axis.truncate(),
+        )
+    }
+
     fn new(
         asset: &CharacterAsset,
         rest: &Pose,
@@ -230,6 +237,7 @@ pub struct Rig {
     stance: Pose,
     run: Option<usize>,
     ride: Option<usize>,
+    rein_hold: [Vec3; 2],
     buck: Option<usize>,
     /// Model-space height of the soles.
     ground: f32,
@@ -309,6 +317,17 @@ impl Rig {
         };
         let legs = leg("L", true).zip(leg("R", true)).map(|(l, r)| [l, r]);
         let arms = arm("L").zip(arm("R")).map(|(l, r)| [l, r]);
+        let ride = asset
+            .clips
+            .iter()
+            .position(|c| c.name.eq_ignore_ascii_case("Ride"));
+        let mut seated = Pose::default();
+        asset.sample(ride, 0., &mut seated);
+        let mut seated_nodes = Vec::new();
+        asset.model_space(&seated, &mut seated_nodes);
+        let rein_hold = arms.as_ref().map_or([Vec3::ZERO; 2], |arms| {
+            arms.each_ref().map(|arm| arm.grip(&seated_nodes))
+        });
         let inverse = base[hips].inverse();
         let local = |limb: &Option<[Limb; 2]>, side: usize, hand: bool| {
             limb.as_ref().map_or(Vec3::ZERO, |l| {
@@ -337,10 +356,8 @@ impl Rig {
                 .clips
                 .iter()
                 .position(|c| c.name.eq_ignore_ascii_case("Run")),
-            ride: asset
-                .clips
-                .iter()
-                .position(|c| c.name.eq_ignore_ascii_case("Ride")),
+            ride,
+            rein_hold,
             buck: asset
                 .clips
                 .iter()
@@ -397,6 +414,8 @@ pub struct Seat {
     pub hp: u8,
     pub hurt_age: u8,
     pub hurt_side: i8,
+    /// Arena rein grip and the scale of the rider's response to the mount, zero for reduced motion.
+    pub arena_motion: Option<f32>,
 }
 
 /// A jockey's finished pose.
@@ -406,6 +425,8 @@ pub struct Solved {
     pub palette: Vec<Mat4>,
     /// Where the right palm is, in model space.
     pub palm: Vec3,
+    /// Left and right rein grips, in model space.
+    pub reins: Option<[Vec3; 2]>,
     pub crown: Crown,
     /// The model yaw: the way the legs face.
     pub yaw: f32,
@@ -463,6 +484,7 @@ pub struct State {
     turn: f32,
     speed: f32,
     brace: f32,
+    seat_look: f32,
     // Hit bookkeeping
     hp: u8,
     hit: u32,
@@ -931,7 +953,8 @@ impl State {
 
     /// Pose a jockey in the saddle.
     pub fn seated(&mut self, rig: &Rig, asset: &CharacterAsset, s: &Seat) -> Solved {
-        let first = !self.seat_ready;
+        let arena = s.arena_motion.is_some();
+        let first = !self.seat_ready || (arena && !(0.0..0.25).contains(&(s.clock - self.clock)));
         let dt = if first {
             0.
         } else {
@@ -949,6 +972,11 @@ impl State {
             self.stride = s.stride;
             self.heading = s.heading;
             self.speed = s.speed;
+            self.seat_look = wrap(s.aim_yaw - s.heading);
+            if arena {
+                self.turn = 0.;
+                self.brace = 0.;
+            }
         }
         // The seat follows the bird's stride when it runs and rocks at its own pace at rest.
         let moved = (s.stride - self.stride).rem_euclid(1.);
@@ -966,8 +994,10 @@ impl State {
                 0.12,
             );
         }
-        self.heading = s.heading;
-        self.speed = s.speed;
+        if !arena || dt > 0. {
+            self.heading = s.heading;
+            self.speed = s.speed;
+        }
         self.aim = follow_angle(self.aim, s.aim_yaw, dt, 0.03);
         self.pitch = follow(self.pitch, s.aim_pitch, dt, 0.03);
         if s.hurt_age < 120 {
@@ -989,18 +1019,32 @@ impl State {
         asset.sample(rig.ride, t, &mut pose);
         let mut base = Vec::new();
         asset.model_space(&pose, &mut base);
-        let layers = self.layers(
-            self.aim,
-            self.pitch,
-            (s.hurt_age, s.hurt_side),
-            s.heading,
-            0.7 * (1. - go),
-        );
+        let look = if arena {
+            // Local smoothing also eases the change of shoulder when the view passes directly behind.
+            let target = wrap(self.aim - s.heading).clamp(-1.65, 1.65);
+            self.seat_look = follow(self.seat_look.clamp(-1.65, 1.65), target, dt, 0.08);
+            s.heading + self.seat_look
+        } else {
+            self.aim
+        };
+        let calm = if s.arena_motion == Some(0.) {
+            0.
+        } else {
+            0.7 * (1. - go)
+        };
+        let layers = self.layers(look, self.pitch, (s.hurt_age, s.hurt_side), s.heading, calm);
+        let response = s.arena_motion.unwrap_or(1.);
         let canter = (s.speed / 24.).clamp(0., 1.);
-        let bob = 0.014 * canter * (2. * TAU * self.stride).sin();
-        let roll = layers.roll - 0.030 * self.turn.clamp(-3., 3.);
-        let pitch = layers.pitch + 0.0035 * self.brace.clamp(-30., 30.) / 6.;
-        let torso = Quat::from_rotation_y(layers.twist)
+        let bob = 0.014 * canter * (2. * TAU * self.stride).sin() * response;
+        let roll = layers.roll - 0.030 * self.turn.clamp(-3., 3.) * response;
+        let pitch = layers.pitch + 0.0035 * self.brace.clamp(-30., 30.) / 6. * response;
+        let twist = if arena {
+            // Both reins are within reach while the rider looks over either shoulder.
+            0.56 * (self.aim - s.heading).sin()
+        } else {
+            layers.twist
+        };
+        let torso = Quat::from_rotation_y(twist)
             * Quat::from_rotation_x(pitch)
             * Quat::from_rotation_z(roll);
         let hips_t = pose.local(rig.hips).map_or(Vec3::ZERO, |l| l.0);
@@ -1049,6 +1093,10 @@ impl State {
                     let target = torso.transform_point3(shoulder + want);
                     let pole = torso.transform_vector3(Vec3::new(-0.55, -0.7, -0.45));
                     arm.solve(&nodes, &mut pose, target, pole, None, Some(aim_dir));
+                } else if arena {
+                    let pole =
+                        base[arm.lower].w_axis.truncate() - base[arm.upper].w_axis.truncate();
+                    arm.solve(&nodes, &mut pose, rig.rein_hold[i], pole, None, None);
                 } else {
                     pin(arm, &mut pose, &nodes, &base, false);
                 }
@@ -1059,7 +1107,16 @@ impl State {
             let base_head = pose.local(head).map_or(Quat::IDENTITY, |l| l.1);
             pose.set_rotation(head, hips_rot.inverse() * layers.head * base_head);
         }
-        self.finish(rig, asset, &pose, nodes, 0.)
+        let mut solved = self.finish(rig, asset, &pose, nodes, 0.);
+        if arena && let Some(arms) = &rig.arms {
+            let left = &arms[0];
+            let left_palm = left.tip.map_or_else(
+                || left.grip(&solved.nodes),
+                |hand| solved.nodes[hand].transform_point3(rig.palm_local),
+            );
+            solved.reins = Some([left_palm, solved.palm]);
+        }
+        solved
     }
 
     /// Keep where the body was drawn, in world space, for a ragdoll to start from.
@@ -1094,6 +1151,7 @@ impl State {
         asset.palette_from(&nodes, &mut palette);
         Solved {
             palm: nodes[rig.palm_node].transform_point3(rig.palm_local),
+            reins: None,
             crown: rig.crown.posed(asset, &palette),
             nodes,
             palette,
@@ -1815,6 +1873,7 @@ mod tests {
                     hp: 100,
                     hurt_age: 2,
                     hurt_side: -1,
+                    arena_motion: None,
                 },
             );
             assert!(seat.palette.iter().all(|m| m.is_finite()));
@@ -1922,6 +1981,7 @@ mod tests {
                         hp: 100,
                         hurt_age: (tick % 50) as u8,
                         hurt_side: -1,
+                        arena_motion: None,
                     },
                 );
                 assert!(solved.palette.iter().all(|m| m.is_finite()), "{name}");
@@ -1950,6 +2010,7 @@ mod tests {
                     hp: 100,
                     hurt_age: u8::MAX,
                     hurt_side: 1,
+                    arena_motion: None,
                 },
             )
         };
@@ -1975,6 +2036,49 @@ mod tests {
         }
         let twist = rotation(&turned.nodes[rig.hips]) * Vec3::Z;
         assert!(twist.x.atan2(twist.z) > 0.5);
+    }
+
+    #[test]
+    fn arena_rider_turns_at_the_waist_and_keeps_hands_on_the_reins() {
+        let (asset, rig) = club();
+        let mut seat = Seat {
+            tick: 1,
+            clock: 0.,
+            heading: 0.,
+            aim_yaw: 0.,
+            aim_pitch: 0.,
+            stride: 0.,
+            speed: 18.,
+            armed: false,
+            hp: 100,
+            hurt_age: u8::MAX,
+            hurt_side: 1,
+            arena_motion: Some(0.),
+        };
+        let mut state = State::new(9);
+        let forward = state.seated(&rig, &asset, &seat).reins.unwrap();
+        seat.aim_yaw = 0.9;
+        let mut turned = state.seated(&rig, &asset, &seat);
+        for tick in 2..30 {
+            seat.tick = tick;
+            seat.clock = tick as f32 / HZ;
+            turned = state.seated(&rig, &asset, &seat);
+        }
+        let facing = rotation(&turned.nodes[rig.hips]) * Vec3::Z;
+        assert!((0.4..0.7).contains(&facing.x.atan2(facing.z)));
+        for (at, straight) in turned.reins.unwrap().into_iter().zip(forward) {
+            assert!(
+                at.distance(straight) < 0.08,
+                "rein grip moved by {}",
+                at.distance(straight)
+            );
+        }
+        seat.tick += 1;
+        seat.aim_yaw = PI;
+        let _ = state.seated(&rig, &asset, &seat);
+        assert!(state.seat_look.abs() <= 1.65);
+        seat.arena_motion = None;
+        assert!(State::new(9).seated(&rig, &asset, &seat).reins.is_none());
     }
 
     #[test]
@@ -2004,6 +2108,7 @@ mod tests {
                             hp: 100,
                             hurt_age: (frame % 40) as u8,
                             hurt_side: 1,
+                            arena_motion: None,
                         },
                     );
                 } else {

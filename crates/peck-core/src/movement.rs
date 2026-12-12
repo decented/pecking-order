@@ -7,8 +7,12 @@ pub const JUMP: u8 = 1;
 pub const SLIDE: u8 = 2;
 pub const FIRE: u8 = 4;
 pub const EGG_JUMP: u8 = 8;
-/// Input slot flag in v35. The low two bits still select equipment.
+/// Input slot flag in v35. Equipment uses three low bits from v63.
 pub const ANALOG_MOVEMENT: u8 = 128;
+/// Camera-relative mounted drive in Breakaway from rules 62.
+pub const ARENA_MOVEMENT: u8 = 64;
+#[path = "arena_drive.rs"]
+mod arena_drive;
 pub const RADIUS: f32 = 0.48;
 pub const HEIGHT: f32 = 2.1;
 #[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq)]
@@ -25,7 +29,7 @@ pub struct Input {
 }
 impl Input {
     pub fn equipment_slot(self) -> u8 {
-        self.slot & !ANALOG_MOVEMENT
+        self.slot & !(ANALOG_MOVEMENT | ARENA_MOVEMENT)
     }
     pub fn analog_movement(self) -> bool {
         self.slot & ANALOG_MOVEMENT != 0
@@ -234,13 +238,6 @@ impl Rider {
     }
     pub(crate) fn grid_start(map: ArenaId, id: u64, life: u32) -> Self {
         let mut r = Self::spawn(id, life);
-        // The Gallery places its own rider and targets.
-        if matches!(
-            map,
-            ArenaId::Coop | ArenaId::Gallery | ArenaId::GorgeRun | ArenaId::Narrows
-        ) {
-            return r;
-        }
         let locations = match map {
             ArenaId::RedGorge => [
                 (-11., 0., -57.),
@@ -260,9 +257,12 @@ impl Rider {
                 (38., 0., 72.),
                 (-4., 0., -9.),
             ],
-            ArenaId::Coop | ArenaId::Gallery | ArenaId::GorgeRun | ArenaId::Narrows => {
-                unreachable!()
+            ArenaId::Coop | ArenaId::CoopXl => {
+                r.pos = map.scale_xz(r.pos);
+                return r;
             }
+            // The Gallery places its own rider and targets.
+            ArenaId::Gallery | ArenaId::GorgeRun | ArenaId::Narrows => return r,
             ArenaId::Thornwatch => [
                 (-12., 0., -51.),
                 (9., 0., 48.),
@@ -486,7 +486,7 @@ pub(crate) fn move_capped(
     schema: u8,
     cap: Option<f32>,
 ) -> bool {
-    move_drafting(map, r, i, practice, schema, cap, false, false, false)
+    move_drafting(map, r, i, practice, schema, cap, false, false, false, false)
 }
 
 /// Rules v58 under Breakaway, holding forward: speed above the drive fades
@@ -524,14 +524,13 @@ impl Wake {
     /// A rival's wake as a snapshot carries it, so the authority and a
     /// client predicting its own bird see the same wake.
     pub fn of(remote: &crate::Remote) -> Option<Self> {
-        let speed = f32::from(remote.speed) / 7.;
-        if !remote.mounted || remote.hp == 0 || speed < SLIPSTREAM_FROM {
+        if !remote.mounted || f32::from(remote.speed) / 7. < SLIPSTREAM_FROM {
             return None;
         }
-        let a = f32::from(remote.heading) / 10430.378;
+        let (dir, speed) = remote.travel()?;
         Some(Self {
             pos: remote.position(),
-            dir: Vec3::new(libm::sinf(a), 0., libm::cosf(a)),
+            dir,
             speed,
         })
     }
@@ -573,6 +572,7 @@ pub(crate) fn move_drafting(
     drafting: bool,
     carry: bool,
     glance: bool,
+    fps: bool,
 ) -> bool {
     let hold = |r: &mut Rider| {
         if let Some(cap) = cap {
@@ -611,6 +611,7 @@ pub(crate) fn move_drafting(
     } else {
         1.
     };
+    let pushing = if fps { magnitude > 0. } else { i.forward > 0 };
     let turn = i.yaw.wrapping_sub(r.yaw);
     let edge = i.buttons & !r.prev;
     let speed = r.speed();
@@ -645,7 +646,7 @@ pub(crate) fn move_drafting(
     let mut jumped = false;
     // A jump can carry the feet across a spring edge before the end-of-tick contact test.
     let spring_takeoff =
-        (schema >= 23 && map == ArenaId::Coop && r.grounded && i.buttons & JUMP != 0)
+        (schema >= 23 && crate::coop_return::has_oval(map) && r.grounded && i.buttons & JUMP != 0)
             .then_some(r.pos);
     if r.kit.foot_ticks > 0 {
         r.slide = 0;
@@ -669,6 +670,28 @@ pub(crate) fn move_drafting(
             let scale = 5. / r.speed();
             r.vel.x *= scale;
             r.vel.z *= scale;
+        }
+    } else if fps {
+        if r.grounded {
+            r.flapped = false;
+            if i.buttons & JUMP != 0 {
+                jumped = true;
+                r.vel.y = 8.4;
+                r.grounded = false;
+            } else {
+                r.vel.y = r.vel.y.min(0.);
+            }
+        } else if edge & JUMP != 0 && !r.flapped {
+            r.vel.y = r.vel.y.max(0.) + 5.3;
+            r.flapped = true;
+        }
+        if !jumped {
+            let direction = if r.grounded && !practice {
+                arena_drive::along_wall(map, r, wish, height)
+            } else {
+                wish
+            };
+            arena_drive::drive(r, direction, throttle, drafting, support, practice);
         }
     } else if r.grounded {
         r.flapped = false;
@@ -721,7 +744,7 @@ pub(crate) fn move_drafting(
         r.vel.y = r.vel.y.max(0.) + 5.3;
         r.flapped = true;
     }
-    if !r.grounded && r.kit.foot_ticks == 0 {
+    if !fps && !r.grounded && r.kit.foot_ticks == 0 {
         let matching = i.side != 0 && turn.signum() == (i.side as i16).signum();
         accelerate(
             &mut r.vel,
@@ -767,7 +790,15 @@ pub(crate) fn move_drafting(
             let before = r.vel;
             r.vel -= n * r.vel.dot(n).min(0.);
             if glance && r.kit.foot_ticks == 0 && n.y < 0.68 && n.y > -0.5 {
-                glance_off(r, before, n, wish, i.forward > 0, struck, arena.then_some(speed_before_contact));
+                glance_off(
+                    r,
+                    before,
+                    n,
+                    wish,
+                    pushing,
+                    struck,
+                    arena.then_some(speed_before_contact),
+                );
                 struck = Some(n);
             }
             if n.y > 0.68 {
@@ -787,11 +818,19 @@ pub(crate) fn move_drafting(
         let lost = (unseparated - r.vel).with_y(0.);
         if lost.length_squared() > 0.25 {
             let n = -lost.normalize();
-            glance_off(r, unseparated, n, wish, i.forward > 0, struck, arena.then_some(speed_before_contact));
+            glance_off(
+                r,
+                unseparated,
+                n,
+                wish,
+                pushing,
+                struck,
+                arena.then_some(speed_before_contact),
+            );
         }
     }
-    if arena && map == ArenaId::Coop && r.kit.foot_ticks == 0 {
-        hold_to_oval(r, start, wish, i.forward > 0, height, speed_before_contact);
+    if arena && crate::coop_return::has_oval(map) && r.kit.foot_ticks == 0 {
+        hold_to_oval(map, r, start, wish, pushing, height, speed_before_contact);
     }
     let horizontal = r.speed();
     let limit = if horizontal > speed_before_contact {
@@ -804,9 +843,9 @@ pub(crate) fn move_drafting(
         r.vel.x *= limit / horizontal;
         r.vel.z *= limit / horizontal;
     }
-    if schema >= 17 && map == ArenaId::Coop {
+    if schema >= 17 && crate::coop_return::has_oval(map) {
         let along_oval = arena && r.kit.foot_ticks == 0;
-        crate::coop_return::move_rider(r, spring_takeoff, schema, along_oval);
+        crate::coop_return::move_rider(map, r, spring_takeoff, schema, along_oval);
     }
     hold(r);
     r.prev = i.buttons;
@@ -886,16 +925,29 @@ fn glance_off(
 /// from `start` inside it, is put back on the lip and glances along it like
 /// any wall. The service lane stays for riders on foot and for the springs
 /// that throw a mounted bird back in.
-fn hold_to_oval(r: &mut Rider, start: Vec3, wish: Vec3, driving: bool, height: f32, speed: f32) {
-    use crate::coop_return::{LIP, radial};
-    let was = radial(start);
-    let now = radial(r.pos);
+fn hold_to_oval(
+    map: ArenaId,
+    r: &mut Rider,
+    start: Vec3,
+    wish: Vec3,
+    driving: bool,
+    height: f32,
+    speed: f32,
+) {
+    use crate::coop_return::{LIP, local, radial};
+    let was = radial(local(map, start));
+    let now = radial(local(map, r.pos));
     if r.pos.y > 12. || was.length_squared() > LIP * LIP || now.length_squared() <= LIP * LIP {
         return;
     }
     let out = now.normalize();
-    r.pos -= out * (now.length() - (LIP - 0.01));
-    let n = -out;
+    r.pos -= map.scale_xz(out * (now.length() - (LIP - 0.01)));
+    // The normal of the stretched bend transforms by the inverse scale.
+    let n = if map == ArenaId::CoopXl {
+        -local(map, out).normalize()
+    } else {
+        -out
+    };
     let before = r.vel;
     r.vel -= n * r.vel.dot(n).min(0.);
     glance_off(r, before, n, wish, driving, None, Some(speed));
@@ -915,7 +967,7 @@ fn hold_to_oval(r: &mut Rider, start: Vec3, wish: Vec3, driving: bool, height: f
     // running on it on the ground, so it can still drive along the lip.
     let lift = Vec3::Y * 0.6;
     if r.vel.y <= 0.5
-        && let Some((t, ground)) = ArenaId::Coop.trace(r.pos + lift, -lift * 2., RADIUS, height)
+        && let Some((t, ground)) = map.trace(r.pos + lift, -lift * 2., RADIUS, height)
         && ground.y > 0.68
     {
         r.pos.y += 0.6 - 1.2 * t + 0.001;
@@ -1010,6 +1062,9 @@ pub fn breakaway_steer(r: &Rider, i: Input) -> f32 {
 /// back brakes and neither coasts. The aim in `i` is untouched by the
 /// caller, who restores it after the move.
 pub fn breakaway_input(r: &mut Rider, mut i: Input, schema: u8) -> Input {
+    if schema >= crate::ARENA_CONTROL_VERSION && i.slot & ARENA_MOVEMENT != 0 {
+        return i;
+    }
     if r.kit.foot_ticks > 0 || r.hp <= 0 {
         return i;
     }
@@ -1070,12 +1125,14 @@ pub(crate) fn move_breakaway_drafting(
 ) -> bool {
     // From v58 a match bird held to the gallop carries speed it gained
     // above it ([`CARRY_FADE`]); the courses keep the old feel.
-    let carry = schema >= crate::ROUND_11_VERSION && !practice && i.forward > 0;
+    let fps = schema >= crate::ARENA_CONTROL_VERSION && i.slot & ARENA_MOVEMENT != 0;
+    let driving = i.forward > 0 || (fps && (i.forward != 0 || i.side != 0));
+    let carry = schema >= crate::ROUND_11_VERSION && !practice && driving;
     let drafting = drafting && carry;
     let glance = schema >= crate::GLANCE_VERSION && !practice;
     let steered = breakaway_input(r, i, schema);
     let jumped = move_drafting(
-        map, r, steered, practice, schema, cap, drafting, carry, glance,
+        map, r, steered, practice, schema, cap, drafting, carry, glance, fps,
     );
     r.yaw = i.yaw;
     r.pitch = i.pitch;

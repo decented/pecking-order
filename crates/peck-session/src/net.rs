@@ -66,7 +66,8 @@ pub const MAX_ADDED_YOU: usize = 900;
 const ADDED_YOU_PER_SEAT: u16 = 64;
 const ADDED_YOU_QUEUE: usize = 32;
 const COMPACT_INPUT: u8 = 0xf0;
-// One version byte, one received tick and four 24-byte commands.
+// One version byte, one received tick and four 24-byte commands. Rules 63
+// adds an equipment choice within the existing slot byte.
 const INPUT_BYTES: usize = 1 + 4 + 4 * 24;
 
 /// The hello is [`HELLO`] then the rider's character index.
@@ -493,6 +494,44 @@ impl SnapshotPace {
 struct PeerSnapshots {
     pace: SnapshotPace,
     encoder: snapshot_wire::Encoder,
+    on_foot: bool,
+    last_velocity: Option<Vec3>,
+    last_impact: Option<u32>,
+}
+
+impl PeerSnapshots {
+    fn due(
+        &mut self,
+        tick: u32,
+        echoed: Option<u32>,
+        overflows: u64,
+        rider: Option<&Rider>,
+    ) -> bool {
+        // Both the throw and the catch of a moving bird change velocity on
+        // the host. Send either edge now. Keep sampling congestion feedback
+        // and leave the regular retry cadence intact.
+        let on_foot = rider.is_some_and(|r| r.kit.foot_ticks > 0);
+        let changed = on_foot != self.on_foot;
+        self.on_foot = on_foot;
+        // A rival can come around blind cover between snapshots. The local
+        // client cannot forecast that bump from the riders it could see.
+        // Send the affected rider's new trajectory without disclosing anyone
+        // behind the wall. Limit repeated contacts to one extra frame per
+        // 200 ms, and ignore jumps, landings and ordinary steering.
+        let horizontal = rider.filter(|r| r.hp > 0).map(|r| r.vel.with_y(0.));
+        let impact = self
+            .last_velocity
+            .zip(horizontal)
+            .is_some_and(|(before, after)| before.distance_squared(after) >= 25.)
+            && self
+                .last_impact
+                .is_none_or(|last| tick.saturating_sub(last) >= HZ / 5);
+        self.last_velocity = horizontal;
+        if impact {
+            self.last_impact = Some(tick);
+        }
+        self.pace.should_send(tick, echoed, overflows) || changed || impact
+    }
 }
 pub struct Host {
     pub runner: Runner,
@@ -1107,8 +1146,7 @@ impl Host {
             self.snapshots
                 .entry(id)
                 .or_default()
-                .pace
-                .should_send(tick, echoed, overflows)
+                .due(tick, echoed, overflows, game.rider(id).as_ref())
         })?;
         let finished = self.finished();
         if idle || finished {
@@ -1321,8 +1359,16 @@ impl Client {
         self
     }
     pub fn poll(&mut self) -> Result<()> {
+        self.poll_with_snapshots(|_| Ok(()))
+    }
+    /// Observe every accepted snapshot, including intermediate corrections
+    /// when a single poll drains several packets on a congested link.
+    pub fn poll_with_snapshots(
+        &mut self,
+        observe: impl FnMut(&ClientView) -> Result<()>,
+    ) -> Result<()> {
         self.redial_if_due()?;
-        self.poll_link()?;
+        self.poll_link(|client| client.handle.poll(), observe)?;
         if self.back.is_some() {
             self.finish_reconnect();
             // Dial again at once if this attempt already ended.
@@ -1338,8 +1384,14 @@ impl Client {
             None => self.id.is_some().then_some(&mut self.view),
         }
     }
-    fn poll_link(&mut self) -> Result<()> {
-        while let Some(e) = self.handle.poll() {
+    fn poll_link(
+        &mut self,
+        mut next_event: impl FnMut(&Self) -> Option<ClientEvent>,
+        mut observe: impl FnMut(&ClientView) -> Result<()>,
+    ) -> Result<()> {
+        let has_result = |view: &ClientView| view.finished.is_some() && view.latest.is_some();
+        let had_result = self.live_view().is_some_and(|view| has_result(view));
+        while let Some(e) = next_event(self) {
             match e {
                 ClientEvent::Progress { .. } if self.back.is_some() => {}
                 ClientEvent::Progress { stage } => {
@@ -1387,7 +1439,11 @@ impl Client {
                         self.id = Some(id);
                     } else if let Some(frame) = b.strip_prefix(FINAL_FRAME) {
                         if let Some(view) = self.live_view() {
+                            let received = view.received;
                             view.receive(frame);
+                            if view.received != received {
+                                observe(view)?;
+                            }
                             if view.latest.is_some() && self.back.is_none() {
                                 self.lobby = None;
                             }
@@ -1455,7 +1511,11 @@ impl Client {
                 ClientEvent::Lossy(b) => {
                     let back = self.back.is_some();
                     if let Some(view) = self.live_view() {
+                        let received = view.received;
                         view.receive_wire(&b);
+                        if view.received != received {
+                            observe(view)?;
+                        }
                         if view.latest.is_some() && !back {
                             self.lobby = None;
                         }
@@ -1534,6 +1594,12 @@ impl Client {
                         other => other.to_string().into(),
                     });
                 }
+            }
+            let result_ready = self.live_view().is_some_and(|view| has_result(view));
+            // Expose a completed round and its subsequent lobby in separate
+            // polls, even if the queue already holds the next round's packets.
+            if result_ready != had_result {
+                break;
             }
         }
         if self.back.is_none()
@@ -1683,6 +1749,122 @@ impl Browse {
 mod tests {
     use super::*;
     use std::path::PathBuf;
+
+    #[test]
+    fn batched_lobby_packets_leave_each_finished_round_visible_for_a_poll() -> Result<()> {
+        let dir =
+            std::env::temp_dir().join(format!("peck-finish-before-lobby-{}", std::process::id()));
+        let game = Game::new(
+            Rules {
+                bots: 1,
+                ..Default::default()
+            },
+            42,
+        );
+        let mut frame = game.snapshot(1001).unwrap();
+        let id = frame.id;
+        frame.outcome = Some(id);
+        let reliable = |bytes: Vec<u8>| ClientEvent::Reliable(bytes.into());
+        let standings = |frags| {
+            reliable(encode(&Standings {
+                version: VERSION,
+                first: true,
+                started: 1,
+                outcome: Some(id),
+                scores: vec![ScoreEntry {
+                    id,
+                    frags,
+                    team: 0,
+                    rider: 0,
+                }],
+            }))
+        };
+        let lobby = |round| {
+            let mut bytes = GRID_STATUS.to_vec();
+            bytes.extend(encode(&LobbyStatus {
+                arena: game.arena(),
+                riders: vec![LobbyRider { id, character: 0 }],
+                seats: 4,
+                countdown: None,
+                mode: Mode::FreeForAll,
+                bots: 1,
+                difficulty: 1,
+                round,
+            }));
+            reliable(bytes)
+        };
+        let final_frame = |frame: &Snapshot| {
+            let mut bytes = FINAL_FRAME.to_vec();
+            bytes.extend(encode(frame));
+            reliable(bytes)
+        };
+        let deciding_frag = KillRecord {
+            seq: 0,
+            tick: 60,
+            killer: id,
+            victim: 2,
+            killer_rider: 0,
+            victim_rider: 0,
+            weapon: Weapon::Laser,
+            flags: 0,
+            speed: 0,
+            distance: 0,
+        };
+
+        for reconnecting in [false, true] {
+            let mut client =
+                Client::dial(&dir, "127.0.0.1:9".parse()?, &"0".repeat(64)).with_reconnect();
+            if reconnecting {
+                client.id = Some(id);
+                client.pin = Some([0; 32]);
+                assert!(client.start_reconnect("fixture link loss".into()));
+            }
+            frame.tick = 60;
+            let first_frame = final_frame(&frame);
+            frame.tick = 30;
+            let mut events = [
+                reliable(encode(&(VERSION, id))),
+                first_frame,
+                reliable(KillFeed::new([deciding_frag]).to_bytes()),
+                standings(4),
+                lobby(2),
+                standings(1),
+                final_frame(&frame),
+                lobby(3),
+            ]
+            .into_iter();
+
+            client.poll_link(|_| events.next(), |_| Ok(()))?;
+            if reconnecting {
+                client.finish_reconnect();
+                assert!(client.reconnecting().is_none());
+            }
+            assert_eq!(client.view.finished, Some(id));
+            assert_eq!(client.view.scores[&id].frags, 4);
+            assert_eq!(client.view.kills.records(), &[deciding_frag]);
+            assert!(client.lobby.is_none());
+
+            client.poll_link(|_| events.next(), |_| Ok(()))?;
+            assert_eq!(client.lobby.as_ref().unwrap().round, 2);
+            assert!(client.view.finished.is_none());
+            assert!(client.view.latest.is_none());
+            assert!(client.view.scores.is_empty());
+            assert!(client.view.kills.records().is_empty());
+
+            client.poll_link(|_| events.next(), |_| Ok(()))?;
+            assert_eq!(client.view.finished, Some(id));
+            assert_eq!(client.view.latest.as_ref().unwrap().tick, 30);
+            assert_eq!(client.view.scores[&id].frags, 1);
+            assert!(client.view.kills.records().is_empty());
+
+            client.poll_link(|_| events.next(), |_| Ok(()))?;
+            assert_eq!(client.lobby.as_ref().unwrap().round, 3);
+            assert!(client.view.finished.is_none());
+            assert!(client.view.latest.is_none());
+            assert!(client.view.scores.is_empty());
+        }
+        Ok(())
+    }
 
     #[test]
     fn relay_lists_parse_from_a_file_or_a_comma_list() {
@@ -2243,22 +2425,101 @@ mod tests {
     }
     #[test]
     fn repeated_lan_inputs_keep_the_canonical_recording_bytes() {
-        let bytes = encode(&Inputs {
+        let mut msg = Inputs {
             version: VERSION,
             received: 400,
             frames: std::array::from_fn(|i| Input {
                 seq: 420 - i as u32,
                 yaw: 3175,
                 buttons: FIRE,
+                slot: ANALOG_MOVEMENT | ARENA_MOVEMENT | 4,
                 ..Input::default()
             }),
-        });
+        };
+        let bytes = encode(&msg);
         let packet = input_on_wire(bytes.clone());
         assert_eq!(bytes.len(), INPUT_BYTES);
         assert!(packet.len() < bytes.len());
         assert_eq!(input_from_wire(&packet), Some(bytes.clone()));
         assert_eq!(input_from_wire(&bytes), Some(bytes));
         assert!(input_from_wire(&[COMPACT_INPUT, 0]).is_none());
+
+        for (version, slot) in [
+            (63, ANALOG_MOVEMENT | ARENA_MOVEMENT | 4),
+            (62, ANALOG_MOVEMENT | ARENA_MOVEMENT | 3),
+            (61, ANALOG_MOVEMENT | 3),
+        ] {
+            msg.version = version;
+            for frame in &mut msg.frames {
+                frame.slot = slot;
+            }
+            let old = encode(&msg);
+            let compact_old = input_on_wire(old.clone());
+            assert_eq!(compact_old[0], COMPACT_INPUT);
+            assert!(input_from_wire(&old).is_none());
+            assert!(input_from_wire(&compact_old).is_none());
+            let mut old_hello = hello(0);
+            old_hello[4] = version;
+            assert!(hello_character(&old_hello).is_none());
+        }
+    }
+
+    #[test]
+    fn lan_inputs_keep_valid_equipment_choices_in_a_mixed_packet() -> Result<()> {
+        use authority::{Authority, Event, Player, PlayerId, Time};
+
+        let mut game = Game::new(Rules::default(), 42);
+        let time = Time::at_tick(1, HZ)?;
+        let rider = PlayerId(1);
+        game.on_event(
+            time,
+            Event::Joined(Player {
+                id: rider,
+                identity: None,
+                metadata: vec![],
+            }),
+        )?;
+        let mut seq = 1;
+        for flags in [
+            0,
+            ANALOG_MOVEMENT,
+            ARENA_MOVEMENT,
+            ANALOG_MOVEMENT | ARENA_MOVEMENT,
+        ] {
+            for slot in 0..=4 {
+                let packet = encode(&Inputs {
+                    version: VERSION,
+                    received: 0,
+                    frames: [
+                        (seq + 3, flags | 8),
+                        (seq + 2, flags | 7),
+                        (seq + 1, flags | 5),
+                        (seq, flags | slot),
+                    ]
+                    .map(|(seq, slot)| Input {
+                        seq,
+                        slot,
+                        ..Input::default()
+                    }),
+                });
+                let bytes = input_from_wire(&input_on_wire(packet)).unwrap();
+                game.on_event(
+                    time,
+                    Event::Message {
+                        player: rider,
+                        delivery: Delivery::Lossy,
+                        bytes,
+                    },
+                )?;
+                assert_eq!(
+                    game.seat_input(1).unwrap().1,
+                    seq,
+                    "slot {slot}, flags {flags}"
+                );
+                seq += 4;
+            }
+        }
+        Ok(())
     }
 
     #[test]
@@ -2272,6 +2533,45 @@ mod tests {
         }
         assert!(peer.should_send(20, Some(19), 0));
         assert!(peer.should_send(21, Some(19), 0));
+    }
+
+    #[test]
+    fn unseat_and_remount_each_send_one_early_snapshot_on_a_paced_connection() {
+        let mut peer = PeerSnapshots::default();
+        let mounted = Rider::spawn(1, 0);
+        let mut walking = mounted;
+        walking.kit.foot_ticks = 1;
+        assert!(peer.due(100, Some(82), 0, Some(&mounted)));
+        assert!(peer.due(101, Some(82), 0, Some(&walking)));
+        assert!(!peer.due(102, Some(82), 0, Some(&walking)));
+        assert!(!peer.due(103, Some(82), 0, Some(&walking)));
+        assert!(peer.due(104, Some(86), 0, Some(&walking)));
+        assert!(peer.due(105, Some(86), 0, Some(&mounted)));
+        assert!(!peer.due(106, Some(86), 0, Some(&mounted)));
+        assert!(peer.due(107, Some(86), 0, Some(&walking)));
+        assert!(peer.due(108, Some(86), 0, Some(&walking)));
+    }
+
+    #[test]
+    fn blind_corner_impact_sends_an_early_frame_without_flooding_a_slow_link() {
+        let mut peer = PeerSnapshots::default();
+        let mut rider = Rider::spawn(1, 0);
+        // A contact with a rider hidden around the pit at the Coop. The
+        // follower would otherwise run into the next wall before seeing it.
+        rider.vel = Vec3::new(26.43, 0., 0.02);
+        assert!(peer.due(100, Some(82), 0, Some(&rider)));
+        rider.vel = Vec3::new(25.20, 0., -6.40);
+        assert!(peer.due(101, Some(82), 0, Some(&rider)));
+        rider.vel = Vec3::new(24., 0., 3.);
+        assert!(!peer.due(102, Some(82), 0, Some(&rider)));
+        assert!(!peer.due(103, Some(82), 0, Some(&rider)));
+        assert!(peer.due(104, Some(86), 0, Some(&rider)));
+        rider.vel.y = 9.;
+        assert!(!peer.due(113, Some(96), 0, Some(&rider)));
+        rider.vel.x += 0.5;
+        assert!(!peer.due(114, Some(96), 0, Some(&rider)));
+        rider.vel.z = -5.;
+        assert!(peer.due(115, Some(96), 0, Some(&rider)));
     }
 
     #[test]

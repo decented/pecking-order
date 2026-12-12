@@ -8,18 +8,113 @@ struct LocalBlast {
     point: Vec3,
 }
 
+// Limit extrapolation to 400 ms even when a connection goes quiet.
+const RUN_AHEAD: f32 = 24.;
+
+#[derive(Clone, Copy, Default)]
+struct Leg {
+    start_tick: f32,
+    origin: Vec3,
+    step: Vec3,
+}
+
+struct Run {
+    index: usize,
+    legs: [Leg; 4],
+    count: usize,
+    clear_ticks: f32,
+}
+
+impl Run {
+    /// Sweep once per snapshot, then reuse the path while replaying pending
+    /// inputs. The same floor threshold and four contact limit as movement
+    /// let a leader run up a bank without forecasting through walls or roofs.
+    fn trace(map: ArenaId, index: usize, from: Vec3, step: Vec3, height: f32, lift: f32) -> Self {
+        let mut run = Self {
+            index,
+            legs: [Leg::default(); 4],
+            count: 0,
+            clear_ticks: 0.,
+        };
+        let mut leg = Leg {
+            start_tick: 0.,
+            origin: from,
+            step,
+        };
+        for next in &mut run.legs {
+            *next = leg;
+            run.count += 1;
+            let remaining = RUN_AHEAD - leg.start_tick;
+            let Some((fraction, normal)) = map.trace(
+                leg.origin + Vec3::Y * (0.035 + lift),
+                leg.step * remaining,
+                RADIUS,
+                height - lift,
+            ) else {
+                run.clear_ticks = RUN_AHEAD;
+                break;
+            };
+            let elapsed = fraction * remaining;
+            run.clear_ticks = leg.start_tick + elapsed;
+            // A glancing impact retains motion parallel to the wall. A
+            // head-on hit has no reliable exit direction to extrapolate.
+            let slide = leg.step - normal * leg.step.dot(normal).min(0.);
+            if run.clear_ticks >= RUN_AHEAD
+                || normal.y < -0.5
+                || (normal.y <= 0.68
+                    && slide.with_y(0.).length_squared()
+                        < leg.step.with_y(0.).length_squared() * GLANCE_KEEP.powi(2))
+            {
+                break;
+            }
+            leg.origin += leg.step * elapsed + normal * 0.001;
+            leg.start_tick = run.clear_ticks;
+            leg.step = slide;
+        }
+        run
+    }
+
+    fn sample(&self, age: f32) -> (Vec3, Vec3) {
+        let at = age.min(self.clear_ticks);
+        let legs = &self.legs[..self.count];
+        let index = legs
+            .partition_point(|leg| leg.start_tick <= at)
+            .saturating_sub(1);
+        let leg = legs[index];
+        (leg.origin + leg.step * (at - leg.start_tick), leg.step)
+    }
+}
+
 #[derive(Default)]
 struct ContactForecast {
     tick: u32,
     steps: usize,
     riders: [Vec<Remote>; 4],
+    runs: Vec<Run>,
+    moving: Vec<Remote>,
 }
 
 impl ContactForecast {
-    fn at(&self, tick: u32) -> Option<&[Remote]> {
+    fn at(&mut self, tick: u32) -> Option<&[Remote]> {
         let age = tick.saturating_sub(self.tick) as usize;
         let index = age.min(self.steps).checked_sub(1)?;
-        Some(&self.riders[index])
+        let short = &self.riders[index];
+        if self.runs.is_empty() {
+            return Some(short);
+        }
+        self.moving.clone_from(short);
+        for run in &self.runs {
+            let rider = &mut self.moving[run.index];
+            let (pos, step) = run.sample(age as f32);
+            rider.xyz = pack(pos);
+            if age as f32 > run.clear_ticks {
+                rider.speed = 0;
+            } else if step != run.legs[0].step {
+                rider.speed = (step.with_y(0.).length() * (7. / DT)) as u8;
+                rider.heading = (libm::atan2f(step.x, step.z) * 10430.378) as i32 as i16;
+            }
+        }
+        Some(&self.moving)
     }
 }
 
@@ -58,12 +153,18 @@ impl RiderPredictor {
             );
         if let Some(forecast) = &mut self.contact_forecast {
             forecast.steps = 0;
+            forecast.runs.clear();
         }
         let Some(previous) = previous.filter(|frame| frame.arena.map == current.arena.map) else {
             return;
         };
         let span = current.tick.saturating_sub(previous.tick);
-        if !(1..=9).contains(&span) || current.others.is_empty() || current.outcome.is_some() {
+        let runs = self.breakaway && current.version >= ARENA_CONTROL_VERSION;
+        if span == 0
+            || span > (if runs { 18 } else { 9 })
+            || current.others.is_empty()
+            || current.outcome.is_some()
+        {
             return;
         }
         let forecast = self.contact_forecast.get_or_insert_default();
@@ -79,7 +180,7 @@ impl RiderPredictor {
             let Some(prior) = previous.others.iter().find(|other| other.id == rider.id) else {
                 continue;
             };
-            if rider.hp == 0 || rider.hp != prior.hp || rider.mounted != prior.mounted {
+            if rider.hp == 0 || prior.hp == 0 || rider.mounted != prior.mounted {
                 continue;
             }
             let from = rider.position();
@@ -89,6 +190,41 @@ impl RiderPredictor {
                 continue;
             }
             let height = hit_height(rider.motion.crouched(), rider.mounted);
+            // A snapshot can acknowledge inputs well behind its own tick.
+            // Freezing a galloping rival after two ticks makes the follower
+            // repeatedly collide with a bird that has already moved on.
+            // Trust a run only when observed motion agrees with the bearing.
+            // A single airborne frame on a falling bank does not stop
+            // horizontal motion. Use the same cross-check through takeoff.
+            if runs
+                && let Some((direction, speed)) = rider.travel()
+                && horizontal.normalize().dot(direction) > 0.82
+                && from.distance_squared(current.own.pos) < 36. * 36.
+            {
+                let step = direction * (speed * DT);
+                // The horizontal body sweep otherwise freezes an airborne
+                // rival on the low edge it is already jumping over. Allow
+                // one step of foot clearance and cap the rise at jump speed.
+                // Keep the head at full height so tall cover still stops it.
+                let rise = if !rider.motion.grounded() {
+                    (movement.y / span as f32).clamp(0., 8.4 * DT)
+                } else {
+                    0.
+                };
+                let lift = if rise > 0.01 { 0.34 } else { 0. };
+                forecast.runs.push(Run::trace(
+                    current.arena.map,
+                    index,
+                    from,
+                    step.with_y(rise),
+                    height,
+                    lift,
+                ));
+                continue;
+            }
+            if span > 9 || rider.hp != prior.hp {
+                continue;
+            }
             for (age, rivals) in predicted.iter_mut().enumerate() {
                 let delta = horizontal * ((age + 1) as f32 / span as f32);
                 let clear = current
@@ -98,6 +234,9 @@ impl RiderPredictor {
                     .map_or(1., |(fraction, _)| fraction);
                 rivals[index].xyz = pack(from + delta * clear);
             }
+        }
+        if span > 9 && forecast.runs.is_empty() {
+            forecast.steps = 0;
         }
     }
 
@@ -121,16 +260,30 @@ impl RiderPredictor {
     ) -> Option<Weapon> {
         let mut i = r.spawn_input(i);
         // Only the authority knows which bird a jockey has mounted.
-        i.livery = r.livery;
+        // Before the first acknowledgement the personal bird is already
+        // known locally. Afterwards use the confirmed mount, including swaps.
+        if !self.breakaway || r.ack != 0 || i.slot & crate::ARENA_MOVEMENT == 0 {
+            i.livery = r.livery;
+        }
         let edge = i.buttons & !r.prev;
         let before = r.vel;
+        let contacts = self
+            .contact_forecast
+            .as_mut()
+            .and_then(|forecast| forecast.at(tick))
+            .unwrap_or(others);
         if self.breakaway {
             if self.hidden_draft {
                 crate::movement::move_breakaway_drafting(
                     world.map, r, i, practice, VERSION, None, !practice,
                 );
             } else {
-                crate::movement::move_breakaway_among(world.map, r, i, practice, others);
+                let rivals = if i.slot & ARENA_MOVEMENT != 0 {
+                    contacts
+                } else {
+                    others
+                };
+                crate::movement::move_breakaway_among(world.map, r, i, practice, rivals);
             }
         } else {
             move_on(world.map, r, i, practice);
@@ -154,13 +307,8 @@ impl RiderPredictor {
             None
         };
         let local_shot = weapons::trigger(0, r, i, tick, tick, close, VERSION, tier);
-        // Only local body contacts use the estimate. Weapon cues keep the observed rivals.
-        let contacts = self
-            .contact_forecast
-            .as_ref()
-            .and_then(|forecast| forecast.at(tick))
-            .unwrap_or(others);
-        rider_contact::predict(world, r, contacts);
+        // Weapon cues keep the observed rivals.
+        rider_contact::predict(world, r, contacts, self.breakaway);
         (r.shot, r.kit.last_weapon) = confirmed;
         if let Some(s) = &local_shot
             && s.weapon == Weapon::Egg
@@ -230,14 +378,14 @@ mod tests {
 
         let mut predictor = RiderPredictor::default();
         predictor.observe_rivals(&current, Some(&previous));
-        let estimated = predictor.contact_forecast.as_ref().unwrap().at(65).unwrap()[0].position();
+        let estimated = predictor.contact_forecast.as_mut().unwrap().at(65).unwrap()[0].position();
         assert!(estimated.x < -67.1 && estimated.x >= -arena::HALF_WIDTH);
         assert_eq!(estimated.y, current.others[0].position().y);
 
         current.others[0].hp -= 1;
         predictor.observe_rivals(&current, Some(&previous));
         assert_eq!(
-            predictor.contact_forecast.as_ref().unwrap().at(65).unwrap()[0].xyz,
+            predictor.contact_forecast.as_mut().unwrap().at(65).unwrap()[0].xyz,
             current.others[0].xyz
         );
 
@@ -246,10 +394,178 @@ mod tests {
         assert!(
             predictor
                 .contact_forecast
-                .as_ref()
+                .as_mut()
                 .unwrap()
                 .at(75)
                 .is_none()
         );
+    }
+
+    #[test]
+    fn sparse_snapshots_do_not_turn_a_running_leader_into_a_stationary_wall() {
+        let game = Game::new(
+            Rules {
+                seats: 2,
+                bots: 2,
+                twists: Twists::STANDARD,
+                ..Rules::default()
+            },
+            7,
+        );
+        let mut current = game.snapshot(1001).unwrap();
+        current.tick = 100;
+        current.own.pos = Vec3::new(52., 0.001, -22.);
+        current.own.vel = Vec3::Z * 24.;
+        current.own.grounded = true;
+        current.arena.objects.clear();
+        let mut leader = current.own;
+        leader.pos.z += 1.85;
+        for (gap, grounded) in [(6, true), (6, false), (12, false)] {
+            let mut leader = leader;
+            let mut previous = current.clone();
+            previous.tick -= gap;
+            leader.grounded = grounded;
+            current.others = vec![Remote::from_rider(1002, leader, current.tick)];
+            leader.pos.z -= 24. * DT * gap as f32;
+            leader.grounded = true;
+            previous.others = vec![Remote::from_rider(1002, leader, previous.tick)];
+            let mut p = RiderPredictor::default();
+            p.observe_rivals(&current, Some(&previous));
+            let mut rider = current.own;
+            // The follower is drafting on a clear straight.
+            // A stationary copy would arrest the follower after just two ticks.
+            for n in 1..=21 {
+                p.step_with_rivals(
+                    &mut rider,
+                    Input {
+                        seq: n,
+                        view: 100,
+                        slot: ARENA_MOVEMENT,
+                        forward: 127,
+                        ..Default::default()
+                    },
+                    false,
+                    current.tick + n,
+                    &current.arena,
+                    &current.others,
+                    &[],
+                );
+            }
+            let distance = rider.pos.z - current.own.pos.z;
+            assert!(distance > 7.5, "leader blocked the run at {distance} m");
+        }
+    }
+
+    #[test]
+    fn a_follower_on_the_coop_bend_does_not_brake_for_the_floor() {
+        // Two runs from the 8- and 16-seat bandwidth-limited loopback.
+        // In each a level sweep touches a driveable bank within four ticks.
+        for (from, velocity) in [
+            (Vec3::new(-57.5, 4.2, -59.), Vec3::new(-12., 0., 24.2)),
+            (Vec3::new(-60.4, 4.7, -54.9), Vec3::new(-4.2, 0., 21.2)),
+        ] {
+            let map = ArenaId::Coop;
+            let step = velocity * DT;
+            let (_, surface) = map
+                .trace(from + Vec3::Y * 0.035, step * 8., RADIUS, HEIGHT)
+                .expect("this fixture must encounter the rising bank");
+            assert!(surface.y > 0.68);
+            let run = Run::trace(map, 0, from, step, HEIGHT, 0.);
+            assert_eq!(run.sample(0.).0, from);
+            let mut previous = from;
+            for tick in 1..=15 {
+                let pos = run.sample(tick as f32).0;
+                assert!(
+                    (pos - previous).dot(step) > 0.85 * step.length_squared(),
+                    "leader froze at tick {tick} from {from:?}: {pos:?}"
+                );
+                previous = pos;
+            }
+            assert!(previous.y > from.y);
+            assert_eq!(run.sample(RUN_AHEAD), run.sample(RUN_AHEAD + 1.));
+        }
+    }
+
+    #[test]
+    fn a_leader_glances_along_the_coop_barrier_without_crossing_it() {
+        let map = ArenaId::Coop;
+        let from = Vec3::new(61.6, 4.7, 43.8);
+        let step = Vec3::new(0.4, 0., -30.3) * DT;
+        let (distance, wall) = map
+            .trace(from + Vec3::Y * 0.035, step * 15., RADIUS, HEIGHT)
+            .unwrap();
+        assert!(wall.y.abs() < 0.05);
+        let hit = from + step * 15. * distance;
+        let run = Run::trace(map, 0, from, step, HEIGHT, 0.);
+        let (exit, slide) = run.sample(15.);
+        assert!(exit.z < hit.z - 2. && exit.x < hit.x - 1., "{exit:?}");
+        assert!((exit - hit).dot(wall) >= -0.002);
+        assert!(slide.dot(wall).abs() < 0.002);
+    }
+
+    #[test]
+    fn a_flying_jockey_keeps_moving_without_leaving_a_slipstream() {
+        let game = Game::new(
+            Rules {
+                seats: 2,
+                bots: 2,
+                twists: Twists::STANDARD,
+                ..Default::default()
+            },
+            7,
+        );
+        let mut s = game.snapshot(1001).unwrap();
+        s.tick = 690;
+        s.own.pos = Vec3::new(2.2, 0., -85.8);
+        let mut other = s.own;
+        other.kit.foot_ticks = 25;
+        other.hp = 1;
+        other.pos = Vec3::new(1.1, 1.1, -85.2);
+        other.vel = -Vec3::X * 17.;
+        s.others = vec![Remote::from_rider(1002, other, 690)];
+        let mut prior = s.clone();
+        prior.tick -= 6;
+        other.pos -= 6. * DT * other.vel;
+        prior.others = vec![Remote::from_rider(1002, other, 684)];
+        let mut p = RiderPredictor::default();
+        p.observe_rivals(&s, Some(&prior));
+        let future = &p.contact_forecast.as_mut().unwrap().at(702).unwrap()[0];
+        assert!(future.position().x < -2.);
+        assert!(Wake::of(future).is_none());
+    }
+
+    #[test]
+    fn a_rising_run_forecasts_over_a_low_edge_but_stops_at_the_rim() {
+        let game = Game::new(
+            Rules {
+                seats: 2,
+                bots: 2,
+                twists: Twists::STANDARD,
+                ..Rules::default()
+            },
+            7,
+        );
+        let mut snap = game.snapshot(1001).unwrap();
+        snap.tick = 100;
+        let mut run = |pos: Vec3, velocity: Vec3| {
+            snap.own.pos = pos - velocity * 0.1;
+            let mut leader = snap.own;
+            leader.pos = pos;
+            leader.vel = velocity;
+            leader.grounded = false;
+            snap.others = vec![Remote::from_rider(1002, leader, 100)];
+            let mut prior = snap.clone();
+            prior.tick -= 6;
+            leader.pos -= velocity * 0.1;
+            prior.others = vec![Remote::from_rider(1002, leader, 94)];
+            let mut p = RiderPredictor::default();
+            p.observe_rivals(&snap, Some(&prior));
+            p.contact_forecast.as_mut().unwrap().at(119).unwrap()[0].position()
+        };
+        // The takeoff approaching the low edge in The Coop.
+        let over = run(Vec3::new(29.9, 0.602, 54.17), Vec3::new(7.2, 6., 24.9));
+        assert!(over.z > 59., "{over:?}");
+        let rim = run(Vec3::new(-67.1, 11.48, -29.9), Vec3::new(-24., 6., 0.));
+        assert!(rim.x < -67.1 && rim.x >= -arena::HALF_WIDTH, "{rim:?}");
     }
 }

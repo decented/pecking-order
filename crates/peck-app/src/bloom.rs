@@ -20,7 +20,8 @@ const STRENGTH: f32 = 0.55;
 /// Ultra low and Low share `effects == 0`, so Ultra low is recognised by matching every
 /// value the Ultra low preset applies (render scale, detail levels and fixed resolution).
 pub fn levels(settings: &Settings) -> u32 {
-    if settings.accessibility.reduce_flashes || ultra_low(settings) {
+    if settings.visuals.disable_glow || settings.accessibility.reduce_flashes || ultra_low(settings)
+    {
         return 0;
     }
     match settings.effects {
@@ -157,6 +158,7 @@ impl Pipes {
         })
     }
     fn pass(
+        split: u32,
         enc: &mut wgpu::CommandEncoder,
         pipe: &wgpu::RenderPipeline,
         group: &wgpu::BindGroup,
@@ -178,7 +180,7 @@ impl Pipes {
         });
         pass.set_pipeline(pipe);
         pass.set_bind_group(0, group, &[]);
-        pass.draw(0..3, 0..1);
+        pass.draw(0..3, split..split + 1);
     }
 }
 
@@ -273,6 +275,12 @@ impl Post {
     }
 
     /// Match the targets to the world resolution and the current settings.
+    // The fullscreen triangle carries the layout in its instance index.
+    // Bit 0 splits rows, bit 1 splits columns.
+    pub fn set_viewport(&mut self, [_, _, width, height]: [f32; 4]) {
+        self.composite.split = u32::from(height < 1.) | (u32::from(width < 1.) << 1);
+    }
+
     pub fn configure(
         &mut self,
         d: &wgpu::Device,
@@ -291,8 +299,21 @@ impl Post {
         settings: &Settings,
         levels: u32,
     ) {
+        // Stop before a shared mip would contain fewer than one texel per seat.
+        let mut levels = levels;
+        if self.composite.split != 0 {
+            while levels > 0 {
+                let divisor = first_divisor(levels) << (levels - 1);
+                if size.1 / divisor >= 2 && (self.composite.split == 1 || size.0 / divisor >= 2) {
+                    break;
+                }
+                levels -= 1;
+            }
+        }
         let brightness = settings.brightness.clamp(0.7, 1.5);
-        let sheen = settings.effects >= 2 && !settings.accessibility.reduce_flashes;
+        let sheen = settings.effects >= 2
+            && !settings.visuals.disable_glow
+            && !settings.accessibility.reduce_flashes;
         let key = Key {
             size,
             levels,
@@ -312,6 +333,8 @@ impl Post {
         // Release the old targets first so a resize never holds two sets at once.
         self.frame = None;
         let usage = wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING;
+        #[cfg(test)]
+        let usage = usage | wgpu::TextureUsages::COPY_DST;
         let hdr = texture(d, "HDR arena", size, usage | wgpu::TextureUsages::COPY_SRC);
         let view = hdr.create_view(&Default::default());
         let mut chain = Vec::new();
@@ -383,6 +406,7 @@ impl Post {
             let clear = wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT);
             let pipes = &self.pipes;
             Pipes::pass(
+                self.composite.split,
                 enc,
                 &pipes.prefilter,
                 &frame.scene_group,
@@ -390,10 +414,18 @@ impl Post {
                 clear,
             );
             for pair in frame.chain.windows(2) {
-                Pipes::pass(enc, &pipes.down, &pair[0].group, &pair[1].view, clear);
+                Pipes::pass(
+                    self.composite.split,
+                    enc,
+                    &pipes.down,
+                    &pair[0].group,
+                    &pair[1].view,
+                    clear,
+                );
             }
             for pair in frame.chain.windows(2).rev() {
                 Pipes::pass(
+                    self.composite.split,
                     enc,
                     &pipes.up,
                     &pair[1].group,
@@ -428,6 +460,7 @@ mod gate_tests {
             (GraphicsPreset::Low, 3),
             (GraphicsPreset::Medium, 5),
             (GraphicsPreset::High, 6),
+            (GraphicsPreset::Ultra, 6),
         ] {
             for output in 0..3 {
                 let mut settings = Settings {

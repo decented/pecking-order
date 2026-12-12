@@ -56,13 +56,22 @@ mod return_route;
 mod rider_contact;
 #[path = "weapons.rs"]
 mod weapons;
-pub use weapons::shot_damage;
 pub use cake::{
     CAKE_IMMUNITY_TICKS, CAKE_PACING_VERSION, CAKE_RESET_TICKS, CAKE_SPEED_CAP, CAKE_TARGET_POINTS,
     CAKE_TARGET_TICKS, CAKE_TOUCH, CAKE_VERSION, CakeEvent, CakeEventKind, CakeView,
     cake_reset_ticks, cake_spawns, cake_target_points, cake_target_ticks,
 };
-pub const VERSION: u8 = 60;
+pub use weapons::shot_damage;
+pub const VERSION: u8 = 66;
+/// Per-skill remount delays, Rookie reactions and the longer mixed-field target.
+pub const REACTION_VERSION: u8 = 66;
+pub const COOP_XL_VERSION: u8 = 65;
+pub const CRATE_WEAPONS_VERSION: u8 = 64;
+pub const INVENTORY_VERSION: u8 = 63;
+/// The first rules version that accepts the mounted Arena control flag.
+pub const ARENA_CONTROL_VERSION: u8 = 62;
+/// Club bots' Egg Launcher decisions under speed kills affect recorded matches.
+const CLUB_EGG_VERSION: u8 = 61;
 /// Rules v58: the joust as a house rule under kills ([`Twists::JOUST`]), a
 /// slipstream that reaches the redline under Breakaway
 /// ([`crate::SLIPSTREAM_TOP`]), and a speed-kills target sized by the bots'
@@ -265,9 +274,9 @@ pub fn score_target(version: u8, twists: Twists, riders: usize) -> i16 {
 pub const ROOKIE_TARGET_SCALE: (i16, i16) = (5, 8);
 /// The level [`Game::bot_level`] reports for a [`MIXED_FIELD`].
 pub const MIXED_LEVEL: u8 = 3;
-/// A [`MIXED_FIELD`] plays to this share of the frag target: between the
-/// Rookie and the Club targets, so its matches run four to eight minutes.
-pub const MIXED_TARGET_SCALE: (i16, i16) = (2, 3);
+/// With slower Rookie remounts a mixed field scores faster. Keep the earlier
+/// two-thirds target for existing recordings.
+pub const MIXED_TARGET_SCALE: (i16, i16) = (7, 8);
 /// [`score_target`] for a match with bots of level `bots` (0 Rookie, 1 Club,
 /// 2 Pro, [`MIXED_LEVEL`] a mixed field), or `None` without bots. From v58
 /// under speed kills, Rookie bots play to a smaller target:
@@ -277,6 +286,7 @@ pub fn score_target_at(version: u8, twists: Twists, riders: usize, bots: Option<
     if version >= ROUND_11_VERSION && twists.speed_kills() {
         let scale = match bots {
             Some(0) => Some(ROOKIE_TARGET_SCALE),
+            Some(MIXED_LEVEL) if version < REACTION_VERSION => Some((2, 3)),
             Some(MIXED_LEVEL) => Some(MIXED_TARGET_SCALE),
             _ => None,
         };
@@ -406,18 +416,15 @@ pub const MIXED_FIELD: u8 = 3;
 /// most half a time a minute more on each rung, and that every rung's
 /// matches end on target in four to eight minutes.
 ///
-/// Re-tuned for v60, which made Club bots deadlier: the stand-in's deaths
-/// a minute measured 1.02, 1.31, 1.48, 1.80, 2.05, 2.23 and 2.52, so every
-/// step is at most about a third of a death a minute. Fewer rungs left a
-/// gap of 0.43 or more somewhere (a half-and-half field stays near 1.5-1.7
-/// whatever its size), so the climb takes six good Rides.
+/// Each mixed rung adds exactly one Club rival. Two Rookies stay in the
+/// field through the first two promotions, before a third joins the six.
 pub const RIDE_RAMP: [(u8, u8); 7] = [
     (3, 0),
-    (3, MIXED_HEAVY),
+    (3, MIXED_FIELD),
     (4, MIXED_FIELD),
-    (4, MIXED_HEAVY),
-    (5, MIXED_HEAVY),
+    (6, MIXED_FIELD),
     (6, MIXED_HEAVY),
+    (7, MIXED_HEAVY),
     (7, 1),
 ];
 /// [`Rules::difficulty`] on an arena: Basic training's cooperative Rookie.
@@ -679,6 +686,16 @@ impl Remote {
     pub fn position(self) -> Vec3 {
         unpack(self.xyz)
     }
+    /// A moving jockey may still be flying off the saddle. Heading carries
+    /// velocity above STEER_FROM even when the rider leaves no slipstream.
+    pub(crate) fn travel(&self) -> Option<(Vec3, f32)> {
+        let speed = f32::from(self.speed) / 7.;
+        if self.hp == 0 || speed <= crate::movement::STEER_FROM {
+            return None;
+        }
+        let a = f32::from(self.heading) / 10430.378;
+        Some((Vec3::new(libm::sinf(a), 0., libm::cosf(a)), speed))
+    }
 }
 pub fn pack(p: Vec3) -> [i16; 3] {
     p.to_array().map(|x| (x * 128.) as i16)
@@ -885,9 +902,13 @@ struct Seat {
     #[serde(skip)]
     skill: Option<u8>,
 }
+/// The host trims input bursts to this many samples before executing one.
+/// A predicting client must leave room for this queue even after a stall.
+pub const INPUT_BURST_LIMIT: usize = 6;
+
 impl Seat {
     fn trim_input_burst(&mut self, schema: u8) {
-        const LIMIT: usize = 6;
+        const LIMIT: usize = INPUT_BURST_LIMIT;
         if self.pending.len() <= LIMIT {
             return;
         }
@@ -1049,7 +1070,9 @@ impl Game {
         seed: u64,
         schema: u8,
     ) -> Result<Self, AuthorityError> {
-        if !(8..=VERSION).contains(&schema) {
+        if !(8..=VERSION).contains(&schema)
+            || (rules.map == ArenaId::CoopXl && schema < COOP_XL_VERSION)
+        {
             return Err(AuthorityError::new(
                 ErrorCode::InvalidConfig,
                 "recording version",
@@ -1289,13 +1312,14 @@ impl Game {
                         weapon: Weapon::Egg,
                         ammo: Balance::at(self.schema).ammo(Weapon::Egg),
                     },
+                    Slot::default(),
                 ];
             }
             return seat;
         }
         let opening = self.schema >= OPENING_VERSION;
         let team_sides = opening && self.rules.mode == Mode::Teams;
-        let coop_grid = self.rules.map == ArenaId::Coop
+        let coop_grid = matches!(self.rules.map, ArenaId::Coop | ArenaId::CoopXl)
             && self.rules.bots > 0
             && !self.rules.practice
             && !team_sides
@@ -1315,6 +1339,7 @@ impl Game {
                     direction = -direction;
                 }
             }
+            seat.r.pos = self.rules.map.scale_xz(seat.r.pos);
             seat.r.yaw = (libm::atan2f(direction.x, direction.z) * 10430.378) as i16;
             seat.r.vel = direction * 8.;
             if let Some((t, _)) =
@@ -1691,12 +1716,33 @@ impl Game {
         let base_bytes = bincode::serialized_size(&snapshot).unwrap();
         let rider_bytes =
             bincode::serialized_size(&Remote::from_rider(id, s.r, self.tick_no)).unwrap();
+        // Keep the closest crate and warning markers in view during overlapping
+        // waves. Continue trimming distant riders within the same datagram budget.
+        let reserved = if self.crate_weapons() {
+            snapshot
+                .arena
+                .objects
+                .iter()
+                .take(7)
+                .rposition(|o| {
+                    matches!(
+                        o.kind,
+                        ObjectKind::Crate
+                            | ObjectKind::EmpWarning
+                            | ObjectKind::EmpBlast
+                            | ObjectKind::HotEgg
+                    )
+                })
+                .map_or(4, |i| (i + 1).max(4))
+        } else {
+            4
+        };
         let limit = if nearby.len() > MAX_RIDERS {
             let optional_objects: u64 = snapshot
                 .arena
                 .objects
                 .iter()
-                .skip(4)
+                .skip(reserved)
                 .map(|object| bincode::serialized_size(object).unwrap())
                 .sum();
             let rider_budget = MAX_BYTES.saturating_sub(base_bytes - optional_objects);
@@ -1716,7 +1762,7 @@ impl Game {
         // Both lists have fixed-width length prefixes on the wire. Removing
         // an entry reduces the serialized size by the size of that entry.
         while bytes > MAX_BYTES {
-            let removed = if snapshot.arena.objects.len() > 4 || snapshot.others.is_empty() {
+            let removed = if snapshot.arena.objects.len() > reserved || snapshot.others.is_empty() {
                 bincode::serialized_size(&snapshot.arena.objects.pop()?).unwrap()
             } else {
                 snapshot.others.pop()?;
@@ -1967,8 +2013,24 @@ impl Game {
             if !s.bot
                 && tick >= s.due
                 && !s.pending.is_empty()
-                && let Some((_, input)) = s.pending.pop_first()
+                && let Some((_, mut input)) = s.pending.pop_first()
             {
+                // A live rider can change colours, but cannot alternate breeds
+                // between launch and cornering. Saddle transfers below still
+                // override the personal mount with the bird actually ridden.
+                if breakaway
+                    && !self.rules.practice
+                    && self.schema >= ARENA_CONTROL_VERSION
+                    && s.last.seq != 0
+                    && s.r.dead == 0
+                    && input.livery != s.last.livery
+                {
+                    input.livery = Appearance {
+                        breed: Appearance::unpack(s.last.livery).breed,
+                        ..Appearance::unpack(input.livery)
+                    }
+                    .pack();
+                }
                 s.last = input;
             }
             if gallery && s.bot {
@@ -2051,6 +2113,16 @@ impl Game {
                 };
             }
             let previous = s.r;
+            // A Use press sampled on foot belongs to remounting, even when
+            // the saddle is regained before gadgets are processed this tick.
+            if self.schema >= CRATE_WEAPONS_VERSION
+                && breakaway
+                && previous.kit.foot_ticks > 0
+                && i.buttons & USE != 0
+                && let Some(gear) = &mut s.gear
+            {
+                gear.using = true;
+            }
             let cap = (carrier == Some(id)).then_some(CAKE_SPEED_CAP);
             let jumped = if breakaway {
                 let drafting = in_slipstream(
@@ -2517,10 +2589,23 @@ impl Authority for Game {
                     && msg.version == self.schema
                 {
                     s.seen = s.seen.max(msg.received.min(s.sent));
+                    let mut slot_mask = 7;
+                    if self.schema >= 35 {
+                        slot_mask |= ANALOG_MOVEMENT;
+                    }
+                    if self.schema >= ARENA_CONTROL_VERSION {
+                        slot_mask |= ARENA_MOVEMENT;
+                    }
                     for i in msg.frames {
                         if i.seq > s.last.seq
                             && i.seq <= s.last.seq.saturating_add(180)
-                            && (i.slot <= 3 || self.schema >= 35 && i.equipment_slot() <= 3)
+                            && i.slot & !slot_mask == 0
+                            && i.equipment_slot()
+                                <= if self.schema >= INVENTORY_VERSION {
+                                    4
+                                } else {
+                                    3
+                                }
                         {
                             s.pending.insert(i.seq, i);
                         }
@@ -2566,6 +2651,9 @@ impl Authority for Game {
 }
 
 #[cfg(test)]
+#[path = "arena_control_tests.rs"]
+mod arena_control_tests;
+#[cfg(test)]
 #[path = "breakaway_tests.rs"]
 mod breakaway_tests;
 #[cfg(test)]
@@ -2584,17 +2672,11 @@ mod field_tests;
 #[path = "furthest_tests.rs"]
 mod furthest_tests;
 #[cfg(test)]
-#[path = "joust_tests.rs"]
-mod joust_tests;
-#[cfg(test)]
-#[path = "round_12_tests.rs"]
-mod round_12_tests;
-#[cfg(test)]
-#[path = "round_13_tests.rs"]
-mod round_13_tests;
-#[cfg(test)]
 #[path = "gauge_tests.rs"]
 mod gauge_tests;
+#[cfg(test)]
+#[path = "joust_tests.rs"]
+mod joust_tests;
 #[cfg(test)]
 #[path = "mischief_tests.rs"]
 mod mischief_tests;
@@ -2604,6 +2686,12 @@ mod nobody_dies_tests;
 #[cfg(test)]
 #[path = "round_11_tests.rs"]
 mod round_11_tests;
+#[cfg(test)]
+#[path = "round_12_tests.rs"]
+mod round_12_tests;
+#[cfg(test)]
+#[path = "round_13_tests.rs"]
+mod round_13_tests;
 #[cfg(test)]
 #[path = "team_tests.rs"]
 mod team_tests;

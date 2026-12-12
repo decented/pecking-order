@@ -822,7 +822,7 @@ pub(super) fn rule(ui: &mut Ui, scale: f32) {
 mod tests {
     use super::*;
     use crate::ui::account::tests::shot;
-    use crate::ui::options::Tab;
+    use crate::ui::options::{Axis, Tab};
 
     /// A context with the game's own display face, so text measures as drawn.
     fn context() -> egui::Context {
@@ -843,12 +843,12 @@ mod tests {
     }
 
     /// Paint a page twice (the second with the first's measurements) and
-    /// return every label and value assistive tech can read.
-    fn page_texts(
+    /// return the accessibility tree update.
+    fn page_update(
         ctx: &egui::Context,
         shot: &mut MenuCapture<'_>,
         tab: Option<Tab>,
-    ) -> Vec<String> {
+    ) -> egui::accesskit::TreeUpdate {
         if let Some(tab) = tab {
             ctx.data_mut(|data| data.insert_temp(crate::ui::options::tab_id(), tab));
         }
@@ -861,9 +861,15 @@ mod tests {
         paint_page(ctx, screen, shot, &blank);
         BUTTON_FACES.with(|faces| faces.borrow_mut().clear());
         let out = paint_page(ctx, screen, shot, &blank);
-        out.platform_output
-            .accesskit_update
-            .unwrap()
+        out.platform_output.accesskit_update.unwrap()
+    }
+
+    fn page_texts(
+        ctx: &egui::Context,
+        shot: &mut MenuCapture<'_>,
+        tab: Option<Tab>,
+    ) -> Vec<String> {
+        page_update(ctx, shot, tab)
             .nodes
             .iter()
             .flat_map(|(_, n)| [n.label(), n.value()])
@@ -899,7 +905,13 @@ mod tests {
         (game.snapshot(own).unwrap(), scores)
     }
 
-    const TABS: [Tab; 4] = [Tab::Graphics, Tab::Audio, Tab::Gameplay, Tab::HouseRules];
+    const TABS: [Tab; 5] = [
+        Tab::Graphics,
+        Tab::Audio,
+        Tab::Gameplay,
+        Tab::Controller,
+        Tab::HouseRules,
+    ];
 
     #[test]
     fn the_skirmish_bot_count_lives_on_the_skirmish_page_not_in_settings() {
@@ -942,6 +954,61 @@ mod tests {
     }
 
     #[test]
+    fn arena_controls_replace_handling_selectors_on_gameplay_courses_and_pause() {
+        let ctx = context();
+        let (frame, scores) = live();
+        for (page, tab, expected) in [
+            (Page::Advanced, Some(Tab::Gameplay), "Mouse vertical scale"),
+            (Page::Advanced, Some(Tab::Controller), "Movement deadzone"),
+            (Page::Courses, None, "Movement course"),
+            (Page::Pause, None, "Camera"),
+        ] {
+            let mut menu = shot(page, AccountView::default());
+            if page == Page::Pause {
+                menu.frame = Some(&frame);
+                menu.scores = &scores;
+            }
+            let labels = page_texts(&ctx, &mut menu, tab);
+            assert!(labels.iter().any(|l| l.starts_with(expected)), "{labels:?}");
+            for retired in [
+                "Steering:",
+                "View drift:",
+                "Steer  ",
+                "Drift  ",
+                "Steady aim",
+                "Look to steer",
+            ] {
+                assert!(!labels.iter().any(|l| l.starts_with(retired)), "{labels:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn personal_sliders_expose_their_ranges_and_steps_to_assistive_tech() {
+        let mut menu = shot(Page::Advanced, AccountView::default());
+        let mouse = page_update(&context(), &mut menu, Some(Tab::Gameplay));
+        let pad = page_update(&context(), &mut menu, Some(Tab::Controller));
+        for (tree, name, min, max, step) in [
+            (&mouse, "Mouse vertical scale", 0.25, 2., 0.05),
+            (&pad, Axis::Vertical.label(), 0.25, 2., 0.05),
+            (&pad, Axis::MoveResponse.label(), 1., 2.5, 0.05),
+            (&pad, Axis::AimResponse.label(), 1., 2.5, 0.05),
+            (&pad, Axis::MoveDeadzone.label(), 0., 0.5, 0.01),
+            (&pad, Axis::AimDeadzone.label(), 0., 0.5, 0.01),
+            (&pad, Axis::Rumble.label(), 0., 1., 0.01),
+        ] {
+            let (_, node) = tree
+                .nodes
+                .iter()
+                .find(|(_, node)| node.label() == Some(name))
+                .unwrap_or_else(|| panic!("missing slider {name}"));
+            assert_eq!(node.min_numeric_value(), Some(min), "{name}");
+            assert_eq!(node.max_numeric_value(), Some(max), "{name}");
+            assert_eq!(node.numeric_value_step(), Some(step), "{name}");
+        }
+    }
+
+    #[test]
     fn settings_pages_show_values_a_person_reads_not_raw_floats() {
         let mut quiet = shot(Page::Settings, AccountView::default());
         quiet.settings.master_volume = 0.;
@@ -965,8 +1032,20 @@ mod tests {
             None,
         ));
         for (i, texts) in pages.iter().enumerate() {
-            let raw: Vec<_> = texts.iter().filter(|t| raw_float(t)).collect();
-            assert!(raw.is_empty(), "page {i} shows raw numbers {raw:?}");
+            // Only the two dimensionless response exponents use bare decimals.
+            let raw: Vec<_> = texts
+                .iter()
+                .filter(|t| raw_float(t))
+                .map(String::as_str)
+                .collect();
+            if i > 0 && TABS.get(i - 1) == Some(&Tab::Controller) {
+                assert_eq!(raw.len(), 2, "{texts:?}");
+                for pair in [["Move response", "1.00"], ["Aim response", "1.70"]] {
+                    assert!(texts.windows(2).any(|row| row == pair), "{texts:?}");
+                }
+            } else {
+                assert!(raw.is_empty(), "page {i} shows raw numbers {raw:?}");
+            }
         }
         // Each tab's sliders say what their values are.
         for want in ["60 fps", "100%"] {
@@ -1010,7 +1089,6 @@ mod tests {
             );
             check(&mut seen);
         }
-        // Pause in a Breakaway match: the half-width Steer and Drift buttons.
         let (frame, scores) = live();
         let mut pause = shot(Page::Pause, AccountView::default());
         pause.frame = Some(&frame);
@@ -1020,8 +1098,10 @@ mod tests {
         for want in [
             "Watch opening",
             "Use recommended",
-            "Drift  Gentle",
-            "Restore default controller",
+            "Camera",
+            "Restart match",
+            "Reset mouse vertical scale",
+            crate::ui::options::RESET_STICKS,
         ] {
             assert!(
                 seen.iter().any(|l| l.starts_with(want)),

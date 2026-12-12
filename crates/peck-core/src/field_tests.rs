@@ -17,6 +17,11 @@ fn a_mixed_field_takes_turns_rookie_first_and_plays_to_its_own_target() {
     // Between the Rookie and Club targets for six riders.
     let target = |level| score_target_at(VERSION, Twists::STANDARD, 6, Some(level));
     assert!(target(0) < target(MIXED_LEVEL) && target(MIXED_LEVEL) < target(1));
+    assert_eq!(target(MIXED_LEVEL), 17);
+    assert_eq!(
+        score_target_at(COOP_XL_VERSION, Twists::STANDARD, 6, Some(MIXED_LEVEL)),
+        13
+    );
     // The three levels are untouched.
     for d in 0..=2u8 {
         let game = Game::new(
@@ -84,6 +89,20 @@ fn a_club_heavy_field_runs_club_club_rookie_and_plays_to_the_club_target() {
     assert_eq!(skills, [1, 1, 0, 1, 1, 0]);
     assert_eq!(game.bot_level(), Some(1));
     assert_eq!(field_level(ArenaId::GorgeRun, MIXED_HEAVY), 2);
+    for (step, &(bots, difficulty)) in RIDE_RAMP.iter().enumerate() {
+        let matchplay = Game::new(
+            Rules {
+                bots,
+                difficulty,
+                ..rules
+            },
+            3,
+        );
+        let clubs = (1001..1001 + u64::from(bots))
+            .filter(|id| matchplay.bot_skill(*id) == 1)
+            .count();
+        assert_eq!(clubs, if step + 1 == RIDE_RAMP.len() { 7 } else { step });
+    }
     // The ramp never drops a bot on the way up.
     for pair in RIDE_RAMP.windows(2) {
         assert!(pair[1].0 >= pair[0].0, "{pair:?}");

@@ -2,12 +2,12 @@
 use peck_session::{ArenaId, Snapshot, coop_return};
 
 pub fn rising(s: &Snapshot) -> bool {
-    s.arena.map == ArenaId::Coop
+    matches!(s.arena.map, ArenaId::Coop | ArenaId::CoopXl)
         && s.own.hp > 0
         && !s.own.grounded
         && s.own.vel.y > 14.
         && s.own.pos.y < 3.4
-        && coop_return::return_deck(s.own.pos)
+        && coop_return::return_deck_on(s.arena.map, s.own.pos)
             .is_some_and(|deck| deck.distance_squared(s.own.pos.with_y(0.)) < 14.)
 }
 
@@ -15,6 +15,29 @@ pub fn rising(s: &Snapshot) -> bool {
 mod tests {
     use super::*;
     use peck_session::{Game, Rules, Vec3};
+
+    #[test]
+    fn xl_cues_follow_the_relocated_springs() {
+        let map = ArenaId::CoopXl;
+        let mut frame = Game::new(
+            Rules {
+                map,
+                bots: 1,
+                ..Default::default()
+            },
+            8,
+        )
+        .snapshot(1001)
+        .unwrap();
+        frame.own.grounded = false;
+        frame.own.vel = Vec3::Y * 18.5;
+        for deck in coop_return::DECKS {
+            frame.own.pos = deck;
+            assert!(!rising(&frame));
+            frame.own.pos = map.scale_xz(deck);
+            assert!(rising(&frame));
+        }
+    }
 
     #[test]
     fn a_spring_cue_requires_a_launch_and_a_grounded_return() {
@@ -84,7 +107,7 @@ pub struct SpringReturn(Option<Trip>);
 impl SpringReturn {
     pub fn observe(&mut self, frame: Option<&Snapshot>) -> Option<SpringCue> {
         let s = frame?;
-        if s.arena.map != ArenaId::Coop || s.own.hp <= 0 {
+        if !matches!(s.arena.map, ArenaId::Coop | ArenaId::CoopXl) || s.own.hp <= 0 {
             self.0 = None;
             return None;
         }
@@ -103,7 +126,7 @@ impl SpringReturn {
         }
         let trip = self.0.as_mut()?;
         if trip.landed.is_none() && s.own.grounded {
-            if coop_return::return_deck(s.own.pos.with_y(0.)).is_some() {
+            if coop_return::return_deck_on(s.arena.map, s.own.pos.with_y(0.)).is_some() {
                 self.0 = None;
                 return None;
             }

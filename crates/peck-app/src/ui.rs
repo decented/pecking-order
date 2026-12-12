@@ -1,7 +1,7 @@
 use egui::{Align2, Color32, FontFamily, FontId, Pos2, Rect, Stroke, TextureId, Ui, pos2, vec2};
 use peck_session::{
-    AimTarget, GATES, Item, KillRecord, MATCH_TICKS, MedalAward, ScoreEntry, Snapshot, Team,
-    Weapon, team_totals,
+    AimTarget, CRATE_WEAPONS_VERSION, GATES, INVENTORY_VERSION as LOADOUT_VERSION, Item,
+    KillRecord, MATCH_TICKS, MedalAward, ScoreEntry, Snapshot, Team, Weapon, team_totals,
 };
 pub const PAPER: Color32 = Color32::from_rgb(250, 240, 213);
 pub const INK: Color32 = Color32::from_rgb(23, 34, 39);
@@ -166,9 +166,6 @@ pub enum Choice {
     /// Save a clip around the current replay frame.
     ReplayClip,
     RideCamera,
-    /// Breakaway: the next steering scheme, and the next drift back.
-    SteeringScheme,
-    DriftBack,
     CourseLevel,
     CourseTwist,
     CoursePair,
@@ -179,8 +176,6 @@ pub enum Choice {
     PickCourse(u8),
     SetCourseLevel(u8),
     SetCourseTwist(u8),
-    SetSteering(u8),
-    SetDrift(u8),
     /// Ride the course chosen on the Courses page.
     RideCourse,
     /// Turn the daily gorge's friends board on or off.
@@ -369,16 +364,65 @@ impl RideCamera {
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Default, Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
+pub struct VisualDetail {
+    pub materials: bool,
+    pub lighting: bool,
+    pub atmosphere: bool,
+    pub crowd: bool,
+    pub riders: bool,
+    pub disable_glow: bool,
+}
+
+/// Only the fields a preset owns. Controller, accessibility and profile data
+/// stay live while an alternate quality is used for couch rendering.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Quality {
+    levels: [u8; 4],
+    scale: f32,
+    dynamic: bool,
+    antialias: bool,
+    visuals: VisualDetail,
+}
+
+impl Quality {
+    pub fn read(s: &Settings) -> Self {
+        Self {
+            levels: [s.texture, s.shadows, s.effects, s.detail],
+            scale: s.scale,
+            dynamic: s.dynamic,
+            antialias: s.antialias,
+            visuals: s.visuals,
+        }
+    }
+
+    pub fn restore(self, s: &mut Settings) {
+        [s.texture, s.shadows, s.effects, s.detail] = self.levels;
+        s.scale = self.scale;
+        s.dynamic = self.dynamic;
+        s.antialias = self.antialias;
+        s.visuals = self.visuals;
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum GraphicsPreset {
     UltraLow,
     Low,
     Medium,
     High,
+    Ultra,
 }
 
 impl GraphicsPreset {
-    const ALL: [Self; 4] = [Self::UltraLow, Self::Low, Self::Medium, Self::High];
+    const ALL: [Self; 5] = [
+        Self::UltraLow,
+        Self::Low,
+        Self::Medium,
+        Self::High,
+        Self::Ultra,
+    ];
 
     pub fn recommended(device: wgpu::DeviceType) -> Self {
         match device {
@@ -395,6 +439,7 @@ impl GraphicsPreset {
             Self::Low => "Low",
             Self::Medium => "Medium",
             Self::High => "High",
+            Self::Ultra => "Ultra",
         }
     }
 
@@ -404,11 +449,24 @@ impl GraphicsPreset {
             Self::Low => (0, 0.8),
             Self::Medium if output == 2 => (1, 0.75),
             Self::Medium => (1, 0.9),
-            Self::High => (2, 1.),
+            Self::High | Self::Ultra => (2, 1.),
+        }
+    }
+
+    fn visuals(self) -> VisualDetail {
+        let ultra = self == Self::Ultra;
+        VisualDetail {
+            materials: ultra,
+            lighting: ultra,
+            atmosphere: ultra,
+            riders: ultra,
+            crowd: ultra,
+            disable_glow: false,
         }
     }
 
     pub fn apply(self, settings: &mut Settings) {
+        settings.visuals = self.visuals();
         let (level, scale) = self.detail_and_scale(settings.output);
         settings.texture = level;
         settings.shadows = level;
@@ -439,6 +497,7 @@ impl GraphicsPreset {
                 settings.detail,
             ] == [level; 4]
             && settings.antialias == (level > 0)
+            && settings.visuals == self.visuals()
             && (self != Self::UltraLow || !settings.dynamic)
     }
 }
@@ -608,6 +667,8 @@ pub struct Settings {
     /// leaving the Rewards tab or the garage.
     #[serde(skip)]
     pub try_on: Option<crate::level_rewards::TryOn>,
+    pub visuals: VisualDetail,
+    pub split_preset: Option<GraphicsPreset>,
     pub texture: u8,
     pub shadows: u8,
     pub detail: u8,
@@ -630,6 +691,8 @@ pub struct Settings {
     pub difficulty: u8,
     pub volume: f32,
     pub sensitivity: f32,
+    /// Vertical multiplier on mouse sensitivity, from 0.25 to 2.
+    pub mouse_vertical_scale: f32,
     pub controller_sensitivity: f32,
     pub controller_bindings: crate::gamepad::Bindings,
     pub controller_sticks: crate::gamepad::Sticks,
@@ -673,10 +736,6 @@ pub struct Settings {
     /// onto it once; see [`Settings::migrate`].
     #[serde(default)]
     pub rules_version: u8,
-    /// Breakaway steering, on this machine only.
-    pub steering: crate::steering::Scheme,
-    /// How firmly an idle Breakaway view drifts back to the bird's line.
-    pub drift: crate::steering::Drift,
     /// The practice courses' level and twist.
     pub course_setup: peck_session::gallery::Setup,
     /// The best medal on each course at each level, by "course/level".
@@ -740,6 +799,8 @@ impl Default for Settings {
             saved_looks: [None; 3],
             stride_preview: 0,
             try_on: None,
+            visuals: VisualDetail::default(),
+            split_preset: None,
             texture: 0,
             shadows: 0,
             detail: 0,
@@ -758,6 +819,7 @@ impl Default for Settings {
             difficulty: 1,
             volume: 0.55,
             sensitivity: 1.,
+            mouse_vertical_scale: 1.,
             controller_sensitivity: 1.,
             controller_bindings: Default::default(),
             controller_sticks: Default::default(),
@@ -776,8 +838,6 @@ impl Default for Settings {
             training: Default::default(),
             twists: peck_session::Twists::STANDARD,
             rules_version: peck_session::ROUND_11_VERSION,
-            steering: Default::default(),
-            drift: Default::default(),
             course_setup: Default::default(),
             course_medals: Default::default(),
             course_pick: 0,
@@ -791,8 +851,9 @@ impl Default for Settings {
     }
 }
 /// The profile's controller settings layout: 1 split the pad's invert from
-/// the mouse's and gave each couch guest their own.
-const CONTROLS_VERSION: u8 = 1;
+/// the mouse's and gave each couch guest their own controls. Version 2
+/// gives each guest their own copy of the previously shared stick settings.
+const CONTROLS_VERSION: u8 = 2;
 fn frame_cap_unset(cap: &u16) -> bool {
     *cap == 0
 }
@@ -817,8 +878,7 @@ impl Settings {
             invert_y: self.pad_invert_y,
             sensitivity: self.controller_sensitivity,
             aim_assist: self.aim_assist,
-            steering: self.steering,
-            drift: self.drift,
+            sticks: self.controller_sticks,
             toggles: self.accessibility.toggles,
             cruise: self.accessibility.cruise,
             bindings: self.controller_bindings.clone(),
@@ -932,12 +992,16 @@ impl Settings {
         // Before each couch guest had their own controller settings, all of
         // them used player 1's, and one invert served mouse and pad: each
         // starts from what they had.
-        if self.controls_version < CONTROLS_VERSION {
+        if self.controls_version == 0 {
             self.pad_invert_y = self.invert_y;
             let p1 = self.pad_controls();
             self.guest_controls = std::array::from_fn(|_| p1.clone());
-            self.controls_version = CONTROLS_VERSION;
+        } else if self.controls_version == 1 {
+            for guest in &mut self.guest_controls {
+                guest.sticks = self.controller_sticks;
+            }
         }
+        self.controls_version = self.controls_version.max(CONTROLS_VERSION);
         // A rider who already has matches behind them is not met with the offer.
         if self.matches > 0 {
             self.training.offered = true;
@@ -1059,11 +1123,12 @@ impl Settings {
     /// up a step").
     pub fn next_ride_line(&self, moved: RampMove) -> String {
         let next = self.ride_field_label();
-        let top = self.ride_rung() as usize == RIDE_FIELDS.len() - 1;
+        let rung = usize::from(self.ride_rung());
         let why = match moved {
             RampMove::Up => "up a step",
             RampMove::Down => "down a step",
-            RampMove::Stay if top => "top of the ramp",
+            RampMove::Stay if rung == RIDE_FIELDS.len() - 1 => "top of the ramp",
+            RampMove::Stay if rung == 0 && self.ride_lasts > 0 => "lowest rung",
             RampMove::Stay if self.ride_lasts > 0 => "last again steps down",
             RampMove::Stay => "top two steps up",
         };
@@ -1103,6 +1168,13 @@ impl Settings {
     fn key(&self, i: usize) -> &str {
         self.bound_key(i).unwrap_or("Unbound")
     }
+    fn action_name(&self, action: usize) -> &'static str {
+        match action {
+            2 => "Strafe left",
+            3 => "Strafe right",
+            _ => crate::controls::KEYS[action].0,
+        }
+    }
     fn bound_key(&self, i: usize) -> Option<&str> {
         if self.controller_active {
             if i < 4 {
@@ -1113,6 +1185,14 @@ impl Settings {
         } else {
             (!self.bindings.raw(i).is_empty()).then(|| self.bindings.label(i))
         }
+    }
+    fn gadget_binding(&self, version: u8) -> Option<&str> {
+        let action = if version >= CRATE_WEAPONS_VERSION && !self.controller_active {
+            crate::controls::GADGET
+        } else {
+            6
+        };
+        self.bound_key(action)
     }
     /// How the rider works `action` with these settings. The pad's stick
     /// runs by how far it is pushed, so only Cruise changes Run forward there.
@@ -2175,6 +2255,7 @@ pub struct Menu<'a> {
     pub captions: &'a [crate::sound::Caption],
     pub first_person: bool,
     pub camera_notice_left: f32,
+    pub empty_wheel: bool,
     pub aim: glam::Vec3,
     pub frame: Option<&'a Snapshot>,
     pub companion: Option<CompanionGuide>,
@@ -2510,15 +2591,7 @@ mod wording {
     }
     /// "frag", "knock-off" or "metre", and its plural.
     pub fn point(count: i32) -> &'static str {
-        if furthest() {
-            return if count == 1 { "metre" } else { "metres" };
-        }
-        match (knock_offs(), count == 1) {
-            (false, true) => "frag",
-            (false, false) => "frags",
-            (true, true) => "knock-off",
-            (true, false) => "knock-offs",
-        }
+        crate::progression::ScoreUnit::for_twists(twists()).label(count == 1)
     }
     /// Free-for-all target for `riders` under rules `version`.
     pub fn target(version: u8, riders: usize) -> i16 {
@@ -2770,23 +2843,28 @@ fn paint_page_body(ui: &mut Ui, m: Menu<'_>) -> Option<Choice> {
         if p.fullscreen_button(screen, m.settings) {
             return Some(Choice::Fullscreen);
         }
-        let name = m.frame.map(|s| {
-            &crate::garage::COUNCIL[peck_session::Appearance::unpack(s.own.livery).rider].name
-        });
+        let reduced = m.settings.accessibility.reduce_motion;
         let h = screen.height() / scale;
-        panel(&p, 29., h - 180., 341., 107.);
-        p.text(
-            42.,
-            h - 171.,
-            17.,
-            &format!(
-                "THE COOP    /    {}",
-                name.map_or("RACE DAY", String::as_str)
-            ),
-            MINT,
-            true,
-        );
-        p.text(40., h - 143., 51., "PECKING ORDER", PAPER, true);
+        if reduced || m.frame.is_none_or(crate::scene::opening_title_visible) {
+            let name = m.frame.filter(|_| !reduced).map(|s| {
+                &crate::garage::COUNCIL[peck_session::Appearance::unpack(s.own.livery).rider].name
+            });
+            panel(&p, 29., h - 176., 341., 104.);
+            p.ui.painter()
+                .rect_filled(p.rect(29., h - 176., 4., 104.), 0., ORANGE);
+            p.text(
+                43.,
+                h - 167.,
+                15.,
+                &format!(
+                    "THE COOP    /    {}",
+                    name.map_or("RACE DAY", String::as_str)
+                ),
+                MINT,
+                false,
+            );
+            p.text(41., h - 139., 51., "PECKING ORDER", PAPER, true);
+        }
         let skip = if m.settings.controller_active {
             "Skip opening   [A]"
         } else {
@@ -3077,19 +3155,6 @@ fn paint_page_body(ui: &mut Ui, m: Menu<'_>) -> Option<Choice> {
                         selected = Some(Choice::RideCamera);
                     }
                     let mut controls_top = base + 386. + extra;
-                    if m.frame.is_some_and(|s| s.twists.breakaway()) {
-                        let half = (bw - 8.) * 0.5;
-                        let steer =
-                            format!("Steer  {}", courses::steering_short(m.settings.steering));
-                        if p.button(40., controls_top, half, &steer, false) {
-                            selected = Some(Choice::SteeringScheme);
-                        }
-                        let drift = format!("Drift  {}", m.settings.drift.label());
-                        if p.button(48. + half, controls_top, half, &drift, false) {
-                            selected = Some(Choice::DriftBack);
-                        }
-                        controls_top += 52.;
-                    }
                     if m.frame.is_some_and(|s| s.gallery.is_some()) {
                         let half = (bw - 8.) * 0.5;
                         let setup = m.settings.course_setup;
@@ -3144,30 +3209,55 @@ fn paint_page_body(ui: &mut Ui, m: Menu<'_>) -> Option<Choice> {
                         use crate::controls::{PECK, PRIMARY_FIRE};
                         use crate::steering::LOOK_AROUND;
                         let s = &*m.settings;
+                        let twists = m.frame.map_or(s.twists, |s| s.twists);
+                        let arena = twists.breakaway();
                         let key = |action| s.key(action);
                         let look = s.verb(LOOK_AROUND, key(LOOK_AROUND));
+                        let look_action = if arena { "Look and coast" } else { "Look" };
                         let peck = format!("{}  •  Peck / beak down", s.verb(PECK, key(PECK)));
-                        let equip =
-                            format!("{}  •  Equip weapon", slots(key(12), key(13), key(14)));
+                        let version = m.frame.map_or(peck_session::VERSION, |f| f.version);
+                        let equip = format!(
+                            "{}  •  Equip weapon",
+                            slots(&s.weapon_slot_keys()[..weapon_slot_count(version)])
+                        );
+                        let gadget_control =
+                            version >= CRATE_WEAPONS_VERSION && !practice && twists.breakaway();
+                        let use_action = if gadget_control && s.controller_active {
+                            "Use gadget / remount"
+                        } else if gadget_control {
+                            "Remount on foot"
+                        } else if (LOADOUT_VERSION..CRATE_WEAPONS_VERSION).contains(&version)
+                            && twists.breakaway()
+                        {
+                            "Use / swap gadget"
+                        } else {
+                            "Use"
+                        };
+                        let jump_action = if gadget_control {
+                            "Hop / flap / remount"
+                        } else {
+                            "Hop / flap"
+                        };
                         // Cruise: Run forward is a tap, so the list says so.
                         let cruise =
                             s.press(crate::controls::RUN_FORWARD) == crate::controls::Press::Cruise;
                         let mut keys = if s.controller_active {
                             let (steer, aim) = s.controller_sticks.names();
+                            let drive = movement_label(twists);
                             vec![
                                 if cruise {
-                                    format!("{steer}  •  Steer, full push cruises")
+                                    format!("{steer}  •  {drive}, full push cruises")
                                 } else {
-                                    format!("{steer}  •  Steer")
+                                    format!("{steer}  •  {drive}")
                                 },
                                 format!("{aim}  •  Aim"),
                                 format!("{}  •  Fire / charge", key(PRIMARY_FIRE)),
                                 format!("{}  •  Cycle weapon", key(8)),
                                 peck,
-                                format!("{}  •  Use", key(6)),
-                                format!("{}  •  Hop / flap", key(4)),
+                                format!("{}  •  {use_action}", key(6)),
+                                format!("{}  •  {jump_action}", key(4)),
                                 format!("{}  •  Slide", key(5)),
-                                format!("{look}  •  Look"),
+                                format!("{look}  •  {look_action}"),
                             ]
                         } else {
                             let mut keys = vec![
@@ -3177,7 +3267,7 @@ fn paint_page_body(ui: &mut Ui, m: Menu<'_>) -> Option<Choice> {
                                     key(2),
                                     key(1),
                                     key(3),
-                                    movement_label(m.frame.map_or(s.twists, |s| s.twists))
+                                    movement_label(twists)
                                 ),
                                 "Mouse  •  Aim".to_owned(),
                             ];
@@ -3187,12 +3277,17 @@ fn paint_page_body(ui: &mut Ui, m: Menu<'_>) -> Option<Choice> {
                             keys.extend([
                                 format!("{}  •  Fire / charge", key(PRIMARY_FIRE)),
                                 peck,
-                                format!("{}  •  Use", key(6)),
-                                format!("{}  •  Hop / flap", key(4)),
+                                format!("{}  •  {use_action}", key(6)),
+                                format!("{}  •  {jump_action}", key(4)),
                                 format!("{}  •  Slide", key(5)),
                             ]);
                             if !practice {
-                                keys.push(format!("{}  •  Cycle weapon", key(8)));
+                                let wheel = if version >= LOADOUT_VERSION {
+                                    " / Mouse wheel"
+                                } else {
+                                    ""
+                                };
+                                keys.push(format!("{}{wheel}  •  Cycle weapon", key(8)));
                             }
                             keys
                         };
@@ -3206,29 +3301,49 @@ fn paint_page_body(ui: &mut Ui, m: Menu<'_>) -> Option<Choice> {
                         } else {
                             keys.push(format!("{}  •  Standings", key(15)));
                         }
+                        if gadget_control && !s.controller_active {
+                            keys.push(s.gadget_binding(version).map_or_else(
+                                || "Bind Use gadget in Controls".to_owned(),
+                                |key| format!("{key}  •  Use gadget"),
+                            ));
+                        }
                         keys.push(equip);
                         if !s.controller_active {
-                            keys.push(format!("{look}  •  Look"));
+                            keys.push(format!("{look}  •  {look_action}"));
+                        }
+                        if arena {
+                            keys.push(format!("{}  •  Recentre", key(crate::steering::RECENTRE)));
                         }
                         keys.push("F3  •  Diagnostics".to_owned());
                         keys
                     };
-                    if practice {
-                        // A course has no Combat basics: the controls take its
-                        // card, and the column keeps its rows.
-                        rider_controls_card(&p, screen, &keys);
-                    } else {
+                    if !practice {
                         p.text(40., controls_top, 19., "RIDER CONTROLS", MINT, true);
                         // Inside the slanted panel, whose edge runs from
                         // width + 53 at the top to width - 25 at the bottom.
                         let edge = |y: f32| width + 53. - 78. * (y / h) - 12.;
                         flow_keys(&p, (40., controls_top + 29.), &keys, &edge, h - 12.);
                     }
+                    let origin = p.origin;
+                    if split_hud::scale_override().is_some() {
+                        p.origin += split_hud::pause_cards_offset(
+                            screen.size(),
+                            p.ui.clip_rect().size(),
+                            scale,
+                        );
+                    }
+                    if practice {
+                        // On courses the controls take the Combat basics card.
+                        rider_controls_card(&p, screen, &keys);
+                    }
                     // Combat basics' card (or the course's controls card)
                     // stands 272 high, or taller at a larger text size.
                     let mut basics_top = h - 272.;
                     if !practice && !m.target_practice {
-                        let top = combat_basics(&p, screen, m.settings, m.frame.map(|s| s.twists));
+                        let legacy_training = m.training.objective.is_some()
+                            && m.frame.is_some_and(|s| s.version < LOADOUT_VERSION);
+                        let playing = m.frame.map(|s| (s.twists, s.version));
+                        let top = combat_basics(&p, screen, m.settings, playing, legacy_training);
                         basics_top = basics_top.min(top);
                     }
                     // How you went down last, until the next death.
@@ -3308,6 +3423,7 @@ fn paint_page_body(ui: &mut Ui, m: Menu<'_>) -> Option<Choice> {
                     if p.fullscreen_button(screen, m.settings) {
                         selected = Some(Choice::Fullscreen);
                     }
+                    p.origin = origin;
                     if selected.is_some() {
                         return selected;
                     }
@@ -3378,13 +3494,16 @@ fn paint_page_body(ui: &mut Ui, m: Menu<'_>) -> Option<Choice> {
                         egui::Id::new("binding instructions"),
                         hint,
                     );
-                    // The bindings list's 21-high rows hold Largest text at
+                    // The bindings list's compact rows hold Largest text at
                     // most; the rest of the page takes Huge.
+                    let row_height = 19.;
                     let page_factor = fonts::factor();
                     fonts::set(page_factor.min(TextSize::Largest.factor()));
-                    for (i, (action, _)) in KEYS.iter().enumerate() {
-                        let y = base + 172. + i as f32 * 21.;
-                        let rect = p.rect(40., y, 346., 21.);
+                    for i in 0..KEYS.len() {
+                        let action = m.settings.action_name(i);
+                        let y = base + 172. + i as f32 * row_height;
+                        let mid = y + row_height * 0.5;
+                        let rect = p.rect(40., y, 346., row_height);
                         let response = p.ui.interact(
                             rect,
                             egui::Id::new(("binding", i)),
@@ -3418,7 +3537,7 @@ fn paint_page_body(ui: &mut Ui, m: Menu<'_>) -> Option<Choice> {
                         // Each piece of the row stands in its middle by its
                         // glyph box, small enough to keep clear of its edges.
                         p.text_level(
-                            (47., y + 10.5, None, Some(21.)),
+                            (47., mid, None, Some(row_height)),
                             16.,
                             action,
                             if focus { INK } else { PAPER },
@@ -3438,12 +3557,17 @@ fn paint_page_body(ui: &mut Ui, m: Menu<'_>) -> Option<Choice> {
                         } else {
                             m.settings.bindings.label(i).to_string()
                         };
-                        let key_w =
-                            p.text_level((236., y + 10.5, None, Some(21.)), 17., &label, ink, true);
+                        let key_w = p.text_level(
+                            (236., mid, None, Some(row_height)),
+                            17.,
+                            &label,
+                            ink,
+                            true,
+                        );
                         if !note.is_empty() {
                             p.text_level(
-                                (236. + key_w, y + 10.5, None, Some(21.)),
-                                13.,
+                                (236. + key_w, mid, None, Some(row_height)),
+                                12.,
                                 note,
                                 ink,
                                 false,
@@ -3501,7 +3625,14 @@ fn paint_page_body(ui: &mut Ui, m: Menu<'_>) -> Option<Choice> {
                             [(action, other), (other, action)].into_iter().enumerate()
                         {
                             let row = y + 63. + line as f32 * 31.;
-                            p.text(x + 26., row, 19., KEYS[receiver].0, PAPER, false);
+                            p.text(
+                                x + 26.,
+                                row,
+                                19.,
+                                m.settings.action_name(receiver),
+                                PAPER,
+                                false,
+                            );
                             p.text(
                                 x + 282.,
                                 row,
@@ -3620,7 +3751,9 @@ fn paint_page_body(ui: &mut Ui, m: Menu<'_>) -> Option<Choice> {
                         }
                     }
                 }
-                Page::Account => return account::account_menu(&mut p, screen, base, m.account, m.bunker_input),
+                Page::Account => {
+                    return account::account_menu(&mut p, screen, base, m.account, m.bunker_input);
+                }
                 Page::Contacts => return account::contacts_menu(&mut p, screen, base, m.account),
                 Page::Relays => {
                     return relays::relays_menu(&mut p, screen, base, m.relay_view, m.relay_input);
@@ -4985,17 +5118,26 @@ fn room_invite(p: &mut Panel<'_>, (x, y): (f32, f32), width: f32, address: &str,
     p.text_in((x, y + 47., width), 14., address, MINT, false);
 }
 
-/// The three weapon slots' keys, one word they share said once: "1 / 2 / 3",
-/// "D-pad left / up / right".
-fn slots(a: &str, b: &str, c: &str) -> String {
-    let shared = |k: &str| k.split_once(' ').map(|(head, _)| head.to_owned());
-    match (shared(a), shared(b), shared(c)) {
-        (Some(x), Some(y), Some(z)) if x == y && y == z => {
-            let tail = |k: &str| k[x.len() + 1..].to_owned();
-            format!("{x} {} / {} / {}", tail(a), tail(b), tail(c))
-        }
-        _ => format!("{a} / {b} / {c}"),
+/// Say a shared prefix once, as in "D-pad left / up / right / down".
+fn slots(keys: &[&str]) -> String {
+    // The optional fourth controller action has no default binding.
+    if let [a, b, c, "Unbound"] = keys {
+        return slots(&[a, b, c]);
     }
+    if let Some((prefix, _)) = keys.first().and_then(|key| key.split_once(' ')) {
+        let tails: Option<Vec<_>> = keys
+            .iter()
+            .map(|key| {
+                key.split_once(' ')
+                    .filter(|(head, _)| *head == prefix)
+                    .map(|(_, tail)| tail)
+            })
+            .collect();
+        if let Some(tails) = tails {
+            return format!("{prefix} {}", tails.join(" / "));
+        }
+    }
+    keys.join(" / ")
 }
 
 /// Height the room invite takes under the riders card.
@@ -5388,7 +5530,7 @@ fn motor_options(
             options.toggles &= !(1 << index);
         }
     }
-    let detail = "Tap Run forward, or push the steering stick all the way, to keep running until Run backward.";
+    let detail = "Tap Run forward, or push the movement stick all the way, to keep running until Run backward.";
     let cruise =
         p.ui.scope_builder(
             egui::UiBuilder::new().max_rect(p.rect(x, base + 512., width, 28.)),
@@ -5455,7 +5597,7 @@ fn controller_reference(
     p.text_in(
         (x + 17., first + line, width - 30.),
         15.,
-        &format!("{steer} steers · {aim} aims"),
+        &format!("{steer} moves · {aim} aims"),
         PAPER,
         false,
     );
@@ -5649,8 +5791,8 @@ pub const HUD_GLOSSARY: &[(&str, &str)] = &[
         "Your health; LOW HEALTH warns you. At 0 you are knocked off. ON FOOT you fire the SLING (SLINGSHOT) until you remount. SHIELD: back in the saddle after a frag, shielded until you fire.",
     ),
     (
-        "EGG PADS",
-        "In the standard rules the only weapon pads are the two EGG pads: ride over one for the EGG LAUNCHER, in slot 2 or 3 with its rounds. The egg grows as you ride: a FULL EGG is a BIG BLAST. SHOT is how fast it leaves you. Gadgets come in CRATES. With Breakaway off (house rules), every WEAPON PAD is live and hands out the SEED and ZAP too; ZAP needs a CHARGE and says ZAP READY on its pad. A pad's timer shows when it refills.",
+        "WEAPON CRATES",
+        "Ride over a landed parachute crate to equip or refill the EGG LAUNCHER, SEED SHOTGUN or ZAP CANNON. Classic and practice use weapon pads. Press 1–4 or scroll the mouse wheel to switch. Pickups fill slots 2–4. A FULL EGG makes a BIG BLAST. SHOT is launch speed. Hold fire to CHARGE the ZAP. CHARGING shows progress. READY means you can fire again.",
     ),
     (
         "PECK",
@@ -5661,8 +5803,8 @@ pub const HUD_GLOSSARY: &[(&str, &str)] = &[
         "Ride straight at a rival running away from you, close behind and both at a trot or faster: their wake pulls you on past the redline. The chip by the gauge and the streaks of air say you are in it.",
     ),
     (
-        "CRATES",
-        "Gadget crates drop far from the fight, named with their distance: LASSO WORM (LASSO), LIGHTNING ROD, GRAPPLING HOOK (HOOK) and HOT POTATO EGG. Ride over one, then press Use.",
+        "GADGET CRATES",
+        "Ride over a landed gadget crate to replace or refill your gadget. Tap to lasso a rider (LASSO WORM), call an EMP (LIGHTNING ROD) or plant a HOT POTATO EGG nearby. Aim at a wall and hold to swing with the GRAPPLING HOOK. The row shows uses left. Bind Use gadget in Controls.",
     ),
     (
         "EMP",
@@ -5751,17 +5893,23 @@ fn field_guide(p: &mut Panel<'_>, screen: Rect, base: f32, settings: &Settings) 
     } else {
         keys(&[0, 2, 1, 3])
     };
+    let speed = settings.twists.breakaway();
     let aim = if settings.controller_active {
-        format!("{steer} steers. {camera} aims.")
+        format!("{steer} moves and strafes. {camera} aims freely.")
     } else {
-        "Run and steer. Move the mouse to look and aim.".into()
+        format!(
+            "{}. Move the mouse to look and aim.",
+            movement_label(settings.twists)
+        )
     };
     let jump = settings.key(4);
     let fire = settings.key(crate::controls::PRIMARY_FIRE);
     let tips = combat_tips(settings);
+    let remount = remount_controls(settings);
+    let beak = settings.verb(crate::controls::PECK, settings.key(crate::controls::PECK));
     let sections = [
         (
-            "Build speed",
+            if speed { "Arena FPS" } else { "Build speed" },
             [
                 (movement.as_str(), aim.as_str()),
                 (
@@ -5775,21 +5923,41 @@ fn field_guide(p: &mut Panel<'_>, screen: Rect, base: f32, settings: &Settings) 
             [
                 (
                     fire,
-                    "Fire Laser Eyes. The faster you ride, the harder they hit.",
+                    if speed {
+                        "Reach a trot to fire. Gallop for steady fire and harder hits."
+                    } else {
+                        "Aim at a rival and fire Laser Eyes."
+                    },
                 ),
-                (tips[0].control.as_str(), tips[0].detail.as_str()),
+                if speed && settings.twists.joust_at(peck_session::VERSION) {
+                    (
+                        beak.as_str(),
+                        "Lower the beak and ride through a rival at a gallop to joust.",
+                    )
+                } else if speed {
+                    (
+                        settings.key(crate::controls::PECK),
+                        "Peck a nearby rival from the saddle.",
+                    )
+                } else {
+                    (tips[0].control.as_str(), tips[0].detail.as_str())
+                },
             ],
         ),
         (
             "Stay in the fight",
             [
                 (
-                    tips[1].control.as_str(),
-                    "If you are unseated, get beside your bird to remount at full health.",
+                    remount.as_str(),
+                    "Get beside your bird and jump on to remount at full health.",
                 ),
                 (
                     tips[2].control.as_str(),
-                    "Ride over weapons to collect them. Hold Use to swap when both slots are full.",
+                    if speed {
+                        "Ride over landed crates to pick up gear. Hold to hook a wall. Tap for other gadgets."
+                    } else {
+                        tips[2].detail.as_str()
+                    },
                 ),
             ],
         ),
@@ -6449,7 +6617,10 @@ fn finishes_line(kills: &[KillRecord]) -> Option<String> {
             || "none killed".to_owned(),
             |ticks| format!("median {:.1} s", ticks as f32 / peck_session::HZ as f32),
         );
-        format!("Killed after a throw: {} of {} · {median}", f.killed, f.thrown)
+        format!(
+            "Killed after a throw: {} of {} · {median}",
+            f.killed, f.thrown
+        )
     })
 }
 /// Team Frag standings: the team totals on top, then each side's riders under
@@ -6930,6 +7101,14 @@ impl CompanionGuide {
     }
 }
 
+fn remount_controls(settings: &Settings) -> String {
+    match (settings.bound_key(4), settings.bound_key(6)) {
+        (Some(jump), Some(use_key)) => format!("{jump} or {use_key}"),
+        (Some(key), None) | (None, Some(key)) => key.into(),
+        _ => "Bind Jump or Use in Controls".into(),
+    }
+}
+
 fn remount_binding(settings: &Settings) -> Option<(&str, &'static str)> {
     settings
         .bound_key(4)
@@ -6958,31 +7137,41 @@ struct CombatTip {
 }
 
 fn combat_tips(settings: &Settings) -> [CombatTip; 3] {
-    combat_tips_for(settings, settings.twists)
+    combat_tips_for(settings, settings.twists, peck_session::VERSION, false)
 }
 
 /// The pause page's tips: for the match on screen (`playing`, its rules),
 /// else the house rules. Basic training's pause then teaches the training
 /// rules, not whatever the skirmish page was last set to.
-fn pause_tips(settings: &Settings, playing: Option<peck_session::Twists>) -> [CombatTip; 3] {
-    combat_tips_for(settings, playing.unwrap_or(settings.twists))
+fn pause_tips(
+    settings: &Settings,
+    playing: Option<(peck_session::Twists, u8)>,
+    legacy_training: bool,
+) -> [CombatTip; 3] {
+    let (twists, version) = playing.unwrap_or((settings.twists, peck_session::VERSION));
+    combat_tips_for(settings, twists, version, legacy_training)
 }
 
 /// How the movement keys move the bird under `twists`: the pause page's
 /// controls list, which must agree with [`pause_tips`].
 fn movement_label(twists: peck_session::Twists) -> &'static str {
     if twists.breakaway() {
-        "Run and steer"
+        "Run and strafe"
     } else {
         "Move and strafe"
     }
 }
 
 /// [`combat_tips`] for a match on `twists`, such as Basic training's.
-fn combat_tips_for(settings: &Settings, twists: peck_session::Twists) -> [CombatTip; 3] {
+fn combat_tips_for(
+    settings: &Settings,
+    twists: peck_session::Twists,
+    version: u8,
+    legacy_training: bool,
+) -> [CombatTip; 3] {
     let fire = settings.bound_key(crate::controls::PRIMARY_FIRE);
     let use_key = settings.bound_key(6);
-    let joust = twists.joust_at(peck_session::VERSION);
+    let joust = twists.joust_at(version);
     let peck_toggles = settings.press(crate::controls::PECK) == crate::controls::Press::Toggle;
     let (peck_control, peck_detail) = if let Some(peck) = settings.bound_key(7)
         && joust
@@ -7030,30 +7219,18 @@ fn combat_tips_for(settings: &Settings, twists: peck_session::Twists) -> [Combat
         let keys = |i: usize| settings.bound_key(i).unwrap_or("?").to_owned();
         return [
             CombatTip {
-                title: "Steer the bird",
+                title: "Arena FPS",
                 control: if settings.controller_active {
                     keys(0)
                 } else {
                     format!("{} {} {} {}", keys(0), keys(2), keys(1), keys(3))
                 },
-                detail: match settings.steering {
-                    crate::steering::Scheme::LookToSteer => format!(
-                        "The bird runs where you look. {} to look around without turning.",
-                        settings.verb(
-                            crate::steering::LOOK_AROUND,
-                            &keys(crate::steering::LOOK_AROUND)
-                        )
-                    ),
-                    _ => format!(
-                        "The {} looks; {} to look freely, {} to recentre. Turns widen with speed.",
-                        if settings.controller_active { "right stick" } else { "mouse" },
-                        lower_first(&settings.verb(
-                            crate::steering::LOOK_AROUND,
-                            &keys(crate::steering::LOOK_AROUND)
-                        )),
-                        keys(crate::steering::RECENTRE)
-                    ),
-                },
+                detail: format!(
+                    "Strafe with momentum. Aim freely with the {}. {} to coast and look around. {} to recentre.",
+                    if settings.controller_active { settings.controller_sticks.names().1 } else { "mouse" },
+                    settings.verb(crate::steering::LOOK_AROUND, &keys(crate::steering::LOOK_AROUND)),
+                    keys(crate::steering::RECENTRE)
+                ),
             },
             CombatTip {
                 title: "Speed kills",
@@ -7067,11 +7244,24 @@ fn combat_tips_for(settings: &Settings, twists: peck_session::Twists) -> [Combat
             },
             CombatTip {
                 title: "Crates and the EMP",
-                control: use_key.map_or_else(|| "Bind Use in Controls".into(), str::to_owned),
-                detail: format!(
-                    "Gadgets drop far from the fight. Pick one up, then press {} to fire it. Crowd slowly and the EMP comes: ride out.",
-                    use_key.map_or_else(|| "Use".to_owned(), |key| format!("{key} (Use)"))
-                ),
+                control: if version >= CRATE_WEAPONS_VERSION && !legacy_training {
+                    settings.gadget_binding(version).map_or_else(
+                        || if settings.controller_active { "Bind Use in Controls" } else { "Bind Use gadget in Controls" }.into(),
+                        str::to_owned,
+                    )
+                } else {
+                    use_key.map_or_else(|| "Bind Use in Controls".into(), str::to_owned)
+                },
+                detail: if legacy_training {
+                    format!(
+                        "Gadgets drop far from the fight. Pick one up, then press {} to fire it. Crowd slowly and the EMP comes: ride out.",
+                        use_key.map_or_else(|| "Use".to_owned(), |key| format!("{key} (Use)"))
+                    )
+                } else if version >= CRATE_WEAPONS_VERSION {
+                    "Ride over landed parachute crates for weapons or gadgets. A gadget crate replaces or refills what you hold. Hold to hook a wall and tap for other gadgets. Ride out of EMP rings.".into()
+                } else {
+                    "Ride over a landed crate to collect a gadget. Press Use to activate it, or swap within 2.8 m of a landed crate. Ride out of EMP rings.".into()
+                },
             },
         ];
     }
@@ -7082,7 +7272,7 @@ fn combat_tips_for(settings: &Settings, twists: peck_session::Twists) -> [Combat
             detail: "Any pad hands you a kit. Press Use in the saddle to string a line ahead. Slide under a line, or hop it."
                 .into(),
         }
-    } else {
+    } else if legacy_training {
         CombatTip {
             title: "Swap weapon",
             control: if let Some(use_key) = use_key {
@@ -7093,6 +7283,12 @@ fn combat_tips_for(settings: &Settings, twists: peck_session::Twists) -> [Combat
             detail: "When both slots are full, hold Use as you move over a different weapon."
                 .into(),
         }
+    } else {
+        CombatTip {
+            title: "Weapon pads",
+            control: "Ride over a pad".into(),
+            detail: "Egg, Seed and Zap pads equip or refill your pickup weapons.".into(),
+        }
     };
     [
         CombatTip {
@@ -7102,16 +7298,7 @@ fn combat_tips_for(settings: &Settings, twists: peck_session::Twists) -> [Combat
         },
         CombatTip {
             title: "Remount",
-            control: remount_binding(settings).map_or_else(
-                || "Bind Jump or Use in Controls".into(),
-                |(key, _)| {
-                    if let Some(use_key) = use_key.filter(|_| settings.bound_key(4).is_some()) {
-                        format!("{key} or {use_key}")
-                    } else {
-                        key.into()
-                    }
-                },
-            ),
+            control: remount_controls(settings),
             detail: "Get beside your ostrich and remount for full health.".into(),
         },
         third,
@@ -7123,12 +7310,13 @@ fn combat_basics(
     p: &Panel<'_>,
     screen: Rect,
     settings: &Settings,
-    playing: Option<peck_session::Twists>,
+    playing: Option<(peck_session::Twists, u8)>,
+    legacy_training: bool,
 ) -> f32 {
     let canvas_width = screen.width() / p.scale;
     let w = (canvas_width - 520.).min(424.);
     let painter = p.ui.painter();
-    let tips = pause_tips(settings, playing);
+    let tips = pause_tips(settings, playing, legacy_training);
     let paragraphs = tips.each_ref().map(|tip| {
         fit_layout(
             &painter,
@@ -7524,21 +7712,34 @@ fn weapon_meter(
     (label, readiness.progress(), readiness.tint())
 }
 
-/// The edge and fill identify the active slot even when adjacent weapon names
-/// are similar. Widen individual slots to accommodate custom key bindings.
+fn weapon_slot_count(version: u8) -> usize {
+    if version >= LOADOUT_VERSION { 4 } else { 3 }
+}
+
+impl Settings {
+    fn weapon_slot_keys(&self) -> [&str; 4] {
+        [12, 13, 14, crate::controls::THIRD_PICKUP].map(|action| self.key(action))
+    }
+}
+
+/// The fill identifies the active slot. Widen slots for custom key bindings.
 fn loadout_strip(
     p: &Panel<'_>,
     right: f32,
     y: f32,
     kit: peck_session::Loadout,
     primary: Weapon,
-    settings: &Settings,
+    keys: &[&str],
 ) -> Rect {
     let mut bounds = Rect::NOTHING;
     let painter = p.ui.painter();
     let mut edge = p.xy(right, y);
-    for index in (0..3).rev() {
+    for (index, key) in keys.iter().enumerate().rev() {
         let active = usize::from(kit.selected) == index;
+        let slot = index
+            .checked_sub(1)
+            .and_then(|i| kit.slots.get(i))
+            .filter(|slot| slot.ammo > 0);
         // Thrown under Nobody dies: nothing in hand.
         let name = if index == 0 && wording::knock_offs() && kit.foot_ticks > 0 {
             "—"
@@ -7546,10 +7747,8 @@ fn loadout_strip(
             primary.label()
         } else if index == 0 {
             if kit.foot_ticks > 0 { "SLING" } else { "LASER" }
-        } else if kit.slots[index - 1].ammo > 0 {
-            kit.slots[index - 1].weapon.label()
         } else {
-            "—"
+            slot.map_or("—", |slot| slot.weapon.label())
         };
         let ink = if active {
             INK
@@ -7558,13 +7757,13 @@ fn loadout_strip(
         } else {
             PAPER
         };
-        let key = painter.layout_no_wrap(
-            settings.key(12 + index).to_owned(),
-            fonts::proportional(13. * p.scale),
-            ink,
-        );
+        let key =
+            painter.layout_no_wrap((*key).to_owned(), fonts::proportional(13. * p.scale), ink);
         let label = painter.layout_no_wrap(
-            name.to_owned(),
+            match slot {
+                Some(slot) if keys.len() == 4 => format!("{name} {}", slot.ammo),
+                _ => name.to_owned(),
+            },
             fonts::new(16. * p.scale, FontFamily::Name("Display".into())),
             ink,
         );
@@ -7686,9 +7885,10 @@ impl RecoveryGuide {
     }
 }
 
-/// The north-up atlas spans 140 by 222 metres in all three arenas.
-fn course_uv(x: f32, z: f32) -> Pos2 {
-    pos2(0.5 + x / 140., 0.5 - z / 222.)
+// XL shares the Coop's north-up plan, including its scaled two-metre border.
+fn course_uv(arena: peck_session::ArenaId, x: f32, z: f32) -> Pos2 {
+    let span = arena.scale_xz(glam::Vec3::new(140., 0., 222.));
+    pos2(0.5 + x / span.x, 0.5 - z / span.z)
 }
 
 const FULL_COURSE_MAP: Rect = Rect {
@@ -7719,8 +7919,8 @@ impl CircuitMapView {
             return;
         }
 
-        let rider = course_uv(frame.own.pos.x, frame.own.pos.z);
-        let bird = bird.map(|bird| course_uv(bird.at.x, bird.at.z));
+        let rider = course_uv(frame.arena.map, frame.own.pos.x, frame.own.pos.z);
+        let bird = bird.map(|bird| course_uv(frame.arena.map, bird.at.x, bird.at.z));
         let target = bird.map_or(FULL_COURSE_MAP, |bird| companion_map_crop(rider, bird));
         let weight = 1. - (-12. * dt).exp();
         let mut crop = Rect::from_min_max(
@@ -7775,25 +7975,47 @@ fn circuit_map(
     let map = Rect::from_center_size(p.xy(width - 73., 91.), vec2(140., 222.) * (0.63 * p.scale));
     let crop = m.circuit_crop;
     let projection = egui::emath::RectTransform::from_to(crop, map);
-    let plot = |x, z| projection * course_uv(x, z);
+    let plot = |x, z| projection * course_uv(s.arena.map, x, z);
     let painter = p.ui.painter().with_clip_rect(map);
     let mut bounds = map.expand(3. * p.scale);
     p.ui.painter().rect_filled(bounds, 3., INK);
     // Drawing just the intersection keeps empty space beyond the rails clear.
     let terrain = crop.intersect(FULL_COURSE_MAP);
+    let plan = peck_session::ArenaId::ORIGINAL
+        .iter()
+        .position(|&arena| arena == s.arena.map)
+        .unwrap_or(0); // XL uses the Coop plan.
     painter.image(
-        m.plans[s.arena.map as usize],
+        m.plans[plan],
         projection.transform_rect(terrain),
         terrain,
         Color32::WHITE,
     );
+    if s.arena.map == peck_session::ArenaId::CoopXl {
+        // The two pit roof ramps are the additions to the baked Coop plan.
+        for ramp in s
+            .arena
+            .map
+            .hulls()
+            .iter()
+            .filter(|h| h.name.starts_with("RAMP_PitSpur_"))
+        {
+            let footprint =
+                Rect::from_two_pos(plot(ramp.min.x, ramp.min.z), plot(ramp.max.x, ramp.max.z));
+            painter.rect_filled(footprint, 0., Color32::from_rgb(182, 169, 146));
+        }
+    }
     let deck_detail = ((0.65 - crop.width()) / 0.13).clamp(0., 1.);
-    if s.arena.map == peck_session::ArenaId::Coop && deck_detail > 0. {
-        use peck_session::coop_return::{DECKS, HALF_DEPTH, HALF_WIDTH, half_depth, inward};
+    if matches!(
+        s.arena.map,
+        peck_session::ArenaId::Coop | peck_session::ArenaId::CoopXl
+    ) && deck_detail > 0.
+    {
+        use peck_session::coop_return::{HALF_DEPTH, HALF_WIDTH, decks_on, half_depth, inward_on};
         let fill = ORANGE.gamma_multiply(deck_detail);
         let outline = Stroke::new(p.scale, INK.gamma_multiply(deck_detail));
-        for deck in DECKS {
-            let forward = inward(deck);
+        for deck in decks_on(s.arena.map) {
+            let forward = inward_on(s.arena.map, deck);
             let across = forward.cross(glam::Vec3::Y) * HALF_WIDTH;
             let depth = forward
                 * if s.version >= 29 {
@@ -7821,7 +8043,13 @@ fn circuit_map(
         }
     }
     let pads = s.arena.map.pads();
-    let anchors = pads.map(|(_, point)| plot(point.x, point.z));
+    let anchors = pads.map(|(item, point)| {
+        if crate::pickups::pad_visible(s, item) {
+            plot(point.x, point.z)
+        } else {
+            Pos2::new(f32::INFINITY, f32::INFINITY)
+        }
+    });
     let symbols = separate_map_pickups(anchors, map, p.scale);
     // Draw leaders beneath every symbol so a displaced pair keeps its bearings.
     for (anchor, symbol) in anchors.into_iter().zip(symbols) {
@@ -7853,7 +8081,11 @@ fn circuit_map(
             .galley(plate.center() - text.size() * 0.5, text, MINT);
     }
     if m.scoreboard {
-        bounds = bounds.union(map_pickup_key(p, bounds.right_bottom()));
+        bounds = bounds.union(map_pickup_key(
+            p,
+            bounds.right_bottom(),
+            crate::pickups::weapon_crate_rules(s),
+        ));
     }
     let rows = m.team_rows();
     for rider in &s.others {
@@ -7979,20 +8211,28 @@ fn draw_map_pickup(painter: &egui::Painter, at: Pos2, item: Item, ready: bool, s
     }
 }
 
-fn map_pickup_key(p: &Panel<'_>, corner: Pos2) -> Rect {
+fn map_pickup_key(p: &Panel<'_>, corner: Pos2, weapon_crates: bool) -> Rect {
     let bounds = Rect::from_min_size(
         corner + vec2(-123., 4.) * p.scale,
-        vec2(123., 63.) * p.scale,
+        vec2(123., if weapon_crates { 44. } else { 63. }) * p.scale,
     );
     let painter = p.ui.painter();
     painter.rect_filled(bounds, 3., INK);
-    for (item, label, offset, ready) in [
-        (Item::Egg, "Egg", vec2(12., 12.), true),
-        (Item::Seed, "Seed", vec2(61., 12.), true),
-        (Item::Zap, "Zap", vec2(12., 30.), true),
-        (Item::Health, "Health", vec2(61., 30.), true),
-        (Item::Seed, "Refilling", vec2(12., 51.), false),
-    ] {
+    let entries: &[_] = if weapon_crates {
+        &[
+            (Item::Health, "Health", vec2(12., 12.), true),
+            (Item::Health, "Refilling", vec2(12., 30.), false),
+        ]
+    } else {
+        &[
+            (Item::Egg, "Egg", vec2(12., 12.), true),
+            (Item::Seed, "Seed", vec2(61., 12.), true),
+            (Item::Zap, "Zap", vec2(12., 30.), true),
+            (Item::Health, "Health", vec2(61., 30.), true),
+            (Item::Seed, "Refilling", vec2(12., 51.), false),
+        ]
+    };
+    for &(item, label, offset, ready) in entries {
         let at = bounds.min + offset * p.scale;
         draw_map_pickup(painter, at, item, ready, p.scale);
         painter.text(
@@ -8097,16 +8337,27 @@ pub(crate) fn rider_name(scores: &[ScoreEntry], id: u64, rider: u8) -> String {
     }
 }
 
-/// How far the 3D backdrop slides toward the open part of the page, as a fraction of half the
-/// screen width at full effect: out from behind the Results panel, or the Home card.
+/// Positive values shift the Results podium by a fraction of half the viewport width.
+/// Home carries the negative screen fraction of its paper card so the scene can frame
+/// the rider using both panel edges, even when the render scale differs from the UI scale.
 pub(crate) fn backdrop_pan(page: Page, points: egui::Vec2) -> f32 {
     let scale = interface_scale(points, false);
     match page {
         // Between the slanted panel and the standings board.
         Page::Results => 145. * scale / points.x.max(1.),
-        Page::Home => 390. * scale / points.x.max(1.),
+        Page::Home => -race::CARD_WIDTH * scale / points.x.max(1.),
         _ => 0.,
     }
+}
+
+/// The horizontal interval between Home's cards, in fractions of the screen.
+pub(crate) fn home_backdrop_gap(left: f32) -> (f32, f32) {
+    let gutter = 12.;
+    let width = race::CARD_WIDTH / left;
+    (
+        (left + gutter / width).min(0.95),
+        (1. - (race::PROGRESS_WIDTH + race::PROGRESS_MARGIN + gutter) / width).max(0.05),
+    )
 }
 
 /// A rider as the standings, the death card and the killer marker name
@@ -8480,8 +8731,7 @@ fn feed_panel(
         }
     }
     if let Some(newest) = rows.last() {
-        p.announce(bounds, id, &feed_sentence(newest, roster, awards),
-        );
+        p.announce(bounds, id, &feed_sentence(newest, roster, awards));
     }
     bounds
 }
@@ -8704,6 +8954,17 @@ fn medal_list(p: &Panel<'_>, x: f32, y: f32, width: f32, height: f32, items: &[S
         }
         size -= 0.5;
     }
+}
+
+fn arena_briefing(map: peck_session::ArenaId) -> &'static str {
+    if map == peck_session::ArenaId::CoopXl {
+        return "Build speed on the longer straights.";
+    }
+    let index = peck_session::ArenaId::ORIGINAL
+        .iter()
+        .position(|&arena| arena == map)
+        .unwrap_or(0);
+    crate::cup::LINES[index]
 }
 
 fn arena_keyboard(ui: &Ui, cards: &[egui::Id], selected: usize) -> (usize, bool) {
@@ -8975,6 +9236,18 @@ mod race_hud_tests {
     }
 
     #[test]
+    fn last_place_at_the_bottom_never_promises_an_easier_ride() {
+        let mut s = Settings::default();
+        for hint in ["lowest rung", "top two steps up"] {
+            let moved = s.record_ride(4, 4);
+            assert_eq!(
+                s.next_ride_line(moved),
+                format!("Next Ride: 3 ROOKIE BOTS · {hint}")
+            );
+        }
+    }
+
+    #[test]
     fn the_results_card_says_where_the_ride_ramp_goes_next() {
         use egui::accesskit::Role;
         let mut s = Settings::default();
@@ -9008,9 +9281,11 @@ mod race_hud_tests {
         shot.next_ride = None;
         let out = paint_page(&ctx, screen, &mut shot, &blank);
         let nodes = out.platform_output.accesskit_update.unwrap().nodes;
-        assert!(!nodes.iter().any(|(_, node)| {
-            node.value().is_some_and(|v| v.contains("Next Ride"))
-        }));
+        assert!(
+            !nodes
+                .iter()
+                .any(|(_, node)| { node.value().is_some_and(|v| v.contains("Next Ride")) })
+        );
     }
 
     #[test]
@@ -9081,7 +9356,9 @@ mod race_hud_tests {
         let map = Rect::from_min_size(Pos2::ZERO, vec2(140., 222.) * (0.63 * scale));
         let plot = egui::emath::RectTransform::from_to(FULL_COURSE_MAP, map);
         for arena in ArenaId::ALL {
-            let anchors = arena.pads().map(|(_, at)| plot * course_uv(at.x, at.z));
+            let anchors = arena
+                .pads()
+                .map(|(_, at)| plot * course_uv(arena, at.x, at.z));
             let symbols = separate_map_pickups(anchors, map, scale);
             for (i, &at) in symbols.iter().enumerate() {
                 assert!(map.shrink(5. * scale).contains(at));
@@ -9219,6 +9496,28 @@ mod race_hud_tests {
 
         settings.scale = 0.9;
         assert!(!GraphicsPreset::Medium.matches(&settings));
+    }
+
+    #[test]
+    fn ultra_round_trip_and_split_restore() {
+        let mut settings = Settings::default();
+        GraphicsPreset::Ultra.apply(&mut settings);
+        settings.split_preset = Some(GraphicsPreset::Low);
+        let mut settings: Settings =
+            serde_json::from_str(&serde_json::to_string(&settings).unwrap()).unwrap();
+        assert_eq!(GraphicsPreset::name_of(&settings), "Ultra");
+        settings.visuals.materials = false;
+        assert_eq!(GraphicsPreset::name_of(&settings), "Custom");
+        let solo = Quality::read(&settings);
+        settings.split_preset.unwrap().apply(&mut settings);
+        assert_eq!(GraphicsPreset::name_of(&settings), "Low");
+        solo.restore(&mut settings);
+        assert_eq!(Quality::read(&settings), solo);
+        assert_eq!(settings.split_preset, Some(GraphicsPreset::Low));
+        assert_eq!(
+            GraphicsPreset::recommended(wgpu::DeviceType::DiscreteGpu),
+            GraphicsPreset::High
+        );
     }
 
     #[test]
@@ -9407,7 +9706,7 @@ mod race_hud_tests {
 
     #[test]
     fn arena_keys_follow_the_cards_and_respect_other_controls() {
-        let cards = [0, 1, 2].map(|i| egui::Id::new(("card", i)));
+        let cards = peck_session::ArenaId::ALL.map(|arena| egui::Id::new(("card", arena as u8)));
         let keys = |selected, focus, presses: &[(egui::Key, egui::Modifiers)]| {
             let ctx = egui::Context::default();
             if let Some(id) = focus {
@@ -9440,7 +9739,8 @@ mod race_hud_tests {
         let up = (Key::ArrowUp, Modifiers::NONE);
         let enter = (Key::Enter, Modifiers::NONE);
         assert_eq!(keys(0, None, &[down, down, enter]), ((2, true), 0));
-        assert_eq!(keys(0, None, &[up]), ((2, false), 0));
+        assert_eq!(keys(0, None, &[up, enter]), ((3, true), 0));
+        assert_eq!(keys(3, Some(cards[3]), &[down]), ((0, false), 0));
         assert_eq!(keys(0, Some(cards[1]), &[enter]), ((0, false), 1));
         assert_eq!(
             keys(1, Some(egui::Id::new("opponents")), &[down, enter]),
@@ -9721,9 +10021,18 @@ mod race_hud_tests {
 
     #[test]
     fn combat_reference_tracks_bindings_and_fallback_actions() {
-        use crate::controls::{KEYS, PRIMARY_FIRE};
+        use crate::controls::{GADGET, KEYS, PRIMARY_FIRE};
+        use peck_session::Twists;
         let mut settings = Settings::default();
-        let [peck, mount, swap] = combat_tips_for(&settings, Default::default());
+        let legacy = |settings: &Settings| {
+            combat_tips_for(settings, Twists::default(), LOADOUT_VERSION - 1, true)
+        };
+        let standard = |version| Some((Twists::STANDARD, version));
+        assert_eq!(
+            pause_tips(&settings, standard(CRATE_WEAPONS_VERSION), false)[2].control,
+            "Right click"
+        );
+        let [peck, mount, swap] = legacy(&settings);
         assert_eq!(peck.control, "Q");
         assert!(
             peck.detail
@@ -9737,29 +10046,57 @@ mod race_hud_tests {
         keys[6] = "KeyG";
         keys[7] = "";
         keys[PRIMARY_FIRE] = "MouseRight";
+        keys[GADGET] = "KeyH";
         settings.bindings = serde_json::from_value(serde_json::json!(keys)).unwrap();
-        let [peck, mount, swap] = combat_tips_for(&settings, Default::default());
+        let [peck, mount, swap] = legacy(&settings);
         assert_eq!(peck.control, "Right click");
         assert!(peck.detail.contains("Laser Eyes selected"));
         assert_eq!(mount.control, "G");
         assert_eq!(swap.control, "Hold G");
         assert_eq!(remount_prompt(&settings, true, false), "G  ·  Mount");
+        assert_eq!(
+            pause_tips(&settings, standard(CRATE_WEAPONS_VERSION), false)[2].control,
+            "H"
+        );
+        assert_eq!(
+            pause_tips(&settings, standard(LOADOUT_VERSION), false)[2].control,
+            "G"
+        );
 
         keys[6] = "";
         keys[PRIMARY_FIRE] = "";
         settings.bindings = serde_json::from_value(serde_json::json!(keys)).unwrap();
-        let [peck, mount, swap] = combat_tips_for(&settings, Default::default());
+        let [peck, mount, swap] = legacy(&settings);
         assert_eq!(peck.control, "Bind Peck in Controls");
         assert_eq!(mount.control, "Bind Jump or Use in Controls");
         assert_eq!(swap.control, "Bind Use in Controls");
 
         settings.controller_active = true;
-        let [peck, mount, swap] = combat_tips_for(&settings, Default::default());
+        let [peck, mount, swap] = legacy(&settings);
         assert_eq!(peck.control, "RB");
         assert!(peck.detail.contains("RT also pecks"));
         assert_eq!(mount.control, "A or X");
         assert_eq!(swap.control, "Hold X");
         assert_eq!(remount_prompt(&settings, true, false), "A  ·  Jump on");
+        let live = pause_tips(
+            &settings,
+            Some((Twists::default(), CRATE_WEAPONS_VERSION)),
+            false,
+        );
+        assert_eq!(live[2].title, "Weapon pads");
+        assert!(!live[2].detail.contains("hold Use"));
+
+        let live = pause_tips(&settings, standard(CRATE_WEAPONS_VERSION), false);
+        assert_eq!(live[2].control, "X");
+        assert!(
+            live[2]
+                .detail
+                .contains("parachute crates for weapons or gadgets")
+        );
+        assert!(live[2].detail.contains("Hold to hook a wall"));
+        assert!(live[2].detail.contains("replaces or refills"));
+        let replay = pause_tips(&settings, standard(LOADOUT_VERSION), false);
+        assert!(replay[2].detail.contains("swap within 2.8 m"));
     }
 
     #[test]
@@ -9917,6 +10254,27 @@ mod race_hud_tests {
     }
 
     #[test]
+    fn guide_remount_controls_follow_both_input_families_and_rules() {
+        for controller_active in [false, true] {
+            for twists in [peck_session::Twists(0), peck_session::Twists::STANDARD] {
+                let settings = Settings {
+                    controller_active,
+                    twists,
+                    ..Default::default()
+                };
+                assert_eq!(
+                    remount_controls(&settings),
+                    format!("{} or {}", settings.key(4), settings.key(6))
+                );
+                assert_ne!(
+                    remount_controls(&settings),
+                    settings.key(crate::controls::PRIMARY_FIRE)
+                );
+            }
+        }
+    }
+
+    #[test]
     fn remount_hint_uses_an_available_binding() {
         let mut keys = crate::controls::KEYS.map(|(_, key)| key);
         for (jump, use_key, hint) in [
@@ -9931,6 +10289,14 @@ mod race_hud_tests {
                 ..Default::default()
             };
             assert_eq!(remount_prompt(&settings, true, false), hint);
+            assert_eq!(
+                remount_controls(&settings),
+                match (jump, use_key) {
+                    ("", "") => "Bind Jump or Use in Controls",
+                    ("", _) => "V",
+                    _ => "G or V",
+                }
+            );
             for (close, recovering, suffix) in [
                 (false, false, " when close"),
                 (false, true, " when close"),
@@ -10016,14 +10382,25 @@ mod race_hud_tests {
     }
 
     #[test]
+    fn coop_xl_rails_align_with_the_coop_plan() {
+        use peck_session::ArenaId::{Coop, CoopXl};
+        for side in [-1., 1.] {
+            let original = course_uv(Coop, side * 68., side * 109.);
+            let xl = course_uv(CoopXl, side * 85., side * 136.5);
+            assert!(original.distance(xl) < 1e-6);
+        }
+    }
+
+    #[test]
     fn on_foot_map_keeps_the_jockey_and_mount_clear_of_the_edges() {
         let map = Rect::from_min_size(Pos2::ZERO, vec2(140., 222.) * 0.63);
+        let uv = |x, z| course_uv(peck_session::ArenaId::Coop, x, z);
         for x in [-68., -35., 0., 35., 68.] {
             for z in [-109., -55., 0., 55., 109.] {
-                let rider = course_uv(x, z);
+                let rider = uv(x, z);
                 for bx in [-68., -10., x, 10., 68.] {
                     for bz in [-109., -10., z, 10., 109.] {
-                        let bird = course_uv(bx, bz);
+                        let bird = uv(bx, bz);
                         let crop = companion_map_crop(rider, bird);
                         let project = egui::emath::RectTransform::from_to(crop, map);
                         for point in [rider, bird] {
@@ -10033,12 +10410,9 @@ mod race_hud_tests {
                 }
             }
         }
-        let rider = course_uv(1., 0.);
-        assert_eq!(companion_map_crop(rider, course_uv(1., 1.)).center(), rider);
-        assert_eq!(
-            companion_map_crop(rider, course_uv(10., 10.)).center(),
-            rider
-        );
+        let rider = uv(1., 0.);
+        assert_eq!(companion_map_crop(rider, uv(1., 1.)).center(), rider);
+        assert_eq!(companion_map_crop(rider, uv(10., 10.)).center(), rider);
     }
 
     #[test]
@@ -10082,7 +10456,7 @@ mod race_hud_tests {
         for point in [frame.own.pos, bird.at] {
             assert!(
                 map.shrink(8.)
-                    .contains(project * course_uv(point.x, point.z))
+                    .contains(project * course_uv(frame.arena.map, point.x, point.z))
             );
         }
         frame.own.dead = 1;
@@ -10310,6 +10684,82 @@ mod race_hud_tests {
         assert_eq!(pitch_of(&settings.pad_controls()), p2);
     }
 
+    #[test]
+    fn a_veteran_keeps_the_club_field_and_can_step_back_to_mixed() {
+        let mut profile: Settings = serde_json::from_str(r#"{"ride_step":6}"#).unwrap();
+        profile.migrate();
+        assert_eq!(profile.ride_field(), (7, 1));
+        profile.record_ride(8, 8);
+        profile.record_ride(8, 8);
+        profile.migrate();
+        assert_eq!(profile.ride_field(), (7, peck_session::MIXED_HEAVY));
+    }
+
+    #[test]
+    fn shared_sticks_migrate_once_without_replacing_guest_controls_or_bindings() {
+        let old = r#"{
+            "controls_version": 1,
+            "steering": "Keys", "drift": "Gentle",
+            "bindings": ["KeyI", "KeyK", "MouseBack", "KeyL"],
+            "controller_sticks": {
+                "swapped": true, "rumble": 0.35,
+                "steering_deadzone": 0.22, "aim_deadzone": 0.12
+            },
+            "guest_controls": [
+                {"steering": "SteadyAim", "drift": "Off", "invert_y": true,
+                 "bindings": ["RightTrigger", "RightTrigger2"]},
+                {"sensitivity": 1.6, "aim_assist": false},
+                {"toggles": 65536, "cruise": true}
+            ]
+        }"#;
+        let mut settings: Settings = serde_json::from_str(old).unwrap();
+        settings.migrate();
+        assert_eq!(settings.mouse_vertical_scale, 1.);
+        assert_eq!(settings.action_name(2), "Strafe left");
+        assert_eq!(settings.action_name(3), "Strafe right");
+        assert_eq!(settings.bindings.raw(0), "KeyI");
+        assert_eq!(settings.bindings.raw(2), "MouseBack");
+        let p1 = settings.pad_controls();
+        assert!(p1.sticks.swapped);
+        assert_eq!(p1.sticks.rumble, 0.35);
+        assert_eq!(p1.sticks.steering_deadzone, 0.22);
+        assert_eq!(p1.sticks.aim_deadzone, 0.12);
+        assert_eq!(p1.sticks.vertical_scale, 1.);
+        assert_eq!(p1.sticks.move_response, 1.);
+        assert_eq!(p1.sticks.aim_response, 1.7);
+        for guest in &settings.guest_controls {
+            assert_eq!(guest.sticks, p1.sticks);
+        }
+        assert!(settings.guest_pad(0).invert_y && !p1.invert_y);
+        assert_eq!(
+            settings
+                .guest_pad(0)
+                .bindings
+                .button(crate::controls::PRIMARY_FIRE),
+            Some(gilrs::Button::RightTrigger)
+        );
+        assert_eq!(settings.guest_pad(1).sensitivity, 1.6);
+        assert!(!settings.guest_pad(1).aim_assist);
+        assert_eq!(settings.guest_pad(2).toggles, 65536);
+        assert!(settings.guest_pad(2).cruise);
+
+        settings.mouse_vertical_scale = 0.75;
+        settings.controller_sticks.vertical_scale = 1.25;
+        settings.guest_controls[0].sticks.swapped = false;
+        settings.guest_controls[1].sticks.move_response = 1.5;
+        settings.guest_controls[2].sticks.aim_response = 2.25;
+        let saved = serde_json::to_value(&settings).unwrap();
+        for key in ["steering", "drift"] {
+            assert!(saved.get(key).is_none());
+            assert!(saved["guest_controls"][0].get(key).is_none());
+        }
+        let mut loaded: Settings = serde_json::from_value(saved).unwrap();
+        loaded.migrate();
+        assert_eq!(loaded.mouse_vertical_scale, 0.75);
+        assert_eq!(loaded.pad_controls(), settings.pad_controls());
+        assert_eq!(loaded.guest_controls, settings.guest_controls);
+    }
+
     /// Round 18: an older profile, from before each couch guest had their
     /// own controller settings, loads with every slot equal to player 1's,
     /// and the pad's invert as the one invert was. A new profile keeps its
@@ -10326,8 +10776,7 @@ mod race_hud_tests {
         let p1 = settings.pad_controls();
         assert!(p1.invert_y && !p1.aim_assist && p1.cruise);
         assert_eq!(p1.sensitivity, 1.6);
-        assert_eq!(p1.steering, crate::steering::Scheme::LookToSteer);
-        assert_eq!(p1.drift, crate::steering::Drift::Firm);
+        assert_eq!(p1.sticks, crate::gamepad::Sticks::default());
         assert_eq!(
             p1.bindings.button(crate::controls::PRIMARY_FIRE),
             Some(gilrs::Button::RightTrigger)
@@ -10374,6 +10823,28 @@ mod race_hud_tests {
         let mut classic: Settings = serde_json::from_str(&profile(Twists(0))).unwrap();
         classic.migrate();
         assert_eq!(classic.twists, Twists(0));
+    }
+
+    #[test]
+    fn distance_results_show_the_place_and_margin_in_metres() {
+        use peck_session::Twists;
+        let scores: Vec<_> = [3100, 2900, 2800, 1500, 400, 300, 200, 0]
+            .into_iter()
+            .enumerate()
+            .map(|(id, frags)| ScoreEntry {
+                id: id as u64 + 1,
+                frags,
+                rider: 0,
+                team: 0,
+            })
+            .collect();
+        let previous = wording::twists();
+        wording::set(Twists(Twists::NOBODY_DIES | Twists::FURTHEST_RUN));
+        let result = match_result(&scores, 1, peck_session::VERSION).unwrap();
+        wording::set(previous);
+        assert_eq!(result.reason, "Distance reached");
+        assert_eq!(result.placement, "Place 1 of 8   ·   3100 metres");
+        assert_eq!(result.detail.as_deref(), Some("Won by 200 metres"));
     }
 
     #[test]
@@ -10547,6 +11018,7 @@ thread_local! {
     )> = const { std::cell::RefCell::new((Vec::new(), None)) };
     /// The pickup notice ("Egg Launcher  +1 ammo"), for a test of the riding HUD.
     static TEST_PICKUP: std::cell::Cell<Option<&'static str>> = const { std::cell::Cell::new(None) };
+    static TEST_EMPTY_WHEEL: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// A death recap tally for a capture of the riding HUD.
     static TEST_TALLY: std::cell::RefCell<Option<hurt::Tally>> = const { std::cell::RefCell::new(None) };
     /// A last death for a capture of the riding HUD or a page.
@@ -10620,6 +11092,17 @@ fn capture_menus(
         egui::ColorImage::new([1, 1], vec![INK]),
         Default::default(),
     );
+    let badge = image::load_from_memory(crate::scene::CREST)?.to_rgba8();
+    let crest = ctx.load_texture(
+        "Crest",
+        egui::ColorImage::from_rgba_unmultiplied(
+            [badge.width() as usize, badge.height() as usize],
+            badge.as_raw(),
+        ),
+        Default::default(),
+    );
+    let mut backdrop = None;
+    let mut finale = crate::finale::Finale::default();
     for (path, width, height, shot) in shots.iter_mut() {
         let (width, height) = (*width, *height);
         let screen = Rect::from_min_size(Pos2::ZERO, vec2(width as f32, height as f32));
@@ -10648,6 +11131,7 @@ fn capture_menus(
         for (name, tab) in [
             ("-audio", options::Tab::Audio),
             ("-gameplay", options::Tab::Gameplay),
+            ("-controller", options::Tab::Controller),
             ("-house", options::Tab::HouseRules),
         ] {
             if shot.page == Page::Advanced && path.to_string_lossy().contains(name) {
@@ -10712,7 +11196,12 @@ fn capture_menus(
                 }
             }
         }
-        let mut run = |ctx: &egui::Context| paint_page(ctx, screen, shot, &blank);
+        let art = if shot.page == Page::Home {
+            &crest
+        } else {
+            &blank
+        };
+        let mut run = |ctx: &egui::Context| paint_page(ctx, screen, shot, art);
         // The second pass lays out with the measurements of the first.
         let first = run(&ctx);
         let output = run(&ctx);
@@ -10742,6 +11231,69 @@ fn capture_menus(
             pixels_per_point: 1.,
         };
         let mut encoder = device.create_command_encoder(&Default::default());
+        // Exercise the actual menu camera and depth buffer beneath the cards.
+        // This layout fixture uses the SDR path without post-processing.
+        let mut load = wgpu::LoadOp::Clear(wgpu::Color {
+            r: 0.67,
+            g: 0.79,
+            b: 0.79,
+            a: 1.,
+        });
+        let pose = match shot.page {
+            Page::Home => {
+                let pose = finale
+                    .lounge(shot.settings.livery, 3., false)
+                    .ok_or("missing Home scene")?;
+                Some((pose.frame, pose.clock, pose.camera))
+            }
+            Page::Intro => shot.frame.map(|s| {
+                (
+                    s.clone(),
+                    s.tick as f32 / 60.,
+                    crate::scene::Camera::Opening,
+                )
+            }),
+            _ => None,
+        };
+        if let Some((frame, clock, camera)) = pose {
+            let scene = match &mut backdrop {
+                Some(scene) => scene,
+                None => backdrop.insert(crate::scene::Scene::new(&device, &queue, format, 512)?),
+            };
+            scene.view_shift = backdrop_pan(shot.page, screen.size());
+            scene.prepare(
+                &queue,
+                Some(&frame),
+                (width, height),
+                clock,
+                camera,
+                &shot.settings,
+            );
+            let depth = crate::gpu::depth(&device, width, height);
+            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("menu backdrop"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: &view,
+                    depth_slice: None,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load,
+                        store: wgpu::StoreOp::Store,
+                    },
+                })],
+                depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                    view: &depth,
+                    depth_ops: Some(wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(crate::scene::DEPTH_CLEAR),
+                        store: wgpu::StoreOp::Discard,
+                    }),
+                    stencil_ops: None,
+                }),
+                ..Default::default()
+            });
+            scene.draw(&mut pass);
+            load = wgpu::LoadOp::Load;
+        }
         let extra =
             renderer.update_buffers(&device, &queue, &mut encoder, &jobs, &screen_descriptor);
         {
@@ -10752,13 +11304,7 @@ fn capture_menus(
                     depth_slice: None,
                     resolve_target: None,
                     ops: wgpu::Operations {
-                        // The arena sky colour stands in for the world behind the card.
-                        load: wgpu::LoadOp::Clear(wgpu::Color {
-                            r: 0.67,
-                            g: 0.79,
-                            b: 0.79,
-                            a: 1.,
-                        }),
+                        load,
                         store: wgpu::StoreOp::Store,
                     },
                 })],
@@ -10896,6 +11442,7 @@ fn paint_page_with(
                     captions: &[],
                     first_person: camera.is_some(),
                     camera_notice_left: 0.,
+                    empty_wheel: TEST_EMPTY_WHEEL.with(std::cell::Cell::get),
                     aim: camera.map_or(glam::Vec3::Z, |c| c.aim),
                     frame: shot.frame,
                     companion: None,
@@ -11189,8 +11736,16 @@ fn capture_award(
                 .then_some((now, slot))
         })
         .expect("a suitable week");
-    let mut summary = MatchSummary::new(frame.arena.map, frame.id, scores, log.records(), 36.4)
-        .expect("the viewer is in the standings");
+    let mut summary = MatchSummary::from_standings(
+        frame.arena.map,
+        frame.id,
+        scores,
+        log.records(),
+        36.4,
+        frame.twists,
+        frame.cake.as_ref(),
+    )
+    .expect("the viewer is in the standings");
     if heat {
         let frags = summary.frags;
         summary = summary.heat(true, frags);
@@ -11636,6 +12191,7 @@ fn capture_front_door() -> Result<(), Box<dyn std::error::Error>> {
         ("game-options", Page::Advanced),
         ("game-options-audio", Page::Advanced),
         ("game-options-gameplay", Page::Advanced),
+        ("game-options-controller", Page::Advanced),
         ("game-options-house", Page::Advanced),
         ("settings", Page::Settings),
         ("accessibility", Page::Accessibility),
@@ -11704,7 +12260,7 @@ fn capture_front_door() -> Result<(), Box<dyn std::error::Error>> {
         },
     )];
     capture_menus(&mut shots)?;
-    // Paused in a Breakaway match: the half-width Steer and Drift buttons.
+    // Paused in a Breakaway match with the Arena FPS tips and rider controls.
     use peck_session::authority::*;
     let mut game = peck_session::Game::new(
         peck_session::Rules {

@@ -267,7 +267,10 @@ impl Client {
             return;
         };
         let done = back.lobby || back.fresh.as_ref().is_some_and(|v| v.latest.is_some());
-        if done && let Some(fresh) = back.fresh.take() {
+        if done && let Some(mut fresh) = back.fresh.take() {
+            if !back.lobby {
+                preserve_kill_history(&self.view, &mut fresh);
+            }
             self.view = fresh;
             self.advanced = 0;
             self.retry_ticks = 0;
@@ -275,6 +278,44 @@ impl Client {
             self.link_lost = false;
             self.status.clear();
         }
+    }
+}
+
+/// A held seat keeps its combat history. A seat number can also survive a
+/// rematch, so require evidence from the old round before merging its log.
+fn preserve_kill_history(previous: &ClientView, fresh: &mut ClientView) {
+    let (Some(old), Some(new)) = (&previous.latest, &fresh.latest) else {
+        return;
+    };
+    if old.id != new.id
+        || old.arena.map != new.arena.map
+        || old.twists != new.twists
+        || new.tick < old.tick
+        || matches!((previous.started, fresh.started), (Some(a), Some(b)) if a != b)
+    {
+        return;
+    }
+    let previous_records = previous.kills.records();
+    let mut overlap = false;
+    for record in fresh.kills.records() {
+        if let Ok(index) = previous_records.binary_search_by_key(&record.seq, |r| r.seq) {
+            if previous_records[index] != *record {
+                return;
+            }
+            overlap = true;
+        }
+    }
+    // Busy matches can roll the entire catch-up window past the old log.
+    // The rider's last scoring award persists across deaths on a held seat.
+    let same_award = old.last_frag.tick != 0 && old.last_frag == new.last_frag;
+    let window_advanced = fresh
+        .kills
+        .records()
+        .first()
+        .zip(previous_records.last())
+        .is_none_or(|(first, last)| first.seq > last.seq && first.tick >= last.tick);
+    if overlap || (same_award && window_advanced) {
+        fresh.kills.merge(previous_records.iter().copied());
     }
 }
 
@@ -332,6 +373,85 @@ mod tests {
         c.finish_reconnect();
         assert!(c.reconnecting().is_none(), "back once the room has spoken");
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn reconnect_keeps_aged_out_knock_offs_and_deduplicates_catch_up() {
+        let old = combat_view(200, 0..5);
+        let mut fresh = combat_view(400, 4..20);
+        fresh.latest.as_mut().unwrap().last_frag = FragAward::default();
+        preserve_kill_history(&old, &mut fresh);
+        assert_eq!(
+            fresh
+                .kills
+                .records()
+                .iter()
+                .map(|r| r.seq)
+                .collect::<Vec<_>>(),
+            (0..20).collect::<Vec<_>>()
+        );
+
+        let mut disjoint = combat_view(400, 5..21);
+        preserve_kill_history(&old, &mut disjoint);
+        assert_eq!(
+            disjoint
+                .kills
+                .records()
+                .iter()
+                .map(|r| r.seq)
+                .collect::<Vec<_>>(),
+            (0..21).collect::<Vec<_>>()
+        );
+    }
+
+    #[test]
+    fn reconnect_ignores_combat_history_from_a_new_seat_or_round() {
+        let old = combat_view(200, 0..5);
+        let mut other_seat = combat_view(400, 5..21);
+        other_seat.latest.as_mut().unwrap().id += 1;
+        preserve_kill_history(&old, &mut other_seat);
+        assert_eq!(other_seat.kills.records().len(), 16);
+
+        let mut other_round = combat_view(400, 5..21);
+        other_round.latest.as_mut().unwrap().last_frag = FragAward::default();
+        preserve_kill_history(&old, &mut other_round);
+        assert_eq!(other_round.kills.records().len(), 16);
+
+        let mut restarted = combat_view(60, 0..1);
+        preserve_kill_history(&old, &mut restarted);
+        assert_eq!(restarted.kills.records().len(), 1);
+    }
+
+    fn combat_view(tick: u32, seqs: std::ops::Range<u32>) -> ClientView {
+        let game = Game::new(
+            Rules {
+                bots: 1,
+                twists: Twists(Twists::NOBODY_DIES | Twists::FURTHEST_RUN),
+                ..Default::default()
+            },
+            42,
+        );
+        let mut frame = game.snapshot(1001).unwrap();
+        frame.tick = tick;
+        frame.last_frag = FragAward {
+            tick: 10,
+            points: 1,
+        };
+        let mut view = ClientView::default();
+        view.latest = Some(frame);
+        view.kills.merge(seqs.map(|seq| KillRecord {
+            seq,
+            tick: 10 + seq * 5,
+            killer: if seq == 0 { 1001 } else { 2 },
+            victim: 3,
+            killer_rider: 0,
+            victim_rider: 0,
+            weapon: Weapon::Laser,
+            flags: 0,
+            speed: 0,
+            distance: 0,
+        }));
+        view
     }
 
     #[test]

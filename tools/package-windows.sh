@@ -47,7 +47,7 @@ BEGIN
 END
 101 RCDATA "$PWD/assets/fonts/OFL.txt"
 RC
-if [[ -d "${PECK_RIDER_PACK:-characters}" ]]; then
+if [[ -f "${PECK_RIDER_PACK:-characters}/roster.json" ]]; then
     pack=$(realpath "${PECK_RIDER_PACK:-characters}")
     cat >> "$stage/game.rc" <<RC
 102 RCDATA "$pack/credits/lead.json"
@@ -68,10 +68,12 @@ docs="$stage/docs"
 mkdir -p "$docs"
 install -m644 LICENSE "$docs/LICENSE.txt"
 install -m644 assets/fonts/OFL.txt "$docs/Barlow-LICENSE.txt"
+installer_options=()
 if [[ -n ${pack:-} && -f "$pack/LICENSE" ]]; then
     install -m644 "$pack/LICENSE" "$docs/600B-Character-LICENSE.txt"
+    installer_options+=(-DWITH_CHARACTER_LICENSE)
 fi
-makensis -V2 -DVERSION="$version" -DGAME="$stage/game.exe" -DICON="$stage/game.ico" -DDOCS="$docs" \
+makensis -WX -V2 "${installer_options[@]}" -DVERSION="$version" -DGAME="$stage/game.exe" -DICON="$stage/game.ico" -DDOCS="$docs" \
     -DOUT="$PWD/dist/Pecking-Order-$version-Windows-x64-Setup.exe" tools/windows-installer.nsi
 # The no-install download: the game exe on its own, zipped.
 rm -f "dist/Pecking-Order-$version-Windows-x64.zip"

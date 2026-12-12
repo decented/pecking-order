@@ -563,6 +563,15 @@ mod tests {
         };
         assert!(refused.contains("Room full"), "{refused}");
         assert_eq!(room.host.riders(), 2);
+        let xl = Rules {
+            map: ArenaId::CoopXl,
+            ..rules
+        };
+        assert_eq!(room.host.set_rules(xl), Ok(xl));
+        room.until("the lobby on The Coop XL", idle, |r| {
+            r.lobbies() == [Some((ArenaId::CoopXl, 2)); 2]
+                && r.new.room_rules() == Some(&RoomRules::from(xl))
+        });
         // Back to Red Gorge, no bots, for the second match.
         assert_eq!(room.host.set_rules(red), Ok(red));
         room.until("the lobby on Red Gorge again", idle, |r| {

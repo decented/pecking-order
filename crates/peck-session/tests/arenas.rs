@@ -1,6 +1,34 @@
 use peck_session::*;
 
 #[test]
+fn coop_xl_is_appended_without_renumbering_other_maps() {
+    assert_eq!("coop-xl".parse::<ArenaId>(), Ok(ArenaId::CoopXl));
+    use ArenaId::*;
+    assert_eq!(ArenaId::ORIGINAL, [Coop, RedGorge, Thornwatch]);
+    assert_eq!(ArenaId::ALL, [Coop, RedGorge, Thornwatch, CoopXl]);
+    let order = [
+        Coop, RedGorge, Thornwatch, Gallery, GorgeRun, Narrows, CoopXl,
+    ];
+    for (index, map) in order.into_iter().enumerate() {
+        assert_eq!(
+            bincode::serialize(&map).unwrap(),
+            (index as u32).to_le_bytes()
+        );
+    }
+}
+
+#[test]
+fn coop_xl_scales_the_footprint_and_preserves_height() {
+    let corner = Vec3::new(-68., 4.25, 109.);
+    for map in ArenaId::ORIGINAL {
+        assert_eq!(map.scale_xz(corner), corner);
+    }
+    let xl = ArenaId::CoopXl;
+    assert_eq!((xl.half_width(), xl.half_length()), (85., 136.5));
+    assert_eq!(xl.scale_xz(corner), Vec3::new(-85., 4.25, 136.5));
+}
+
+#[test]
 fn every_arena_has_clear_spawns_and_supported_power_weapon() {
     for map in ArenaId::ALL {
         for id in 1..=16 {
@@ -78,11 +106,13 @@ fn arena_selection_survives_snapshot_and_replay() {
 #[test]
 fn coop_upper_and_pit_roof_circuits_are_continuous() {
     let check = |x: f32, y: f32, z: f32| {
-        let p = Vec3::new(x, y + 0.3, z);
-        assert!(
-            ArenaId::Coop.trace(p, Vec3::NEG_Y * 0.6, 0., 0.).is_some(),
-            "gap at {p:?}"
-        );
+        for map in [ArenaId::Coop, ArenaId::CoopXl] {
+            let p = map.scale_xz(Vec3::new(x, y + 0.3, z));
+            assert!(
+                map.trace(p, Vec3::NEG_Y * 0.6, 0., 0.).is_some(),
+                "{map:?} gap at {p:?}"
+            );
+        }
     };
     for (radius, depth, south, north, height) in
         [(31., 51., -10., 10., 10.06), (13., 13., 56., 64., 4.25)]

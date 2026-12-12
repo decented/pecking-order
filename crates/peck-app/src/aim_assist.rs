@@ -100,6 +100,8 @@ pub fn targets(s: &Snapshot, scores: &[ScoreEntry]) -> Vec<Target> {
 pub struct Assist {
     held: f32,
     last: Option<Target>,
+    /// Carry very fine stick motion that rounded away at the current angle.
+    remainder: Vec2,
 }
 
 impl Assist {
@@ -119,8 +121,8 @@ impl Assist {
             .min_by(|a, b| a.1.total_cmp(&b.1))
             .map(|(t, _)| t)
     }
-    /// One tick of stick aim. `look` is the shaped stick, `pitch_sign`
-    /// applies inverted look, and `assist` enables slowdown and follow.
+    /// Apply the signed vertical scale only to manual pitch. Follow uses
+    /// the original shaped stick magnitude and the rival's actual motion.
     #[allow(clippy::too_many_arguments)]
     pub fn step(
         &mut self,
@@ -129,10 +131,14 @@ impl Assist {
         pitch: &mut f32,
         targets: &[Target],
         sensitivity: f32,
-        pitch_sign: f32,
+        pitch_scale: f32,
         assist: bool,
         dt: f32,
     ) {
+        if !look.is_finite() || !dt.is_finite() || dt <= 0. {
+            self.reset();
+            return;
+        }
         if look.x.abs() >= BOOST_TILT {
             self.held += dt;
         } else {
@@ -160,7 +166,7 @@ impl Assist {
             1.
         };
         let mut d_yaw = look.x * YAW_RATE * sensitivity * dt * boost * slow;
-        let mut d_pitch = look.y * PITCH_RATE * sensitivity * dt * pitch_sign * slow;
+        let mut d_pitch = look.y * PITCH_RATE * sensitivity * dt * pitch_scale * slow;
         if let Some((dy, dp)) = sweep
             && look.length() > 0.15
         {
@@ -168,8 +174,20 @@ impl Assist {
             d_pitch += FOLLOW * dp;
         }
         self.last = target;
-        *yaw = (*yaw + d_yaw).rem_euclid(std::f32::consts::TAU);
-        *pitch = (*pitch + d_pitch).clamp(-1.48, 1.48);
+        let advance = |angle: f32, delta: f32, remainder: &mut f32| {
+            let step = delta + *remainder;
+            let next = angle + step;
+            // For sub-precision inputs carry the signed error, including
+            // overshoot when the accumulated step finally moves the view.
+            *remainder = if delta.abs() < angle.abs() * f32::EPSILON {
+                step - (next - angle)
+            } else {
+                0.
+            };
+            next
+        };
+        *yaw = advance(*yaw, d_yaw, &mut self.remainder.x).rem_euclid(std::f32::consts::TAU);
+        *pitch = advance(*pitch, d_pitch, &mut self.remainder.y).clamp(-1.48, 1.48);
     }
 }
 
@@ -185,6 +203,54 @@ mod tests {
             a.step(look, &mut yaw, &mut pitch, targets, 1., 1., assist, DT);
         }
         (wrap(yaw), pitch)
+    }
+
+    #[test]
+    fn fine_look_accumulates_even_when_one_tick_rounds_away() {
+        let mut assist = Assist::default();
+        let (mut yaw, mut pitch) = (5., 1.);
+        for _ in 0..120 {
+            assist.step(
+                Vec2::splat(1e-6),
+                &mut yaw,
+                &mut pitch,
+                &[],
+                0.2,
+                0.25,
+                false,
+                DT,
+            );
+        }
+        assert_eq!(yaw, 5. + 2. * 1e-6 * YAW_RATE * 0.2);
+        assert_eq!(pitch, 1. + 2. * 1e-6 * PITCH_RATE * 0.2 * 0.25);
+    }
+
+    #[test]
+    fn vertical_scale_neither_triggers_nor_disables_follow() {
+        for (tilt, scale, expected) in [(0.1, 2., 0.), (0.2, -0.25, 0.02 * FOLLOW)] {
+            let mut assist = Assist::default();
+            let (mut yaw, mut pitch) = (0., 0.);
+            for angle in [0., 0.02] {
+                let target = Target {
+                    id: 1,
+                    yaw: angle,
+                    pitch: 0.,
+                    cone: 0.1,
+                };
+                assist.step(
+                    Vec2::Y * tilt,
+                    &mut yaw,
+                    &mut pitch,
+                    &[target],
+                    1.,
+                    scale,
+                    true,
+                    DT,
+                );
+            }
+            assert!((yaw - expected).abs() < 1e-6);
+            assert!((pitch - 2. * tilt * PITCH_RATE * DT * scale * SLOWDOWN).abs() < 1e-6);
+        }
     }
 
     #[test]

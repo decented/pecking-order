@@ -1,6 +1,7 @@
 //! Non-colliding stadium dressing beyond the runners' lanes. All coordinates are in render space.
 use super::{Vertex, beam, quad, tri};
 use glam::Vec3;
+use peck_session::ArenaId;
 
 const COAL: [f32; 3] = [0.12, 0.20, 0.23];
 const CREAM: [f32; 3] = [0.99, 0.90, 0.70];
@@ -37,6 +38,7 @@ fn glyph(c: char) -> [u8; 7] {
         'U' => [17, 17, 17, 17, 17, 17, 14],
         'V' => [17, 17, 17, 17, 17, 10, 4],
         'W' => [17, 17, 17, 21, 21, 27, 17],
+        'X' => [17, 17, 10, 4, 10, 17, 17],
         'Y' => [17, 17, 10, 4, 4, 4, 4],
         'J' => [7, 2, 2, 2, 2, 18, 12],
         _ => [0; 7],
@@ -2090,7 +2092,7 @@ fn ridge(v: &mut Vec<Vertex>, distance: f32, tier: usize) {
         }
     }
 }
-fn pit_lane(v: &mut Vec<Vertex>) {
+fn pit_lane(v: &mut Vec<Vertex>, map: ArenaId) {
     // Face lettering and the belt of lamps into both travel directions.
     for end in [-1., 1.] {
         let z = 32.42 + end * 0.53;
@@ -2106,7 +2108,11 @@ fn pit_lane(v: &mut Vec<Vertex>) {
             c + Vec3::Z * end * 0.045,
             Vec3::X * end,
             0.14,
-            "SALT FLATS",
+            if map == ArenaId::CoopXl {
+                "THE COOP XL"
+            } else {
+                "SALT FLATS"
+            },
             COAL,
         );
         for side in [-1., 1.] {
@@ -2368,11 +2374,11 @@ fn spring_approach(v: &mut Vec<Vertex>, deck: Vec3) {
     }
 }
 
-fn spring_bed(v: &mut Vec<Vertex>, deck: Vec3, depth: f32) {
-    use peck_session::coop_return::{HALF_DEPTH, HALF_WIDTH, inward};
+fn spring_bed(v: &mut Vec<Vertex>, map: ArenaId, deck: Vec3, depth: f32) {
+    use peck_session::coop_return::{HALF_DEPTH, HALF_WIDTH, inward_on};
     let amber = [1., 0.51, 0.13];
     let center = super::graphics(deck);
-    let forward = super::graphics(inward(deck));
+    let forward = super::graphics(inward_on(map, deck));
     let right = Vec3::Y.cross(forward);
     let point = |x, y, z| center + right * x + Vec3::Y * y + forward * z;
     // A painted steel frame surrounds a slotted spring bed. The twin
@@ -2444,25 +2450,84 @@ fn spring_bed(v: &mut Vec<Vertex>, deck: Vec3, depth: f32) {
         }
     }
 }
-pub(super) fn end_springs(v: &mut Vec<Vertex>, legacy: bool) {
-    use peck_session::coop_return::{DECKS, HALF_DEPTH, half_depth};
-    for deck in DECKS
+pub(super) fn spring_overlay(v: &mut Vec<Vertex>, map: ArenaId, legacy: bool) {
+    use peck_session::coop_return::{HALF_DEPTH, decks_on, half_depth};
+    for deck in decks_on(map)
         .into_iter()
-        .filter(|&deck| half_depth(deck) < HALF_DEPTH)
+        .filter(|&deck| map == ArenaId::CoopXl || half_depth(deck) < HALF_DEPTH)
     {
-        spring_bed(v, deck, if legacy { HALF_DEPTH } else { half_depth(deck) });
+        spring_bed(
+            v,
+            map,
+            deck,
+            if legacy { HALF_DEPTH } else { half_depth(deck) },
+        );
     }
 }
 
-pub(super) fn dress(v: &mut Vec<Vertex>) {
+/// The two pit shortcuts have different widths. Follow the top edge at each
+/// end of the compiled ramp so the painted arrows climb flush with the deck.
+pub(super) fn pit_spurs(v: &mut Vec<Vertex>) {
+    for hull in ArenaId::CoopXl
+        .hulls()
+        .iter()
+        .filter(|h| h.name.starts_with("RAMP_PitSpur_"))
+    {
+        let edge = |z| {
+            let y = hull
+                .vertices
+                .iter()
+                .filter(|p| p.z == z)
+                .map(|p| p.y)
+                .fold(f32::MIN, f32::max);
+            super::graphics(Vec3::new((hull.min.x + hull.max.x) * 0.5, y, z))
+        };
+        let (a, b) = (edge(hull.min.z), edge(hull.max.z));
+        let (base, top) = if a.y < b.y { (a, b) } else { (b, a) };
+        let across = Vec3::X * ((hull.max.x - hull.min.x) * 0.30);
+        let point = |x: f32, t: f32| base.lerp(top, t) + across * x + Vec3::Y * 0.018;
+        for t in [0.24, 0.49, 0.74] {
+            for side in [-1., 1.] {
+                let mut wing = [
+                    point(0., t),
+                    point(side, t - 0.09),
+                    point(side, t - 0.04),
+                    point(0., t + 0.05),
+                ];
+                if (wing[1] - wing[0]).cross(wing[2] - wing[0]).y < 0. {
+                    wing.reverse();
+                }
+                quad(v, wing, CREAM, 4.);
+            }
+        }
+    }
+}
+
+/// The stands, wall skins and approach paint share the original oval's coordinates.
+/// Apply the inverse transpose to normals, leaving stencil UVs and fan data intact.
+pub(super) fn fit_coop(vertices: &mut [Vertex], map: ArenaId) {
+    if map != ArenaId::CoopXl {
+        return;
+    }
+    let inverse = map.scale_xz(Vec3::ONE).recip();
+    for vertex in vertices {
+        vertex.p = map.scale_xz(Vec3::from_array(vertex.p)).to_array();
+        vertex.n = (Vec3::from_array(vertex.n) * inverse)
+            .normalize_or_zero()
+            .to_array();
+    }
+}
+
+pub(super) fn dress(v: &mut Vec<Vertex>, map: ArenaId) {
     use peck_session::coop_return::{DECKS, HALF_DEPTH, half_depth, inward};
-    pit_lane(v);
+    pit_lane(v, map);
     for deck in DECKS {
         spring_wall_mark(v, deck, inward(deck), [1., 0.51, 0.13]);
         spring_approach(v, deck);
         spring_board(v, deck);
-        if half_depth(deck) == HALF_DEPTH {
-            spring_bed(v, deck, HALF_DEPTH);
+        // XL beds are drawn at world size with the end springs after scaling.
+        if map == ArenaId::Coop && half_depth(deck) == HALF_DEPTH {
+            spring_bed(v, map, deck, HALF_DEPTH);
         }
     }
     quad(
@@ -5154,7 +5219,7 @@ pub(super) fn dressing(v: &mut Vec<Vertex>, map: peck_session::ArenaId) {
         // Every detail level draws the courses: see `landscape`.
         ArenaId::Gallery | ArenaId::GorgeRun | ArenaId::Narrows => {}
         // The Coop's tail is `trackside`, which brings its own outskirts.
-        ArenaId::Coop => {}
+        ArenaId::Coop | ArenaId::CoopXl => {}
     }
 }
 
@@ -5235,7 +5300,7 @@ mod dressing_tests {
     /// and z, the net tops bound y and the foundation slab bounds it below.
     fn playable(arena: ArenaId) -> (f32, f32, f32, f32) {
         let hulls = arena.hulls();
-        if arena != ArenaId::Coop {
+        if !matches!(arena, ArenaId::Coop | ArenaId::CoopXl) {
             // Red Gorge and Thornwatch: the edge nets bound x and z, the floor slab bounds y.
             let reach = |prefix: &str, f: fn(&peck_session::arena::Hull) -> f32| {
                 hulls
@@ -5342,6 +5407,17 @@ mod dressing_tests {
         }
     }
     #[test]
+    fn xl_shortcut_paint_sits_on_both_ramps() {
+        let mut v = Vec::new();
+        pit_spurs(&mut v);
+        for side in [-1., 1.] {
+            assert!(v.iter().any(|p| p.p[2] * side > 0.));
+        }
+        assert!(v.iter().all(|p| p.n[1] > 0.9));
+        check_on(ArenaId::CoopXl, "pit spurs", &v);
+    }
+
+    #[test]
     fn the_checker_rejects_geometry_in_the_open_and_accepts_a_skin() {
         let mut v = Vec::new();
         quad(
@@ -5432,7 +5508,7 @@ mod dressing_tests {
             parts.push((name, v.len()));
         }
         let mut all = Vec::new();
-        dress(&mut all);
+        dress(&mut all, ArenaId::Coop);
         crowd_tiers(&mut all);
         trackside(&mut all);
         let new: usize = parts.iter().map(|p| p.1).sum();

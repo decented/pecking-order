@@ -26,11 +26,11 @@ impl Routes {
         let mut nodes = Vec::new();
         let mut columns = vec![Vec::new(); WIDTH * LENGTH];
         for (index, column) in columns.iter_mut().enumerate() {
-            let mut probe = Vec3::new(
+            let mut probe = map.scale_xz(Vec3::new(
                 (index % WIDTH) as f32 * CELL - 66.,
                 26.,
                 (index / WIDTH) as f32 * CELL - 106.,
-            );
+            ));
             for _ in 0..5 {
                 let Some((f, n)) = map.trace(probe, Vec3::NEG_Y * 50., RADIUS, HEIGHT) else {
                     break;
@@ -141,7 +141,9 @@ impl Routes {
     }
 }
 
-static ROUTES: [OnceLock<Routes>; 3] = [const { OnceLock::new() }; 3];
+// Arena discriminants include the three courses between Thornwatch and XL.
+const SLOTS: usize = ArenaId::CoopXl as usize + 1;
+static ROUTES: [OnceLock<Routes>; SLOTS] = [const { OnceLock::new() }; SLOTS];
 
 impl ArenaId {
     /// Prepare the approach directions off the render thread when a live match opens.

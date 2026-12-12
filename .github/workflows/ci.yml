@@ -1,4 +1,4 @@
-# Tests and lints on Linux; tests and a headless benchmark smoke run on Windows.
+# Tests, lints and headless matches on Linux; tests and renderer smoke on Windows.
 # The 600B council characters (the `characters` submodule) are not checked out:
 # CI builds with the open club riders, as any checkout without the pack does.
 name: CI
@@ -32,17 +32,56 @@ jobs:
       - name: Install build dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends pkg-config libasound2-dev libudev-dev
+          sudo apt-get install -y --no-install-recommends pkg-config libasound2-dev libudev-dev mesa-vulkan-drivers libvulkan1
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: clippy
       - uses: Swatinem/rust-cache@v2
       - name: Tests
         run: cargo test --locked --release --workspace
+      - name: Check split-screen isolation and render review scenes
+        env:
+          PECK_CAPTURE_DIR: ${{ runner.temp }}/peck-frames
+          WGPU_BACKEND: vulkan
+        run: |
+          cargo test --locked --release --workspace --bin pecking-order -- \
+            --ignored --test-threads=1 split_filters_keep_the_other_seats_dark \
+            capture_preset_views capture_readability capture_review_menus
+          test -s "$PECK_CAPTURE_DIR/perf-beam-ultra.png"
+          test -s "$PECK_CAPTURE_DIR/home-660.png"
+      - uses: actions/upload-artifact@v4
+        if: ${{ !cancelled() }}
+        with:
+          name: review-frames
+          path: ${{ runner.temp }}/peck-frames/
+          if-no-files-found: warn
+      - name: Harness regression tests
+        run: cargo test --locked --release -p peck-session --example tournament --example soak --example design
+      - name: Build headless harnesses
+        run: cargo build --locked --release -p peck-session --example tournament --example soak
+      - name: Complete a match under each rules profile
+        run: |
+          target/release/examples/tournament --rules standard --quick
+          target/release/examples/tournament --rules classic --quick
+      - name: Shaped loopback smoke
+        env:
+          SOAK_BIN: target/release/examples/soak
+          SOAK_SEATS: '8'
+          SOAK_RULES: standard classic
+          SOAK_LINKS: rtt50
+          SOAK_SECONDS: '8'
+          SOAK_RECORD_DIR: ${{ runner.temp }}/peck-soak-records
+        run: bash tools/soak.sh
+      - uses: actions/upload-artifact@v4
+        if: ${{ !cancelled() }}
+        with:
+          name: network-smoke
+          path: reports/network/
+          if-no-files-found: ignore
       - name: Clippy
         # peck-core's bot tables trip approx_constant (pre-existing); every other
         # error-level lint still fails the job. Warnings are reported, not fatal.
-        run: cargo clippy --locked --workspace --all-targets -- -A clippy::approx_constant
+        run: cargo clippy --locked --release --workspace --all-targets -- -A clippy::approx_constant
 
   windows:
     name: Windows tests and benchmark smoke
@@ -56,10 +95,10 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - name: Tests
         run: cargo test --locked --release --workspace
-      - name: Build the game
-        run: cargo build --locked --release -p pecking-order --bin pecking-order
       - name: Benchmark smoke on the WARP software adapter
         shell: bash
         env:
           WGPU_BACKEND: dx12
-        run: bash tools/benchmark-smoke.sh target/release/pecking-order.exe 10
+        run: |
+          bash tools/benchmark-smoke.sh target/release/pecking-order.exe 3 standard
+          bash tools/benchmark-smoke.sh target/release/pecking-order.exe 3 classic

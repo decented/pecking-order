@@ -2,9 +2,9 @@
 mod account;
 mod added_me;
 mod aim_assist;
-mod autopilot;
 mod assets;
 mod audio_follow;
+mod autopilot;
 mod basic_training;
 mod benchmark;
 mod career;
@@ -34,22 +34,23 @@ mod level_rewards;
 #[cfg(test)]
 mod menu_art;
 mod passes;
-mod played;
 mod pickups;
+mod played;
 mod practice_pace;
 mod presence;
 mod profile;
-mod public;
 mod progression;
+mod public;
 mod rejoin;
 mod relay_test;
 mod relays;
+mod replay_files;
 mod rider_cues;
 mod rival_marker;
 mod rotation;
-mod replay_files;
 mod rumble;
 mod scene;
+mod settlement;
 mod social;
 mod sound;
 mod sound_cues;
@@ -66,7 +67,12 @@ use egui_winit::accesskit_winit::{
     Event as AccessibilityEvent, WindowEvent as AccessibilityWindowEvent,
 };
 use peck_session::*;
-use std::{net::SocketAddr, path::PathBuf, sync::Arc, time::Instant};
+use std::{
+    net::SocketAddr,
+    path::{Path, PathBuf},
+    sync::Arc,
+    time::Instant,
+};
 use ui::{Choice, Page, Settings};
 use winit::{
     application::ApplicationHandler,
@@ -112,20 +118,60 @@ impl LastSeen {
 /// run puts them farther away than this, at the start.
 const REMOUNT_REACH: f32 = 6.;
 
-/// Our rider, predicted where we can, in a Breakaway match: the steering
-/// schemes in [`steering`] work from its line and speed.
+/// Apply the saved stick response for the rider occupying this seat. A
+/// newly connected pad has no owner until it joins or reclaims a seat.
+fn guest_sticks(
+    guests: &[guest::Guest],
+    settings: &ui::Settings,
+    id: gilrs::GamepadId,
+) -> gamepad::Sticks {
+    guests
+        .iter()
+        .find(|g| g.pad == Some(id))
+        .map(|g| settings.guest_pad(g.slot()).sticks)
+        .unwrap_or_default()
+}
+
+fn mouse_look(settings: &ui::Settings, yaw: f32, pitch: f32, x: f64, y: f64) -> (f32, f32) {
+    let (x, y) = (x as f32, y as f32);
+    if !x.is_finite() || !y.is_finite() {
+        return (yaw, pitch);
+    }
+    let speed = gamepad::bounded(settings.sensitivity, 0.2, 3., 1.);
+    let vertical = gamepad::bounded(settings.mouse_vertical_scale, 0.25, 2., 1.);
+    let sign = if settings.invert_y { -1. } else { 1. };
+    (
+        (yaw + x * 0.0023 * speed).rem_euclid(std::f32::consts::TAU),
+        (pitch - y * 0.0023 * speed * vertical * sign).clamp(-1.48, 1.48),
+    )
+}
+
+/// Arena movement uses our predicted rider on the speed circuit.
 pub(crate) fn breakaway_rider(view: Option<&peck_session::ClientView>) -> Option<Rider> {
     let v = view?;
     let s = v.latest.as_ref().filter(|s| s.twists.breakaway())?;
     Some(v.predicted.unwrap_or(s.own))
 }
 
-/// The weapon before the selected one that can fire (the beak always can),
-/// as a selection index, or None when there is nowhere else to go.
+/// The previous usable weapon as a selection index, with the starter at zero.
 pub(crate) fn previous_weapon(kit: &peck_session::Loadout) -> Option<u8> {
-    (1..3)
-        .map(|i| (kit.selected + 3 - i) % 3)
+    let slot_count = kit.slots.len() as u8 + 1;
+    (1..slot_count)
+        .map(|i| (kit.selected + slot_count - i) % slot_count)
         .find(|s| *s == 0 || kit.slots[usize::from(*s - 1)].ammo > 0)
+}
+
+/// One-based direct selection. None means there is no alternative.
+fn wheel_slot(mut kit: peck_session::Loadout, steps: i32) -> Option<u8> {
+    previous_weapon(&kit)?;
+    for _ in 0..steps.unsigned_abs() {
+        if steps < 0 {
+            kit.selected = previous_weapon(&kit)?;
+        } else {
+            kit.choose(0, true);
+        }
+    }
+    Some(kit.selected + 1)
 }
 
 /// QA only (`PECK_QA_GALLERY=1`): carry the rider down a practice
@@ -365,12 +411,11 @@ fn local_card(game: &peck_session::Game) -> replay_files::ReplayMeta {
 /// Note how a match went on its recording's card.
 fn save_result(
     card: Option<(PathBuf, replay_files::ReplayMeta)>,
-    summary: &progression::MatchSummary,
+    result: replay_files::ReplayResult,
 ) {
     let Some((path, fallback)) = card else {
         return;
     };
-    let result = replay_files::ReplayResult::from_summary(summary, false);
     if let Err(error) =
         replay_files::update_meta(&path, || fallback, |meta| meta.result = Some(result))
     {
@@ -403,6 +448,7 @@ struct GameApp {
     steering: steering::Steering,
     /// Mouse wheel travel toward the next weapon cycle.
     wheel: f32,
+    empty_wheel_until: f32,
     /// The Gallery run last saved, as (retries, finish tick).
     gallery_recorded: Option<(u16, u32)>,
     /// Runs, hits and rockfalls broken last frame, to ring for new ones.
@@ -450,8 +496,9 @@ struct GameApp {
     rumble: rumble::Watch,
     /// Extra local players (split-screen), each a guest in the LAN room.
     guests: Vec<guest::Guest>,
-    /// Each couch guest's controls sheet, by slot, while open.
+    /// Open controls sheets, indexed by the guest's stable seat.
     guest_sheets: [Option<ui::GuestSheet>; MAX_GUESTS],
+    guest_controls_dirty: bool,
     /// When a couch rider last joined mid-match to wait for the next one:
     /// player 1's part says so for a few seconds.
     couch_note: Option<Instant>,
@@ -583,6 +630,10 @@ impl GameApp {
             Some("--daily") => Some(Choice::DailyGorge),
             Some("--skirmish") => Some(Choice::Bots),
             Some("--ride") => Some(Choice::Ride),
+            Some("--ride-xl") => {
+                settings.map = ArenaId::CoopXl;
+                Some(Choice::Ride)
+            }
             Some("--host") => Some(Choice::Host),
             Some("--replay") => Some(Choice::OpenRecording),
             // My Signet's sign-in callback: open on the Account page.
@@ -642,6 +693,7 @@ impl GameApp {
             aim_assist: Default::default(),
             steering: Default::default(),
             wheel: 0.,
+            empty_wheel_until: 0.,
             gallery_recorded: None,
             gallery_heard: None,
             pad_connected: false,
@@ -679,6 +731,7 @@ impl GameApp {
             rumble: Default::default(),
             guests: Vec::new(),
             guest_sheets: Default::default(),
+            guest_controls_dirty: false,
             couch_note: None,
             lan_door: None,
             last_room: None,
@@ -1074,8 +1127,15 @@ impl GameApp {
         self.sync_cursor();
     }
     fn save(&mut self) {
-        self.profile_warning = match profile::save(&data_dir(), &self.settings) {
-            Ok(()) => String::new(),
+        self.save_at(&data_dir());
+    }
+
+    fn save_at(&mut self, dir: &Path) {
+        self.profile_warning = match profile::save(dir, &self.settings) {
+            Ok(()) => {
+                self.guest_controls_dirty = false;
+                String::new()
+            }
             Err(error) => format!("Couldn’t save your profile. {error}"),
         };
     }
@@ -1247,15 +1307,6 @@ impl GameApp {
                     setup.level = Level::ALL[usize::from(k).min(Level::ALL.len() - 1)];
                 } else {
                     setup.twist = RunTwist::ALL[usize::from(k).min(RunTwist::ALL.len() - 1)];
-                }
-                self.save();
-            }
-            Choice::SetSteering(k) | Choice::SetDrift(k) => {
-                use steering::{Drift, Scheme};
-                if matches!(opt, Choice::SetSteering(_)) {
-                    self.settings.steering = Scheme::ALL[usize::from(k).min(2)];
-                } else {
-                    self.settings.drift = Drift::ALL[usize::from(k).min(2)];
                 }
                 self.save();
             }
@@ -1809,20 +1860,6 @@ impl GameApp {
                     viewer.toggle()?;
                     self.accum = 0.;
                 }
-            }
-            Choice::SteeringScheme | Choice::DriftBack => {
-                use steering::{Drift, Scheme};
-                let next = |n: usize, i: usize| (i + 1) % n;
-                if opt == Choice::SteeringScheme {
-                    let at = Scheme::ALL
-                        .iter()
-                        .position(|s| *s == self.settings.steering);
-                    self.settings.steering = Scheme::ALL[next(3, at.unwrap_or(0))];
-                } else {
-                    let at = Drift::ALL.iter().position(|d| *d == self.settings.drift);
-                    self.settings.drift = Drift::ALL[next(3, at.unwrap_or(0))];
-                }
-                self.save();
             }
             Choice::CourseLevel | Choice::CourseTwist | Choice::CoursePair => {
                 use peck_session::gallery::{Level, Pair, RunTwist};
@@ -2533,6 +2570,8 @@ impl GameApp {
         self.finale.clear();
         self.grid_ticks = 0;
         self.camera_notice_until = 0.;
+        self.empty_wheel_until = 0.;
+        self.wheel = 0.;
         self.lan_shot = None;
         self.yaw = 0.;
         self.pitch = 0.;
@@ -2551,10 +2590,8 @@ impl GameApp {
         self.xp_shown = None;
         self.live_challenges.reset();
     }
-    /// While a match is ridden, preview the week's challenges each time the
-    /// kill log grows or the speed crosses a whole metre per second, and move
-    /// the challenge chips on by `dt`. A completion chip plays the UI's
-    /// confirm cue as it shows.
+    /// Preview challenges as the log, eligible frags or peak speed change.
+    /// Move the chips on by `dt` and play the confirm cue on completion.
     fn track_challenges(&mut self, dt: f32) {
         let riding_match = self.page == Page::Play
             && !matches!(self.link, Some(Link::Playback(_)) | None)
@@ -2578,14 +2615,10 @@ impl GameApp {
                 if v.finished.is_some() {
                     return None;
                 }
-                let own = v
-                    .latest
+                v.latest
                     .as_ref()
                     .filter(|s| !s.practice && s.gallery.is_none())?;
-                let scores: Vec<_> = v.scores.values().copied().collect();
-                let records = v.kills.records();
-                let summary =
-                    progression::MatchSummary::new(own.arena.map, own.id, &scores, records, peak)?;
+                let summary = progression::MatchSummary::from_view(v, peak, None)?;
                 let summary = match heat {
                     Some(credited) => {
                         let fresh = summary.frags.saturating_sub(credited);
@@ -2593,7 +2626,7 @@ impl GameApp {
                     }
                     None => summary,
                 };
-                Some((summary.live(), records.len()))
+                Some((summary.live(), v.kills.records().len()))
             });
             if let Some((summary, records)) = live {
                 self.live_challenges.observe(
@@ -2616,9 +2649,11 @@ impl GameApp {
     /// Pay a finished course run's XP and file it in the service record. The
     /// results show the card from now.
     fn award_course(&mut self, run: &progression::CourseSummary) {
-        let report = self.settings.progress.award_course(run, progression::now());
-        self.settings.career.record_course(run);
-        self.xp_report = Some(report);
+        self.xp_report = Some(settlement::course(
+            &mut self.settings,
+            run,
+            progression::now(),
+        ));
         self.xp_shown = Some(Instant::now());
     }
     fn aim(&self) -> Input {
@@ -2809,22 +2844,23 @@ impl GameApp {
         Ok(())
     }
 
+    fn free_guest_number(&self) -> Option<usize> {
+        (2..=MAX_GUESTS + 1).find(|&n| self.guests.iter().all(|g| g.number != n))
+    }
+
     /// A spare pad's Y (`pad`; `None` for a padless QA rider) in a couch
     /// game or on a page that starts one: the next free rider, 2 to 4,
     /// sits beside player 1. False when the screen is full.
     fn join_couch(&mut self, pad: Option<gilrs::GamepadId>) -> Result<bool> {
         let menu = !matches!(self.page, Page::Play | Page::Pause);
-        let free = (2..=1 + MAX_GUESTS as u64)
-            .find(|n| self.guests.iter().all(|g| g.local_id() != Some(*n)));
-        let Some(n) = free.filter(|_| self.guests.len() < MAX_GUESTS) else {
+        let Some(number) = self.free_guest_number() else {
             self.status = format!("Up to {} players can share this screen.", MAX_GUESTS + 1);
             return Ok(false);
         };
-        let number = self.guests.len() + 2;
         let guest = guest::Guest::join(
             &data_dir(),
             pad,
-            &guest::Door::Local(n),
+            &guest::Door::Local(number as u64),
             self.settings.livery,
             number,
         )?;
@@ -2832,6 +2868,7 @@ impl GameApp {
             gamepad.claim(id);
         }
         self.guests.push(guest);
+        self.guests.sort_by_key(|g| g.number);
         if menu {
             self.status = format!("Player {number} joined: they ride in your next match.");
         } else {
@@ -2939,7 +2976,9 @@ impl GameApp {
         let Some(gamepad) = &mut self.gamepad else {
             return Ok(());
         };
-        let mut pad = gamepad.poll(self.settings.controller_sticks);
+        let mut pad = gamepad.poll(self.settings.controller_sticks, |id| {
+            guest_sticks(&self.guests, &self.settings, id)
+        });
         let main_pad = gamepad.active();
         self.pad_connected = pad.connected;
         self.update_guest_pads(main_pad, &mut pad)?;
@@ -3097,8 +3136,8 @@ impl GameApp {
         Ok(())
     }
 
-    /// Extra local players: Y on a free pad in the LAN lobby joins, B on a
-    /// guest's pad there leaves, and guests' pads drive their riders.
+    /// Y on a spare pad reclaims a missing guest seat or joins where allowed.
+    /// B leaves in the lobby or couch pause menu.
     fn update_guest_pads(
         &mut self,
         main_pad: Option<gilrs::GamepadId>,
@@ -3116,11 +3155,29 @@ impl GameApp {
         let practice = self.mode == Choice::Practice;
         let mut join = Vec::new();
         let mut leave = Vec::new();
+        let mut sheet_closed = false;
+        let missing = |guest: &guest::Guest, others: &[gamepad::Other]| {
+            guest
+                .pad
+                .is_some_and(|id| others.iter().all(|other| other.id != id))
+        };
+        let recovering = self.guests.iter().any(|g| missing(g, &pad.others));
+        for guest in &mut self.guests {
+            if missing(guest, &pad.others)
+                || guest
+                    .pad
+                    .is_some_and(|id| pad.disconnected_guests.contains(&id))
+            {
+                guest.release_pad();
+            }
+        }
         let keyboard = self
             .display
             .as_ref()
             .is_some_and(|d| ui::pad_keyboard::is_open(&d.ctx));
         if lobby
+            && !recovering
+            && pad.disconnected_guests.is_empty()
             && !keyboard
             && let Some(id) = main_pad
             && pad.buttons.iter().any(|&(b, p)| b == Button::North && p)
@@ -3128,13 +3185,12 @@ impl GameApp {
             join.push(id);
             pad.buttons.clear();
         }
-        for sheet in self.guest_sheets.iter_mut().skip(self.guests.len()) {
-            *sheet = None;
-        }
         for other in &pad.others {
+            // The poll already discarded button changes before the disconnect.
+            // A returning guest can queue fresh changes through the neutral tick.
             let pressed = |button| other.buttons.iter().any(|&(b, p)| b == button && p);
-            let slot = self.guests.iter().position(|g| g.pad == Some(other.id));
-            match slot.map(|slot| (slot, &mut self.guests[slot])) {
+            let guest = self.guests.iter_mut().find(|g| g.pad == Some(other.id));
+            match guest.map(|g| (g.slot(), g)) {
                 // The guest's own controls sheet has their pad: Start opens it.
                 Some((slot, guest))
                     if self.guest_sheets[slot].is_some() || pressed(Button::Start) =>
@@ -3147,25 +3203,35 @@ impl GameApp {
                         ui::GuestSheet::open()
                     });
                     // The Start that opened it doesn't also close it.
-                    if !fresh && !sheet.pad(&other.buttons, other.drive, mine, &p1) {
-                        self.guest_sheets[slot] = None;
+                    if !fresh {
+                        let before = mine.clone();
+                        if !sheet.pad(&other.buttons, other.drive, mine, &p1) {
+                            self.guest_sheets[slot] = None;
+                            sheet_closed = true;
+                        }
+                        self.guest_controls_dirty |= *mine != before;
                     }
                 }
                 Some((slot, guest)) => {
                     if (lobby || menu || (couch && self.page == Page::Pause))
                         && pressed(Button::East)
                     {
-                        leave.push(other.id);
+                        leave.push(guest.number);
                     } else {
                         guest.read_pad(other, self.settings.guest_pad(slot), practice);
                     }
                 }
-                None if (lobby || couch) && pressed(Button::North) => join.push(other.id),
+                None if (recovering || lobby || couch) && pressed(Button::North) => {
+                    join.push(other.id);
+                }
                 None => {}
             }
         }
-        for id in leave {
-            self.drop_guest(Some(id));
+        if sheet_closed && self.guest_controls_dirty {
+            self.save();
+        }
+        for number in leave {
+            self.drop_guest(number);
         }
         // QA: PECK_QA_GUEST=1 adds one padless guest in the lobby, for headless checks.
         if lobby
@@ -3182,6 +3248,14 @@ impl GameApp {
             )?);
         }
         for id in join {
+            if let Some(guest) = self.guests.iter_mut().find(|g| missing(g, &pad.others)) {
+                let old = guest.pad.replace(id).expect("missing guest pad");
+                if let Some(gamepad) = &mut self.gamepad {
+                    gamepad.claim(id);
+                    gamepad.release(old);
+                }
+                continue;
+            }
             if couch {
                 // Riders 2 to 4, beside player 1 in the game on this machine.
                 if !self.join_couch(Some(id))? {
@@ -3189,14 +3263,13 @@ impl GameApp {
                 }
                 continue;
             }
-            let Some(door) = self.lan_door.clone() else {
+            let Some(door) = self.lan_door.clone().filter(|_| lobby) else {
                 break;
             };
-            if self.guests.len() >= MAX_GUESTS {
+            let Some(number) = self.free_guest_number() else {
                 self.status = format!("Up to {} players can share this screen.", MAX_GUESTS + 1);
                 break;
-            }
-            let number = self.guests.len() + 2;
+            };
             let guest =
                 guest::Guest::join(&data_dir(), Some(id), &door, self.settings.livery, number)?;
             if let Some(gamepad) = &mut self.gamepad {
@@ -3208,21 +3281,24 @@ impl GameApp {
                 self.settings.controller_active = false;
             }
             self.guests.push(guest);
+            self.guests.sort_by_key(|g| g.number);
             self.status = format!("Player {number} joined.");
         }
         Ok(())
     }
 
-    fn drop_guest(&mut self, id: Option<gilrs::GamepadId>) {
-        if let Some(Link::Local(o)) = &mut self.link {
-            for g in self.guests.iter().filter(|g| g.pad == id) {
-                if let Some(rider) = g.local_id() {
-                    o.leave(rider);
-                }
-            }
+    fn drop_guest(&mut self, number: usize) {
+        let Some(index) = self.guests.iter().position(|g| g.number == number) else {
+            return;
+        };
+        let guest = self.guests.remove(index);
+        if self.guest_sheets[guest.slot()].take().is_some() && self.guest_controls_dirty {
+            self.save();
         }
-        self.guests.retain(|g| g.pad != id);
-        if let (Some(gamepad), Some(id)) = (&mut self.gamepad, id) {
+        if let (Some(Link::Local(o)), Some(rider)) = (&mut self.link, guest.local_id()) {
+            o.leave(rider);
+        }
+        if let (Some(gamepad), Some(id)) = (&mut self.gamepad, guest.pad) {
             gamepad.release(id);
         }
     }
@@ -3252,8 +3328,8 @@ impl GameApp {
     }
     fn tick_input(&mut self) -> Input {
         if !self.riding_input() {
-            self.held_forward = false;
-            return self.aim();
+            self.wheel = 0.;
+            return self.steered_input(self.aim(), 0);
         }
         if let Some(own) = self.view().and_then(|v| v.latest.as_ref()).map(|s| s.own) {
             // A death, an unseat or a course retry lets go of toggles and Cruise.
@@ -3261,14 +3337,63 @@ impl GameApp {
             self.controls.observe(own.spawn_tick, down);
             self.pad_controls.observe(own.spawn_tick, down);
         }
-        let actions = self.controls.next_tick() | self.pad_controls.next_tick();
+        let mut keyboard = self.controls.next_tick();
+        let mounted_gadgets = self.view().is_some_and(|v| {
+            v.latest.as_ref().is_some_and(|frame| {
+                let rider = v.predicted.unwrap_or(frame.own);
+                pickups::weapon_crate_rules(frame)
+                    && rider.hp > 0
+                    && rider.dead == 0
+                    && rider.kit.foot_ticks == 0
+            })
+        });
+        if mounted_gadgets {
+            // The keyboard's mount backup yields to the gadget binding in the saddle.
+            // Sample the pad separately so its Use button keeps both jobs.
+            keyboard &= !(1 << controls::USE_ACTION);
+            if keyboard & (1 << controls::GADGET) != 0 {
+                keyboard |= 1 << controls::USE_ACTION;
+            }
+        }
+        let actions = keyboard | self.pad_controls.next_tick();
         let latches = self.settings.accessibility.latches();
         let drive = self.pad_controls.cruise_stick(self.pad_drive, latches);
         // The cake carrier fires only the starter: predict what the authority allows.
         let carrying = matches!(&self.link, Some(Link::Local(o))
             if o.runner.game.cake_carrier().is_some()
                 && o.runner.game.cake_carrier() == o.view.latest.as_ref().map(|s| s.id));
-        let input = controls::ride_input(actions, drive, carrying, self.aim());
+        let mut input = controls::ride_input(actions, drive, carrying, self.aim());
+        let steps = self.wheel.trunc() as i32;
+        self.wheel -= steps as f32;
+        if steps != 0
+            && !carrying
+            && input.equipment_slot() == 0
+            && input.buttons & peck_session::CYCLE == 0
+            && let Some(r) = self
+                .view()
+                .and_then(|v| v.predicted.or_else(|| v.latest.as_ref().map(|s| s.own)))
+            && r.hp > 0
+        {
+            if let Some(slot) = wheel_slot(r.kit, steps) {
+                input.slot |= slot;
+                self.empty_wheel_until = 0.;
+            } else {
+                self.empty_wheel_until = self.animation_clock + 2.;
+            }
+        }
+        self.steered_input(input, actions)
+    }
+    fn steered_input(&mut self, input: Input, actions: u32) -> Input {
+        let own = breakaway_rider(self.view());
+        let pressed = |action: usize| actions & (1 << action) != 0;
+        let input = self.steering.tick(
+            own.as_ref(),
+            pressed(steering::LOOK_AROUND),
+            pressed(steering::RECENTRE),
+            &mut self.yaw,
+            &mut self.pitch,
+            input,
+        );
         self.held_forward = input.forward > 0;
         input
     }
@@ -3511,7 +3636,13 @@ impl GameApp {
             let known = keeps::load(&data_dir())
                 .iter()
                 .any(|k| k.keys() == Some((host_key, secret)));
-            match keeps::record_join(&data_dir(), &host_key, &secret, keep.as_deref(), account::unix_now()) {
+            match keeps::record_join(
+                &data_dir(),
+                &host_key,
+                &secret,
+                keep.as_deref(),
+                account::unix_now(),
+            ) {
                 Ok(_) => {
                     crate::diag!(
                         "keeps: saved {} from its pass back",
@@ -3547,7 +3678,11 @@ impl GameApp {
         let own: Vec<u64> = client
             .iter()
             .filter_map(|c| c.id)
-            .chain(self.guests.iter().filter_map(|g| g.client().and_then(|c| c.id)))
+            .chain(
+                self.guests
+                    .iter()
+                    .filter_map(|g| g.client().and_then(|c| c.id)),
+            )
             .collect();
         let now = account::unix_now();
         for (&id, persona) in &h.personas {
@@ -3558,11 +3693,12 @@ impl GameApp {
                 Some(c) => (Some(c.info.persona.to_hex()), account::clean(&c.name)),
                 None => (None, String::new()),
             };
-            match self
-                .social
-                .passes
-                .give_back(who.as_deref(), &keeps::hex(&persona.pubkey), &name, now)
-            {
+            match self.social.passes.give_back(
+                who.as_deref(),
+                &keeps::hex(&persona.pubkey),
+                &name,
+                now,
+            ) {
                 Ok(Some(secret)) => h.send_keep_pass(id, secret),
                 Ok(None) => {}
                 Err(e) => crate::diag!("passes: no pass back for rider {id}: {e}"),
@@ -3925,6 +4061,53 @@ impl GameApp {
         }
         self.noted_recording = Some(path);
     }
+    fn finish_match_result(&mut self, summary: &progression::MatchSummary) {
+        if let (Some(card), Some(view)) =
+            (self.link.as_ref().and_then(Link::start_card), self.view())
+        {
+            let result =
+                replay_files::ReplayResult::from_standings(summary, view.scores.values().copied());
+            save_result(Some(card), result);
+        }
+        if self.mode != Choice::Practice {
+            let settled = settlement::finish(
+                &mut self.settings,
+                summary,
+                self.standard_ride && self.mode == Choice::Bots,
+                progression::now(),
+            );
+            self.next_ride = settled.next_ride;
+            self.xp_report = Some(settled.report);
+        }
+        self.save();
+    }
+    fn finish_lan_match(&mut self) {
+        let Some(Link::Lan {
+            client: Some(client),
+            ..
+        }) = &self.link
+        else {
+            return;
+        };
+        // The report lasts until the next match. A rider can be in a pause
+        // submenu when the room finishes, and the next lobby clears the view.
+        if self.xp_report.is_none()
+            && client.view.finished.is_some()
+            && let Some(summary) = progression::MatchSummary::from_view(
+                &client.view,
+                self.match_peak
+                    .max(client.view.latest.as_ref().map_or(0., |s| s.own.speed())),
+                None,
+            )
+        {
+            self.finish_match_result(&summary);
+            if let Some(sound) = &self.sound {
+                sound.call(2, self.settings.race_calls_volume());
+                sound.result_sting(summary.won, self.settings.music_volume());
+            }
+            self.begin_finale();
+        }
+    }
     fn advance(&mut self, dt: f32) -> Result<()> {
         // Split-screen players belong to a LAN room or a couch game on this
         // machine (and the menus that start one): leaving it lets them go.
@@ -3933,14 +4116,14 @@ impl GameApp {
             self.lan_door = None;
         }
         let couch = self.couch_keeps();
-        let pads: Vec<_> = self
+        let leaving: Vec<_> = self
             .guests
             .iter()
             .filter(|g| if g.local_id().is_some() { !couch } else { !lan })
-            .map(|g| g.pad)
+            .map(|g| g.number)
             .collect();
-        for id in pads {
-            self.drop_guest(id);
+        for number in leaving {
+            self.drop_guest(number);
         }
         if let Some(scan) = &self.replay_scan {
             use std::sync::mpsc::TryRecvError;
@@ -3997,6 +4180,7 @@ impl GameApp {
         let mut back_to_lobby = false;
         let mut match_ended = false;
         let mut seat_news = Vec::new();
+        let mut lost_guests = Vec::new();
         if let Some(Link::Lan { host, client }) = &mut self.link {
             if let Some(h) = host {
                 h.poll()?;
@@ -4026,18 +4210,10 @@ impl GameApp {
                     }
                 }
             }
-            let mut lost = Vec::new();
             for g in &mut self.guests {
                 if let Err(error) = g.poll(dt) {
-                    lost.push((g.pad, error));
+                    lost_guests.push((g.number, error));
                 }
-            }
-            for (id, error) in lost {
-                self.guests.retain(|g| g.pad != id);
-                if let (Some(gamepad), Some(id)) = (&mut self.gamepad, id) {
-                    gamepad.release(id);
-                }
-                self.status = format!("A split-screen player lost the room: {error}");
             }
             let mut pass_try_failed = false;
             if let Some(c) = client {
@@ -4079,7 +4255,9 @@ impl GameApp {
                     }
                 }
                 match_ended = host.is_some() && !was_finished && c.view.finished.is_some();
-                back_to_lobby = was_finished && c.view.finished.is_none() && c.lobby.is_some();
+                // The first frame of the next match may arrive in the same poll
+                // as its lobby and clear the lobby again.
+                back_to_lobby = was_finished && c.view.finished.is_none();
                 let countdown = c.lobby.as_ref().and_then(|lobby| lobby.countdown);
                 if countdown != old_countdown
                     && let Some(sound) = &self.sound
@@ -4100,7 +4278,8 @@ impl GameApp {
                 };
                 // Back from a reconnect into the room's lobby: the match
                 // ended and the room opened again meanwhile.
-                back_to_lobby |= self.page == Page::Play
+                back_to_lobby |= (self.page == Page::Play
+                    || (self.aligned && split_page(self.page)))
                     && c.reconnecting().is_none()
                     && c.view.latest.is_none()
                     && c.lobby.is_some();
@@ -4117,6 +4296,11 @@ impl GameApp {
                 *client = None;
             }
         }
+        for (number, error) in lost_guests {
+            self.drop_guest(number);
+            self.status = format!("Player {number} lost the room: {error}");
+        }
+        self.finish_lan_match();
         if back_to_lobby {
             self.reset();
             self.played_recorded = false;
@@ -4222,24 +4406,6 @@ impl GameApp {
                 continue;
             }
             let i = self.tick_input();
-            let own = breakaway_rider(self.view()).filter(|_| riding);
-            if self.pad_look != glam::Vec2::ZERO {
-                self.steering.looked();
-            }
-            let held = |a| self.controls.held(a) || self.pad_controls.held(a);
-            let (look, recentre) = (held(steering::LOOK_AROUND), held(steering::RECENTRE));
-            let (mut yaw, mut pitch) = (self.yaw, self.pitch);
-            let i = self.steering.tick(
-                self.settings.steering,
-                self.settings.drift,
-                own.as_ref(),
-                look,
-                recentre,
-                &mut yaw,
-                &mut pitch,
-                i,
-            );
-            (self.yaw, self.pitch) = (yaw, pitch);
             let couch_live = self.couch_live();
             match &mut self.link {
                 Some(Link::Playback(play)) if !seeking => play.advance()?,
@@ -4278,7 +4444,7 @@ impl GameApp {
                     };
                     // Couch riders' inputs go into the same step.
                     let qa = std::env::var_os("PECK_QA_GALLERY").is_some();
-                    for (slot, g) in self.guests.iter_mut().enumerate() {
+                    for g in &mut self.guests {
                         let Some(rider) = g.local_id() else {
                             continue;
                         };
@@ -4301,7 +4467,7 @@ impl GameApp {
                             );
                             g.send(input);
                         } else {
-                            g.tick(self.settings.guest_pad(slot), true, DT);
+                            g.tick(self.settings.guest_pad(g.slot()), true, DT);
                         }
                         for bytes in g.take_outbox() {
                             o.queue(rider, bytes);
@@ -4363,36 +4529,27 @@ impl GameApp {
                         if o.runner.game.tick_no >= def.heat_ticks()
                             || o.view.latest.as_ref().is_some_and(|s| s.outcome.is_some())
                         {
-                            let finish = cup::Finish::from_game(&o.runner.game, 1, self.cup_peak)
-                                .ok_or("Cup rider missing")?;
-                            let won = finish.standing.is_some_and(cup::Standing::won);
                             o.runner.flush()?;
-                            self.settings.record_match(won, u32::from(finish.frags));
-                            let map = o.view.latest.as_ref().ok_or("Cup frame missing")?.arena.map;
-                            let before = self.settings.rewards_earned();
-                            let fresh = self.settings.cup_mut(id).finish(def, map, finish);
-                            self.cup_rewards = self.settings.rewards_earned() & !before;
-                            let cup = self.settings.cup_at(id);
-                            let silver = cup.total() >= def.tier_pace(1, cup.stage());
-                            let scores: Vec<_> = o.runner.game.scores().collect();
-                            if let Some(summary) = progression::MatchSummary::new(
-                                map,
-                                1,
-                                &scores,
+                            let heat = settlement::heat(
+                                &mut self.settings,
+                                &o.runner.game,
                                 o.view.kills.records(),
-                                self.match_peak.max(self.cup_peak),
-                            ) {
-                                let summary = summary.heat(silver, u32::from(fresh));
-                                let card =
-                                    o.runner.recording_error().is_none().then(|| {
-                                        (o.runner.path.clone(), local_card(&o.runner.game))
-                                    });
-                                save_result(card, &summary);
-                                self.xp_report = Some(
-                                    self.settings.progress.award(&summary, progression::now()),
-                                );
-                                self.settings.career.record(&summary);
-                            }
+                                self.cup_peak,
+                                self.match_peak,
+                                progression::now(),
+                            )
+                            .ok_or("Cup rider missing")?;
+                            self.cup_rewards = heat.rewards;
+                            let card = o
+                                .runner
+                                .recording_error()
+                                .is_none()
+                                .then(|| (o.runner.path.clone(), local_card(&o.runner.game)));
+                            save_result(
+                                card,
+                                replay_files::ReplayResult::from_summary(&heat.summary),
+                            );
+                            self.xp_report = Some(heat.report);
                             self.save();
                             if let Some(sound) = &self.sound {
                                 sound.call(2, self.settings.race_calls_volume());
@@ -4413,8 +4570,8 @@ impl GameApp {
                     // Player 1's pause menu, the pages behind it or a lost window
                     // focus don't stop the others.
                     let guests_riding = couch_live;
-                    for (slot, g) in self.guests.iter_mut().enumerate() {
-                        g.tick(self.settings.guest_pad(slot), guests_riding, DT);
+                    for g in &mut self.guests {
+                        g.tick(self.settings.guest_pad(g.slot()), guests_riding, DT);
                     }
                     if let Some(weapon) = client.view.take_fired_weapon()
                         && riding
@@ -4448,35 +4605,6 @@ impl GameApp {
         if let Some(s) = self.view().and_then(|v| v.latest.as_ref()) {
             let gate = s.trial.gate;
             let tick = s.tick;
-            // In King of the Cake: this rider's place by held ticks, and a tie.
-            let cake_place = match &self.link {
-                Some(Link::Local(o)) => o.runner.game.cake_view().map(|cake| {
-                    let own = cake.held_by(s.id);
-                    let place = 1 + cake.held.iter().filter(|(_, t)| *t > own).count();
-                    let tied = cake.held.iter().filter(|(_, t)| *t == own).count() > 1;
-                    (place.min(255) as u8, tied)
-                }),
-                _ => None,
-            };
-            let done = self.view().and_then(|v| {
-                v.finished?;
-                let own = v.scores.get(&s.id)?;
-                let score = own.frags;
-                // In Team Frag the match is won by the side, not the rider.
-                let won = if let Some(team) = own.team() {
-                    let (mint, copper) = peck_session::team_totals(v.scores.values().copied());
-                    match team {
-                        peck_session::Team::Mint => mint > copper,
-                        peck_session::Team::Copper => copper > mint,
-                    }
-                } else if cake_place.is_some() {
-                    // King of the Cake is won on cake points, not frags.
-                    cake_place == Some((1, false))
-                } else {
-                    cup::Standing::in_field(s.id, score, v.scores.values().copied()).won()
-                };
-                Some((won, score.max(0) as u32))
-            });
             let lap = s.trial.best;
             let splits = s.trial.splits;
             let speed = s.own.speed();
@@ -4512,8 +4640,8 @@ impl GameApp {
                 }
                 self.set_page(Page::Lap);
             }
-            if let Some((win, frags)) = done
-                && self.mode != Choice::BasicTraining
+            if matches!(self.link, Some(Link::Local(_)))
+                && !matches!(self.mode, Choice::BasicTraining | Choice::Heat)
                 && matches!(
                     self.page,
                     Page::Play
@@ -4523,6 +4651,14 @@ impl GameApp {
                         | Page::Accessibility
                         | Page::Controls
                 )
+                && let Some(summary) = self.view().and_then(|v| {
+                    v.finished?;
+                    let cake = match &self.link {
+                        Some(Link::Local(o)) => o.runner.game.cake_view(),
+                        _ => None,
+                    };
+                    progression::MatchSummary::from_view(v, self.match_peak, cake.as_ref())
+                })
             {
                 if let Some(runner) = self.link.as_mut().and_then(Link::recorder) {
                     runner.flush()?;
@@ -4537,63 +4673,12 @@ impl GameApp {
                     self.award_course(&run);
                     self.save();
                 } else {
-                    // A Ride from Home moves the ramp, and the results say
-                    // where it goes. Before the match is counted: a first
-                    // Ride on the newcomer's rung stays on it.
-                    let ramp = self.standard_ride && self.mode == Choice::Bots;
-                    if ramp
-                        && let Some(standing) = self.view().and_then(|v| {
-                            let own = v.latest.as_ref()?;
-                            let score = v.scores.get(&own.id)?.frags;
-                            Some(cup::Standing::in_field(
-                                own.id,
-                                score,
-                                v.scores.values().copied(),
-                            ))
-                        })
-                    {
-                        let moved = self.settings.record_ride(standing.place, standing.field);
-                        self.next_ride = Some(self.settings.next_ride_line(moved));
-                    }
-                    self.settings.record_match(win, frags);
-                    let summary = self.view().and_then(|v| {
-                        let own = v.latest.as_ref()?;
-                        let scores: Vec<_> = v.scores.values().copied().collect();
-                        progression::MatchSummary::new(
-                            own.arena.map,
-                            own.id,
-                            &scores,
-                            v.kills.records(),
-                            self.match_peak,
-                        )
-                        .map(|mut summary| {
-                            if let Some((place, tied)) = cake_place {
-                                summary.place = place;
-                                summary.tied = tied;
-                                summary.won = win;
-                                summary.mode = progression::PlayMode::Cake;
-                            } else if !summary.team_match && !own.twists.standard() {
-                                summary.mode = progression::PlayMode::HouseRules;
-                            }
-                            summary
-                        })
-                    });
-                    if let Some(summary) = &summary {
-                        save_result(self.link.as_ref().and_then(Link::start_card), summary);
-                    }
-                    if self.mode != Choice::Practice
-                        && let Some(summary) = summary
-                    {
-                        self.xp_report =
-                            Some(self.settings.progress.award(&summary, progression::now()));
-                        self.settings.career.record(&summary);
-                    }
-                    self.save();
+                    self.finish_match_result(&summary);
                 }
                 if let Some(sound) = &self.sound {
                     sound.call(2, self.settings.race_calls_volume());
                     if self.mode != Choice::TargetPractice {
-                        sound.result_sting(win, self.settings.music_volume());
+                        sound.result_sting(summary.won, self.settings.music_volume());
                     }
                 }
                 if self.mode == Choice::TargetPractice {
@@ -4613,10 +4698,15 @@ impl GameApp {
         if let Some(display) = &mut self.display {
             display.apply_display_mode(self.settings.fullscreen, self.settings.monitor.as_deref());
             display.apply_window_size(self.settings.output);
-            if let Err(e) = display.load_scene(
-                self.settings.texture,
-                crate::scene::anisotropy(&self.settings),
-            ) {
+            let quality = ui::Quality::read(&self.settings);
+            if display.split_active
+                && let Some(preset) = self.settings.split_preset
+            {
+                preset.apply(&mut self.settings);
+            }
+            let material = (self.settings.texture, scene::anisotropy(&self.settings));
+            quality.restore(&mut self.settings);
+            if let Err(e) = display.load_scene(material.0, material.1) {
                 self.pending_scene = None;
                 self.pending_recording = None;
                 self.status = format!("Couldn’t prepare the arena. {e}");
@@ -4642,9 +4732,10 @@ impl GameApp {
         }
         // QA: PECK_QA_GUEST_SHEET=1 keeps player 2's controls sheet open.
         if std::env::var_os("PECK_QA_GUEST_SHEET").is_some()
-            && !self.guests.is_empty()
             && self.guest_sheets[0].is_none()
+            && let Some(guest) = self.guests.iter_mut().find(|g| g.number == 2)
         {
+            guest.release_pad();
             self.guest_sheets[0] = Some(ui::GuestSheet::open());
         }
         let notice_age = self.notify();
@@ -4732,19 +4823,18 @@ impl GameApp {
                 frame.others.retain(|r| r.id < POOL_FIRST);
             }
         }
-        // Keep each finished Gallery run with the steering it was ridden on.
+        // Keep each finished Gallery run once.
         if let Some(g) = frame.as_ref().and_then(|f| f.gallery.as_ref())
             && let Some(finished) = g.finished
             && self.gallery_recorded != Some((g.runs, finished))
         {
             self.gallery_recorded = Some((g.runs, finished));
-            let run = gallery_runs::Run::from_view(
-                g,
-                self.settings.steering,
-                self.settings.drift,
-                self.settings.controller_active,
-            );
-            gallery_runs::record(&mut self.settings.gallery_runs, run, &data_dir());
+            let run = gallery_runs::Run::from_view(g, self.settings.controller_active);
+            if let Err(error) =
+                gallery_runs::record(&mut self.settings.gallery_runs, run, &data_dir())
+            {
+                self.status = format!("Couldn’t export this Gallery run. {error}");
+            }
             // Keep the best medal at this course and level.
             if let Some(medal) = g.medal() {
                 let best = self
@@ -5096,8 +5186,10 @@ impl GameApp {
         // A couch rider who joined an arena match under way has none till the
         // next: player 1 keeps the window, with a chip saying who waits.
         let waiting = couch_waiting_in(&self.link, self.mode, &self.guests);
-        let seated: Vec<bool> = (2..2 + self.guests.len())
-            .map(|n| !waiting.contains(&n))
+        let seated: Vec<_> = self
+            .guests
+            .iter()
+            .map(|g| !waiting.contains(&g.number))
             .collect();
         let guest_frames: Vec<Option<Snapshot>> = self
             .guests
@@ -5128,6 +5220,13 @@ impl GameApp {
         } else {
             vec![ui::FULL_PART]
         };
+        d.split_active = split;
+        let solo = ui::Quality::read(&self.settings);
+        if split && let Some(preset) = self.settings.split_preset {
+            preset.apply(&mut self.settings);
+            // Use the selected scale even when solo uses dynamic resolution.
+            self.settings.dynamic = false;
+        }
         d.viewport = parts[0];
         if draw_world && let Some(shot) = &staged {
             d.prepare(
@@ -5233,6 +5332,7 @@ impl GameApp {
             }
             d.viewport = [0., 0., 1., 1.];
         }
+        solo.restore(&mut self.settings);
         // Each guest's pad rumbles for its own rider.
         let guests_live = couch_live;
         for (g, f) in self.guests.iter_mut().zip(&guest_frames) {
@@ -5240,7 +5340,7 @@ impl GameApp {
                 && let Some(pad) = &mut self.gamepad
                 && let Some(id) = g.pad
             {
-                pad.rumble_on(id, pulse, self.settings.controller_sticks.rumble);
+                pad.rumble_on(id, pulse, self.settings.guest_pad(g.slot()).sticks.rumble);
             }
         }
         if let (Some(sound), None) = (&mut self.sound, &d.scene) {
@@ -5329,16 +5429,20 @@ impl GameApp {
                 .zip(guest_frames)
                 .enumerate()
                 .filter(|(i, _)| seated[*i])
-                .map(|(i, (g, frame))| ui::GuestHud {
-                    number: i + 2,
+                .map(|(_, (g, frame))| ui::GuestHud {
+                    number: g.number,
                     wall_wedged: g.wall_wedged(
                         frame.as_ref().filter(|_| page == Page::Play),
                         grid_ticks == 0,
                     ),
                     frame,
-                    use_key: settings.guest_pad(i).bindings.label(6).unwrap_or("Use"),
+                    use_key: settings
+                        .guest_pad(g.slot())
+                        .bindings
+                        .label(6)
+                        .unwrap_or("Use"),
                     peck_verb: {
-                        let mine = settings.guest_pad(i);
+                        let mine = settings.guest_pad(g.slot());
                         let key = mine.bindings.label(controls::PECK).unwrap_or("Peck");
                         match mine.latches().press(controls::PECK) {
                             controls::Press::Toggle => format!("Tap {key} (toggle)"),
@@ -5445,6 +5549,11 @@ impl GameApp {
             _ => 0.,
         };
         let mut choice = None;
+        let guest_sheets_before: [bool; MAX_GUESTS] =
+            std::array::from_fn(|slot| self.guest_sheets[slot].is_some());
+        let guest_controls_before = guest_sheets_before
+            .contains(&true)
+            .then(|| self.settings.guest_controls.clone());
         let output = d.ctx.run_ui(raw, |u| {
             choice = ui::paint_in(
                 u,
@@ -5476,6 +5585,7 @@ impl GameApp {
                     captions: self.captions.active(),
                     first_person: d.scene.as_ref().is_none_or(|scene| scene.first_person),
                     camera_notice_left: self.camera_notice_until - self.animation_clock,
+                    empty_wheel: self.empty_wheel_until > self.animation_clock,
                     aim: aim.direction(),
                     frame: frame.as_ref(),
                     companion,
@@ -5577,10 +5687,17 @@ impl GameApp {
             // A guest's controls sheet, in their part (in the lobby, or
             // waiting for the next match, the part they will ride in).
             if self.guest_sheets.iter().any(Option::is_some) {
-                let sheet_parts = ui::sheet_parts(self.guests.len(), &waiting);
+                let sheet_parts = guest_sheet_parts(&self.guests, &seated);
                 ui::paint_guest_sheets(u, &sheet_parts, &mut self.guest_sheets, &mut self.settings);
             }
         });
+        if let Some(before) = guest_controls_before {
+            self.guest_controls_dirty |= self.settings.guest_controls != before;
+        }
+        let guest_sheet_closed = guest_sheets_before
+            .into_iter()
+            .zip(&self.guest_sheets)
+            .any(|(was_open, sheet)| was_open && sheet.is_none());
         // The pad keyboard's Paste: the clipboard goes into the field next frame.
         if ui::pad_keyboard::take_paste(&d.ctx) {
             if let Some(text) = d.state.clipboard_text() {
@@ -5652,14 +5769,19 @@ impl GameApp {
                 }
             }
         }
-        if let Some(saving) = &self.clip_saving
-            && let Ok(saved) = saving.try_recv()
-        {
-            self.clip_saving = None;
-            self.status = match saved {
-                Ok(path) => format!("Clip saved to {}", path.display()),
-                Err(error) => format!("Couldn’t save the clip. {error}"),
+        if let Some(saving) = &self.clip_saving {
+            let status = match saving.try_recv() {
+                Ok(Ok(path)) => Some(format!("Clip saved to {}", path.display())),
+                Ok(Err(error)) => Some(format!("Couldn’t save the clip. {error}")),
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    Some("Couldn’t save the clip. The export stopped early.".into())
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => None,
             };
+            if let Some(status) = status {
+                self.clip_saving = None;
+                self.status = status;
+            }
         }
         if self.clip_saving.is_some()
             || matches!(&self.link, Some(Link::Playback(v)) if v.export.is_some())
@@ -5679,6 +5801,9 @@ impl GameApp {
             self.exit = true;
         }
         self.finale.apply_queued_skip();
+        if guest_sheet_closed && self.guest_controls_dirty {
+            self.save();
+        }
         if let Some(opt) = choice
             && let Err(e) = self.choose(opt)
         {
@@ -5919,28 +6044,13 @@ impl ApplicationHandler<AccessibilityEvent> for GameApp {
                 self.change_focus(focused, Instant::now());
             }
             WindowEvent::MouseWheel { delta, .. } if self.riding_input() => {
-                // Each notch of the wheel, either way, cycles the weapon.
+                // Up advances through usable slots. Down goes back.
                 self.wheel += match delta {
                     winit::event::MouseScrollDelta::LineDelta(_, y) => y,
                     winit::event::MouseScrollDelta::PixelDelta(p) => p.y as f32 / 40.,
                 };
-                if self.wheel.abs() >= 1. {
-                    let back = self.wheel < 0.;
-                    self.wheel = 0.;
-                    // Up cycles forward, whatever key that is bound to; down
-                    // picks the previous loaded weapon by its slot key.
-                    let own = self
-                        .view()
-                        .and_then(|v| v.predicted.or(v.latest.as_ref().map(|s| s.own)));
-                    let action = match own {
-                        Some(r) if back => previous_weapon(&r.kit).map(|s| 12 + usize::from(s)),
-                        _ => Some(8),
-                    };
-                    if let Some(a) = action.filter(|a| !self.controls.held(*a)) {
-                        self.controls.set(a, true);
-                        self.controls.set(a, false);
-                    }
-                }
+                // Resolve all complete notches against one loadout next tick.
+                self.wheel = self.wheel.clamp(-32., 32.);
             }
             WindowEvent::MouseInput { button, state, .. } if self.riding_input() => {
                 if let Some(binding) = mouse_binding(button) {
@@ -6095,15 +6205,7 @@ impl ApplicationHandler<AccessibilityEvent> for GameApp {
             if x.abs() + y.abs() > 0.2 {
                 self.settings.controller_active = false;
             }
-            self.steering.looked();
-            self.yaw = (self.yaw + x as f32 * 0.0023 * self.settings.sensitivity)
-                .rem_euclid(std::f32::consts::TAU);
-            self.pitch = (self.pitch
-                - y as f32
-                    * 0.0023
-                    * self.settings.sensitivity
-                    * if self.settings.invert_y { -1. } else { 1. })
-            .clamp(-1.48, 1.48);
+            (self.yaw, self.pitch) = mouse_look(&self.settings, self.yaw, self.pitch, x, y);
         }
     }
     fn about_to_wait(&mut self, ev: &ActiveEventLoop) {
@@ -6164,7 +6266,7 @@ impl ApplicationHandler<AccessibilityEvent> for GameApp {
         }
     }
     fn exiting(&mut self, _: &ActiveEventLoop) {
-        self.save_unsaved();
+        self.save_unsaved(&data_dir());
         if let Some(runner) = self.link.as_mut().and_then(Link::recorder)
             && let Err(error) = runner.flush()
         {
@@ -6174,13 +6276,19 @@ impl ApplicationHandler<AccessibilityEvent> for GameApp {
     }
 }
 impl GameApp {
-    /// The settings pages save on leaving them: save what they changed.
-    fn save_unsaved(&mut self) {
-        if matches!(
-            self.page,
-            Page::Settings | Page::Advanced | Page::Accessibility | Page::Controls | Page::Garage
-        ) {
-            self.save();
+    /// Save pending guest edits and changes made on pages that save on leaving.
+    fn save_unsaved(&mut self, dir: &Path) {
+        if self.guest_controls_dirty
+            || matches!(
+                self.page,
+                Page::Settings
+                    | Page::Advanced
+                    | Page::Accessibility
+                    | Page::Controls
+                    | Page::Garage
+            )
+        {
+            self.save_at(dir);
             if !self.profile_warning.is_empty() {
                 crate::diag!("{}", self.profile_warning);
             }
@@ -6223,11 +6331,15 @@ fn help_text() -> String {
         ),
         (
             "--ride",
-            "Ride the standard match against bots, as Ride on Home",
+            "Start a standard Ride with automatic bot difficulty",
+        ),
+        (
+            "--ride-xl",
+            "Start a Ride on The Coop XL with automatic difficulty",
         ),
         (
             "--skirmish",
-            "Start a bot match on your saved Arena skirmish setup",
+            "Use the bot count and skill you set in Arena skirmish",
         ),
         ("--practice", "Ride the Movement course"),
         ("--target-practice", "Ride the Firing range"),
@@ -6254,7 +6366,8 @@ fn help_text() -> String {
             "--benchmark [SECONDS]",
             "Time a bot match without a window (1-600 s, default 600)",
         ),
-        ("  --arena NAME", "  coop, red-gorge or thornwatch"),
+        ("  --rules PROFILE", "  standard (default) or classic"),
+        ("  --arena NAME", "  coop, red-gorge, thornwatch or coop-xl"),
         ("  --bots N", "  1-16 bots (default 8)"),
         ("  --1080p", "  Render at 1920x1080 instead of 1280x720"),
         ("  --scale PERCENT", "  Render scale, 40-100"),
@@ -6355,6 +6468,7 @@ fn launch() -> Result<()> {
                 .clamp(1, 600);
         }
         let mut bots = 8;
+        let mut profile = benchmark::RulesProfile::default();
         let mut map = ArenaId::default();
         let mut output = (1280, 720);
         let mut scale = None;
@@ -6364,6 +6478,12 @@ fn launch() -> Result<()> {
         let mut software = false;
         while let Some(option) = options.next() {
             match option.as_str() {
+                "--rules" => {
+                    profile = options
+                        .next()
+                        .and_then(|name| benchmark::RulesProfile::parse(name))
+                        .ok_or_else(|| usage("Choose standard or classic for --rules."))?;
+                }
                 "--arena" => {
                     let name = options.next().ok_or_else(|| usage("Missing arena name."))?;
                     map = name.parse().map_err(|e| usage(format!("{e}")))?;
@@ -6407,6 +6527,7 @@ fn launch() -> Result<()> {
         return benchmark::run(
             seconds,
             rules,
+            profile,
             output,
             scale,
             high_shadows,
@@ -6439,7 +6560,7 @@ fn launch() -> Result<()> {
         }
         Some(
             "--practice" | "--target-practice" | "--gallery" | "--gorge" | "--narrows" | "--daily"
-            | "--skirmish" | "--ride" | "--host" | "--join",
+            | "--skirmish" | "--ride" | "--ride-xl" | "--host" | "--join",
         ) if args.len() == 2 => {}
         Some("--join") => {
             let typed = args[2..].join(" ");
@@ -6593,7 +6714,7 @@ fn run_desktop() -> Result<()> {
         let run = match run {
             Ok(run) => run,
             Err(panic) => {
-                app.save_unsaved();
+                app.save_unsaved(&data_dir());
                 std::panic::resume_unwind(panic);
             }
         };
@@ -6619,10 +6740,49 @@ fn show_startup_error(error: &str) {
 mod couch_tests;
 #[cfg(test)]
 mod reconnect_tests;
+#[cfg(test)]
+mod settlement_tests;
 
 #[cfg(test)]
 mod binding_edit_tests {
     use super::*;
+
+    #[test]
+    fn wheel_steps_combine_in_both_directions_and_skip_empty_slots() {
+        let mut kit = peck_session::Loadout::default();
+        assert_eq!(wheel_slot(kit, 1), None);
+        assert_eq!(wheel_slot(kit, -1), None);
+        kit.slots[2].ammo = 2;
+        for direction in [1, -1] {
+            let choice = wheel_slot(kit, direction).unwrap();
+            let i = Input {
+                slot: peck_session::ARENA_MOVEMENT | peck_session::ANALOG_MOVEMENT | choice,
+                ..Default::default()
+            };
+            assert_eq!(i.equipment_slot(), 4);
+            assert_eq!(wheel_slot(kit, 2 * direction), Some(1));
+        }
+        kit.slots[0].ammo = 1;
+        assert_eq!(wheel_slot(kit, -2), Some(2));
+        assert_eq!(wheel_slot(kit, 2), Some(4));
+        assert_eq!(wheel_slot(kit, -3), Some(1));
+    }
+
+    #[test]
+    fn the_wheel_wraps_through_all_four_slots() {
+        let mut kit = peck_session::Loadout::default();
+        for slot in &mut kit.slots {
+            slot.ammo = 1;
+        }
+        assert_eq!(
+            [1, 2, 3, 4].map(|step| wheel_slot(kit, step)),
+            [Some(2), Some(3), Some(4), Some(1)]
+        );
+        assert_eq!(
+            [-1, -2, -3, -4].map(|step| wheel_slot(kit, step)),
+            [Some(4), Some(3), Some(2), Some(1)]
+        );
+    }
 
     #[test]
     fn the_wheel_steps_back_past_empty_slots() {
@@ -6685,10 +6845,231 @@ fn couch_waiting_in(link: &Option<Link>, mode: Choice, guests: &[guest::Guest]) 
     }
     guests
         .iter()
-        .enumerate()
-        .filter(|(_, g)| g.local_id().is_some_and(|id| !o.locals.contains(&id)))
-        .map(|(i, _)| i + 2)
+        .filter(|g| g.local_id().is_some_and(|id| !o.locals.contains(&id)))
+        .map(|g| g.number)
         .collect()
+}
+
+fn guest_sheet_parts(guests: &[guest::Guest], seated: &[bool]) -> [[f32; 4]; MAX_GUESTS + 1] {
+    // Viewports pack together while settings and sheets keep their seat index.
+    let layout_waiting: Vec<_> = seated
+        .iter()
+        .enumerate()
+        .filter_map(|(i, &seated)| (!seated).then_some(i + 2))
+        .collect();
+    let layout = ui::sheet_parts(guests.len(), &layout_waiting);
+    let mut parts = [ui::FULL_PART; MAX_GUESTS + 1];
+    for (g, part) in guests.iter().zip(layout.into_iter().skip(1)) {
+        parts[g.slot() + 1] = part;
+    }
+    parts
+}
+
+#[cfg(test)]
+mod guest_seat_tests {
+    use super::*;
+    use gilrs::{Button, GamepadId};
+
+    fn id(n: usize) -> GamepadId {
+        serde_json::from_value(n.into()).unwrap()
+    }
+
+    fn sample(n: usize, buttons: &[Button]) -> gamepad::Other {
+        gamepad::Other {
+            id: id(n),
+            drive: glam::Vec2::ZERO,
+            look: glam::Vec2::ZERO,
+            buttons: buttons.iter().map(|&button| (button, true)).collect(),
+        }
+    }
+
+    fn three_guests() -> Result<GameApp> {
+        let mut app = GameApp::new();
+        app.page = Page::Home;
+        for n in 1..=3 {
+            assert!(app.join_couch(Some(id(n)))?);
+        }
+        Ok(app)
+    }
+
+    #[test]
+    fn guest_calibration_follows_the_seat_across_pad_changes() -> Result<()> {
+        let mut app = three_guests()?;
+        app.settings.controller_sticks.aim_response = 2.5;
+        app.settings.guest_controls[1].sticks.aim_response = 1.1;
+        app.settings.guest_controls[2].sticks.aim_response = 1.3;
+        app.guests[1].pad = Some(id(9));
+        app.guests.swap(0, 2);
+        let curve = |n| guest_sticks(&app.guests, &app.settings, id(n)).aim_response;
+        assert_eq!(curve(9), 1.1);
+        assert_eq!(curve(3), 1.3);
+        assert_eq!(curve(2), gamepad::Sticks::default().aim_response);
+        Ok(())
+    }
+
+    #[test]
+    fn guest_pad_returns_to_the_same_seat_or_is_replaced_by_a_spare() -> Result<()> {
+        let mut app = three_guests()?;
+        app.page = Page::Waiting;
+        let mut pad = gamepad::State {
+            buttons: vec![(Button::North, true)],
+            others: vec![sample(2, &[]), sample(3, &[])],
+            ..Default::default()
+        };
+        let main = Some(id(0));
+        app.update_guest_pads(main, &mut pad)?;
+        assert_eq!(pad.buttons, [(Button::North, true)]);
+        assert_eq!(app.guests[0].pad, Some(id(1)));
+
+        pad.buttons.clear();
+        pad.others.push(sample(1, &[Button::Start]));
+        pad.disconnected_guests.push(id(1));
+        app.update_guest_pads(main, &mut pad)?;
+        assert!(app.guest_sheets[0].is_some());
+
+        app.page = Page::Play;
+        pad.disconnected_guests.clear();
+        pad.others.pop();
+        pad.others.push(sample(4, &[Button::North]));
+        app.update_guest_pads(main, &mut pad)?;
+        assert_eq!(app.guests.len(), 3);
+        assert_eq!(app.guests[0].pad, Some(id(4)));
+        assert_eq!(app.guests[0].local_id(), Some(2));
+        assert_eq!(app.guests[1].pad, Some(id(2)));
+        assert_eq!(app.guests[2].pad, Some(id(3)));
+        assert!(app.guest_sheets[0].is_some());
+
+        // The original controller is now free and can occupy a different seat.
+        app.drop_guest(3);
+        app.page = Page::Home;
+        pad.others = vec![sample(1, &[Button::North]), sample(3, &[]), sample(4, &[])];
+        app.update_guest_pads(main, &mut pad)?;
+        assert_eq!(app.guests[0].pad, Some(id(4)));
+        assert_eq!(app.guests[0].local_id(), Some(2));
+        assert_eq!(app.guests[1].pad, Some(id(1)));
+        assert_eq!(app.guests[1].local_id(), Some(3));
+        Ok(())
+    }
+
+    #[test]
+    fn reconnect_routes_fresh_taps_after_the_neutral_tick() -> Result<()> {
+        let mut app = three_guests()?;
+        app.page = Page::Play;
+        app.settings.guest_controls[0] = Default::default();
+        let mut frame = peck_session::Exhibition::new().frame().unwrap();
+        frame.tick = 1;
+        frame.id = 2;
+        frame.twists = peck_session::Twists::STANDARD;
+        frame.others.clear();
+        frame.own.ack = 0;
+        frame.own.spawn_tick = 0;
+        frame.own.pos = peck_session::Vec3::new(52., 0.001, -22.);
+        frame.own.vel = peck_session::Vec3::Z * 30.;
+        frame.own.yaw = 8192;
+        frame.own.pitch = 2048;
+        app.guests[0].deliver(false, &peck_session::encode(&frame));
+        let mut returning = sample(1, &[]);
+        returning.buttons = vec![
+            (Button::South, true),
+            (Button::South, false),
+            (Button::LeftThumb, true),
+            (Button::LeftThumb, false),
+        ];
+        let mut pad = gamepad::State {
+            disconnected_guests: vec![id(1)],
+            others: vec![returning, sample(2, &[]), sample(3, &[])],
+            ..Default::default()
+        };
+        app.update_guest_pads(Some(id(0)), &mut pad)?;
+        let mine = app.settings.guest_pad(0).clone();
+        let guest = &mut app.guests[0];
+        let tick = |guest: &mut guest::Guest| {
+            guest.tick(&mine, true, DT);
+            let packets = guest.take_outbox();
+            peck_session::decode::<peck_session::Inputs>(&packets[0], 1024)
+                .unwrap()
+                .frames[0]
+        };
+        let neutral = tick(guest);
+        assert_eq!((neutral.forward, neutral.side, neutral.buttons), (0, 0, 0));
+        assert_eq!(neutral.slot, peck_session::ARENA_MOVEMENT);
+        assert_eq!((neutral.yaw, neutral.pitch), (8192, 2048));
+        let fresh = tick(guest);
+        assert_eq!(fresh.buttons, peck_session::JUMP);
+        assert_eq!((fresh.yaw, fresh.pitch), (0, 0));
+        assert_eq!(tick(guest).buttons, 0);
+        Ok(())
+    }
+
+    #[test]
+    fn exiting_play_saves_guest_tuning_from_an_open_sheet() -> Result<()> {
+        let dir = std::env::temp_dir().join(format!("peck-guest-tuning-{}", std::process::id()));
+        let mut app = three_guests()?;
+        app.settings = ui::Settings::default();
+        app.settings.migrate();
+        app.page = Page::Play;
+        let mut pad = gamepad::State {
+            others: vec![sample(1, &[]), sample(2, &[Button::Start]), sample(3, &[])],
+            ..Default::default()
+        };
+        app.update_guest_pads(Some(id(0)), &mut pad)?;
+        assert!(!app.guest_controls_dirty);
+        let mut edits = vec![Button::DPadDown; 5];
+        edits.push(Button::DPadRight);
+        edits.extend([Button::DPadDown; 4]);
+        edits.push(Button::South);
+        pad.others[1] = sample(2, &edits);
+        app.update_guest_pads(Some(id(0)), &mut pad)?;
+        assert!(app.guest_controls_dirty);
+        assert!(app.guest_sheets[1].is_some());
+        app.save_unsaved(&dir);
+        assert!(!app.guest_controls_dirty);
+        let (loaded, warning) = profile::load(&dir);
+        assert!(warning.is_empty());
+        assert_eq!(loaded.guest_pad(1).sticks.aim_response, 1.75);
+        assert!(loaded.guest_pad(1).sticks.swapped);
+        assert_eq!(loaded.guest_pad(0).sticks, gamepad::Sticks::default());
+        assert_eq!(loaded.guest_pad(2).sticks, gamepad::Sticks::default());
+        std::fs::remove_dir_all(dir)?;
+        Ok(())
+    }
+
+    #[test]
+    fn removing_a_middle_guest_keeps_the_survivors_sheet_and_settings() -> Result<()> {
+        let mut app = three_guests()?;
+        app.page = Page::Waiting;
+        app.settings.guest_controls[1].invert_y = true;
+        app.settings.guest_controls[2].invert_y = false;
+        app.guest_sheets[2] = Some(ui::GuestSheet::open());
+        let mut pad = gamepad::State {
+            others: vec![sample(1, &[]), sample(2, &[Button::East]), sample(3, &[])],
+            ..Default::default()
+        };
+        app.update_guest_pads(Some(id(0)), &mut pad)?;
+        assert_eq!(
+            app.guests.iter().map(|g| g.number).collect::<Vec<_>>(),
+            [2, 4]
+        );
+        assert!(app.guest_sheets[1].is_none());
+        assert!(app.guest_sheets[2].is_some());
+        let parts = guest_sheet_parts(&app.guests, &[true, true]);
+        assert_eq!(parts[3], ui::split_parts(3)[2]);
+
+        pad.others = vec![sample(1, &[]), sample(3, &[Button::South])];
+        app.update_guest_pads(Some(id(0)), &mut pad)?;
+        assert!(app.settings.guest_pad(2).invert_y);
+        assert!(app.settings.guest_pad(1).invert_y);
+        assert_eq!(app.free_guest_number(), Some(3));
+
+        app.page = Page::Home;
+        assert!(app.join_couch(Some(id(4)))?);
+        assert_eq!(app.guests[1].local_id(), Some(3));
+        app.guest_sheets[1] = Some(ui::GuestSheet::open());
+        app.drop_guest(3);
+        assert!(app.guest_sheets[1].is_none());
+        assert!(app.guest_sheets[2].is_some());
+        Ok(())
+    }
 }
 
 fn split_page(page: Page) -> bool {
@@ -6872,11 +7253,16 @@ mod training_flow_tests {
     fn ride_plays_speed_kills_whatever_the_house_rules_and_a_rematch_keeps_it() -> Result<()> {
         use peck_session::{Mode, Twists};
         let local = |app: &GameApp| match &app.link {
-            Some(Link::Local(o)) => (o.runner.game.mode(), o.runner.game.twists()),
+            Some(Link::Local(o)) => {
+                let game = &o.runner.game;
+                assert_eq!(game.rules().map, ArenaId::CoopXl);
+                (game.mode(), game.twists())
+            }
             _ => panic!("no local match"),
         };
         let mut app = app();
         app.settings.training.offered = true;
+        app.settings.map = ArenaId::CoopXl;
         app.settings.skirmish_mode = Mode::Teams;
         app.settings.twists = Twists(Twists::NOBODY_DIES | Twists::ANY_SADDLE);
         app.set_page(Page::Home);
@@ -6891,8 +7277,6 @@ mod training_flow_tests {
         Ok(())
     }
 
-    /// With the rotation on Cycle arenas, a room opened on The Coop plays
-    /// Red Gorge after one "Back to the room" and Thornwatch after the next.
     #[test]
     fn a_rotating_room_visits_each_arena_in_turn() {
         use peck_session::{ArenaId, Mode, Twists};
@@ -6902,13 +7286,13 @@ mod training_flow_tests {
         app.settings.twists = Twists(Twists::NOBODY_DIES);
         app.settings.lan_bots = 3;
         let mut visited = vec![app.room_rules()];
-        for seed in 0..2 {
-            assert!(app.settings.rotate_room(seed));
+        for seed in 1..ArenaId::ALL.len() {
+            assert!(app.settings.rotate_room(seed as u64));
             visited.push(app.room_rules());
         }
         assert_eq!(
             visited.iter().map(|r| r.map).collect::<Vec<_>>(),
-            [ArenaId::Coop, ArenaId::RedGorge, ArenaId::Thornwatch]
+            ArenaId::ALL
         );
         // Only the arena moves: the house rules and bots ride along.
         assert!(
@@ -6918,7 +7302,7 @@ mod training_flow_tests {
         );
         app.settings.room_rotation = rotation::Rotation::Off;
         assert!(!app.settings.rotate_room(9));
-        assert_eq!(app.room_rules().map, ArenaId::Thornwatch);
+        assert_eq!(app.room_rules().map, ArenaId::CoopXl);
     }
 
     #[test]
@@ -7070,7 +7454,7 @@ mod training_flow_tests {
         for _ in 0..8 {
             s.record_ride(1, 8);
         }
-        assert_eq!(s.ride_rung(), 6);
+        assert_eq!(s.ride_rung(), (ui::RIDE_FIELDS.len() - 1) as u8);
         assert_eq!(s.ride_field(), (7, 1));
         assert_eq!(s.ride_field_label(), "7 CLUB BOTS");
         assert_eq!(s.record_ride(1, 8), ui::RampMove::Stay);
@@ -7080,7 +7464,7 @@ mod training_flow_tests {
         );
         // A ramp step survives a save.
         let saved: Settings = serde_json::from_str(&serde_json::to_string(&s).unwrap()).unwrap();
-        assert_eq!(saved.ride_rung(), 6);
+        assert_eq!(saved.ride_rung(), (ui::RIDE_FIELDS.len() - 1) as u8);
     }
 
     #[test]
@@ -7105,6 +7489,144 @@ mod training_flow_tests {
 mod focus_tests {
     use super::*;
     use std::time::Duration;
+
+    #[test]
+    fn pausing_lan_neutralizes_commands_and_preserves_arena_coasting() {
+        let mut app = GameApp::new();
+        let mut client = Client::dial(&std::env::temp_dir(), "127.0.0.1:9".parse().unwrap(), "");
+        let mut frame = Exhibition::new().frame().unwrap();
+        frame.twists = Twists::STANDARD;
+        client.view.latest = Some(frame);
+        app.link = Some(Link::Lan {
+            host: None,
+            client: Some(client),
+        });
+        app.page = Page::Pause;
+        app.yaw = 1.;
+        app.pitch = 0.25;
+        app.pad_drive = glam::Vec2::Y;
+        app.controls.set(controls::PRIMARY_FIRE, true);
+        app.controls.set(steering::RECENTRE, true);
+        let aim = app.aim();
+        assert_eq!(
+            app.tick_input(),
+            Input {
+                slot: ARENA_MOVEMENT,
+                ..aim
+            }
+        );
+
+        let Some(Link::Lan {
+            client: Some(c), ..
+        }) = &mut app.link
+        else {
+            unreachable!();
+        };
+        c.view.latest.as_mut().unwrap().twists = Twists(0);
+        assert_eq!(app.tick_input(), aim);
+    }
+
+    #[test]
+    fn mouse_tuning_preserves_the_default_and_only_scales_vertical_motion() {
+        let mut s = ui::Settings::default();
+        let standard = mouse_look(&s, 0., 0., 50., 25.);
+        assert_eq!(standard, (50. * 0.0023, -25. * 0.0023));
+        s.mouse_vertical_scale = 0.5;
+        s.invert_y = true;
+        assert_eq!(
+            mouse_look(&s, 0., 0., 50., 25.),
+            (standard.0, -standard.1 * 0.5)
+        );
+        assert_eq!(mouse_look(&s, 0., 0., 0., 5000.).1, 1.48);
+        assert_eq!(mouse_look(&s, 1., 0.2, f64::NAN, 1.), (1., 0.2));
+    }
+
+    #[test]
+    fn gadget_taps_and_holds_use_the_mounted_binding_independently_of_the_pad() -> Result<()> {
+        let directory = std::env::temp_dir().join(format!(
+            "peck-gadget-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)?
+                .as_nanos(),
+        ));
+        let runner = Runner::new(
+            &directory,
+            Rules {
+                bots: 1,
+                twists: Twists::STANDARD,
+                ..Default::default()
+            },
+            42,
+        )?;
+        let mounted = runner.game.snapshot(1001).unwrap();
+        let mut view = ClientView::default();
+        view.latest = Some(mounted.clone());
+        let mut app = GameApp::new();
+        app.settings = Settings::default();
+        app.link = Some(Link::Local(Box::new(Offline {
+            runner,
+            view,
+            locals: Vec::new(),
+            mail: Vec::new(),
+        })));
+        app.set_page(Page::Play);
+        app.ride_button("KeyF", true);
+        assert_eq!(app.tick_input().buttons & USE, 0);
+
+        app.ride_button("MouseRight", true);
+        app.ride_button("MouseRight", false);
+        app.settings.controller_active = true;
+        assert_eq!(app.tick_input().buttons & USE, USE);
+        assert_eq!(app.tick_input().buttons & USE, 0);
+
+        app.ride_button("MouseRight", true);
+        assert_eq!(app.tick_input().buttons & USE, USE);
+        app.settings.controller_active = false;
+        assert_eq!(app.tick_input().buttons & USE, USE);
+        app.ride_button("MouseRight", false);
+        assert_eq!(app.tick_input().buttons & USE, 0);
+
+        let pad_use = app
+            .settings
+            .controller_bindings
+            .action(gilrs::Button::West, false)
+            .unwrap();
+        assert_eq!(pad_use, 6);
+        app.pad_controls.set(pad_use, true);
+        app.pad_controls.set(pad_use, false);
+        assert_eq!(app.tick_input().buttons & USE, USE);
+        assert_eq!(app.tick_input().buttons & USE, 0);
+
+        let mut foot = mounted.clone();
+        foot.own.kit.foot_ticks = 1;
+        let mut legacy = mounted.clone();
+        legacy.version = CRATE_WEAPONS_VERSION - 1;
+        let mut classic = mounted.clone();
+        classic.twists = Twists::default();
+        classic.breakaway = None;
+        let mut practice = mounted;
+        practice.practice = true;
+        app.ride_button("KeyF", false);
+        for frame in [foot, legacy, classic, practice] {
+            let Some(Link::Local(o)) = &mut app.link else {
+                unreachable!();
+            };
+            o.view.latest = Some(frame);
+            app.ride_button("MouseRight", true);
+            app.ride_button("Space", true);
+            assert_eq!(app.tick_input().buttons & (USE | JUMP), JUMP);
+            app.ride_button("MouseRight", false);
+            app.ride_button("Space", false);
+            app.ride_button("KeyF", true);
+            app.ride_button("KeyF", false);
+            assert_eq!(app.tick_input().buttons & (USE | JUMP), USE);
+            assert_eq!(app.tick_input().buttons & USE, 0);
+        }
+        app.link = None;
+        std::fs::remove_dir_all(directory)?;
+        Ok(())
+    }
 
     #[test]
     fn a_gamepad_tap_survives_until_the_tick_and_focus_loss_clears_the_pad() {

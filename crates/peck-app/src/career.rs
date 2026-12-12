@@ -157,7 +157,8 @@ impl Career {
         }
     }
 
-    /// File a finished match or Cup heat.
+    /// Count all eligible eliminations here, including those on a Cup retry.
+    /// Only progression deducts the frags already paid for that heat.
     pub fn record(&mut self, s: &MatchSummary) {
         self.version = self.version.max(VERSION);
         let at = match self
@@ -522,6 +523,50 @@ mod tests {
         assert_eq!(range.best_seconds, Some(30.));
         assert_eq!(range.best_score, None);
         assert_eq!(range.label(), "Firing range");
+    }
+
+    #[test]
+    fn xl_selection_and_results_survive_a_profile_reload() {
+        use crate::ui::Settings;
+        let mut settings = Settings {
+            map: ArenaId::CoopXl,
+            ..Default::default()
+        };
+        settings.migrate();
+        let summary = MatchSummary::new(settings.map, ME, &table(3, &[(2, 1)]), &[], 20.).unwrap();
+        let result = crate::settlement::finish(&mut settings, &summary, true, 1_700_000_000);
+        assert!(result.report.xp_after > result.report.xp_before);
+        let bytes = serde_json::to_vec(&settings).unwrap();
+        let mut loaded: Settings = serde_json::from_slice(&bytes).unwrap();
+        loaded.migrate();
+        assert_eq!(loaded.map, ArenaId::CoopXl);
+        assert_eq!(loaded.progress.xp, result.report.xp_after);
+        assert_eq!(loaded.career.arena(ArenaId::CoopXl).won, 1);
+        assert_eq!(loaded.career.arena(ArenaId::Coop), Tally::default());
+    }
+
+    #[test]
+    fn a_distance_win_preserves_large_earlier_totals() {
+        use peck_session::Twists;
+        let mut settings: crate::ui::Settings =
+            serde_json::from_str(r#"{"matches":1000,"wins":50,"frags":77500}"#).unwrap();
+        settings.migrate();
+        let summary = MatchSummary::from_standings(
+            ArenaId::Coop,
+            ME,
+            &table(3100, &[(2, 2900)]),
+            &[],
+            20.,
+            Twists(Twists::NOBODY_DIES | Twists::FURTHEST_RUN),
+            None,
+        )
+        .unwrap();
+        crate::settlement::finish(&mut settings, &summary, false, 1_700_000_000);
+        settings.migrate();
+        assert_eq!(settings.frags, 77_500);
+        assert_eq!(settings.career.total().frags, 77_500);
+        assert_eq!(settings.career.arena(ArenaId::Coop).frags, 0);
+        assert_eq!(settings.career.mode(PlayMode::HouseRules).won, 1);
     }
 
     /// A profile saved before the record loads, and its counters fill it

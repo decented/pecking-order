@@ -455,46 +455,22 @@ pub(super) fn challenges_panel(
     now: u64,
 ) -> bool {
     let progress = &settings.progress;
-    let width = 304.;
-    let left = screen.width() / p.scale - width - 18.;
+    let scale = p.scale;
+    let width = race::PROGRESS_WIDTH;
+    let screen_w = screen.width() / p.scale;
+    let left = screen_w - width - race::PROGRESS_MARGIN;
     let top = 76.;
+    let compact = screen_w < 1100. || screen.width() < 800.;
+    let expanded_id = egui::Id::new("home weekly challenges expanded");
+    let expanded =
+        p.ui.data(|data| data.get_temp::<bool>(expanded_id))
+            .unwrap_or(false);
     let level = progress.level();
     let (_, into, span) = level_progress(progress.xp);
-    let views = progress.challenges(now);
     let x = left + 14.;
-    // The next level reward, under the XP line, pushes the challenges down
-    // by its own height at the menu text size.
-    let next = xp_rewards::next_line(level);
-    let next_font = fonts::proportional(12. * p.scale);
-    let next_galley = fitted(
-        p.ui.painter(),
-        &next,
-        &next_font,
-        ORANGE,
-        (width - 28.) * p.scale,
-    );
-    let xp_h = p.line_galley(x, 12., "Ag", PAPER, false, None).size().y / p.scale;
-    let next_top = top + 52. + xp_h;
-    let shift = (xp_h + next_galley.size().y / p.scale - 21.).max(0.);
-    let height = 100. + shift + views.len() as f32 * 46. + 36.;
-    let panel = p.rect(left, top, width, height);
-    p.ui.painter()
-        .rect_filled(panel, 3., Color32::from_rgba_unmultiplied(23, 34, 39, 232));
-    plate_frame(p, panel, progress.worn_plate(), 1.);
-    let level_text = format!("LEVEL {level}");
-    p.text(x, top + 8., 24., &level_text, PAPER, true);
-    if is_prestige(level) {
-        star(p, p.xy(x + 104., top + 22.), 9., ORANGE);
-    }
+    let room = width - 28.;
+    let track = Color32::from_rgb(73, 87, 88);
     let title = progress.title_name().unwrap_or("No title yet");
-    right(p, left + width - 14., top + 14., 15., title, MINT, false);
-    bar(
-        p,
-        p.rect(x, top + 40., width - 28., 8.),
-        into as f32 / span as f32,
-        Color32::from_gray(84),
-        MINT,
-    );
     let xp_line = if level >= MAX_LEVEL {
         format!("{} XP  ·  Prestige", number(progress.xp))
     } else {
@@ -505,88 +481,157 @@ pub(super) fn challenges_panel(
             level + 1
         )
     };
-    p.text(x, top + 52., 12., &xp_line, PAPER, false);
-    p.ui.painter()
-        .galley(p.xy(x, next_top), next_galley, ORANGE);
+    let next = xp_rewards::next_line(level);
+    let painter = p.ui.painter();
+    let wrap_at = |text: &str, size: f32, ink: Color32, width: f32| {
+        painter.layout(
+            text.to_owned(),
+            fonts::proportional(size * scale),
+            ink,
+            width * scale,
+        )
+    };
+    let wrap = |text: &str, size, ink| wrap_at(text, size, ink, room);
+    let height = |line: &egui::Galley| line.size().y / scale;
+    let level_line = painter.layout_no_wrap(
+        format!("LEVEL {level}"),
+        fonts::new(23. * p.scale, FontFamily::Name("Display".into())),
+        PAPER,
+    );
+    let prestige = is_prestige(level);
+    let level_width = level_line.size().x / scale;
+    let title_room = room - level_width - if prestige { 26. } else { 8. };
+    let title_line = wrap_at(title, 14., MINT, title_room);
+    let xp_galley = wrap(&xp_line, 13., PAPER);
+    let reward = wrap(&next, 13., ORANGE);
+    let header_h = height(&level_line).max(height(&title_line));
+    let bar_y = top + 8. + header_h + 4.;
+    let xp_y = bar_y + 12.;
+    let reward_y = xp_y + height(&xp_galley) + 2.;
+    let summary_end = reward_y + height(&reward) + 9.;
+    let weekly_top = summary_end + if compact { 39. } else { 0. };
+    let weekly = (!compact || expanded).then(|| {
+        let days = wrap(&format!("{} d left", xp::days_left(now)), 12., PAPER);
+        let heading = (!compact).then(|| {
+            wrap_at(
+                "WEEKLY CHALLENGES",
+                14.,
+                MINT,
+                room - days.size().x / scale - 8.,
+            )
+        });
+        let mut y = weekly_top + heading.as_deref().map_or(0., height).max(height(&days)) + 8.;
+        let rows = progress.challenges(now).map(|view| {
+            let ink = if view.done { MINT } else { PAPER };
+            let label = wrap(view.def.name, 14., ink);
+            let amount = if view.done {
+                "DONE".to_owned()
+            } else {
+                format!("+{} XP", view.def.xp)
+            };
+            let amount = wrap(&amount, 12., if view.done { MINT } else { ORANGE });
+            let count = wrap(&format!("{} / {}", view.progress, view.def.goal), 12., ink);
+            let row_top = y;
+            let meter_top = y + height(&label) + 2.;
+            y = meter_top + height(&count).max(height(&amount)) + 9.;
+            (view, ink, label, amount, count, row_top, meter_top, y)
+        });
+        (heading, days, rows, y)
+    });
+    let foot_y = weekly.as_ref().map_or(weekly_top, |(_, _, _, end)| *end);
+    let panel = p.rect(left, top, width, foot_y - top + 42.);
+    painter.rect_filled(panel, 3., Color32::from_rgba_unmultiplied(23, 34, 39, 245));
+    plate_frame(p, panel, progress.worn_plate(), 1.);
+    if prestige {
+        star(
+            p,
+            p.xy(x + level_width + 11., top + 8. + height(&level_line) * 0.5),
+            7.,
+            ORANGE,
+        );
+    }
+    let right_x = left + width - 14.;
+    let aligned = |galley: &egui::Galley| right_x - galley.size().x / scale;
+    painter.galley(
+        p.xy(
+            aligned(&title_line),
+            top + 8. + (header_h - height(&title_line)) * 0.5,
+        ),
+        title_line,
+        MINT,
+    );
+    painter.galley(p.xy(x, top + 8.), level_line, PAPER);
+    bar(
+        p,
+        p.rect(x, bar_y, room, 6.),
+        into as f32 / span as f32,
+        track,
+        MINT,
+    );
+    painter.galley(p.xy(x, xp_y), xp_galley, PAPER);
+    painter.galley(p.xy(x, reward_y), reward, ORANGE);
     p.accessible_label(
-        p.rect(left, top, width, 66. + shift),
+        p.rect(left, top, width, summary_end - top),
         egui::Id::new("rider level"),
         &format!(
             "Rider level {level}, {}. {xp_line}. {next}.",
             progress.title_name().unwrap_or("no title yet")
         ),
     );
-    let top = top + shift;
-    p.text(x, top + 76., 15., "WEEKLY CHALLENGES", MINT, true);
-    right(
-        p,
-        left + width - 14.,
-        top + 79.,
-        12.,
-        &format!("{} d left", xp::days_left(now)),
-        PAPER,
-        false,
-    );
-    for (i, view) in views.iter().enumerate() {
-        let y = top + 100. + i as f32 * 46.;
-        let ink = if view.done { MINT } else { PAPER };
-        let font = fonts::proportional(13.5 * p.scale);
-        let galley = fitted(
-            p.ui.painter(),
-            view.def.name,
-            &font,
-            ink,
-            (width - 28. - 66.) * p.scale,
-        );
-        p.ui.painter().galley(p.xy(x, y), galley, ink);
-        right(
-            p,
-            left + width - 14.,
-            y,
-            12.,
-            &if view.done {
-                "DONE".to_owned()
-            } else {
-                format!("+{} XP", view.def.xp)
-            },
-            if view.done { MINT } else { ORANGE },
-            false,
-        );
-        bar(
-            p,
-            p.rect(x, y + 21., width - 28. - 46., 7.),
-            view.progress as f32 / view.def.goal as f32,
-            Color32::from_gray(84),
-            ink,
-        );
-        right(
-            p,
-            left + width - 14.,
-            y + 17.,
-            12.,
-            &format!("{} / {}", view.progress, view.def.goal),
-            ink,
-            false,
-        );
-        p.accessible_label(
-            p.rect(x, y, width - 28., 32.),
-            egui::Id::new(("weekly challenge", i)),
-            &format!(
-                "Weekly challenge {}, {}, {} of {}, {}",
-                i + 1,
-                view.def.name,
-                view.progress,
-                view.def.goal,
-                if view.done {
-                    "complete".to_owned()
-                } else {
-                    format!("reward {} XP", view.def.xp)
-                }
-            ),
-        );
+    if compact {
+        let label = if expanded {
+            "Hide weekly challenges"
+        } else {
+            "Weekly challenges"
+        };
+        let toggle = p.sized_button(expanded_id, x, summary_end, room, 32., label, false);
+        toggle
+            .ctx
+            .accesskit_node_builder(toggle.id, |node| node.set_expanded(expanded));
+        if toggle.clicked() {
+            p.ui.data_mut(|data| data.insert_temp(expanded_id, !expanded));
+            p.ui.request_repaint();
+        }
     }
-    // The way to the whole career.
-    let foot = p.rect(x, top - shift + height - 34., width - 28., 26.);
+    if let Some((heading, days, rows, _)) = weekly {
+        let painter = p.ui.painter();
+        if let Some(heading) = heading {
+            painter.galley(p.xy(x, weekly_top), heading, MINT);
+        }
+        painter.galley(p.xy(aligned(&days), weekly_top), days, PAPER);
+        for (i, (view, ink, label, amount, count, y, meter, end)) in rows.into_iter().enumerate() {
+            let amount_ink = if view.done { MINT } else { ORANGE };
+            let count_x = aligned(&count) - amount.size().x / p.scale - 12.;
+            let meter_y = meter + (height(&count) - 6.) * 0.5;
+            painter.galley(p.xy(x, y), label, ink);
+            painter.galley(p.xy(aligned(&amount), meter), amount, amount_ink);
+            painter.galley(p.xy(count_x, meter), count, ink);
+            bar(
+                p,
+                p.rect(x, meter_y, count_x - x - 9., 6.),
+                view.progress as f32 / view.def.goal as f32,
+                track,
+                ink,
+            );
+            p.accessible_label(
+                p.rect(x, y, room, end - y - 3.),
+                egui::Id::new(("weekly challenge", i)),
+                &format!(
+                    "Weekly challenge {}, {}, {} of {}, {}",
+                    i + 1,
+                    view.def.name,
+                    view.progress,
+                    view.def.goal,
+                    if view.done {
+                        "complete".to_owned()
+                    } else {
+                        format!("reward {} XP", view.def.xp)
+                    }
+                ),
+            );
+        }
+    }
+    let foot = p.rect(x, foot_y, room, 31.);
     let mut row = p.ui.new_child(egui::UiBuilder::new().max_rect(foot));
     widgets::row_button(
         &mut row,

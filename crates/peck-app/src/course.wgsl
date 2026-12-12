@@ -4,7 +4,7 @@ struct ShadowBone { a:vec4f, b:vec4f };
 struct RiderShadow { centre:vec4f, bones:array<ShadowBone,9> };
 // animation: x clock, y rider shadow casters, z crowd roar, w detail tier
 // (0 Ultra low, 1 Low, 2 Medium and up) for the turf and track paint.
-struct Track { vp:mat4x4f, flashes:array<Flash,4>, sun:mat4x4f, eye:vec4f, animation:vec4f, riders:array<RiderShadow,4> };
+struct Track { vp:mat4x4f, flashes:array<Flash,4>, sun:mat4x4f, eye:vec4f, animation:vec4f, finish:vec4f, layout_scale:vec4f, riders:array<RiderShadow,4> };
 @group(0) @binding(0) var<uniform> track:Track;
 @group(0) @binding(1) var sunlight:texture_depth_2d;
 @group(0) @binding(2) var shadow_sampler:sampler_comparison;
@@ -16,6 +16,7 @@ struct Out { @builtin(position) clip:vec4f, @location(0) world:vec3f, @location(
  var world = p;
  var normal = n;
  var material = kind;
+ var pigment = c;
  if kind == 25. {
     // Roots stay fixed. Broad gusts travel across each verge before the tips flutter.
     let tip = max(p.y - .04, 0.);
@@ -50,6 +51,13 @@ struct Out { @builtin(position) clip:vec4f, @location(0) world:vec3f, @location(
     let roar = smoothstep(0., .25, track.animation.z);
     let lift = crease.x; let arm = crease.y; let seed = crease.z;
     let phase = 6.2832 * seed + .17 * p.z;
+    if track.finish.w > .5 {
+        // Shaded blocks of seats, with a few brighter supporters per row.
+        let section = floor((p.z * track.layout_scale.y + 43.) / 8.);
+        let warm = .5 + .5 * sin(section * 2.4 + sign(p.x));
+        pigment *= mix(vec3f(.73,.86,.91),vec3f(.98,.83,.69),warm)
+            * (.91 + .17 * seed);
+    }
     // A slow ripple runs along the stand while each fan rocks on their own beat.
     let ripple = sin(.31 * p.z - .9 * t) * .5 + sin(.9 * p.z + .6 * t) * .2;
     let rock = sin(t * (1.1 + .6 * seed) + phase) + ripple;
@@ -64,7 +72,7 @@ struct Out { @builtin(position) clip:vec4f, @location(0) world:vec3f, @location(
  }
  var o:Out;
  o.clip=track.vp*vec4f(world,1.);o.world=world;o.crease=crease.xyz;o.has_crease=select(u32(crease.w),0u,kind>26.5 && kind<30.5);
- o.normal=normal;o.color=c;o.kind=material;
+ o.normal=normal;o.color=pigment;o.kind=material;
  o.sun=(track.sun*vec4f(world,1.)).xyz;return o;
 }
 fn line(x:f32,period:f32,width:f32)->f32 {
@@ -200,14 +208,16 @@ fn rider_shade(p:vec3f, sun:vec3f)->f32 {
  var c=i.color;
  let grain=noise(p.xz*2.1)*.04+noise(p.xz*.13)*.056;
  let material=textureSample(surface,repeating,p.xz*.13).rgb;
- let radial=length(vec2f(p.x,p.z-clamp(p.z,-43.,43.)));
+ // Keep the course markings in authored coordinates and the grain in world metres.
+ let layout_pos=p.xz*track.layout_scale.xy;
+ let radial=length(vec2f(layout_pos.x,layout_pos.y-clamp(layout_pos.y,-43.,43.)));
  if kind>4.5 && kind<5.5 {
     if p.y>2.85 {discard;}
     let u=select(p.x,p.z,abs(n.x)>.5);
     if max(line(u,5.,.055),line(p.y,1.20,.045))<.6 {discard;}
     c=vec3f(.28,.35,.32);
  } else if kind<.5 {
-    let route=abs(p.x-5.2*sin(p.z*.047));
+    let route=abs(layout_pos.x-5.2*sin(layout_pos.y*.047));
     c=vec3f(.82,.74,.57)+(material.r-.58)*.25+grain*.6-.027;
     let road=smoothstep(9.8,10.25,route)*(1.-smoothstep(19.8,20.25,route));
     c=mix(c,asphalt+grain+(material.b-.5)*.17,road);
@@ -223,19 +233,19 @@ fn rider_shade(p:vec3f, sun:vec3f)->f32 {
         let turf=mix(vec3f(.36,.48,.25),vec3f(.47,.57,.30),mow)*(.9+.2*blades)+(material.r-.58)*.18;
         c=mix(c,turf,lawn*.95);
     }
-    let crest_q=(p.xz-vec2f(0.,69.*sign(p.z)))/5.4;
+    let crest_q=(layout_pos-vec2f(0.,69.*sign(p.z)))/5.4;
     let crest_paint=crest(crest_q,max(fwidth(crest_q.x),fwidth(crest_q.y)));
     c=mix(c,crest_paint.rgb*(.96+.06*grain),crest_paint.a*.94);
     let route_span = fwidth(route);
-    let ground_span = fwidth(p.xz);
+    let ground_span = fwidth(layout_pos);
     c=mix(c,paper,painted_band(route-10.65,.085,.105,route_span)*.89);
-    let lane=painted_band(route-18.9,.1025,.1225,route_span)*painted_repeat(p.z*.11,.425,ground_span.y*.11);
+    let lane=painted_band(route-18.9,.1025,.1225,route_span)*painted_repeat(layout_pos.y*.11,.425,ground_span.y*.11);
     c=mix(c,paper,lane);
     c=mix(c,paper,painted_band(radial-40.,.105,.125,fwidth(radial))*.9);
-    let grid = painted_band(p.z-35.1,1.1,1.1,ground_span.y) * painted_band(p.x+3.,6.,6.,ground_span.x);
+    let grid = painted_band(layout_pos.y-35.1,1.1,1.1,ground_span.y) * painted_band(layout_pos.x+3.,6.,6.,ground_span.x);
     if grid > 0. {
-        let x_check = painted_repeat(p.x/2.2,.5,ground_span.x/2.2);
-        let z_check = painted_repeat(p.z/2.2,.5,ground_span.y/2.2);
+        let x_check = painted_repeat(layout_pos.x/2.2,.5,ground_span.x/2.2);
+        let z_check = painted_repeat(layout_pos.y/2.2,.5,ground_span.y/2.2);
         c=mix(c,mix(asphalt,paper,x_check+z_check-2.*x_check*z_check),grid);
     }
  } else if kind<1.5 {
@@ -312,6 +322,13 @@ fn rider_shade(p:vec3f, sun:vec3f)->f32 {
         let ridge=cos(6.283185*rake.x)*(1.-smoothstep(.18,.42,rake_span))
             +.6*cos(6.283185*rake.y+2.*tines)*(1.-smoothstep(.11,.26,rake_span));
         c*=1.+.10*ridge*(.35+.65*tines);
+    }
+    if track.finish.x > .5 {
+        // Polished lines inside the bends break up into the surrounding dust.
+        let eroded = textureSample(surface,repeating,p.zx*.57).rg;
+        let lane = abs(radial - 52. + .46 * (eroded.x-.5));
+        let wear = (1.-smoothstep(.38,2.7,lane)) * (.56 + .44*eroded.y);
+        c = mix(c,c*vec3f(.76,.79,.83),wear);
     }
     let kerb=painted_band(radial-46.7,.415,.455,across);
     let kerb_phase = (p.x+p.z)*.14;
@@ -462,9 +479,35 @@ fn rider_shade(p:vec3f, sun:vec3f)->f32 {
  let uv=i.sun.xy*vec2f(.5,-.5)+.5;
  let static_light=textureSampleCompareLevel(sunlight,shadow_sampler,uv,i.sun.z-.00038);
  var light=static_light;
+ if track.finish.y > .5 {
+    let texel = .85 / vec2f(textureDimensions(sunlight));
+    let cross = texel * vec2f(1.,-1.);
+    let depth = i.sun.z-.00038;
+    light = (2.*light
+        + textureSampleCompareLevel(sunlight,shadow_sampler,uv+texel,depth)
+        + textureSampleCompareLevel(sunlight,shadow_sampler,uv-texel,depth)
+        + textureSampleCompareLevel(sunlight,shadow_sampler,uv+cross,depth)
+        + textureSampleCompareLevel(sunlight,shadow_sampler,uv-cross,depth)) / 6.;
+ }
  if CAST_RIDERS {light*=(1.-.88*rider_shade(p,sun_dir));}
  let diffuse=max(0.,dot(n,sun_dir));
  var lit=c*(vec3f(.49,.58,.66)+vec3f(.65,.53,.37)*diffuse*light);
+ if track.finish.y > .5 {
+    lit += c * vec3f(.096,.052,.021) * (1.-max(n.y,0.)) * (1.-.6*diffuse);
+ }
+ if track.finish.x > .5 && !stencil {
+    let close = 1.-smoothstep(9.,46.,distance(track.eye.xyz,p));
+    let grain_uv = p.xz + p.y * vec2f(.43,.91);
+    let tooth = textureSample(surface,repeating,grain_uv*.84).r;
+    let enamel = (kind>2.5 && kind<3.5) || (kind>6.5 && kind<7.5);
+    if enamel {
+        let view = normalize(track.eye.xyz-p);
+        let gloss = pow(max(0.,dot(n,normalize(view+sun_dir))),22.);
+        lit += vec3f(.23,.19,.13)*gloss*light*close*(.55+tooth);
+    } else if n.y > .55 {
+        lit *= 1.+.15*close*(tooth-.58);
+    }
+ }
  for(var k=0u;k<4u;k++){let f=track.flashes[k];if f.pos.w>0. {let d=f.pos.xyz-p;let fall=max(0.,1.-length(d)/f.pos.w);
     lit+=f.color.xyz*fall*fall*(.16+.62*max(0.,dot(n,d/max(length(d),.001))));}}
  // Screen-space distance to selected physical edges, measured in pixels.
@@ -472,7 +515,13 @@ fn rider_shade(p:vec3f, sun:vec3f)->f32 {
  let px=min(edge.x,min(edge.y,edge.z)); let range=distance(track.eye.xyz,p);
  let ink=(1.-smoothstep(.45,1.6,px))*(1.-smoothstep(38.,115.,range))*track.eye.w;
  if i.has_crease != 0u { lit=mix(lit,vec3f(.061,.067,.061),ink*.81); }
- let haze=smoothstep(65.,255.,distance(track.eye.xyz,p))*.27;
+ var haze=smoothstep(65.,255.,range)*.27;
+ if track.finish.z > .5 {
+    // Keep the riding line clear. Backlit dust separates the far stands.
+    let forward = max(0.,dot(normalize(p-track.eye.xyz),sun_dir));
+    let dust = (1.-smoothstep(2.,24.,p.y))*smoothstep(42.,135.,range);
+    haze += dust*(.09+.11*forward*forward);
+ }
  return vec4f(mix(lit,vec3f(.90,.76,.60),haze),1.);
 }
 

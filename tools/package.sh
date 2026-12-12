@@ -33,6 +33,7 @@ for size in 16 24 32 48 64 128 256; do
         -resize "${size}x${size}" "PNG32:$icons/${size}x${size}/apps/pecking-order.png"
 done
 install -Dm644 assets/fonts/OFL.txt "$stage/usr/share/doc/pecking-order/Barlow-LICENSE.txt"
+install -Dm644 LICENSE "$stage/usr/share/doc/pecking-order/copyright"
 install -Dm644 README.md "$stage/usr/share/doc/pecking-order/README.md"
 if [[ -f "${PECK_RIDER_PACK:-characters}/roster.json" ]]; then
     pack="${PECK_RIDER_PACK:-characters}"
@@ -55,7 +56,10 @@ Terminal=false
 Categories=Game;ActionGame;
 ENTRY
 # AppStream metadata for software centres (GNOME Software, KDE Discover, Mint Software Manager).
-released=$(git log -1 --format=%cs 2>/dev/null || date -u +%F)
+# A new version may be staged before the release commit exists. Avoid
+# dating its store listing with the previous release's commit.
+released=$(git log -1 --format=%cs -S"version = \"$version\"" -- Cargo.toml 2>/dev/null || true)
+released=${released:-$(date -u +%F)}
 licence="MIT AND OFL-1.1"
 if [[ -n ${pack:-} ]]; then
     licence="$licence AND LicenseRef-proprietary=https://github.com/decented/600b-characters/blob/main/LICENSE"
@@ -74,8 +78,8 @@ cat > "$stage/usr/share/metainfo/org.peckingorder.Game.metainfo.xml" <<METAINFO
   </developer>
   <description>
     <p>
-      Ride a racing ostrich through three arenas where speed is power: the faster your bird
-      runs, the harder its laser hits and the sooner its cannon charges.
+      Ride a racing ostrich through four arenas, including the wider Coop XL.
+      Bank into a turn, race for airdrops and knock rivals out of the saddle.
     </p>
     <ul>
       <li>Arena skirmishes against Rookie, Club or Pro bots</li>
@@ -150,11 +154,11 @@ Depends: libc6 (>= 2.39), libgcc-s1, libasound2t64 | libasound2, libudev1, libxk
 Section: games
 Priority: optional
 Description: Mounted momentum arena shooter
- Ride a racing ostrich through three arenas where speed is power: the faster
- your bird runs, the harder its laser hits. Spar against bots, ride the solo
- courses and the Gorge Run, share one screen with up to four players, or play
- over a LAN and in internet rooms joined by code. Optional My Signet sign-in
- adds friends, invites and passes back to your room.
+ Ride a racing ostrich through four arenas, including the wider Coop XL.
+ Race for airdrops, spar against bots or tackle solo courses and the Gorge Run.
+ Share one screen with up to four players, play over a LAN or join internet
+ rooms by code. Optional My Signet sign-in adds friends, invites and passes
+ back to your room.
 CONTROL
 artifact="$stage.deb"
 trap 'rm -rf -- "$stage"; rm -f -- "$artifact"' EXIT

@@ -62,7 +62,7 @@ thread_local! {
     static AUDIT_SCREEN: std::cell::Cell<(f32, f32)> = const { std::cell::Cell::new((1280., 720.)) };
 }
 
-fn audit_context() -> egui::Context {
+pub(super) fn audit_context() -> egui::Context {
     if let Some(ctx) = MATCH_CTX.with(|c| c.borrow().clone()) {
         return ctx;
     }
@@ -106,7 +106,13 @@ fn draw_for(
     training: super::training::View,
     account: AccountView,
 ) -> (Drawn, egui::Context) {
-    draw_page_ctx(frame, (scores, kills), settings, (Page::Play, training), account)
+    draw_page_ctx(
+        frame,
+        (scores, kills),
+        settings,
+        (Page::Play, training),
+        account,
+    )
 }
 
 /// [`draw_with`] for any page, with a My Signet view (its roster names).
@@ -354,9 +360,7 @@ fn world_labels_never_paint_over_a_hud_card() {
     }
 }
 
-/// Round 13: every pickup Breakaway (the standard) names on the HUD has a
-/// Field guide entry, and the pad entry describes Breakaway's pads (egg pads
-/// live, other weapons off) rather than the classic rules' seed and zap.
+/// The guide names the pickups, the wheel, and how to replace a gadget.
 #[test]
 fn the_field_guide_names_every_breakaway_pickup() {
     let find = |term: &str| {
@@ -366,37 +370,38 @@ fn the_field_guide_names_every_breakaway_pickup() {
             .map(|(_, d)| *d)
             .unwrap_or_else(|| panic!("no Field guide entry {term}"))
     };
-    let crates = find("CRATES");
+    let gadgets = find("GADGET CRATES");
     for gadget in peck_session::Gadget::ALL {
         assert!(
-            crates.contains(&gadget.name().to_uppercase()),
+            gadgets.contains(&gadget.name().to_uppercase()),
             "{}",
             gadget.name()
         );
     }
-    let pads = find("EGG PADS");
-    assert!(pads.contains("EGG LAUNCHER") && pads.contains("CRATES"));
-    assert!(pads.contains("Breakaway off"), "seed and zap are house rules");
+    let weapons = find("WEAPON CRATES");
+    for weapon in [Weapon::Egg, Weapon::Seed, Weapon::Zap] {
+        assert!(weapons.contains(&weapon.name().to_uppercase()));
+        let label = weapon.label();
+        assert_eq!(
+            play_hud::weapon_pad_label(weapon, 0),
+            format!("{label} PAD")
+        );
+        assert_eq!(
+            play_hud::weapon_pad_label(weapon, 61),
+            format!("{label} PAD  2s")
+        );
+    }
+    assert!(weapons.contains("slots 2–4") && weapons.contains("mouse wheel"));
+    assert!(weapons.contains("Classic and practice use weapon pads"));
+    assert!(gadgets.contains("landed gadget crate to replace or refill"));
     find("SEED POUCH");
-    // And the pad plates a first match actually shows are among them.
-    let mut plates = std::collections::BTreeSet::new();
     first_match(120, 30, &Settings::default(), |_, _, drawn| {
-        for text in &drawn.texts {
-            for gadget in peck_session::Gadget::ALL {
-                if text.contains(&gadget.name().to_uppercase()) {
-                    plates.insert(gadget.name());
-                }
-            }
-            for weapon in [peck_session::Weapon::Seed, peck_session::Weapon::Zap] {
-                assert!(
-                    !text.starts_with(&format!("{}  ", weapon.label())) && text != "ZAP READY",
-                    "a {} pad plate under Breakaway: {text}",
-                    weapon.label()
-                );
-            }
-        }
+        assert!(!drawn.texts.iter().any(|t| {
+            ["EGG PAD", "SEED PAD", "ZAP PAD"]
+                .iter()
+                .any(|pad| t.starts_with(pad))
+        }));
     });
-    assert!(!plates.is_empty(), "the audit saw a crate or gadget named");
 }
 
 /// Round 13: the results card times throws to kills from the real kill log
@@ -425,7 +430,10 @@ fn the_results_card_times_thrown_to_killed() {
     let line = finishes_line(log.records()).unwrap();
     eprintln!("{line}");
     assert!(
-        line.starts_with(&format!("Killed after a throw: {} of {} · median ", f.killed, f.thrown)),
+        line.starts_with(&format!(
+            "Killed after a throw: {} of {} · median ",
+            f.killed, f.thrown
+        )),
         "{line}"
     );
     assert_eq!(finishes_line(&[]), None);
@@ -455,7 +463,9 @@ fn a_held_gadgets_prompt_leaves_the_sight() {
     let (mut frames, mut held, mut shown) = (0, 0, 0);
     first_match(300, 10, &settings, |_, frame, drawn| {
         frames += 1;
-        let gadget = frame.breakaway.map_or(peck_session::Gadget::None, |b| b.gadget());
+        let gadget = frame
+            .breakaway
+            .map_or(peck_session::Gadget::None, |b| b.gadget());
         if gadget == peck_session::Gadget::None {
             return;
         }
@@ -477,7 +487,9 @@ fn a_newcomers_first_match_stays_inside_the_hud_budget() {
     let mut worst = HudLoad::default();
     let mut recap = 0;
     let account = AccountView::default();
-    first_match_for(90, 20, &settings, &account, |tick, frame, drawn, ctx| {
+    // With the weaker starter this fixture can survive its first 90 seconds.
+    // Cover three minutes so the audit still checks a real post-respawn recap.
+    first_match_for(180, 20, &settings, &account, |tick, frame, drawn, ctx| {
         if frame.own.dead > 0 {
             return;
         }
@@ -582,6 +594,257 @@ pub(super) fn crate_frame(bearing: f32) -> (Snapshot, Settings) {
         ..Settings::default()
     };
     (frame, settings)
+}
+
+#[test]
+fn legacy_gadget_swaps_require_a_nearby_landed_crate() {
+    let (mut frame, settings) = crate_frame(90.);
+    frame.version = LOADOUT_VERSION;
+    frame.own.kit.slots[2] = peck_session::Slot {
+        weapon: Weapon::Zap,
+        ammo: 2,
+    };
+    frame.own.kit.selected = 3;
+    let held = peck_session::Gadget::Lasso;
+    let b = frame.breakaway.as_mut().unwrap();
+    b.gadget = held.code();
+    b.uses = 3;
+    let at = frame.arena.map.pads()[0].1;
+    frame.own.pos = at - glam::Vec3::X * 2.7;
+    frame
+        .arena
+        .objects
+        .iter_mut()
+        .find(|o| o.id == 9_001)
+        .unwrap()
+        .xyz = peck_session::pack(at);
+    let swap = format!("LIGHTNING ROD CRATE  ·  {} to swap", settings.key(6));
+    let drawn = draw_with(&frame, &[], &[], &settings, Default::default());
+    assert!(
+        drawn
+            .texts
+            .iter()
+            .any(|t| t.contains("SWAP GADGET") && t.contains("3 LEFT")),
+        "{:?}",
+        drawn.texts
+    );
+    assert!(drawn.texts.iter().any(|t| t == "4"));
+    assert!(drawn.texts.iter().any(|t| t == "ZAP 2"));
+    assert!(drawn.texts.contains(&swap), "{:?}", drawn.texts);
+    assert!(!drawn.texts.iter().any(|t| t == held.hint()));
+
+    frame.own.pos = at - glam::Vec3::X * 2.9;
+    let far = draw_with(&frame, &[], &[], &settings, Default::default());
+    assert!(!far.texts.contains(&swap));
+    assert!(far.texts.iter().any(|t| t == held.hint()));
+    assert!(
+        far.texts
+            .iter()
+            .any(|t| t.contains("LASSO RIDER") && t.contains("3 LEFT"))
+    );
+    assert!(far.texts.contains(&format!("TAP {}", settings.key(6))));
+
+    frame.own.pos = at - glam::Vec3::X;
+    frame
+        .arena
+        .objects
+        .iter_mut()
+        .find(|o| o.id == 9_001)
+        .unwrap()
+        .xyz = peck_session::pack(at + glam::Vec3::Y * 0.12);
+    frame
+        .arena
+        .objects
+        .iter_mut()
+        .find(|o| o.id == 9_001)
+        .unwrap()
+        .velocity[1] = -6;
+    let falling = draw_with(&frame, &[], &[], &settings, Default::default());
+    assert!(!falling.texts.contains(&swap));
+    assert!(
+        falling
+            .texts
+            .iter()
+            .any(|t| t.contains("CRATE") && t.contains("Falling"))
+    );
+
+    frame
+        .arena
+        .objects
+        .iter_mut()
+        .find(|o| o.id == 9_001)
+        .unwrap()
+        .xyz = peck_session::pack(at);
+    frame
+        .arena
+        .objects
+        .iter_mut()
+        .find(|o| o.id == 9_001)
+        .unwrap()
+        .velocity[1] = 0;
+    frame.breakaway.as_mut().unwrap().gadget = 0;
+    let empty = draw_with(&frame, &[], &[], &settings, Default::default());
+    assert!(!empty.texts.contains(&swap));
+    assert!(
+        empty
+            .texts
+            .iter()
+            .any(|t| t.contains("LIGHTNING ROD CRATE"))
+    );
+
+    let b = frame.breakaway.as_mut().unwrap();
+    b.gadget = peck_session::Gadget::Hook.code();
+    b.uses = 2;
+    frame.own.pos = at - glam::Vec3::X * 2.9;
+    let hook = draw_with(&frame, &[], &[], &settings, Default::default());
+    assert!(hook.texts.contains(&format!("HOLD {}", settings.key(6))));
+    assert!(
+        hook.texts
+            .iter()
+            .any(|t| t.contains("HOOK WALL") && t.contains("2 LEFT"))
+    );
+}
+
+#[test]
+fn weapon_crate_markers_use_pickup_colours_and_leave_use_for_gadgets() {
+    use peck_session::Gadget;
+    let (mut frame, settings) = crate_frame(135.);
+    frame.version = CRATE_WEAPONS_VERSION;
+    let gadget_crate = *frame.arena.objects.iter().find(|o| o.id == 9_001).unwrap();
+    let crate_index = frame
+        .arena
+        .objects
+        .iter()
+        .position(|o| o.id == 9_001)
+        .unwrap();
+    let gear = frame.breakaway.as_mut().unwrap();
+    gear.gadget = Gadget::Lasso.code();
+    gear.uses = 3;
+    // Rules 64 object views use crate codes 5–7 for the three weapons.
+    for (code, item) in [(5, Item::Egg), (6, Item::Seed), (7, Item::Zap)] {
+        let o = &mut frame.arena.objects[crate_index];
+        o.yaw = code;
+        o.velocity[1] = -6;
+        let weapon = item.weapon().unwrap();
+        assert_eq!(o.crate_weapon(), Some(weapon));
+        let drawn = draw_with(&frame, &[], &[], &settings, Default::default());
+        let label = format!("{} WEAPON CRATE", weapon.name().to_uppercase());
+        assert!(
+            drawn
+                .texts
+                .iter()
+                .any(|t| t.starts_with(&label) && t.contains("Falling")),
+            "{:?}",
+            drawn.texts
+        );
+        let [r, g, b] = crate::equipment::pit_color(item);
+        let colour = Color32::from_rgb((r * 255.) as u8, (g * 255.) as u8, (b * 255.) as u8);
+        assert!(drawn.shapes.iter().any(|s| {
+            matches!(&s.shape, egui::Shape::Path(p) if p.points.len() == 3 && p.fill == colour)
+        }));
+    }
+
+    // Keep the rider on the course so a TURN IN cue can't take the sight lane.
+    let pad = frame.arena.map.pads()[0].1;
+    frame.own.pos = pad - glam::Vec3::X * 2.9;
+    frame.own.vel = glam::Vec3::ZERO;
+    frame.others.clear();
+    let near = peck_session::pack(pad - glam::Vec3::X * 1.9);
+    let o = &mut frame.arena.objects[crate_index];
+    o.xyz = near;
+    o.velocity[1] = 0;
+    let drawn = draw_with(&frame, &[], &[], &settings, Default::default());
+    assert!(
+        !drawn
+            .texts
+            .iter()
+            .any(|t| t.contains("to swap") || t.contains("SWAP GADGET"))
+    );
+    assert!(drawn.texts.iter().any(|t| t == Gadget::Lasso.hint()));
+
+    frame.arena.objects[crate_index] = peck_session::ObjectView {
+        xyz: near,
+        ..gadget_crate
+    };
+    let drawn = draw_with(&frame, &[], &[], &settings, Default::default());
+    assert!(
+        drawn
+            .texts
+            .iter()
+            .any(|t| t.starts_with("LIGHTNING ROD GADGET CRATE"))
+    );
+    assert!(
+        !drawn
+            .texts
+            .iter()
+            .any(|t| t.contains("to swap") || t.contains("SWAP GADGET"))
+    );
+    assert!(drawn.texts.contains(&"TAP Right click".to_owned()));
+    assert!(drawn.texts.iter().any(|t| t == Gadget::Lasso.hint()));
+
+    let gear = frame.breakaway.as_mut().unwrap();
+    gear.gadget = Gadget::Rod.code();
+    gear.uses = 1;
+    let drawn = draw_with(&frame, &[], &[], &settings, Default::default());
+    assert!(
+        drawn
+            .texts
+            .iter()
+            .any(|t| t.contains("CALL EMP") && t.contains("1 LEFT"))
+    );
+    assert!(drawn.load.world_labels <= FIRST_MATCH_LABELS && drawn.load.overlaps == 0);
+}
+
+#[test]
+fn the_empty_wheel_points_to_the_pickups_in_the_match_rules() {
+    let (mut frame, settings) = crate_frame(90.);
+    frame.own.kit = Default::default();
+    let cases = [
+        (
+            CRATE_WEAPONS_VERSION,
+            Twists::STANDARD,
+            false,
+            "Look for a parachute crate",
+        ),
+        (
+            CRATE_WEAPONS_VERSION,
+            Twists::default(),
+            false,
+            "Look for a weapon pad",
+        ),
+        (
+            LOADOUT_VERSION,
+            Twists::STANDARD,
+            false,
+            "Look for a weapon pad",
+        ),
+        (
+            CRATE_WEAPONS_VERSION,
+            Twists::STANDARD,
+            true,
+            "No other weapons collected",
+        ),
+    ];
+    let breakaway = frame.breakaway;
+    TEST_EMPTY_WHEEL.with(|flag| flag.set(true));
+    let drawn = cases.map(|(version, twists, practice, hint)| {
+        frame.version = version;
+        frame.twists = twists;
+        frame.practice = practice;
+        frame.breakaway = breakaway.filter(|_| !practice && twists.breakaway());
+        (
+            hint,
+            draw_with(&frame, &[], &[], &settings, Default::default()),
+        )
+    });
+    TEST_EMPTY_WHEEL.with(|flag| flag.set(false));
+    for (hint, drawn) in drawn {
+        assert!(
+            drawn.texts.iter().any(|t| t.contains(hint)),
+            "{:?}",
+            drawn.texts
+        );
+    }
 }
 
 /// Round 17: with a crate off screen on each diagonal, its marker's arrow

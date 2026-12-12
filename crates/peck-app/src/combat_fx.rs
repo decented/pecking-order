@@ -524,7 +524,13 @@ pub(super) struct Flash {
     pub flare: bool,
 }
 impl Flash {
-    pub(super) fn flare(centre: Vec3, color: [f32; 3], glow: f32, radius: f32, strength: f32) -> Self {
+    pub(super) fn flare(
+        centre: Vec3,
+        color: [f32; 3],
+        glow: f32,
+        radius: f32,
+        strength: f32,
+    ) -> Self {
         Self {
             color,
             glow,
@@ -842,7 +848,7 @@ impl Mark {
         // burn there would hang in mid-air: the beam's sparks are enough.
         let Some((surface, normal)) = hit
             .and_then(|(_, at, n)| Some((at, n.try_normalize()?)))
-            .filter(|(at, n)| !on_perimeter_net(*at, *n))
+            .filter(|(at, n)| !on_perimeter_net(map, *at, *n))
         else {
             return Self {
                 id,
@@ -880,11 +886,10 @@ fn near_fade(range: f32) -> f32 {
 
 /// Whether a struck point lies on the arena's outer net: a vertical
 /// boundary plane at the edge of the playfield.
-fn on_perimeter_net(at: Vec3, normal: Vec3) -> bool {
+fn on_perimeter_net(map: ArenaId, at: Vec3, normal: Vec3) -> bool {
     const EDGE: f32 = 0.25;
     normal.y.abs() < 0.3
-        && (at.x.abs() >= peck_session::arena::HALF_WIDTH - EDGE
-            || at.z.abs() >= peck_session::arena::HALF_LENGTH - EDGE)
+        && (at.x.abs() >= map.half_width() - EDGE || at.z.abs() >= map.half_length() - EDGE)
 }
 
 /// Whether any of `points` may fall in the view: false only when all of them lie outside one
@@ -934,6 +939,48 @@ pub(super) fn light_in_view(view: glam::Mat4, centre: Vec3, reach: f32) -> bool 
 mod tests {
     use super::*;
     use peck_session::{Game, ObjectView, Rules};
+
+    #[test]
+    fn weapon_cases_are_wider_and_lower_than_gadget_crates() {
+        let colour = crate::equipment::weapon_color(Weapon::Egg);
+        let dimensions = |weapon| {
+            let mut vertices = Vec::new();
+            crate_body(&mut vertices, Vec3::ZERO, Vec3::X, Vec3::Z, colour, weapon);
+            assert!(vertices.iter().any(|vertex| vertex.rgb == colour));
+            let (min, max) = vertices.iter().map(|v| Vec3::from_array(v.p)).fold(
+                (Vec3::splat(f32::INFINITY), Vec3::splat(f32::NEG_INFINITY)),
+                |(min, max), at| (min.min(at), max.max(at)),
+            );
+            max - min
+        };
+        let case = dimensions(true);
+        let gadget = dimensions(false);
+        assert!(case.x > gadget.x * 1.75);
+        assert!(case.y < gadget.y * 0.75);
+    }
+
+    #[test]
+    fn weapon_crate_beacon_stays_on_when_the_parachute_disappears() {
+        let mut object = ObjectView {
+            velocity: [0, -1, 0],
+            life_left: 255,
+            id: 1,
+            kind: ObjectKind::Crate,
+            livery: 0,
+            xyz: peck_session::pack(Vec3::ZERO),
+            yaw: 5, // The wire code for an Egg Launcher crate.
+        };
+        let colour = crate::equipment::weapon_color(Weapon::Egg);
+        let mut falling = Vec::new();
+        breakaway_object(&mut falling, &object, ArenaId::Coop, 0.);
+        object.velocity[1] = 0;
+        let mut landed = Vec::new();
+        breakaway_object(&mut landed, &object, ArenaId::Coop, 0.);
+        assert!(falling.len() > landed.len());
+        for vertices in [falling, landed] {
+            assert!(vertices.iter().any(|v| v.p[1] > 25. && v.rgb == colour));
+        }
+    }
 
     #[test]
     fn only_burns_matched_to_a_shot_start_hot() {
@@ -997,28 +1044,43 @@ mod perimeter_tests {
 
     #[test]
     fn the_outer_net_is_the_playfield_edge_and_takes_no_burn() {
-        use peck_session::arena::{HALF_LENGTH, HALF_WIDTH};
         for map in ArenaId::ALL {
             // A level shot outward along each axis from inside stops at the net.
             for (from, delta) in [
-                (Vec3::new(HALF_WIDTH - 6., 6., 0.), Vec3::X * 20.),
-                (Vec3::new(-HALF_WIDTH + 6., 6., 0.), Vec3::NEG_X * 20.),
-                (Vec3::new(0., 6., HALF_LENGTH - 6.), Vec3::Z * 20.),
-                (Vec3::new(0., 6., -HALF_LENGTH + 6.), Vec3::NEG_Z * 20.),
+                (Vec3::new(map.half_width() - 6., 6., 0.), Vec3::X * 20.),
+                (Vec3::new(-map.half_width() + 6., 6., 0.), Vec3::NEG_X * 20.),
+                (Vec3::new(0., 6., map.half_length() - 6.), Vec3::Z * 20.),
+                (
+                    Vec3::new(0., 6., -map.half_length() + 6.),
+                    Vec3::NEG_Z * 20.,
+                ),
             ] {
                 if let Some((t, n)) = map.trace(from, delta, 0., 0.) {
                     let at = from + delta * t;
-                    let edge = at.x.abs() >= HALF_WIDTH - 0.3 || at.z.abs() >= HALF_LENGTH - 0.3;
+                    let edge = at.x.abs() >= map.half_width() - 0.3
+                        || at.z.abs() >= map.half_length() - 0.3;
                     if edge {
-                        assert!(on_perimeter_net(graphics(at), graphics(n)), "{map:?} {at}");
+                        assert!(
+                            on_perimeter_net(map, graphics(at), graphics(n)),
+                            "{map:?} {at}"
+                        );
                     }
                 }
             }
+            // Floors and inner walls keep their burns.
+            assert!(!on_perimeter_net(map, Vec3::new(10., 0., 5.), Vec3::Y));
+            assert!(!on_perimeter_net(map, Vec3::new(30., 2., 5.), Vec3::X));
+            assert!(!on_perimeter_net(
+                map,
+                Vec3::new(map.half_width(), 0., 0.),
+                Vec3::Y
+            ));
         }
-        // Floors and inner walls keep their burns.
-        assert!(!on_perimeter_net(Vec3::new(10., 0., 5.), Vec3::Y));
-        assert!(!on_perimeter_net(Vec3::new(30., 2., 5.), Vec3::X));
-        assert!(!on_perimeter_net(Vec3::new(HALF_WIDTH, 0., 0.), Vec3::Y));
+        assert!(!on_perimeter_net(
+            ArenaId::CoopXl,
+            Vec3::new(70., 2., 0.),
+            Vec3::X
+        ));
     }
 
     #[test]
@@ -1125,34 +1187,29 @@ pub(super) fn breakaway_object(
     let to = |v: [i8; 3]| graphics(at + Vec3::from(v.map(f32::from)));
     match object.kind {
         ObjectKind::Crate => {
-            let gadget = peck_session::Gadget::from_code(object.yaw.clamp(0, 8) as u8);
-            let colour = crate::equipment::gadget_color(gadget);
-            let ground = map
-                .trace(at + Vec3::Y * 0.2, Vec3::NEG_Y * 40., 0., 0.)
-                .map_or(0., |(t, _)| 40. * t - 0.2);
+            let weapon = object.crate_weapon();
+            let colour = weapon.map_or_else(
+                || {
+                    let gadget = peck_session::Gadget::from_code(object.yaw.clamp(0, 8) as u8);
+                    crate::equipment::gadget_color(gadget)
+                },
+                crate::equipment::weapon_color,
+            );
+            let falling = if weapon.is_some() {
+                object.velocity[1] < 0
+            } else {
+                map.trace(at + Vec3::Y * 0.2, Vec3::NEG_Y * 40., 0., 0.)
+                    .is_some_and(|(t, _)| 40. * t - 0.2 > 0.6)
+            };
             let spin = clock * 0.6 + object.id as f32;
             let (s, c) = spin.sin_cos();
-            let (x, z) = (Vec3::new(c, 0., s) * 0.8, Vec3::new(-s, 0., c) * 0.8);
+            let (x, z) = (Vec3::new(c, 0., s), Vec3::new(-s, 0., c));
             let base = pos + up * 0.02;
-            cube(out, base, x, z, up * 1.6, [0.55, 0.40, 0.24]);
-            // A band in the gadget's colour round the middle, and on the lid.
-            cube(out, base + up * 0.6, x * 1.04, z * 1.04, up * 0.4, colour);
-            let lid = base + up * 1.61;
-            super::quad(
-                out,
-                [
-                    lid - x * 0.5 - z * 0.5,
-                    lid + x * 0.5 - z * 0.5,
-                    lid + x * 0.5 + z * 0.5,
-                    lid - x * 0.5 + z * 0.5,
-                ],
-                colour,
-                4.,
-            );
+            let (x, z, lid) = crate_body(out, base, x, z, colour, weapon.is_some());
             // A beacon you can see from across the arena.
             let pulse = 0.5 + 0.5 * (clock * 4. + object.id as f32).sin();
             super::beam(out, lid, lid + up * 26., 0.06 + 0.04 * pulse, colour);
-            if ground > 0.6 {
+            if falling {
                 // Falling: a striped parachute on four lines.
                 let canopy = lid + up * 3.2;
                 const PANELS: usize = 10;
@@ -1272,6 +1329,47 @@ pub(super) fn breakaway_object(
     }
 }
 
+fn crate_body(
+    out: &mut Vec<Vertex>,
+    base: Vec3,
+    x: Vec3,
+    z: Vec3,
+    colour: [f32; 3],
+    weapon: bool,
+) -> (Vec3, Vec3, Vec3) {
+    let up = Vec3::Y;
+    if weapon {
+        // A low, wide equipment case with raised end guards.
+        let shell = colour.map(|c| c * 0.76);
+        let guard = [0.16, 0.19, 0.23];
+        cube(out, base + up * 0.10, x * 1.47, z * 0.60, up * 0.74, shell);
+        cube(out, base + up * 0.68, x * 1.52, z * 0.63, up * 0.20, colour);
+        for side in [-1., 1.] {
+            let end = base + x * (side * 1.32);
+            cube(out, end, x * 0.26, z * 0.76, up * 1.05, guard);
+            cube(out, end + up * 1.05, x * 0.26, z * 0.76, up * 0.10, colour);
+        }
+        return (x * 1.32, z * 0.76, base + up * 0.89);
+    }
+
+    let (x, z) = (x * 0.8, z * 0.8);
+    cube(out, base, x, z, up * 1.6, [0.55, 0.40, 0.24]);
+    cube(out, base + up * 0.6, x * 1.04, z * 1.04, up * 0.4, colour);
+    let lid = base + up * 1.61;
+    super::quad(
+        out,
+        [
+            lid - x * 0.5 - z * 0.5,
+            lid + x * 0.5 - z * 0.5,
+            lid + x * 0.5 + z * 0.5,
+            lid - x * 0.5 + z * 0.5,
+        ],
+        colour,
+        4.,
+    );
+    (x, z, lid)
+}
+
 /// A ring of upright light following the ground round `centre`.
 fn fence(
     out: &mut Vec<Vertex>,
@@ -1360,9 +1458,8 @@ pub(super) fn slipstream_air(
         let radius = 1.3 + 1.2 * (seed * 0.61).sin().abs();
         let cycle = (clock * (2.6 + 0.9 * (seed * 1.3).cos().abs()) + k as f32 * 0.371).fract();
         let along = 9. - cycle * 11.;
-        let head = eye
-            + forward * along
-            + (right * around.cos() + up * around.sin() * 0.7) * radius;
+        let head =
+            eye + forward * along + (right * around.cos() + up * around.sin() * 0.7) * radius;
         let tail = head - forward * (1.1 + 0.8 * (seed * 0.9).sin().abs());
         let fade = (cycle * std::f32::consts::PI).sin() * strength;
         rays.push(Ray::new(tail, head, [0.86, 0.95, 1.], 0.008, fade * 0.8));

@@ -1,9 +1,7 @@
 //! The practice courses' HUD: the run's clock, section and hits while
 //! riding, the Gorge Run's rockfall warnings, and after the finish a
-//! results card that sets this run against every steering setup ridden on
-//! the same course.
+//! results card with course history for the same level, twist and pair mode.
 use super::*;
-use crate::gallery_runs::summaries;
 use peck_session::BEAM_SPEED;
 use peck_session::gallery::{
     BoulderState, Drill, FALL_TICKS, FUSE_HITS, GateState, Medal, Pair, RunTwist, TargetKind,
@@ -18,19 +16,11 @@ const FAIR: Color32 = Color32::from_rgb(240, 190, 80);
 const POOR: Color32 = Color32::from_rgb(222, 96, 80);
 const STONE: Color32 = Color32::from_rgb(196, 122, 86);
 
-fn setup_label(m: &Menu<'_>) -> String {
-    format!(
-        "{} · drift {}",
-        m.settings.steering.label(),
-        m.settings.drift.label().to_lowercase()
-    )
-}
-
 /// The course, its level and any twist.
 fn course_title(g: &GalleryView) -> String {
     let mut title = format!(
         "{} {}",
-        course_name(g),
+        course_name(g.map),
         g.setup.level.label().to_uppercase()
     );
     if g.setup.twist != RunTwist::None {
@@ -39,8 +29,8 @@ fn course_title(g: &GalleryView) -> String {
     title
 }
 
-fn course_name(g: &GalleryView) -> &'static str {
-    match g.map {
+fn course_name(map: ArenaId) -> &'static str {
+    match map {
         ArenaId::GorgeRun => "GORGE RUN",
         ArenaId::Narrows => "THE NARROWS",
         _ => "GALLOP GALLERY",
@@ -53,23 +43,7 @@ pub(super) fn status(p: &Panel<'_>, g: &GalleryView, s: &Snapshot, m: &Menu<'_>)
     let painter = p.ui.painter();
     let l = g.layout();
     painter.rect_filled(p.rect(20., 17., 360., 104.), 2., BACKING);
-    p.text(
-        32.,
-        23.,
-        14.,
-        &if m.ghost.daily.is_some() {
-            // The daily title is long enough on its own.
-            daily_title(g, m)
-        } else {
-            format!(
-                "{}  /  {}",
-                daily_title(g, m),
-                setup_label(m).to_uppercase()
-            )
-        },
-        MINT,
-        false,
-    );
+    p.text(32., 23., 14., &daily_title(g, m), MINT, false);
     let retry = m.settings.key(9);
     let gorge = !l.boulders.is_empty();
     let (headline, detail) = match (g.started, g.finished) {
@@ -503,7 +477,7 @@ fn medal_colour(medal: Medal) -> Color32 {
     }
 }
 
-/// The card after the finish: this run, its sections and every setup.
+/// The card after the finish: this run, its sections and course history.
 pub(super) fn results(p: &Panel<'_>, screen: Rect, scale: f32, g: &GalleryView, m: &Menu<'_>) {
     let w = screen.width() / scale;
     let width = 680.;
@@ -542,18 +516,7 @@ pub(super) fn results(p: &Panel<'_>, screen: Rect, scale: f32, g: &GalleryView, 
     let l = g.layout();
     painter.rect_filled(p.rect(x, y, width, 470.), 4., CARD);
     let s = g.stats;
-    p.text(
-        x + 22.,
-        y + 16.,
-        15.,
-        &format!(
-            "{}  /  {}",
-            daily_title(g, m),
-            setup_label(m).to_uppercase()
-        ),
-        MINT,
-        false,
-    );
+    p.text(x + 22., y + 16., 15., &daily_title(g, m), MINT, false);
     let headline = match g.blocked_by {
         Some(i) => format!("BLOCKED AT ROCKFALL {}", i + 1),
         None if g.shattered => "SHATTERED".to_owned(),
@@ -685,45 +648,44 @@ pub(super) fn results(p: &Panel<'_>, screen: Rect, scale: f32, g: &GalleryView, 
             INK,
         );
     }
-    // Every steering setup ridden here: the median of its last five runs.
+    // Keep each course in a fixed row, even on the first visit.
     let columns = [
-        (0., "YOUR STEERING SETUPS  (median of last 5 runs)"),
-        (330., "Runs"),
-        (380., "Score"),
-        (440., "Best"),
-        (495., "Time"),
-        (545., "Hits"),
-        (590., "Bumps"),
+        (0., "COURSE HISTORY"),
+        (168., "Runs"),
+        (236., "Clears"),
+        (310., "Last score"),
+        (416., "Median (last 5)"),
+        (550., "Best score"),
     ];
     let top = y + 328.;
     for (cx, label) in columns {
         p.text(x + 22. + cx, top, 12., label, MINT, cx == 0.);
     }
-    let current = (m.settings.steering, m.settings.drift);
-    for (row, sum) in summaries(&m.settings.gallery_runs, g.map, g.setup)
-        .iter()
-        .take(3)
+    for (row, map) in [ArenaId::GorgeRun, ArenaId::Narrows, ArenaId::Gallery]
+        .into_iter()
         .enumerate()
     {
-        let ry = top + 20. + row as f32 * 20.;
-        let mine = (sum.scheme, sum.drift) == current;
-        if mine {
+        let ry = top + 18. + row as f32 * 20.;
+        if map == g.map {
             painter.rect_filled(
-                p.rect(x + 16., ry - 2., width - 32., 19.),
+                p.rect(x + 16., ry - 1., width - 32., 20.),
                 2.,
                 MINT.gamma_multiply(0.18),
             );
         }
+        p.text(x + 22., ry, 13., course_name(map), PAPER, false);
+        let Some(sum) = crate::gallery_runs::summary(&m.settings.gallery_runs, map, g.setup) else {
+            p.text(x + 22. + columns[1].0, ry, 13., "No runs yet", PAPER, false);
+            continue;
+        };
         let cells = [
-            format!("{}  ·  drift {}", sum.scheme.label(), sum.drift.label()),
             sum.runs.to_string(),
+            sum.clears.to_string(),
+            sum.last_score.to_string(),
             sum.median_score.to_string(),
             sum.best_score.to_string(),
-            format!("{:.1}", sum.median_seconds),
-            format!("{:.0}", sum.median_hits),
-            format!("{:.0}", sum.median_bumps),
         ];
-        for ((cx, _), text) in columns.iter().zip(cells) {
+        for ((cx, _), text) in columns[1..].iter().zip(cells) {
             p.text(x + 22. + cx, ry, 13., &text, PAPER, false);
         }
     }

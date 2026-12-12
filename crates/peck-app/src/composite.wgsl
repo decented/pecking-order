@@ -8,12 +8,27 @@
 struct Screen {
     @builtin(position) position: vec4f,
     @location(0) uv: vec2f,
+    @location(1) @interpolate(flat) split: u32,
 }
 
-@vertex fn vs(@builtin(vertex_index) index: u32) -> Screen {
+@vertex fn vs(@builtin(vertex_index) index: u32, @builtin(instance_index) split: u32) -> Screen {
     let triangle = array(vec2f(-1., -1.), vec2f(3., -1.), vec2f(-1., 3.));
     let point = triangle[index];
-    return Screen(vec4f(point, 0., 1.), point * vec2f(.5, -.5) + .5);
+    return Screen(vec4f(point, 0., 1.), point * vec2f(.5, -.5) + .5, split);
+}
+
+// Each invocation clamps every filter tap to its own seat, including the
+// bilinear footprint. Odd dimensions give the centre pixel to the first seat.
+var<private> cell: vec2f;
+fn seat(screen: Screen) {
+    let divided = vec2<bool>((screen.split & 2u) != 0u, (screen.split & 1u) != 0u);
+    cell = select(vec2f(0.),select(vec2f(-1.),vec2f(1.),screen.uv > vec2f(.500001)),divided);
+}
+fn bounded(uv: vec2f, size: vec2f) -> vec2f {
+    let seam = ceil(size * .5);
+    let lo = select(vec2f(0.),seam,cell > vec2f(0.));
+    let hi = select(size,seam,cell < vec2f(0.));
+    return clamp(uv,(lo+.5)/size,(hi-.5)/size);
 }
 
 fn luma(rgb: vec3f) -> f32 {
@@ -33,7 +48,7 @@ fn tonemap(hdr: vec3f) -> vec3f {
 }
 
 fn colour(uv: vec2f) -> vec3f {
-    return tonemap(textureSampleLevel(source, linear_sampler, uv, 0.).rgb);
+    return tonemap(textureSampleLevel(source, linear_sampler, bounded(uv,vec2f(textureDimensions(source))), 0.).rgb);
 }
 
 // Without any filtering pass the old path blitted the scaled arena with nearest sampling.
@@ -82,14 +97,15 @@ fn sheen(uv: vec2f, texel: vec2f) -> vec3f {
 // Bloom lives at half resolution; four diagonal taps hide its texel grid.
 fn bloom(uv: vec2f) -> vec3f {
     let t = .5 / vec2f(textureDimensions(glow));
-    var sum = textureSampleLevel(glow, linear_sampler, uv + vec2f(-t.x, -t.y), 0.).rgb;
-    sum += textureSampleLevel(glow, linear_sampler, uv + vec2f(t.x, -t.y), 0.).rgb;
-    sum += textureSampleLevel(glow, linear_sampler, uv + vec2f(-t.x, t.y), 0.).rgb;
-    sum += textureSampleLevel(glow, linear_sampler, uv + vec2f(t.x, t.y), 0.).rgb;
+    var sum = textureSampleLevel(glow, linear_sampler, bounded(uv + vec2f(-t.x, -t.y),vec2f(textureDimensions(glow))), 0.).rgb;
+    sum += textureSampleLevel(glow, linear_sampler, bounded(uv + vec2f(t.x, -t.y),vec2f(textureDimensions(glow))), 0.).rgb;
+    sum += textureSampleLevel(glow, linear_sampler, bounded(uv + vec2f(-t.x, t.y),vec2f(textureDimensions(glow))), 0.).rgb;
+    sum += textureSampleLevel(glow, linear_sampler, bounded(uv + vec2f(t.x, t.y),vec2f(textureDimensions(glow))), 0.).rgb;
     return sum * .25;
 }
 
 @fragment fn fs(screen: Screen) -> @location(0) vec4f {
+    seat(screen);
     let texel = 1. / vec2f(textureDimensions(source));
     // A branch, not select(): select would sample and tonemap both ways on every pixel.
     var base: vec3f;

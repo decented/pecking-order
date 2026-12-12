@@ -72,6 +72,7 @@ const STATIONS: [(&str, &[u8]); 4] = [
     ),
 ];
 const SLING_MODEL: usize = 7 + peck_session::RIDERS + GLOVES.len();
+/// Shared colour for a stationary pad and its HUD marker.
 pub fn pit_color(item: Item) -> [f32; 3] {
     item.weapon().map_or([0.96, 0.23, 0.20], weapon_color)
 }
@@ -130,6 +131,7 @@ pub struct Posed {
     palette: Vec<Mat4>,
     /// Where the right palm is, in world space.
     pub palm: Vec3,
+    pub reins: Option<[Vec3; 2]>,
     /// The head's marker points, in world space.
     pub head: crate::rival_marker::Crown,
 }
@@ -149,6 +151,9 @@ impl Model {
         Some(Posed {
             livery,
             palm: model.transform_point3(solved.palm),
+            reins: solved
+                .reins
+                .map(|grips| grips.map(|p| model.transform_point3(p))),
             head: solved.crown.map(|p| model.transform_point3(p)),
             palette: solved.palette,
             model,
@@ -159,6 +164,7 @@ impl Model {
         Posed {
             livery,
             palm: model.transform_point3(palm),
+            reins: None,
             head: crown.map(|p| model.transform_point3(p)),
             palette: self.palette.clone(),
             model,
@@ -411,6 +417,7 @@ impl Equipment {
     pub fn populate<'a>(
         &'a self,
         out: &mut Vec<CharDraw<'a>>,
+        map: peck_session::ArenaId,
         f: Option<&Snapshot>,
         clock: f32,
         detail: u8,
@@ -423,19 +430,17 @@ impl Equipment {
         };
         // Thorn groves and sandstone strata stand outside the catch nets; a
         // canyon course winds out that far, and has its own buttes.
-        let canyon = f.is_some_and(|s| {
-            matches!(
-                s.arena.map,
-                peck_session::ArenaId::GorgeRun | peck_session::ArenaId::Narrows
-            )
-        });
+        let canyon = matches!(
+            map,
+            peck_session::ArenaId::GorgeRun | peck_session::ArenaId::Narrows
+        );
         for i in 0..if canyon {
             0
         } else {
             8 + usize::from(detail) * 4
         } {
             let a = i as f32 * 2.3999631;
-            let pos = Vec3::new(a.cos() * 121., -3.1, a.sin() * 182.);
+            let pos = map.scale_xz(Vec3::new(a.cos() * 121., -3.1, a.sin() * 182.));
             let model = if i % 3 == 0 { 5 } else { 6 };
             let mut scenery = self.place(model, pos, a, 5. + (i % 4) as f32 * 1.7);
             scenery.outline = false;
@@ -444,6 +449,9 @@ impl Equipment {
         let Some(s) = f else { return };
         if !s.practice {
             for (i, (item, p)) in s.arena.map.pads().iter().enumerate() {
+                if !crate::pickups::pad_visible(s, *item) {
+                    continue;
+                }
                 let index = match item {
                     Item::Egg => 0,
                     Item::Seed => 1,

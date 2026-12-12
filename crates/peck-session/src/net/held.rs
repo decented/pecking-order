@@ -14,8 +14,8 @@
 //! [`REMOVED`], the way a cancelled pass closes one, and with `block` turns
 //! that runtime key away for the rest of the room's life.
 //!
-//! **Wire compatibility.** Rules stay at v60 and nothing new crosses the
-//! wire either way. A guest taking a seat back says the hello as for any
+//! **Wire compatibility.** Held seats add no messages to the v60 wire
+//! format. A guest taking a seat back says the hello as for any
 //! join and gets the usual seat reply; the host then sends it the standings
 //! and the kill feed exactly as the match itself sends them. Its new link
 //! numbers its inputs from 1 again, so the host shifts them past the seat's
@@ -73,6 +73,17 @@ pub(super) struct HeldSeat {
     /// The highest input number fed to the seat so far.
     top: u32,
 }
+fn neutral_input(last: Input) -> Input {
+    Input {
+        forward: 0,
+        side: 0,
+        buttons: 0,
+        // Keep the coasting rules without repeating an equipment selection.
+        slot: last.slot & (ARENA_MOVEMENT | ANALOG_MOVEMENT),
+        ..last
+    }
+}
+
 impl HeldSeat {
     /// The input packets that keep the seat neutral this tick, after the
     /// seat's last input `last` with inputs up to `newest` queued: every
@@ -222,12 +233,7 @@ impl Host {
             key,
             since: Instant::now(),
             reason,
-            neutral: Input {
-                forward: 0,
-                side: 0,
-                buttons: 0,
-                ..last
-            },
+            neutral: neutral_input(last),
             top: newest,
         });
         self.seat_event(id, SeatChange::Dropped);
@@ -367,13 +373,6 @@ impl Host {
 mod tests {
     use super::*;
 
-    /// Held seats, rejoin and removal ride on the messages 0.9.55–0.9.58
-    /// already speak: the rules version stays where they play.
-    #[test]
-    fn the_rules_version_stays_where_released_builds_play() {
-        assert_eq!(VERSION, 60);
-    }
-
     #[test]
     fn a_held_seat_is_fed_neutral_inputs_past_everything_queued() {
         let mut h = HeldSeat {
@@ -381,11 +380,15 @@ mod tests {
             key: [1; 32],
             since: Instant::now(),
             reason: String::new(),
-            neutral: Input {
+            neutral: neutral_input(Input {
                 yaw: 1200,
+                forward: 127,
+                side: -72,
+                buttons: JUMP,
+                slot: ARENA_MOVEMENT | ANALOG_MOVEMENT | 4,
                 livery: 7,
                 ..Input::default()
-            },
+            }),
             top: 30,
         };
         // Last ridden 20, queued to 30: 21 to 31 all neutral at once.
@@ -397,6 +400,7 @@ mod tests {
             for f in msg.frames {
                 assert_eq!((f.forward, f.side, f.buttons), (0, 0, 0));
                 assert_eq!((f.yaw, f.livery), (1200, 7), "the same aim and looks");
+                assert_eq!(f.slot, ARENA_MOVEMENT | ANALOG_MOVEMENT);
                 seen.insert(f.seq);
             }
         }
@@ -449,15 +453,20 @@ mod tests {
         for _ in 0..90 {
             runner.step().unwrap();
         }
-        let snapshot = encode(&runner.game.snapshot(1).unwrap());
+        let mut frame = runner.game.snapshot(1).unwrap();
+        frame.own.ack = 12;
+        frame.own.kit.slots[2] = Slot {
+            weapon: Weapon::Zap,
+            ammo: 2,
+        };
+        frame.own.kit.selected = 3;
+        let snapshot = encode(&frame);
         let same = Resumed { offset: 0, tick: 0 };
         assert_eq!(same.snapshot(snapshot.clone()), snapshot);
         let moved = Resumed { offset: 7, tick: 0 }.snapshot(snapshot.clone());
         let read = Snapshot::read(&moved).expect("a snapshot any guest reads");
-        assert_eq!(
-            read.own.ack,
-            Snapshot::read(&snapshot).unwrap().own.ack.saturating_sub(7)
-        );
+        assert_eq!(read.own.ack, 5);
+        assert_eq!(read.own.kit, frame.own.kit);
         assert_eq!(moved.len(), snapshot.len());
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -474,6 +483,7 @@ mod tests {
             frames: std::array::from_fn(|i| Input {
                 seq: 4 - i as u32,
                 forward: 1,
+                slot: ANALOG_MOVEMENT | ARENA_MOVEMENT | 4,
                 ..Input::default()
             }),
         };
@@ -482,6 +492,10 @@ mod tests {
             moved.frames.map(|f| f.seq),
             [504, 503, 502, 501],
             "past the seat's own numbers"
+        );
+        assert_eq!(
+            moved.frames.map(|f| f.slot),
+            [ANALOG_MOVEMENT | ARENA_MOVEMENT | 4; 4]
         );
         assert_eq!(moved.received, 950, "ticks are the match's own");
         assert!(r.inputs(&[1, 2, 3]).is_none());

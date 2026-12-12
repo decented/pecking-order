@@ -1,7 +1,7 @@
-//! The first ten entries retain their positions in older settings files.
+//! Append new actions to preserve their positions in older settings files.
 use serde::{Deserialize, Deserializer};
 
-pub const KEYS: [(&str, &str); 19] = [
+pub const KEYS: [(&str, &str); 21] = [
     ("Run forward", "KeyW"),
     ("Run backward", "KeyS"),
     ("Steer left", "KeyA"),
@@ -21,9 +21,15 @@ pub const KEYS: [(&str, &str); 19] = [
     ("Fire / charge", "MouseLeft"),
     ("Look around", "AltLeft"),
     ("Recentre view", "KeyV"),
+    ("Third pickup", "Digit4"),
+    ("Use gadget", "MouseRight"),
 ];
 
+pub const USE_ACTION: usize = 6;
 pub const PRIMARY_FIRE: usize = 16;
+pub const THIRD_PICKUP: usize = 19;
+pub const GADGET: usize = 20;
+const WEAPON_SLOTS: [usize; 4] = [12, 13, 14, THIRD_PICKUP];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum BindingEdit {
@@ -89,10 +95,8 @@ pub struct PadControls {
     pub sensitivity: f32,
     /// Aim assist: slowdown and follow on a visible rival.
     pub aim_assist: bool,
-    /// Breakaway steering.
-    pub steering: crate::steering::Scheme,
-    /// How firmly an idle Breakaway view drifts back to the bird's line.
-    pub drift: crate::steering::Drift,
+    /// This player's stick calibration, layout and rumble strength.
+    pub sticks: crate::gamepad::Sticks,
     /// A bit per entry in [`KEYS`] for the actions set to toggle, not hold
     /// (only [`TOGGLEABLE`] count).
     pub toggles: u32,
@@ -108,8 +112,7 @@ impl Default for PadControls {
             invert_y: false,
             sensitivity: 1.,
             aim_assist: true,
-            steering: Default::default(),
-            drift: Default::default(),
+            sticks: Default::default(),
             toggles: 0,
             cruise: false,
             bindings: Default::default(),
@@ -146,8 +149,8 @@ impl PadControls {
             yaw,
             pitch,
             targets,
-            self.sensitivity,
-            self.pitch_sign(),
+            crate::gamepad::bounded(self.sensitivity, 0.2, 3., 1.),
+            self.pitch_sign() * crate::gamepad::bounded(self.sticks.vertical_scale, 0.25, 2., 1.),
             self.aim_assist,
             dt,
         );
@@ -361,6 +364,57 @@ impl Bindings {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn old_guest_profiles_keep_bindings_and_accessibility_and_drop_retired_fields() {
+        let mut expected = PadControls {
+            sensitivity: 1.6,
+            invert_y: true,
+            aim_assist: false,
+            cruise: true,
+            toggles: 1 << PRIMARY_FIRE,
+            ..Default::default()
+        };
+        expected.bindings.assign(PRIMARY_FIRE, gilrs::Button::South);
+        let mut old = serde_json::to_value(&expected).unwrap();
+        old.as_object_mut().unwrap().remove("sticks");
+        old["steering"] = "LookToSteer".into();
+        old["drift"] = "Firm".into();
+        let restored: PadControls = serde_json::from_value(old).unwrap();
+        assert_eq!(restored, expected);
+        let saved = serde_json::to_value(restored).unwrap();
+        assert!(saved.get("steering").is_none() && saved.get("drift").is_none());
+    }
+
+    #[test]
+    fn personal_pitch_scale_respects_inversion_and_leaves_yaw_alone() {
+        let turn = |sensitivity, vertical_scale, invert_y| {
+            let pad = PadControls {
+                sensitivity,
+                invert_y,
+                sticks: crate::gamepad::Sticks {
+                    vertical_scale,
+                    ..Default::default()
+                },
+                ..Default::default()
+            };
+            let (mut yaw, mut pitch) = (0., 0.);
+            pad.aim(
+                &mut Default::default(),
+                glam::Vec2::splat(0.5),
+                (&mut yaw, &mut pitch),
+                &[],
+                peck_session::DT,
+            );
+            (yaw, pitch)
+        };
+        let (yaw, pitch) = turn(1., 1., false);
+        assert_eq!(yaw, 1.4 * peck_session::DT);
+        assert_eq!(pitch, 0.95 * peck_session::DT);
+        assert_eq!(turn(1., 4., true), (yaw, -2. * pitch));
+        assert_eq!(turn(2., 0., false), (2. * yaw, 0.5 * pitch));
+        assert_eq!(turn(f32::NAN, f32::INFINITY, false), (yaw, pitch));
+    }
+
     #[test]
     fn taps_chords_and_represses_survive_until_sampled() {
         let mut controls = RideControls::default();
@@ -615,6 +669,54 @@ mod tests {
         assert_eq!(b.label(0), "1");
         assert_eq!(b.label(11), "Unbound");
     }
+
+    #[test]
+    fn older_keyboard_settings_gain_digit_four_if_free() {
+        let mut saved = Bindings::default().0[..THIRD_PICKUP].to_vec();
+        let restored: Bindings = serde_json::from_value(serde_json::json!(saved)).unwrap();
+        assert_eq!(restored.action("Digit4"), Some(THIRD_PICKUP));
+        assert_eq!(restored.0[..THIRD_PICKUP], saved);
+
+        saved[RUN_FORWARD] = "Digit4".into();
+        let restored: Bindings = serde_json::from_value(serde_json::json!(saved)).unwrap();
+        assert_eq!(restored.action("Digit4"), Some(RUN_FORWARD));
+        assert_eq!(restored.label(THIRD_PICKUP), "Unbound");
+    }
+
+    #[test]
+    fn older_keyboard_settings_gain_right_click_if_free() {
+        let mut saved = Bindings::default().0[..GADGET].to_vec();
+        let restored: Bindings = serde_json::from_value(serde_json::json!(saved)).unwrap();
+        assert_eq!(restored.action("MouseRight"), Some(GADGET));
+        assert_eq!(restored.0[..GADGET], saved);
+
+        saved[PRIMARY_FIRE] = "MouseRight".into();
+        let mut restored: Bindings = serde_json::from_value(serde_json::json!(saved)).unwrap();
+        assert_eq!(restored.0[..GADGET], saved);
+        assert_eq!(restored.label(GADGET), "Unbound");
+        restored.assign(GADGET, "KeyG".into());
+        let restored: Bindings = serde_json::from_value(serde_json::json!(restored)).unwrap();
+        assert_eq!(restored.action("KeyG"), Some(GADGET));
+        assert_eq!(restored.action("MouseRight"), Some(PRIMARY_FIRE));
+    }
+
+    #[test]
+    fn direct_selection_uses_all_four_slots_with_analog_movement() {
+        for slot in 1..=4 {
+            let mut controls = RideControls::default();
+            let binding = Bindings::default();
+            let action = binding.action(&format!("Digit{slot}")).unwrap();
+            tap(&mut controls, action, Latches::default());
+            let actions = controls.next_tick();
+            let drive = glam::Vec2::Y;
+            let input = ride_input(actions, drive, false, Default::default());
+            assert_eq!(input.equipment_slot(), slot);
+            assert!(input.analog_movement());
+            let carrying = ride_input(actions, drive, true, Default::default());
+            assert_eq!(carrying.equipment_slot(), 1);
+            assert_eq!(controls.next_tick(), 0);
+        }
+    }
 }
 
 /// One tick of riding input from the held actions (bit per entry in `KEYS`)
@@ -633,7 +735,7 @@ pub fn ride_input(
         | (u8::from(bound(PRIMARY_FIRE)) * FIRE)
         | (u8::from(bound(11)) * EGG_JUMP)
         | (u8::from(bound(9)) * 16)
-        | (u8::from(bound(6)) * USE)
+        | (u8::from(bound(USE_ACTION)) * USE)
         | (u8::from(bound(7)) * MELEE)
         | (u8::from(bound(8)) * CYCLE);
     let mut forward = axis(0, 1);
@@ -646,7 +748,10 @@ pub fn ride_input(
     let choice = if carrying {
         1
     } else {
-        (12..15).position(bound).map_or(0, |n| n as u8 + 1)
+        WEAPON_SLOTS
+            .into_iter()
+            .position(bound)
+            .map_or(0, |n| n as u8 + 1)
     };
     peck_session::Input {
         slot: choice | (u8::from(analog) * ANALOG_MOVEMENT),

@@ -96,9 +96,9 @@ pub(super) fn zap_trip(map: ArenaId, pos: Vec3) -> f32 {
     let side = if pos.x < 0. { -1. } else { 1. };
     let end = if pos.z < 0. { -1. } else { 1. };
     let (foot, lip) = match map {
-        ArenaId::Coop => (
-            Vec3::new(30.5, 0., 48. * end),
-            Vec3::new(30.5, 10.2, 26. * end),
+        ArenaId::Coop | ArenaId::CoopXl => (
+            map.scale_xz(Vec3::new(30.5, 0., 48. * end)),
+            map.scale_xz(Vec3::new(30.5, 10.2, 26. * end)),
         ),
         ArenaId::RedGorge => (
             Vec3::new(32.7 * side, 0., 64. * end),

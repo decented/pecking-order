@@ -28,7 +28,7 @@ pub const CUPS: [CupDef; 3] = [
     // The original cup, unchanged.
     CupDef {
         name: "Salt Flats Cup",
-        arenas: [ArenaId::Coop, ArenaId::RedGorge, ArenaId::Thornwatch],
+        arenas: ArenaId::ORIGINAL,
         bots: [5, 5, 7],
         difficulty: [0, 1, 1],
         heat_secs: 90,
@@ -374,7 +374,7 @@ mod tests {
         let def = def(0);
         let mut cup = Cup::default();
         for (i, frags) in [4, 6, 5].into_iter().enumerate() {
-            assert_eq!(cup.rules(def).map, ArenaId::ALL[i]);
+            assert_eq!(cup.rules(def).map, ArenaId::ORIGINAL[i]);
             assert_eq!(cup.rules(def).bots, [5, 5, 7][i]);
             cup.finish(def, cup.next_map(def), done(frags));
             cup = serde_json::from_slice(&serde_json::to_vec(&cup).unwrap()).unwrap();
@@ -397,7 +397,7 @@ mod tests {
         let def = def(0);
         assert_eq!(def.bars, [3, 8, 15]);
         assert_eq!(def.heat_ticks(), 90 * 60);
-        assert_eq!(def.arenas, ArenaId::ALL);
+        assert_eq!(def.arenas, ArenaId::ORIGINAL);
         assert_eq!(def.bots, [5, 5, 7]);
         assert_eq!(def.difficulty, [0, 1, 1]);
     }
@@ -407,10 +407,9 @@ mod tests {
         for id in 0..3 {
             let d = def(id);
             assert!(d.bars[0] < d.bars[1] && d.bars[1] < d.bars[2]);
-            let mut arenas = d.arenas.to_vec();
+            let mut arenas = d.arenas;
             arenas.sort_by_key(|a| *a as u8);
-            arenas.dedup();
-            assert_eq!(arenas.len(), 3, "each cup visits all three arenas");
+            assert_eq!(arenas, ArenaId::ORIGINAL);
             for heat in 0..3 {
                 let rules = d.rules(heat);
                 assert!(rules.difficulty <= 2);

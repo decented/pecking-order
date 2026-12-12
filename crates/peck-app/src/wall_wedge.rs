@@ -176,7 +176,7 @@ mod tests {
     use peck_session::{move_on, ArenaId, Game, Rider, Rules};
 
     /// Hold forward, with a random wander of the steering, from every spawn on
-    /// the three arenas and the Gorge Run drop-in. Whenever the rider is pinned
+    /// all arenas and the Gorge Run drop-in. Whenever the rider is pinned
     /// to a wall for a second, the cue is up; it never shows riding free.
     #[test]
     fn holding_forward_into_a_wall_raises_the_back_off_cue_within_a_second() {
@@ -191,12 +191,7 @@ mod tests {
         .unwrap();
         let mut wedges = 0;
         let mut runs = 0;
-        for map in [
-            ArenaId::Coop,
-            ArenaId::RedGorge,
-            ArenaId::Thornwatch,
-            ArenaId::GorgeRun,
-        ] {
+        for map in ArenaId::ALL.into_iter().chain([ArenaId::GorgeRun]) {
             let spawns = if map == ArenaId::GorgeRun { 1 } else { 16 };
             for id in 1..=spawns {
                 for wander in [0, 1, 2] {

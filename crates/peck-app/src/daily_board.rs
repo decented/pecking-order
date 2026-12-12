@@ -20,7 +20,7 @@
 //! ["d", "peck-daily-2026-12-09"]       the UTC day: one event per day
 //! ["expiration", "<created_at + 3 days>"]   NIP-40
 //! ["alt", "Pecking Order daily gorge time"]
-//! ["rules", "60"]                      the rules VERSION
+//! ["rules", "61"]                      the rules VERSION
 //! ["setup", "GorgeRun/5"]              the day's course and setup byte
 //! ["score", "1234"]
 //! ["ticks", "5400"]                    the run's length at 60 Hz
@@ -1014,7 +1014,9 @@ mod tests {
                 tag(&["ticks", &ticks.to_string()]),
             ]
         };
-        let good = forge(base(&setup_tag(day), "60", g.ticks));
+        let current = peck_session::VERSION.to_string();
+        let previous = (peck_session::VERSION - 1).to_string();
+        let good = forge(base(&setup_tag(day), &current, g.ticks));
         assert!(
             read(&good, day, now, &known).is_some(),
             "a time alone counts"
@@ -1022,7 +1024,7 @@ mod tests {
         if setup_tag(day - 1) != setup_tag(day) {
             assert!(
                 read(
-                    &forge(base(&setup_tag(day - 1), "60", g.ticks)),
+                    &forge(base(&setup_tag(day - 1), &current, g.ticks)),
                     day,
                     now,
                     &known
@@ -1030,10 +1032,18 @@ mod tests {
                 .is_none()
             );
         }
-        assert!(read(&forge(base("GorgeRun/99", "60", g.ticks)), day, now, &known).is_none());
         assert!(
             read(
-                &forge(base(&setup_tag(day), "59", g.ticks)),
+                &forge(base("GorgeRun/99", &current, g.ticks)),
+                day,
+                now,
+                &known
+            )
+            .is_none()
+        );
+        assert!(
+            read(
+                &forge(base(&setup_tag(day), &previous, g.ticks)),
                 day,
                 now,
                 &known
@@ -1041,7 +1051,15 @@ mod tests {
             .is_none()
         );
         // Faster than anyone could ride it.
-        assert!(read(&forge(base(&setup_tag(day), "60", 10)), day, now, &known).is_none());
+        assert!(
+            read(
+                &forge(base(&setup_tag(day), &current, 10)),
+                day,
+                now,
+                &known
+            )
+            .is_none()
+        );
         // A stranger's, or a key passing off Sam's attestation as its own.
         let kim = Keys::generate();
         let theirs = result_event(&kim, day, &g, now).unwrap();

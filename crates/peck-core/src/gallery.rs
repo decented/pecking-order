@@ -1182,6 +1182,7 @@ pub(crate) fn start_rider(map: ArenaId, mut r: Rider) -> Rider {
             ammo: EGGS,
         },
         Slot::default(),
+        Slot::default(),
     ];
     r
 }

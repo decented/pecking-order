@@ -1,4 +1,6 @@
 //! Fixed arena data shared by authority, prediction and presentation.
+#[path = "../coop_xl.rs"]
+pub(crate) mod coop_xl;
 use crate::{Item, PADS, SIGNS, Vec3, arena};
 use serde::{Deserialize, Serialize};
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -16,26 +18,47 @@ pub enum ArenaId {
     /// The Narrows: the second gorge, with feds who fire back, fuses that
     /// need a held beam and a dust storm on the rider's heels (v56).
     Narrows,
+    CoopXl,
 }
 impl std::str::FromStr for ArenaId {
     type Err = &'static str;
 
     fn from_str(name: &str) -> Result<Self, Self::Err> {
         match name {
+            "coop-xl" => Ok(Self::CoopXl),
             "coop" => Ok(Self::Coop),
             "red-gorge" => Ok(Self::RedGorge),
             "thornwatch" => Ok(Self::Thornwatch),
             "gallery" => Ok(Self::Gallery),
             "gorge-run" => Ok(Self::GorgeRun),
             "narrows" => Ok(Self::Narrows),
-            _ => Err("Choose coop, red-gorge, or thornwatch."),
+            _ => Err("Choose coop, coop-xl, red-gorge, or thornwatch."),
         }
     }
 }
 impl ArenaId {
-    pub const ALL: [Self; 3] = [Self::Coop, Self::RedGorge, Self::Thornwatch];
+    pub const ALL: [Self; 4] = [Self::Coop, Self::RedGorge, Self::Thornwatch, Self::CoopXl];
+    pub const fn half_width(self) -> f32 {
+        self.scale_xz(Vec3::new(arena::HALF_WIDTH, 0., 0.)).x
+    }
+    pub const fn half_length(self) -> f32 {
+        self.scale_xz(Vec3::new(0., 0., arena::HALF_LENGTH)).z
+    }
+    pub const fn scale_xz(self, pos: Vec3) -> Vec3 {
+        if matches!(self, Self::CoopXl) {
+            Vec3::new(
+                pos.x * coop_xl::WIDTH_FACTOR,
+                pos.y,
+                pos.z * coop_xl::LENGTH_FACTOR,
+            )
+        } else {
+            pos
+        }
+    }
+    pub const ORIGINAL: [Self; 3] = [Self::Coop, Self::RedGorge, Self::Thornwatch];
     pub fn title(self) -> &'static str {
         match self {
+            Self::CoopXl => "The Coop XL",
             Self::Coop => "The Coop",
             Self::RedGorge => "Red Gorge",
             Self::Thornwatch => "Thornwatch",
@@ -46,6 +69,9 @@ impl ArenaId {
     }
     pub fn description(self) -> &'static str {
         match self {
+            Self::CoopXl => {
+                "Longer straights, wide drops and two new shortcuts up to the pit roofs."
+            }
             Self::Coop => "Banked plywood and pit galleries. Carry speed along the high rim.",
             Self::RedGorge => {
                 "A dry river cuts between sandstone shelves. Contest the weapon on the rock span."
@@ -66,6 +92,7 @@ impl ArenaId {
     }
     pub fn hulls(self) -> &'static [arena::Hull] {
         match self {
+            Self::CoopXl => arena::COOP_XL,
             Self::Coop => arena::COURSE,
             Self::RedGorge => arena::GORGE,
             Self::Thornwatch => arena::OUTPOST,
@@ -97,7 +124,17 @@ impl ArenaId {
             [49., 0., -41.],
             [6., 0., 83.],
         ]);
+        const XL: [(Item, Vec3); 9] = {
+            let mut points = PADS;
+            let mut i = 0;
+            while i < points.len() {
+                points[i].1 = ArenaId::CoopXl.scale_xz(points[i].1);
+                i += 1;
+            }
+            points
+        };
         match self {
+            Self::CoopXl => &XL,
             Self::Coop => &PADS,
             Self::RedGorge => &G,
             Self::Thornwatch => &T,
@@ -123,7 +160,17 @@ impl ArenaId {
             Vec3::new(-15., 1.9, 65.),
             Vec3::new(18., 1.9, -63.),
         ];
+        const XL: [Vec3; 6] = {
+            let mut points = SIGNS;
+            let mut i = 0;
+            while i < points.len() {
+                points[i] = ArenaId::CoopXl.scale_xz(points[i]);
+                i += 1;
+            }
+            points
+        };
         match self {
+            Self::CoopXl => &XL,
             Self::Coop => &SIGNS,
             Self::RedGorge => &G,
             Self::Thornwatch => &T,
@@ -141,4 +188,57 @@ const fn layout(points: [[f32; 3]; 9]) -> [(Item, Vec3); 9] {
         i += 1;
     }
     pads
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{ARENA_MOVEMENT, CRATE_WEAPONS_VERSION, Game, Input, Rider, Rules, move_on};
+
+    #[test]
+    fn coop_xl_keeps_the_old_course_and_schema_separate() {
+        let map = ArenaId::CoopXl;
+        assert_eq!((map.half_width(), map.half_length()), (85., 136.5));
+        assert_eq!(map.hulls()[0].max, Vec3::new(85., 0., 136.5));
+        assert_eq!(ArenaId::Coop.hulls()[0].max, Vec3::new(68., 0., 109.));
+        assert!(
+            Game::from_recorded_rules(
+                Rules {
+                    map,
+                    ..Default::default()
+                },
+                1,
+                CRATE_WEAPONS_VERSION
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn coop_xl_can_ride_both_spurs_onto_the_pit_roofs() {
+        let map = ArenaId::CoopXl;
+        for (sign, x) in [(-1., -13.), (1., 18.25)] {
+            let mut rider = Rider::spawn(1, 0);
+            rider.pos = map.scale_xz(Vec3::new(x, 0.004, sign * 41.));
+            rider.vel = Vec3::Z * sign * 14.;
+            rider.yaw = if sign > 0. { 0 } else { i16::MIN };
+            let input = Input {
+                yaw: rider.yaw,
+                forward: 127,
+                slot: ARENA_MOVEMENT,
+                ..Default::default()
+            };
+            for _ in 0..180 {
+                move_on(map, &mut rider, input, false);
+                if sign * rider.pos.z > 73. {
+                    break;
+                }
+            }
+            assert!(
+                sign * rider.pos.z > 73. && rider.pos.y >= 4.2,
+                "{:?}",
+                rider.pos
+            );
+        }
+    }
 }

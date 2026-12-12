@@ -5,14 +5,45 @@ use super::*;
 pub(super) fn play_hud(p: Panel<'_>, screen: Rect, scale: f32, m: Menu<'_>) -> Option<Choice> {
     let ctx = p.ui.ctx().clone();
     HudLoad::reset(&ctx);
-    let choice = riding_hud(p, screen, scale, m);
+    let choice = if hud_fits(screen, scale) {
+        riding_hud(p, screen, scale, m)
+    } else {
+        None
+    };
     HudLoad::settle(&ctx);
     choice
+}
+
+// The largest inset used for clamping markers is 16 scaled pixels per side.
+// A minimised window may briefly have only one pixel to share across all seats.
+fn hud_fits(screen: Rect, scale: f32) -> bool {
+    scale > 0. && screen.width().min(screen.height()) >= 32. * scale
+}
+
+#[test]
+fn hud_survives_minimise_and_restore_for_each_layout() {
+    for seats in 1..=4 {
+        for [_, _, w, h] in split_parts(seats) {
+            for (size, fits) in [(vec2(1., 1.), false), (vec2(660., 440.), true)] {
+                let screen = Rect::from_min_size(Pos2::ZERO, size * vec2(w, h));
+                assert_eq!(hud_fits(screen, 1.06), fits);
+            }
+        }
+    }
 }
 
 /// How high over the Rookie's feet its training marker points: above the
 /// rider's head on the bird.
 const ROOKIE_MARKER_HEIGHT: f32 = 3.;
+
+pub(super) fn weapon_pad_label(weapon: Weapon, timer: u16) -> String {
+    let name = weapon.label();
+    if timer == 0 {
+        format!("{name} PAD")
+    } else {
+        format!("{name} PAD  {}s", timer.div_ceil(60))
+    }
+}
 
 fn riding_hud(p: Panel<'_>, screen: Rect, scale: f32, m: Menu<'_>) -> Option<Choice> {
     let panel = |p: &Panel, x, y, w, h| {
@@ -174,6 +205,35 @@ fn riding_hud(p: Panel<'_>, screen: Rect, scale: f32, m: Menu<'_>) -> Option<Cho
     } else {
         None
     };
+    // The lane round the sight (round 20): The Coop's TURN IN, when it shows.
+    let crossing = m.spring_cue == Some(crate::spring_return::SpringCue::Airborne);
+    let outside = (matches!(
+        s.arena.map,
+        peck_session::ArenaId::Coop | peck_session::ArenaId::CoopXl
+    ) && s.own.hp > 0
+        && !crossing)
+        .then(|| peck_session::coop_return::guided_return_deck_on(s.arena.map, &s.own))
+        .flatten()
+        .filter(|deck| {
+            // Once the spring has fired, resume guidance to the rider's next destination.
+            s.own.vel.y < 9. || deck.distance_squared(s.own.pos.with_y(0.)) > 14.
+        });
+    let bird_target = companion.filter(|bird| {
+        (!bird.in_reach || !s.arena.map.can_mount(&s.own, bird.at))
+            && (outside.is_none()
+                || peck_session::coop_return::return_deck_on(s.arena.map, bird.at).is_some())
+    });
+    let turn_in = (!m.scoreboard
+        && bird_target.is_none()
+        && outside.is_none()
+        && matches!(
+            s.arena.map,
+            peck_session::ArenaId::Coop | peck_session::ArenaId::CoopXl
+        )
+        && s.own.hp > 0
+        && !crossing)
+        .then(|| peck_session::coop_return::turn_in_point_on(s.arena.map, &s.own))
+        .flatten();
     if !s.practice || m.target_practice {
         let target_label = if s.own.hp > 0 {
             mark_targets(
@@ -188,13 +248,38 @@ fn riding_hud(p: Panel<'_>, screen: Rect, scale: f32, m: Menu<'_>) -> Option<Cho
         } else {
             Rect::NOTHING
         };
-        for (i, (item, point)) in s.arena.map.pads().iter().enumerate() {
+        let pads = s.arena.map.pads();
+        let modern_pads = s.version >= LOADOUT_VERSION && !s.practice;
+        let limit_pads = modern_pads && m.settings.newcomer();
+        let mut pad_indices: [usize; 9] = std::array::from_fn(|i| i);
+        if limit_pads {
+            pad_indices.sort_by(|&a, &b| {
+                s.own
+                    .pos
+                    .distance_squared(pads[a].1)
+                    .total_cmp(&s.own.pos.distance_squared(pads[b].1))
+            });
+        }
+        let navigation = bird_target.is_some()
+            || outside.is_some()
+            || turn_in.is_some()
+            || m.training.objective.is_some();
+        for i in pad_indices {
+            let (item, point) = pads[i];
+            if !crate::pickups::pad_visible(s, item) {
+                continue;
+            }
             let timer = s.arena.timers[i];
-            let marker = *point + glam::Vec3::Y * PICKUP_MARKER_HEIGHT;
-            let power_weapon = item.weapon() == Some(peck_session::Weapon::Zap);
+            let marker = point + glam::Vec3::Y * PICKUP_MARKER_HEIGHT;
+            let weapon = item.weapon();
+            let power_weapon = weapon == Some(Weapon::Zap);
             // A newcomer is shown only pads they can use now, not timers.
             let waiting = timer > 0 && recovery != Some(i);
-            if (timer == 0 && !power_weapon && recovery != Some(i))
+            let show_ready = power_weapon || (modern_pads && weapon.is_some());
+            if (timer == 0 && !show_ready && recovery != Some(i))
+                || (limit_pads
+                    && (navigation || recovery.is_some() || s.own.kit.foot_ticks > 0)
+                    && recovery != Some(i))
                 || (waiting && m.settings.newcomer())
                 || s.own.pos.distance_squared(marker)
                     > if power_weapon { 52. * 52. } else { 36. * 36. }
@@ -216,6 +301,8 @@ fn riding_hud(p: Panel<'_>, screen: Rect, scale: f32, m: Menu<'_>) -> Option<Cho
             }
             let label = if recovery == Some(i) {
                 "SEED POUCH".to_owned()
+            } else if let Some(weapon) = weapon.filter(|_| modern_pads) {
+                weapon_pad_label(weapon, timer)
             } else if timer == 0 {
                 "ZAP READY".to_owned()
             } else {
@@ -226,8 +313,12 @@ fn riding_hud(p: Panel<'_>, screen: Rect, scale: f32, m: Menu<'_>) -> Option<Cho
                 )
             };
             let mut painter = p.ui.painter().clone();
+            let ink = weapon.filter(|_| modern_pads).map_or(PAPER, |weapon| {
+                let [r, g, b] = crate::equipment::weapon_color(weapon);
+                Color32::from_rgb((r * 255.) as u8, (g * 255.) as u8, (b * 255.) as u8)
+            });
             let text =
-                painter.layout_no_wrap(label, FontId::proportional((12. * scale).max(10.)), PAPER);
+                painter.layout_no_wrap(label, FontId::proportional((12. * scale).max(10.)), ink);
             let (plate, opacity) =
                 pickup_plate(xy, text.size() + vec2(12., 4.) * scale, centre, scale);
             if opacity <= 0. || plate.intersects(target_label) {
@@ -236,9 +327,12 @@ fn riding_hud(p: Panel<'_>, screen: Rect, scale: f32, m: Menu<'_>) -> Option<Cho
             painter.multiply_opacity(opacity);
             HudLoad::world_label(&painter, true, || {
                 painter.rect_filled(plate, 2., INK);
-                painter.galley(plate.center() - text.size() * 0.5, text, PAPER);
+                painter.galley(plate.center() - text.size() * 0.5, text, ink);
                 plate
             });
+            if limit_pads {
+                break;
+            }
         }
         if let Some(pickup) = nearby_pickup
             .as_ref()
@@ -263,27 +357,6 @@ fn riding_hud(p: Panel<'_>, screen: Rect, scale: f32, m: Menu<'_>) -> Option<Cho
             }
         }
     }
-    // The lane round the sight (round 20): The Coop's TURN IN, when it shows.
-    let crossing = m.spring_cue == Some(crate::spring_return::SpringCue::Airborne);
-    let outside = (s.arena.map == peck_session::ArenaId::Coop && s.own.hp > 0 && !crossing)
-        .then(|| peck_session::coop_return::guided_return_deck(&s.own))
-        .flatten()
-        .filter(|deck| {
-            // Once the spring has fired, resume guidance to the rider's next destination.
-            s.own.vel.y < 9. || deck.distance_squared(s.own.pos.with_y(0.)) > 14.
-        });
-    let bird_target = companion.filter(|bird| {
-        (!bird.in_reach || !s.arena.map.can_mount(&s.own, bird.at))
-            && (outside.is_none() || peck_session::coop_return::return_deck(bird.at).is_some())
-    });
-    let turn_in = (!m.scoreboard
-        && bird_target.is_none()
-        && outside.is_none()
-        && s.arena.map == peck_session::ArenaId::Coop
-        && s.own.hp > 0
-        && !crossing)
-        .then(|| peck_session::coop_return::turn_in_point(&s.own))
-        .flatten();
     let beak = s.couched || lower_the_beak(s);
     let bunting = s.bunting > 0 && s.own.kit.foot_ticks == 0 && !s.couched;
     // Who holds the lane: a frag, then the joust, then TURN IN, then a pickup.
@@ -787,13 +860,7 @@ fn riding_hud(p: Panel<'_>, screen: Rect, scale: f32, m: Menu<'_>) -> Option<Cho
     };
     let briefing = heat_stage
         .filter(|_| s.tick < 360 && m.debug.is_none())
-        .map(|_| {
-            let arena = peck_session::ArenaId::ALL
-                .iter()
-                .position(|&a| a == s.arena.map)
-                .unwrap_or(0);
-            crate::cup::LINES[arena]
-        });
+        .map(|_| arena_briefing(s.arena.map));
     let grid_go = !s.practice && s.tick <= 42 && (m.lan_role.is_none() || m.started == Some(1));
     let top_notice = rider_notice
         .map(|(text, tint)| {
@@ -829,13 +896,17 @@ fn riding_hud(p: Panel<'_>, screen: Rect, scale: f32, m: Menu<'_>) -> Option<Cho
         if let Some(bird) = bird_target {
             markers[0] = Some(
                 outside
-                    .and_then(|_| peck_session::coop_return::chase_waypoint(&s.own, bird.at))
+                    .and_then(|_| {
+                        peck_session::coop_return::chase_waypoint_on(s.arena.map, &s.own, bird.at)
+                    })
                     .map_or((bird.at, 2.5, "YOUR OSTRICH"), |turn| {
                         (turn, 0.5, "AROUND THE SPRING")
                     }),
             );
         } else if let Some(deck) = outside.filter(|_| !companion.is_some_and(|b| b.in_reach)) {
-            if let Some(turn) = peck_session::coop_return::approach_waypoint(s.own.pos, deck) {
+            if let Some(turn) =
+                peck_session::coop_return::approach_waypoint_on(s.arena.map, s.own.pos, deck)
+            {
                 markers[0] = Some((turn, 0.55, "AROUND THE BANK"));
             } else {
                 let cue = if peck_session::coop_return::ease_onto_deck(&s.own, m.aim, deck) {
@@ -1033,7 +1104,17 @@ fn riding_hud(p: Panel<'_>, screen: Rect, scale: f32, m: Menu<'_>) -> Option<Cho
     let slots_aside = recap_card && m.settings.newcomer();
     if !s.practice && s.own.hp > 0 {
         if !slots_aside {
-            slots = loadout_strip(&p, w - 20., h - 144., kit, primary, m.settings);
+            let keys = m.settings.weapon_slot_keys();
+            slots = loadout_strip(
+                &p,
+                w - 20.,
+                h - 144.,
+                kit,
+                primary,
+                &keys[..weapon_slot_count(s.version)],
+            );
+            let gadget_key = m.settings.gadget_binding(s.version).unwrap_or("Unbound");
+            slots = breakaway_hud::held_gadget_row(&p, s, slots, gadget_key);
             HudLoad::panel(p.ui.ctx(), slots);
         }
         if kit.foot_ticks > 0 && s.version >= 19 {
@@ -1449,6 +1530,28 @@ fn riding_hud(p: Panel<'_>, screen: Rect, scale: f32, m: Menu<'_>) -> Option<Cho
             let line = "Esc  •  Pause to remove a rider";
             room_news_plate(&p, w / 2., bottom + 16., line);
         }
+    } else if m.empty_wheel && s.own.hp > 0 && kit.slots.iter().all(|slot| slot.ammo == 0) {
+        let notice = match s
+            .breakaway
+            .filter(|b| kit.foot_ticks == 0 && b.gadget() != peck_session::Gadget::None)
+        {
+            _ if crate::pickups::weapon_crate_rules(s) => {
+                "No other weapons  ·  Look for a parachute crate".into()
+            }
+            _ if s.version >= LOADOUT_VERSION && !s.practice => {
+                "No other weapons  ·  Look for a weapon pad".into()
+            }
+            Some(b) => format!(
+                "No other weapons  ·  {} for {}",
+                m.settings.key(6),
+                b.gadget().name()
+            ),
+            None if s.twists.breakaway() && !s.practice => {
+                "No other weapons  ·  Look for an egg pad".into()
+            }
+            None => "No other weapons collected".into(),
+        };
+        room_news_plate(&p, w / 2., h - 39., &notice);
     } else if let Some((label, opacity)) =
         camera_notice(m.settings.ride_camera, m.first_person, m.camera_notice_left)
     {
@@ -1930,7 +2033,8 @@ pub(super) fn gauge_damage(s: &Snapshot, weapon: Weapon) -> Option<String> {
             tier => tier,
         },
     };
-    let (damage, refire) = peck_session::shot_damage(&s.own, weapon, tier, speed_hits(s))?;
+    let (damage, refire) =
+        peck_session::shot_damage(s.version, &s.own, weapon, tier, speed_hits(s))?;
     match (weapon, tier) {
         (Weapon::Laser, LaserTier::Classic) => Some(format!("LASER  {damage} DMG")),
         (Weapon::Laser, _) => Some(format!(
@@ -1975,9 +2079,12 @@ mod gauge_tests {
                 continue;
             }
             let (beam, refire) = if speed >= peck_session::BEAM_SPEED {
-                (peck_session::BEAM_DAMAGE, peck_session::BEAM_REFIRE)
+                (7, peck_session::BEAM_REFIRE)
             } else {
-                (s.own.laser_damage(), Weapon::Laser.refire_ticks())
+                (
+                    (s.own.laser_damage() * 4 + 2) / 5,
+                    Weapon::Laser.refire_ticks(),
+                )
             };
             let per_second = f32::from(beam) * 60. / f32::from(refire);
             assert_eq!(laser.unwrap(), format!("LASER  {per_second:.0} DMG/s"));
@@ -2032,7 +2139,10 @@ pub(super) fn joust_warning(
         .collect();
     let weight = if threat.down { 8. } else { 4.5 };
     for (width, colour) in [(weight + 5., INK), (weight, gold.gamma_multiply(glow))] {
-        painter.add(egui::Shape::line(points.clone(), Stroke::new(width * scale, colour)));
+        painter.add(egui::Shape::line(
+            points.clone(),
+            Stroke::new(width * scale, colour),
+        ));
     }
     let out = vec2(angle.sin(), -angle.cos());
     let across = vec2(-out.y, out.x);
@@ -2065,10 +2175,8 @@ pub(super) fn joust_warning(
     }
     // Gold brackets on a rider with the beak down, corner by corner.
     if threat.down
-        && let (Some(foot), Some(head)) = (
-        project(threat.at),
-        project(threat.at + glam::Vec3::Y * 2.7),
-        )
+        && let (Some(foot), Some(head)) =
+            (project(threat.at), project(threat.at + glam::Vec3::Y * 2.7))
         && screen.contains(foot)
     {
         let tall = (foot.y - head.y).abs().max(18. * scale);

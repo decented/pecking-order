@@ -268,6 +268,27 @@ pub fn split_menu_canvas(part: Vec2, window: Vec2) -> (f32, Vec2) {
     (scale, part.max(MENU_CANVAS * scale))
 }
 
+/// Keep each Pause column intact at the minimum menu scale. On a small
+/// quarter screen the right edge of the left column is visible, but only
+/// a sliver of the second column fits. Centre the cards below the actions.
+pub(super) fn pause_cards_offset(canvas: Vec2, part: Vec2, scale: f32) -> Vec2 {
+    if canvas.x > part.x + 0.5 && part.x >= 460. * scale {
+        // The widest card is 424 units, with a 20-unit right margin.
+        vec2(part.x * 0.5 + (212. + 20.) * scale - canvas.x, canvas.y)
+    } else {
+        Vec2::ZERO
+    }
+}
+
+fn menu_room(page: Page, canvas: Vec2, part: Vec2, scale: f32) -> Vec2 {
+    let content = if page == Page::Pause && pause_cards_offset(canvas, part, scale).y > 0. {
+        vec2(part.x, canvas.y * 2.)
+    } else {
+        canvas
+    };
+    (content - part).max(Vec2::ZERO)
+}
+
 /// A split part's menu scroll: the page it is for, how far it has
 /// scrolled, the control the pad or keys last focused, and, when the last
 /// frame's input moved focus down (Tab, the pad's Down, or Down arrow),
@@ -311,7 +332,7 @@ pub fn paint_in(ui: &mut Ui, part: Option<[f32; 4]>, m: Menu<'_>) -> Option<Choi
             page: Some(page),
             ..Default::default()
         });
-    let room = (canvas - rect.size()).max(Vec2::ZERO);
+    let room = menu_room(page, canvas, rect.size(), scale);
     // The wheel over the part scrolls it (sideways when only that is left).
     if ctx.pointer_hover_pos().is_some_and(|p| rect.contains(p)) {
         let wheel = ctx.input(|i| i.smooth_scroll_delta);
@@ -345,16 +366,22 @@ pub fn paint_in(ui: &mut Ui, part: Option<[f32; 4]>, m: Menu<'_>) -> Option<Choi
         })
     });
     let down_from = down.then_some(scroll.focus);
+    // A column of non-interactive cards can be taller than one view.
+    // Page through it with some overlap so Down cannot skip a whole card.
+    let next_page = (scroll.offset.y + rect.height() * 0.8).min(room.y);
     if scroll
         .down_from
         .is_some_and(|from| from.is_some() && from == focus)
         && scroll.offset.y < room.y - 0.5
     {
-        // Down on the last control went nowhere: show the rest of the page.
-        scroll.offset.y = room.y;
+        // Down on the last control went nowhere. Show the next part.
+        scroll.offset.y = next_page;
         ctx.request_repaint();
     } else if focus != scroll.focus {
-        let was = scroll.focus.and_then(|id| ctx.read_response(id));
+        // Tab clears focus for one frame between the last and first
+        // buttons. Remember the departing control through that gap.
+        let prior = scroll.focus.or(scroll.down_from.flatten());
+        let was = prior.and_then(|id| ctx.read_response(id));
         let seen = focus.and_then(|id| ctx.read_response(id));
         if let (Some(was), Some(seen)) = (&was, &seen)
             && wraps_early(
@@ -367,7 +394,8 @@ pub fn paint_in(ui: &mut Ui, part: Option<[f32; 4]>, m: Menu<'_>) -> Option<Choi
         {
             // Down from the last control: show the rest of the page (Rider
             // controls, the cards beside it) before focus wraps to the top.
-            scroll.offset.y = room.y;
+            scroll.offset.y = next_page;
+            scroll.focus = Some(was.id);
             ctx.memory_mut(|mem| mem.request_focus(was.id));
             ctx.request_repaint();
         } else {
@@ -425,6 +453,9 @@ fn wraps_early(forward: bool, was: Rect, seen: Rect, offset: Vec2, room: Vec2) -
 fn more_cues(ui: &Ui, rect: Rect, column: f32, offset: Vec2, room: Vec2, scale: f32) {
     let painter = ui.painter_at(rect);
     let size = 9. * scale.max(0.75);
+    if rect.width() < 4. * size || rect.height() < 4. * size {
+        return;
+    }
     let arrow = |tip: Pos2, back: Vec2| {
         let side = vec2(back.y, -back.x) * 0.8;
         painter.add(egui::Shape::convex_polygon(
@@ -648,10 +679,17 @@ fn guest_panels(p: &Panel<'_>, rect: Rect, hud: &GuestHud) {
         painter.galley(back.center() - text.size() * 0.5, text, ink);
     };
     if thrown {
+        let line = if s.version >= CRATE_WEAPONS_VERSION
+            && !matches!(hud.use_key, "" | "Unbound" | "Use")
+        {
+            format!("THROWN · Run back and jump on or press {}", hud.use_key)
+        } else {
+            "THROWN · run back and jump into the saddle".to_owned()
+        };
         plate(
             60.,
             None,
-            "THROWN · run back and jump into the saddle".to_owned(),
+            line,
             (INK.gamma_multiply(0.7), ORANGE),
             font(18.),
         );
@@ -786,6 +824,11 @@ fn guest_panels(p: &Panel<'_>, rect: Rect, hud: &GuestHud) {
         font(15.),
         PAPER,
     );
+    if s.version >= LOADOUT_VERSION && !s.practice && s.own.hp > 0 {
+        let y = h - pad - 73.;
+        let slots = loadout_strip(p, w - pad, y, *kit, primary, &["1", "2", "3", "4"]);
+        super::breakaway_hud::held_gadget_row(p, s, slots, hud.use_key);
+    }
     feed();
     if s.gallery.is_some() {
         return;
@@ -987,6 +1030,64 @@ mod tests {
         }
     }
 
+    #[test]
+    fn coop_xl_title_and_minimap_fit_player_ones_split() {
+        use peck_session::{ArenaId, Game, Rules};
+        let map = ArenaId::CoopXl;
+        let game = Game::new(
+            Rules {
+                map,
+                bots: 3,
+                ..Rules::default()
+            },
+            11,
+        );
+        let frame = game.snapshot(1001).unwrap();
+        let scores: Vec<_> = game.scores().collect();
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(1280., 720.));
+        let mut settings = Settings {
+            map,
+            ..Settings::default()
+        };
+        for players in 2..=4 {
+            let part = split_parts(players)[0];
+            let bounds = part_rect(screen, part);
+            for large in [false, true] {
+                settings.accessibility.large_hud = large;
+                TEST_SPLIT_PART.with(|p| p.set(Some(part)));
+                let drawn = super::super::hud_audit::draw_with(
+                    &frame,
+                    &scores,
+                    &[],
+                    &settings,
+                    Default::default(),
+                );
+                TEST_SPLIT_PART.with(|p| p.set(None));
+                let title = inks(&drawn.shapes)
+                    .into_iter()
+                    .find(|(text, _)| text == map.title())
+                    .unwrap()
+                    .1;
+                assert!(bounds.contains_rect(title));
+                let scale = split_hud_scale(bounds.size(), large);
+                let size = vec2(140., 222.) * (0.63 * scale);
+                let plan = drawn
+                    .shapes
+                    .iter()
+                    .find_map(|shape| match &shape.shape {
+                        egui::Shape::Mesh(mesh) => {
+                            let rect = mesh.calc_bounds();
+                            ((rect.size() - size).length() < 0.1).then_some(rect)
+                        }
+                        _ => None,
+                    })
+                    .expect("minimap terrain");
+                assert!(bounds.contains_rect(plan.expand(3. * scale)));
+                assert!(!title.intersects(plan));
+            }
+        }
+    }
+
     /// A newly focused control is scrolled into view, near edge first.
     #[test]
     fn a_focused_control_scrolls_into_view() {
@@ -1018,6 +1119,56 @@ mod tests {
             walk(&clipped.shape, &mut out);
         }
         out
+    }
+
+    #[test]
+    fn a_guests_gadget_action_and_range_prompt_fit_their_part() {
+        use peck_session::Gadget;
+        let (mut frame, _) = super::super::hud_audit::crate_frame(135.);
+        let gear = frame.breakaway.as_mut().unwrap();
+        gear.gadget = Gadget::Hook.code();
+        gear.uses = 4;
+        let mut hud = GuestHud {
+            number: 4,
+            frame: Some(frame),
+            use_key: "D-pad down",
+            ..Default::default()
+        };
+        for (key, control) in [("D-pad down", "HOLD D-pad down"), ("Use", "BIND USE")] {
+            hud.use_key = key;
+            for window in [vec2(800., 600.), vec2(1280., 720.)] {
+                let screen = Rect::from_min_size(Pos2::ZERO, window);
+                let part = part_rect(screen, split_parts(4)[3]);
+                let ctx = super::super::hud_audit::audit_context();
+                let out = ctx.run_ui(
+                    egui::RawInput {
+                        screen_rect: Some(screen),
+                        ..Default::default()
+                    },
+                    |ui| guest_hud(ui, part, &hud, split_hud_scale(part.size(), true)),
+                );
+                let text = inks(&out.shapes);
+                let binding = text.iter().find(|(t, _)| t == control).unwrap().1;
+                let action = text
+                    .iter()
+                    .find(|(t, _)| t.contains("HOOK WALL") && t.contains("4 LEFT"))
+                    .unwrap()
+                    .1;
+                let row = binding.union(action);
+                assert!(part.contains_rect(row), "{window:?}: {row:?}");
+                for (other, ink) in text
+                    .iter()
+                    .filter(|(t, _)| t != control && !t.contains("HOOK WALL"))
+                {
+                    let overlap = row.intersect(*ink);
+                    assert!(
+                        !(overlap.is_positive() && overlap.area() > 1.),
+                        "{window:?}: gadget row overlaps {other}"
+                    );
+                }
+                assert!(text.iter().any(|(t, _)| t == Gadget::Hook.hint()));
+            }
+        }
     }
 
     /// Round 19, then 20: player 1's note on a couch rider waiting for the
@@ -1165,6 +1316,15 @@ mod tests {
     /// also bring the foot into view.
     #[test]
     fn a_pad_alone_reaches_the_foot_of_a_split_pause() {
+        check_split_pause(vec2(1280., 720.), 2);
+    }
+
+    #[test]
+    fn the_smallest_quarter_screen_stacks_pause_cards_in_view() {
+        check_split_pause(vec2(660., 440.), 4);
+    }
+
+    fn check_split_pause(window: Vec2, players: usize) {
         use peck_session::{ArenaId, Game, Rules, Twists, authority::*};
         let mut game = Game::new(
             Rules {
@@ -1181,11 +1341,11 @@ mod tests {
         }
         let frame = game.snapshot(1001).unwrap();
         let scores: Vec<_> = game.scores().collect();
-        let window = vec2(1280., 720.);
-        let part = split_parts(2)[0];
+        let part = split_parts(players)[0];
         let rect = part_rect(Rect::from_min_size(Pos2::ZERO, window), part);
-        let (_, canvas) = split_menu_canvas(rect.size(), window);
-        let room = (canvas - rect.size()).max(Vec2::ZERO);
+        let (scale, canvas) = split_menu_canvas(rect.size(), window);
+        let room = menu_room(Page::Pause, canvas, rect.size(), scale);
+        assert_eq!(room.x, 0., "Pause needs no horizontal panning");
         assert!(room.y > 50., "the Pause scrolls in the part: {room:?}");
         for key in [egui::Key::Tab, egui::Key::ArrowDown] {
             let ctx = egui::Context::default();
@@ -1205,7 +1365,10 @@ mod tests {
                 frame: Some(&frame),
                 scores: &scores,
                 kills: &[],
-                settings: Settings::default(),
+                settings: Settings {
+                    controller_active: key == egui::Key::Tab,
+                    ..Settings::default()
+                },
                 heat: false,
                 award: None,
                 xp_seconds: 0.,
@@ -1242,10 +1405,24 @@ mod tests {
             paint_page_with(&ctx, screen, &mut shot, &blank, press(egui::Key::Tab));
             let mut focused = std::collections::HashSet::new();
             let (mut foot, mut wrapped) = (false, false);
+            let mut panels = std::collections::HashSet::new();
             for _ in 0..40 {
                 paint_page_with(&ctx, screen, &mut shot, &blank, press(key));
                 paint_page(&ctx, screen, &mut shot, &blank);
-                paint_page(&ctx, screen, &mut shot, &blank);
+                let output = paint_page(&ctx, screen, &mut shot, &blank);
+                if players == 4 {
+                    for (text, bounds) in inks(&output.shapes) {
+                        if matches!(text.as_str(), "THIS WEEK" | "COMBAT BASICS") {
+                            assert!(
+                                bounds.left() >= rect.left() && bounds.right() <= rect.right(),
+                                "{text} was cut at the side of {rect:?}: {bounds:?}"
+                            );
+                            if rect.contains_rect(bounds) {
+                                panels.insert(text);
+                            }
+                        }
+                    }
+                }
                 if let Some(id) = ctx.memory(|m| m.focused()) {
                     focused.insert(id);
                 }
@@ -1257,10 +1434,13 @@ mod tests {
                 }
             }
             TEST_SPLIT_PART.with(|p| p.set(None));
-            // Counted after the first control: Down arrows also skip one of
-            // the two half-width buttons on a row.
-            let want = if key == egui::Key::Tab { 7 } else { 5 };
+            if players == 4 {
+                assert_eq!(panels.len(), 2, "{key:?} only reached {panels:?}");
+            }
+            // The skirmish has a single column of full-width actions.
+            let want = if key == egui::Key::Tab { 5 } else { 4 };
             assert!(focused.len() >= want, "{key:?}: {} controls", focused.len());
+            assert!(focused.contains(&egui::Id::new(("confirm", "Restart match"))));
             assert!(foot, "{key:?}: the foot of the page comes into view");
             if key == egui::Key::Tab {
                 assert!(wrapped, "then Down wraps to the top");

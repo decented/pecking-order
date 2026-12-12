@@ -7,20 +7,27 @@ pub const TRAINER_SPEED: f32 = 14.;
 /// A Coop spring throws a rider about this far in from its deck, metres.
 const SPRING_LANDING: f32 = 22.4;
 
+// These are decision delays. The rider and bird still use normal movement,
+// protection, damage and remount rules, whoever is riding against them.
+const ROOKIE_REFOCUS: u16 = 80;
+const CLUB_STARTER_REFOCUS: u16 = 27;
+// Earliest remount is the next tick after this delay for Rookie, Club and Pro.
+const REMOUNT_DELAY: [u16; 3] = [108, 45, 35];
+
 impl Game {
     /// Basic training's Rookie: where a mounted newcomer out in The Coop's
     /// service lane will land once a spring throws them back over the bank,
     /// so the Rookie can wait for them there.
     fn trainer_wait(&self, id: u64) -> Option<Vec3> {
-        if self.rules.map != ArenaId::Coop {
+        if !crate::coop_return::has_oval(self.rules.map) {
             return None;
         }
         self.seats
             .iter()
             .filter(|(other, s)| **other != id && s.r.hp > 0 && s.r.kit.foot_ticks == 0)
             .find_map(|(_, s)| {
-                let deck = crate::coop_return::guided_return_deck(&s.r)?;
-                Some(deck + crate::coop_return::inward(deck) * SPRING_LANDING)
+                let deck = crate::coop_return::guided_return_deck_on(self.rules.map, &s.r)?;
+                Some(deck + crate::coop_return::inward_on(self.rules.map, deck) * SPRING_LANDING)
             })
     }
 }
@@ -123,7 +130,25 @@ fn route_to(map: ArenaId, r: Rider, goal: Vec3, reach: f32, modern: bool) -> Vec
 }
 /// The next point on the way up to a raised goal, while the rider is below it.
 fn ramp_waypoint(map: ArenaId, r: Rider, goal: Vec3, modern: bool) -> Option<Vec3> {
-    if map != ArenaId::Coop && goal.y > 7. {
+    // XL's two pit roofs have a direct approach from midfield. A bot
+    // underneath the roof must go back to the foot of the spur first.
+    if map == ArenaId::CoopXl && r.pos.y < 4. && (4. ..=6.).contains(&goal.y) {
+        let roof = crate::coop_return::local(map, goal);
+        let end = roof.z.signum();
+        if (5. ..=21.).contains(&(roof.x * end)) && (55. ..=63.).contains(&roof.z.abs()) {
+            let pos = crate::coop_return::local(map, r.pos);
+            let along = pos.z * end;
+            // Leave a metre on either side of the line. The narrower
+            // positive-z spur runs beside the low service walkway.
+            let (x, width) = crate::maps::coop_xl::pit_spur(end > 0.);
+            let lined_up = (pos.x - x).abs() < width * 0.5 - 1.
+                && along >= 41.
+                && pos.y >= 4.25 * ((along - 44.) / 11.) - 1.;
+            let (y, z) = if lined_up { (4.25, 56.) } else { (0., 42.) };
+            return Some(map.scale_xz(Vec3::new(x, y, z * end)));
+        }
+    }
+    if !crate::coop_return::has_oval(map) && goal.y > 7. {
         let side = if r.pos.x < 0. { -1. } else { 1. };
         let end = if r.pos.z < 0. { -1. } else { 1. };
         let (x, foot, lip, level, crossing) = if map == ArenaId::RedGorge {
@@ -144,20 +169,21 @@ fn ramp_waypoint(map: ArenaId, r: Rider, goal: Vec3, modern: bool) -> Option<Vec
             return Some(Vec3::new(x * side, level, crossing));
         }
     }
-    if map == ArenaId::Coop && goal.y > 8. && r.pos.y < 8.8 {
+    if crate::coop_return::has_oval(map) && goal.y > 8. && r.pos.y < 8.8 {
+        let pos = crate::coop_return::local(map, r.pos);
         let side = goal.x.signum();
         let end = if r.pos.z < 0. { -1. } else { 1. };
         // From v36 only the ramp itself counts as being on the ramp, not the
         // bank beside it.
-        if r.pos.x * side < 29.
-            || (r.pos.z.abs() < 29. && r.pos.y < 2.)
+        if pos.x * side < 29.
+            || (pos.z.abs() < 29. && r.pos.y < 2.)
             || (modern
-                && ((r.pos.x - 30.5 * side).abs() > 3.
-                    || r.pos.y < 10.2 * ((48. - r.pos.z.abs()) / 22.) - 1.2))
+                && ((pos.x - 30.5 * side).abs() > 3.
+                    || r.pos.y < 10.2 * ((48. - pos.z.abs()) / 22.) - 1.2))
         {
-            return Some(Vec3::new(30.5 * side, 0., 48. * end));
+            return Some(map.scale_xz(Vec3::new(30.5 * side, 0., 48. * end)));
         }
-        return Some(Vec3::new(30.5 * side, 10.2, 26. * end));
+        return Some(map.scale_xz(Vec3::new(30.5 * side, 10.2, 26. * end)));
     }
     None
 }
@@ -240,6 +266,18 @@ impl Game {
         let (phase, interval) = self.perception(id);
         let skill = self.bot_skill(id);
         let trainer = self.trainer();
+        let paced_recovery =
+            self.schema >= REACTION_VERSION && !trainer && self.twists().speed_kills();
+        let rookie = paced_recovery && skill == 0;
+        // A Club bot has a reason to carry a crate pickup: the starter alone
+        // needs 450 ms to reacquire a rider on foot.
+        let refocus_ticks = if rookie {
+            ROOKIE_REFOCUS
+        } else if paced_recovery && skill == 1 && r.kit.slots.iter().all(|s| s.ammo == 0) {
+            CLUB_STARTER_REFOCUS
+        } else {
+            0
+        };
         let personality = phase % 4;
         // From v36 bots ride the momentum game and contest pickups, scaled by skill.
         let modern = self.schema >= 36;
@@ -305,11 +343,13 @@ impl Game {
             // holding the Zap Cannon, look for that finish first.
             let priority = |key: u64, seat: &Seat| {
                 let d = distance(seat);
-                let d = if modern && seat.r.kit.foot_ticks > 0 && (skill > 0 || zap_in_hand) {
-                    d * if skill == 2 || zap_in_hand { 0.36 } else { 0.6 }
-                } else {
-                    d
-                };
+                let d =
+                    if modern && seat.r.kit.foot_ticks > 0 && !rookie && (skill > 0 || zap_in_hand)
+                    {
+                        d * if skill == 2 || zap_in_hand { 0.36 } else { 0.6 }
+                    } else {
+                        d
+                    };
                 let d = if saddle_respawn && self.shielded(&seat.r) {
                     d * 6.25
                 } else {
@@ -349,7 +389,9 @@ impl Game {
                 mind.velocity = b.r.vel;
                 // From v36 a jockey seen still recovering on foot is remembered
                 // as out of reach until the next look.
-                mind.vitality = if modern && b.r.kit.recovering_on_foot() {
+                mind.vitality = if (modern && b.r.kit.recovering_on_foot())
+                    || (1..=refocus_ticks).contains(&b.r.kit.foot_ticks)
+                {
                     RECOVERING
                 } else if saddle_respawn && self.shielded(&b.r) {
                     SHIELDED
@@ -391,6 +433,7 @@ impl Game {
         }
         let age = t.saturating_sub(mind.last_sensed);
         let knows = mind.opponent != 0 && age < interval + 12;
+        let refocusing = refocus_ticks > 0 && knows && mind.vitality == RECOVERING;
         // Recheck progress over two seconds so a wall cannot pin a rider indefinitely.
         // From v36 every rider notices a stall within two seconds.
         let recheck = if modern { 30 } else { 120 };
@@ -616,7 +659,11 @@ impl Game {
             (
                 12.,
                 if self.schema >= crate::ROUND_13_VERSION {
-                    let (thinks, of) = EARLY_JOUST_SPELLS[skill_at];
+                    let (thinks, of) = if rookie {
+                        (1, 3)
+                    } else {
+                        EARLY_JOUST_SPELLS[skill_at]
+                    };
                     spell % of < thinks
                 } else {
                     spell.is_multiple_of(KILLS_JOUST_SPELLS[skill_at])
@@ -702,7 +749,10 @@ impl Game {
         }
         if r.kit.foot_ticks == 0
             && (r.kit.slots.iter().all(|slot| slot.ammo == 0)
-                || modern && r.kit.slots.iter().any(|slot| slot.ammo == 0))
+                || modern
+                    && r.kit.slots[..Balance::at(self.schema).pickup_slots()]
+                        .iter()
+                        .any(|slot| slot.ammo == 0))
             && let Some(drop) = self
                 .field
                 .objects
@@ -722,7 +772,21 @@ impl Game {
         {
             goal = drop.pos;
         }
-        if !knows && !power_run && mind.opponent != 0 && age < 180 && r.hp >= 65 && range > 8. {
+        // In fields playing to the Club target, keep the pickup route when
+        // a rival goes out of sight. The lighter mixed field keeps its chase.
+        let club_eggs = self.schema >= CLUB_EGG_VERSION
+            && field_level(self.rules.map, self.rules.difficulty) == 1
+            && skill == 1
+            && self.twists().speed_kills();
+        let seeking_egg = club_eggs && r.kit.foot_ticks == 0 && !carrying(Weapon::Egg);
+        if !knows
+            && !power_run
+            && !seeking_egg
+            && mind.opponent != 0
+            && age < 180
+            && r.hp >= 65
+            && range > 8.
+        {
             goal = mind.aim;
         }
         // Furthest run: the crown is marked for everyone. With nobody in
@@ -819,8 +883,9 @@ impl Game {
         } else {
             3.
         };
-        let return_deck = (self.schema >= 17 && self.rules.map == ArenaId::Coop)
-            .then(|| crate::coop_return::return_deck(r.pos))
+        let map = self.rules.map;
+        let return_deck = (self.schema >= 17 && crate::coop_return::has_oval(map))
+            .then(|| crate::coop_return::return_deck_on(map, r.pos))
             .flatten();
         let mut crossing = false;
         let lane = if clear_to_mount {
@@ -833,15 +898,18 @@ impl Game {
         } else if t < mind.detour_until {
             mind.detour
         } else if power_run
-            && self.rules.map == ArenaId::Coop
+            && crate::coop_return::has_oval(map)
             && r.pos.y < 1.75
-            && (r.pos.x - 30.5).abs() > 1.5
+            && (crate::coop_return::local(map, r.pos).x - 30.5).abs() > 1.5
         {
             // Cross the oval beyond the end of both banks, then line up with the open ramp mouth.
             crossing = true;
             let end = if r.pos.z < 0. { -52. } else { 52. };
-            let x = if r.pos.z.abs() < 50. { r.pos.x } else { 30.5 };
-            Vec3::new(x, 0., end)
+            let mut target = map.scale_xz(Vec3::new(30.5, 0., end));
+            if crate::coop_return::local(map, r.pos).z.abs() < 50. {
+                target.x = r.pos.x;
+            }
+            target
         } else {
             route_to(self.rules.map, r, goal, look_ahead, modern)
         };
@@ -889,6 +957,11 @@ impl Game {
         };
         let mut slot = 0;
         let mut best = 0.;
+        // A Club rider carrying a crate pickup can use it through a mid-range
+        // pass. Save the starter for gaps in the inventory and distant aims.
+        let club_pickup = paced_recovery && skill == 1;
+        let seed_range = if club_pickup { 22. } else { 17. };
+        let zap_min = if club_pickup { 12. } else { 20. };
         // A dismounted jockey falls to any hit, so spend a pickup on the finish
         // and keep the starter for mounted riders.
         let finishing = modern && knows && mind.vitality <= 1;
@@ -896,7 +969,10 @@ impl Game {
         // bot takes it up at a canter or once it has grown, and keeps Laser
         // Eyes for slow moments.
         let charged_eggs = self.schema >= SPEED_KILLS_VERSION && self.breakaway_on();
-        let cold_egg = charged_eggs && !finishing && r.kit.charge < 50 && r.speed() < 14.;
+        let grown = r.kit.charge >= 50;
+        let cold_egg = charged_eggs && !finishing && !grown && r.speed() < 14.;
+        // Changing slots discards the charge. Keep a grown egg for the next pass.
+        let keep_egg = club_eggs && grown && r.kit.handheld() == Weapon::Egg;
         for (i, item) in r.kit.slots.iter().enumerate() {
             let value = match item.weapon {
                 Weapon::Egg if cold_egg => 0.,
@@ -907,15 +983,16 @@ impl Game {
                 Weapon::Zap
                     if modern
                         && !charging_zap
-                        && ((skill == 2 && mind.vitality > 40) || (skill == 1 && range < 20.)) =>
+                        && ((skill == 2 && mind.vitality > 40)
+                            || (skill == 1 && range < zap_min)) =>
                 {
                     0.
                 }
-                Weapon::Seed if finishing && range < 17. => 3.5,
+                Weapon::Seed if finishing && range < seed_range => 3.5,
                 Weapon::Egg if finishing && range < 28. => 3.3,
-                Weapon::Seed if range < 17. => 3.2,
+                Weapon::Seed if range < seed_range => 3.2,
                 Weapon::Seed if !tactical || !knows => 0.6,
-                Weapon::Egg if !tactical || !knows || range < 42. => 2.6,
+                Weapon::Egg if !tactical || !knows || range < 42. || keep_egg => 2.6,
                 Weapon::Zap if self.schema < 35 && range > 4. => 3.,
                 Weapon::Zap if zap_clear && (!zap_needs_alignment || zap_aligned()) => {
                     if charging_zap {
@@ -937,11 +1014,11 @@ impl Game {
             && self.field.pads[mind.pad as usize] <= t
             && pad.1.distance_squared(r.pos) < 2.65
             && pad.0.weapon().is_some_and(|w| !carrying(w))
-            && r.kit.slots.iter().all(|s| s.ammo > 0);
+            && r.kit.slots[..Balance::at(self.schema).pickup_slots()]
+                .iter()
+                .all(|s| s.ammo > 0);
         if swap {
-            let expendable = r
-                .kit
-                .slots
+            let expendable = r.kit.slots[..Balance::at(self.schema).pickup_slots()]
                 .iter()
                 .enumerate()
                 .min_by_key(|(_, s)| {
@@ -966,7 +1043,8 @@ impl Game {
         } else {
             Weapon::Laser
         };
-        let flight_age = wake as f32 * DT;
+        // A Rookie follows the last sighting and underestimates a fast turn.
+        let flight_age = wake as f32 * DT * if rookie { 0.75 } else { 1. };
         let lead = match armed {
             Weapon::Egg => (range
                 / (36.
@@ -1009,7 +1087,11 @@ impl Game {
             aim.y = predicted - r.eye().y - r.vel.y * lead + 6.5 * lead * lead;
         }
         let error = libm::sinf(((t / interval + phase) % 8192) as f32 * 1.73)
-            * (490. - 160. * skill as f32);
+            * if rookie && knows {
+                760.
+            } else {
+                490. - 160. * skill as f32
+            };
         // A rider can aim independently while strafing toward a pickup or cover.
         let investigating =
             self.schema >= 16 && mind.opponent == 0 && mind.last_sensed > 0 && age < 42;
@@ -1366,6 +1448,18 @@ impl Game {
                 (Vec3::Y.cross(front).dot(steer) * 127.) as i8,
             )
         };
+        if refocusing {
+            // Releasing a charged Zap would still fire. Holster it instead.
+            buttons &= !(FIRE | MELEE);
+            if zap_charge {
+                slot = 0;
+            }
+        }
+        if paced_recovery && (1..=REMOUNT_DELAY[skill_at]).contains(&r.kit.foot_ticks) {
+            // A bot can run back to the saddle, but won't take it on the
+            // first legal tick. Both Use and a jump tap can mount.
+            buttons &= !(USE | JUMP);
+        }
         if trainer {
             // Basic training's Rookie: a steady trot a newcomer can catch,
             // Laser Eyes only, a shot now and then, never at a rider on
@@ -1418,6 +1512,103 @@ impl Game {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_rookie_reacts_to_the_last_seen_throw_and_holsters_a_live_charge() {
+        let rules = Rules {
+            map: ArenaId::RedGorge,
+            difficulty: 0,
+            twists: Twists::STANDARD,
+            ..Default::default()
+        };
+        let mut game = Game::new(rules, 19);
+        let (phase, interval) = game.perception(1);
+        game.tick_no = interval * 20 - phase % interval;
+        let mut bot = Seat::new(game.grid_start(1, 0), true);
+        bot.r.pos = Vec3::new(-14., 0., -18.);
+        bot.r.yaw = 0;
+        bot.r.kit.slots[0] = Slot {
+            weapon: Weapon::Zap,
+            ammo: 3,
+        };
+        bot.r.kit.selected = 1;
+        bot.r.kit.charge = 12;
+        let mut target = Seat::new(game.grid_start(2, 0), false);
+        target.r.pos = bot.r.pos + Vec3::Z * 14.;
+        target.r.hp = 1;
+        target.r.kit.foot_ticks = ROOKIE_REFOCUS;
+        game.seats.insert(2, target);
+        let (input, sighting) = game.think(1, &bot);
+        assert_eq!(sighting.opponent, 2);
+        assert_eq!(sighting.vitality, RECOVERING);
+        assert_eq!(input.buttons & (FIRE | MELEE), 0);
+        assert_eq!(input.slot, 1);
+        bot.r.kit.choose(input.slot, false);
+        assert_eq!(bot.r.kit.charge, 0);
+        assert_eq!(bot.r.kit.slots[0].ammo, 3);
+        // Passing the delay between looks must not reveal live target state.
+        bot.mind = sighting;
+        game.tick_no += 1;
+        game.seats.get_mut(&2).unwrap().r.kit.foot_ticks += 1;
+        assert_eq!(game.think(1, &bot).1.vitality, RECOVERING);
+        game.tick_no += interval - 1;
+        assert_eq!(game.think(1, &bot).1.vitality, 1);
+        game.schema = COOP_XL_VERSION;
+        game.seats.get_mut(&2).unwrap().r.kit.foot_ticks = ROOKIE_REFOCUS;
+        assert_eq!(game.think(1, &bot).1.vitality, 1);
+    }
+
+    #[test]
+    fn remount_reaction_is_a_bot_decision_only_in_new_speed_kills_matches() {
+        for (difficulty, limit) in REMOUNT_DELAY.into_iter().enumerate() {
+            let decide = |schema, twists, ticks| {
+                let rules = Rules {
+                    difficulty: difficulty as u8,
+                    twists,
+                    ..Rules::default()
+                };
+                let mut game = Game::from_recorded_rules(rules, 19, schema).unwrap();
+                game.tick_no = 360;
+                let mut bot = Seat::new(game.grid_start(1, 0), true);
+                bot.r.kit.foot_ticks = ticks;
+                bot.r.hp = 1;
+                game.think(1, &bot).0.buttons
+            };
+            assert_eq!(decide(VERSION, Twists::STANDARD, limit) & (USE | JUMP), 0);
+            assert_ne!(decide(VERSION, Twists::STANDARD, limit + 1) & USE, 0);
+            assert_ne!(decide(VERSION, Twists(0), limit) & USE, 0);
+            assert_ne!(decide(COOP_XL_VERSION, Twists::STANDARD, limit) & USE, 0);
+        }
+    }
+
+    #[test]
+    fn xl_bots_line_up_with_the_scaled_bridge_and_both_pit_spurs() {
+        let map = ArenaId::CoopXl;
+        for (end, x) in [(-1., -13.), (1., 18.25)] {
+            let mut r = Rider::spawn(1, 0);
+            r.pos = Vec3::Z * end;
+            let bridge = map.pads()[4].1;
+            let foot = map.scale_xz(Vec3::new(30.5, 0., 48. * end));
+            let lip = map.scale_xz(Vec3::new(30.5, 10.2, 26. * end));
+            assert_eq!(ramp_waypoint(map, r, bridge, true), Some(foot));
+            r.pos = foot;
+            assert_eq!(ramp_waypoint(map, r, bridge, true), Some(lip));
+            let roof = map.scale_xz(Vec3::new(13. * end, 4.25, 59. * end));
+            r.pos = roof.with_y(0.);
+            let entry = map.scale_xz(Vec3::new(x, 0., 42. * end));
+            assert_eq!(ramp_waypoint(map, r, roof, true), Some(entry));
+            if end > 0. {
+                // The old centre and the inside edge both need a realignment.
+                for off_line in [13., 16.] {
+                    r.pos = map.scale_xz(Vec3::new(off_line, 0., 43.));
+                    assert_eq!(ramp_waypoint(map, r, roof, true), Some(entry));
+                }
+            }
+            r.pos = entry;
+            let top = map.scale_xz(Vec3::new(x, 4.25, 56. * end));
+            assert_eq!(ramp_waypoint(map, r, roof, true), Some(top));
+        }
+    }
 
     #[test]
     fn an_obstructed_zap_charge_is_cancelled_without_spending_ammo() {
@@ -1513,6 +1704,73 @@ mod tests {
     }
 
     #[test]
+    fn club_riders_without_eggs_keep_the_pickup_route_after_losing_sight_from_v61() {
+        // The second seat is Club in both mixed fields.
+        let id = 1002;
+        let steer = |schema, difficulty, twists, ammo| {
+            let rules = Rules {
+                difficulty,
+                twists,
+                ..Rules::default()
+            };
+            let mut g = Game::from_recorded_rules(rules, 19, schema).unwrap();
+            g.tick_no = 62;
+            g.field.pads[4] = 1000;
+            // Facing the rival's last position, with the egg pad just behind.
+            let mut bot = Seat::new(g.grid_start(id, 0), true);
+            bot.r.pos = rules.map.pads()[0].1 + Vec3::Z * 3.;
+            bot.r.yaw = 0;
+            bot.r.vel = Vec3::ZERO;
+            bot.r.kit.slots[0] = Slot {
+                weapon: Weapon::Egg,
+                ammo,
+            };
+            bot.mind = Mind::sighted(2, bot.r.eye() + Vec3::Z * 16., 1);
+            g.think(id, &bot).0.forward
+        };
+        assert!(steer(60, 1, Twists::STANDARD, 0) > 0);
+        assert!(steer(VERSION, 1, Twists::STANDARD, 0) < 0);
+        assert!(steer(VERSION, 1, Twists::STANDARD, 1) > 0);
+        assert!(steer(VERSION, 0, Twists::STANDARD, 0) > 0);
+        assert!(steer(VERSION, 2, Twists::STANDARD, 0) > 0);
+        assert!(steer(VERSION, MIXED_FIELD, Twists::STANDARD, 0) > 0);
+        assert!(steer(VERSION, MIXED_HEAVY, Twists::STANDARD, 0) < 0);
+        assert!(steer(VERSION, 1, Twists::default(), 0) > 0);
+    }
+
+    #[test]
+    fn club_riders_keep_a_grown_egg_for_the_next_pass_from_v61() {
+        let slot = |schema, difficulty, charge| {
+            let rules = Rules {
+                difficulty,
+                twists: Twists::STANDARD,
+                ..Rules::default()
+            };
+            let mut g = Game::from_recorded_rules(rules, 19, schema).unwrap();
+            g.tick_no = 31;
+            let mut bot = Seat::new(g.grid_start(1, 0), true);
+            bot.r.kit.slots[0] = Slot {
+                weapon: Weapon::Egg,
+                ammo: 2,
+            };
+            bot.r.kit.selected = 1;
+            bot.r.kit.charge = charge;
+            bot.mind = Mind::sighted(2, bot.r.eye() + Vec3::Z * 50., g.tick_no);
+            bot.mind.vitality = 100;
+            let input = g.think(1, &bot).0;
+            if input.slot == 2 {
+                assert_eq!(input.buttons & FIRE, 0, "still out of range");
+            }
+            input.slot
+        };
+        assert_eq!(slot(60, 1, 60), 1);
+        assert_eq!(slot(VERSION, 1, 49), 1);
+        assert_eq!(slot(VERSION, 1, 50), 2);
+        assert_eq!(slot(VERSION, 1, 60), 2);
+        assert_eq!(slot(VERSION, MIXED_HEAVY, 60), 2);
+    }
+
+    #[test]
     fn a_loaded_short_range_pickup_does_not_silence_the_starter_at_range() {
         let mut g = Game::new(Rules::default(), 19);
         g.tick_no = 31;
@@ -1526,6 +1784,7 @@ mod tests {
                 weapon: Weapon::Egg,
                 ammo: 6,
             },
+            Slot::default(),
         ];
         bot.mind.opponent = 2;
         bot.mind.aim = bot.r.eye() + Vec3::Z * 50.;
@@ -1539,8 +1798,8 @@ mod tests {
     }
 
     #[test]
-    fn a_bot_swaps_its_low_ammo_slot_at_the_power_station() {
-        let mut g = Game::new(Rules::default(), 19);
+    fn a_legacy_bot_swaps_its_low_ammo_slot_at_the_power_station() {
+        let mut g = Game::new_for_schema(Rules::default(), 19, 62);
         g.tick_no = 31;
         let mut bot = Seat::new(g.grid_start(1, 0), true);
         bot.r.pos = g.rules.map.pads()[4].1;
@@ -1553,6 +1812,7 @@ mod tests {
                 weapon: Weapon::Egg,
                 ammo: 1,
             },
+            Slot::default(),
         ];
         bot.mind.pad = 4;
         bot.mind.plan_until = 200;

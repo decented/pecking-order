@@ -318,6 +318,12 @@ pub(super) fn garage_menu(
                 gear.breed = idx;
             }
         }
+        let handling = match gear.breed {
+            1 => "More grip in turns, slower acceleration",
+            2 => "Faster acceleration, less grip in turns",
+            _ => "Balanced acceleration and grip",
+        };
+        p.fit_text(28., base + 216., 14., (handling, ""), INK, false, 396.);
         for (idx, (y, title, items, which, custom)) in [
             (
                 base + 240.,

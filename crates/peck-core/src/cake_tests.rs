@@ -239,6 +239,20 @@ fn spawn_protection_blocks_a_pickup() {
 }
 
 #[test]
+fn the_carrier_keeps_movement_flags_when_equipment_is_locked() {
+    let mut g = taken(ArenaId::Coop);
+    let flags = ANALOG_MOVEMENT | ARENA_MOVEMENT;
+    let input = Input {
+        slot: flags | 2,
+        ..Input::default()
+    };
+    let (input, edge) = g.restrain_carrier(1, input, CYCLE | FIRE);
+    assert_eq!(input.slot, flags | 1);
+    assert_eq!(input.equipment_slot(), 1);
+    assert_eq!(edge, FIRE);
+}
+
+#[test]
 fn the_carrier_fires_only_the_starter() {
     let mut g = taken(ArenaId::Coop);
     let full = Balance::current().ammo(Weapon::Egg);

@@ -1,4 +1,6 @@
 use super::*;
+use crate::gamepad::Sticks;
+use std::ops::RangeInclusive;
 use widgets::{ON_INK, button, choices, heading, paragraph, percent, rule, slider, toggle};
 
 /// The Game options page's tabs.
@@ -8,7 +10,97 @@ pub(super) enum Tab {
     Graphics,
     Audio,
     Gameplay,
+    Controller,
     HouseRules,
+}
+
+const VERTICAL: RangeInclusive<f32> = 0.25..=2.;
+pub(super) const VERTICAL_HINT: &str =
+    "1.00× keeps normal vertical aim. Lower it to slow up and down without changing turns.";
+pub(super) const RESPONSE_HINT: &str =
+    "1.00 is linear. Higher values soften small stick movements. Full tilt still gives full speed.";
+pub(super) const DEADZONE_HINT: &str =
+    "Raise the deadzone if a released stick still moves or aims.";
+pub(super) const RESET_STICKS: &str = "Reset stick tuning";
+
+fn multiplier(v: f64) -> String {
+    format!("{v:.2}×")
+}
+
+/// One definition for the menu sliders and the guest pad's discrete steps.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Axis {
+    Sensitivity,
+    Vertical,
+    MoveResponse,
+    AimResponse,
+    MoveDeadzone,
+    AimDeadzone,
+    Rumble,
+}
+
+impl Axis {
+    pub(super) fn label(self) -> &'static str {
+        match self {
+            Self::Sensitivity => "Stick aim sensitivity",
+            Self::Vertical => "Stick vertical scale",
+            Self::MoveResponse => "Move response",
+            Self::AimResponse => "Aim response",
+            Self::MoveDeadzone => "Movement deadzone",
+            Self::AimDeadzone => "Aim deadzone",
+            Self::Rumble => "Rumble",
+        }
+    }
+
+    fn value<'a>(
+        self,
+        sensitivity: &'a mut f32,
+        sticks: &'a mut Sticks,
+    ) -> (&'a mut f32, RangeInclusive<f32>, f64) {
+        match self {
+            Self::Sensitivity => (sensitivity, 0.2..=3., 0.05),
+            Self::Vertical => (&mut sticks.vertical_scale, VERTICAL, 0.05),
+            Self::MoveResponse => (&mut sticks.move_response, 1.0..=2.5, 0.05),
+            Self::AimResponse => (&mut sticks.aim_response, 1.0..=2.5, 0.05),
+            Self::MoveDeadzone => (&mut sticks.steering_deadzone, 0.0..=0.5, 0.01),
+            Self::AimDeadzone => (&mut sticks.aim_deadzone, 0.0..=0.5, 0.01),
+            Self::Rumble => (&mut sticks.rumble, 0.0..=1., 0.01),
+        }
+    }
+
+    pub(super) fn adjust(self, way: i32, sensitivity: &mut f32, sticks: &mut Sticks) {
+        let (value, range, step) = self.value(sensitivity, sticks);
+        let next = (f64::from(*value) / step).round() + f64::from(way);
+        *value = ((next * step) as f32).clamp(*range.start(), *range.end());
+    }
+
+    pub(super) fn slider(
+        self,
+        ui: &mut Ui,
+        scale: f32,
+        sensitivity: &mut f32,
+        sticks: &mut Sticks,
+        show_name: bool,
+    ) {
+        let (value, range, step) = self.value(sensitivity, sticks);
+        let format = |v| match self {
+            Self::Sensitivity | Self::Vertical => multiplier(v),
+            Self::MoveResponse | Self::AimResponse => format!("{v:.2}"),
+            Self::MoveDeadzone | Self::AimDeadzone => percent("None")(v),
+            Self::Rumble => percent("Off")(v),
+        };
+        slider(
+            ui,
+            scale,
+            self.label(),
+            show_name,
+            value,
+            range,
+            step,
+            format,
+            &ON_INK,
+        );
+    }
 }
 
 /// Where the open tab is kept between frames.
@@ -43,6 +135,17 @@ pub(super) fn advanced_options(
             (Tab::Graphics, "Graphics"),
             (Tab::Audio, "Audio"),
             (Tab::Gameplay, "Gameplay"),
+        ],
+        |title| format!("{title} options"),
+        look,
+    );
+    choices(
+        &mut body,
+        scale,
+        None,
+        &mut tab,
+        &[
+            (Tab::Controller, "Controller"),
             (Tab::HouseRules, "House rules"),
         ],
         |title| format!("{title} options"),
@@ -52,12 +155,21 @@ pub(super) fn advanced_options(
 
     // A label column wide enough for "Feathers / sparks".
     let column = 128.;
-    let scrolled = egui::ScrollArea::vertical()
+    let scroll = egui::ScrollArea::vertical()
         .id_salt(tab)
-        .max_height(rect.height() - 47. * scale)
-        .show(&mut body, |u| match tab {
+        .max_height(body.available_height())
+        .animated(false);
+    let scrolled = scroll.show(&mut body, |u| {
+        let before = focus_in_pass(u);
+        match tab {
             Tab::Graphics => {
-                heading(u, scale, "Graphics quality");
+                heading(
+                    u,
+                    scale,
+                    &format!("Graphics quality  ·  {}", GraphicsPreset::name_of(settings)),
+                );
+                let undo = u.id().with("last-quality");
+                let before = (Quality::read(settings), settings.cap);
                 let mut preset = GraphicsPreset::ALL
                     .iter()
                     .position(|preset| preset.matches(settings))
@@ -76,6 +188,7 @@ pub(super) fn advanced_options(
                     |label| format!("{label} graphics preset"),
                     look,
                 ) {
+                    u.data_mut(|data| data.insert_temp(undo, before));
                     GraphicsPreset::ALL[preset].apply(settings);
                 }
                 if button(
@@ -84,9 +197,35 @@ pub(super) fn advanced_options(
                     &format!("Use recommended  ·  {}", recommended.label()),
                     true,
                 ) {
+                    u.data_mut(|data| data.insert_temp(undo, before));
                     recommended.apply(settings);
                     settings.cap = display_cap;
                 }
+                let previous = u.data(|data| data.get_temp::<(Quality, u16)>(undo));
+                if let Some((quality, cap)) = previous
+                    && button(u, scale, "Undo preset", true)
+                {
+                    quality.restore(settings);
+                    settings.cap = cap;
+                    u.data_mut(|data| data.remove::<(Quality, u16)>(undo));
+                }
+                let couch = settings
+                    .split_preset
+                    .map_or("Same as solo", GraphicsPreset::label);
+                heading(u, scale, &format!("Split screen  ·  {couch}"));
+                let split: Vec<_> = std::iter::once((None, "Same"))
+                    .chain(GraphicsPreset::ALL.map(|p| (Some(p), p.label())))
+                    .collect();
+                choices(
+                    u,
+                    scale,
+                    None,
+                    &mut settings.split_preset,
+                    &split,
+                    |label| format!("Split screen, {label}"),
+                    look,
+                );
+                heading(u, scale, "Display");
                 if settings.cap == 0 {
                     // Not matched to a display yet: show the one in use.
                     settings.cap = display_cap;
@@ -265,6 +404,18 @@ pub(super) fn advanced_options(
                     look,
                 );
                 toggle(u, scale, &mut settings.outlines, "Ink outlines", true, look);
+                heading(u, scale, "Fine detail");
+                let v = &mut settings.visuals;
+                for (value, label) in [
+                    (&mut v.materials, "Track grain and highlights"),
+                    (&mut v.lighting, "Soft sunlight and reflected light"),
+                    (&mut v.atmosphere, "Distance haze"),
+                    (&mut v.crowd, "Crowd variation"),
+                    (&mut v.riders, "Rider detail"),
+                    (&mut v.disable_glow, "Disable glow"),
+                ] {
+                    toggle(u, scale, value, label, true, look);
+                }
             }
             Tab::Audio => {
                 if !audio_available {
@@ -302,6 +453,43 @@ pub(super) fn advanced_options(
             }
             Tab::HouseRules => house_rules(u, scale, settings),
             Tab::Gameplay => {
+                heading(u, scale, "Mouse aim");
+                slider(
+                    u,
+                    scale,
+                    "Mouse sensitivity",
+                    true,
+                    &mut settings.sensitivity,
+                    0.2..=3.,
+                    0.05,
+                    multiplier,
+                    look,
+                );
+                slider(
+                    u,
+                    scale,
+                    "Mouse vertical scale",
+                    true,
+                    &mut settings.mouse_vertical_scale,
+                    VERTICAL,
+                    0.05,
+                    multiplier,
+                    look,
+                );
+                paragraph(u, scale, VERTICAL_HINT, PAPER);
+                toggle(
+                    u,
+                    scale,
+                    &mut settings.invert_y,
+                    "Invert vertical aim (mouse)",
+                    true,
+                    look,
+                );
+                if button(u, scale, "Reset mouse vertical scale", true) {
+                    settings.mouse_vertical_scale = Settings::default().mouse_vertical_scale;
+                }
+                rule(u, scale);
+                heading(u, scale, "Camera and play");
                 slider(
                     u,
                     scale,
@@ -311,22 +499,6 @@ pub(super) fn advanced_options(
                     0.0..=1.,
                     0.01,
                     percent("Off"),
-                    look,
-                );
-                toggle(
-                    u,
-                    scale,
-                    &mut settings.invert_y,
-                    "Invert vertical aim (mouse)",
-                    true,
-                    look,
-                );
-                toggle(
-                    u,
-                    scale,
-                    &mut settings.pad_invert_y,
-                    "Invert vertical aim (controller)",
-                    true,
                     look,
                 );
                 toggle(
@@ -367,55 +539,69 @@ pub(super) fn advanced_options(
                     "Once a session, asks GitHub which release is newest. Sends nothing about you or this game. Off: no request is made.",
                     PAPER,
                 );
-                rule(u, scale);
-                heading(u, scale, "Controller sticks");
+            }
+            Tab::Controller => {
+                heading(u, scale, "P1 · Stick aim");
+                paragraph(
+                    u,
+                    scale,
+                    "Use left and right to adjust. Guests press Start on their own pad to tune it.",
+                    PAPER,
+                );
+                let sticks = &mut settings.controller_sticks;
+                let sensitivity = &mut settings.controller_sensitivity;
+                for axis in [Axis::Sensitivity, Axis::Vertical] {
+                    axis.slider(u, scale, sensitivity, sticks, true);
+                }
+                paragraph(u, scale, VERTICAL_HINT, PAPER);
                 toggle(
                     u,
                     scale,
-                    &mut settings.controller_sticks.swapped,
-                    "Swap steering and aim sticks",
+                    &mut settings.pad_invert_y,
+                    "Invert vertical aim (controller)",
                     true,
                     look,
                 );
-                for (value, label) in [
-                    (
-                        &mut settings.controller_sticks.steering_deadzone,
-                        "Steering deadzone",
-                    ),
-                    (&mut settings.controller_sticks.aim_deadzone, "Aim deadzone"),
-                ] {
-                    slider(
-                        u,
-                        scale,
-                        label,
-                        true,
-                        value,
-                        0.0..=0.5,
-                        0.01,
-                        percent("None"),
-                        look,
-                    )
-                    .on_hover_text("Raise the deadzone if the stick drifts when released.");
+                toggle(u, scale, &mut settings.aim_assist, "Aim assist", true, look);
+                rule(u, scale);
+                heading(u, scale, "Stick response");
+                paragraph(u, scale, RESPONSE_HINT, PAPER);
+                for axis in [Axis::MoveResponse, Axis::AimResponse] {
+                    axis.slider(u, scale, sensitivity, sticks, true);
                 }
-                slider(
+                paragraph(u, scale, DEADZONE_HINT, PAPER);
+                for axis in [Axis::MoveDeadzone, Axis::AimDeadzone, Axis::Rumble] {
+                    axis.slider(u, scale, sensitivity, sticks, true);
+                }
+                toggle(
                     u,
                     scale,
-                    "Rumble",
+                    &mut sticks.swapped,
+                    "Swap movement and aim sticks",
                     true,
-                    &mut settings.controller_sticks.rumble,
-                    0.0..=1.0,
-                    0.01,
-                    percent("Off"),
                     look,
-                )
-                .on_hover_text(
-                    "Controller vibration for hits, falls, shots and scores. Slide to 0 to turn it off.",
                 );
-                if button(u, scale, "Restore default controller settings", true) {
-                    settings.controller_sticks = Default::default();
+                if button(u, scale, RESET_STICKS, true) {
+                    *sticks = Default::default();
                 }
+                paragraph(
+                    u,
+                    scale,
+                    "Resets vertical scale, response, deadzones, rumble and stick swap. Keeps sensitivity, invert and bindings.",
+                    PAPER,
+                );
             }
-        });
+        }
+        // D-pad up/down use Shift+Tab/Tab. Keep the focused row clear of both fades.
+        if let Some(id) = focus_in_pass(u)
+            && Some(id) != before
+            && let Some(row) = u.ctx().read_response(id)
+            && row.gained_focus()
+            && u.input(|i| !i.pointer.any_down())
+        {
+            u.scroll_to_rect(row.rect.expand(FADE * scale), None);
+        }
+    });
     scroll_hints(p.ui, scale, &scrolled);
     p.ui.data_mut(|data| data.insert_temp(id, tab));
     if loading && tab == Tab::Graphics {
@@ -426,6 +612,15 @@ pub(super) fn advanced_options(
         .on_hover_text("Loading arena textures");
     }
     reconnect
+}
+
+/// Only count widgets already drawn in this pass. A scroll area can then
+/// follow focus entering one of its rows without chasing a tab or footer.
+pub(super) fn focus_in_pass(ui: &Ui) -> Option<egui::Id> {
+    let id = ui.memory(|m| m.focused())?;
+    ui.ctx()
+        .viewport(|v| v.this_pass.widgets.contains(id))
+        .then_some(id)
 }
 
 /// How far a scroll area's fade reaches into it, in panel units.
@@ -652,4 +847,150 @@ pub(super) fn twist_toggles(u: &mut egui::Ui, scale: f32, settings: &mut Setting
         };
     }
     settings.twists = twists;
+}
+
+#[cfg(test)]
+pub(super) fn tuning_context() -> egui::Context {
+    let ctx = egui::Context::default();
+    let mut fonts = egui::FontDefinitions::default();
+    fonts.font_data.insert(
+        "barlow".into(),
+        std::sync::Arc::new(egui::FontData::from_static(include_bytes!(
+            "../../../../assets/fonts/BarlowCondensed-ExtraBoldItalic.ttf"
+        ))),
+    );
+    fonts
+        .families
+        .insert(FontFamily::Name("Display".into()), vec!["barlow".into()]);
+    ctx.set_fonts(fonts);
+    ctx.enable_accesskit();
+    ctx
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use egui::Key;
+
+    // The events main sends for D-pad down, right and South. No injected
+    // focus, pointer position or preselected tab.
+    fn frame(ctx: &egui::Context, settings: &mut Settings, key: Option<Key>) -> String {
+        let events = key
+            .into_iter()
+            .flat_map(|key| {
+                [true, false].map(|pressed| egui::Event::Key {
+                    key,
+                    physical_key: None,
+                    pressed,
+                    repeat: false,
+                    modifiers: egui::Modifiers::NONE,
+                })
+            })
+            .collect();
+        let output = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1280., 720.))),
+                events,
+                ..Default::default()
+            },
+            |ui| {
+                let mut panel = Panel {
+                    ui,
+                    origin: Pos2::ZERO,
+                    scale: 1.,
+                };
+                advanced_options(
+                    &mut panel,
+                    0.,
+                    settings,
+                    GraphicsPreset::Medium,
+                    (60, (&[], None)),
+                    false,
+                    true,
+                );
+                // Read the laid-out response in this pass. After run_ui swaps
+                // passes, read_response can return the pre-scroll rectangle.
+                if key.is_none()
+                    && let Some(id) = focus_in_pass(ui)
+                {
+                    let row = ui.ctx().read_response(id).unwrap();
+                    assert!(
+                        row.interact_rect.contains_rect(row.rect),
+                        "focused row {:?} is clipped by {:?}",
+                        row.rect,
+                        row.interact_rect,
+                    );
+                }
+            },
+        );
+        let update = output.platform_output.accesskit_update.unwrap();
+        update
+            .nodes
+            .iter()
+            .find(|(id, _)| *id == update.focus)
+            .and_then(|(_, node)| node.label())
+            .unwrap_or_default()
+            .to_owned()
+    }
+
+    fn down_to(ctx: &egui::Context, settings: &mut Settings, target: &str) {
+        for _ in 0..24 {
+            if frame(ctx, settings, Some(Key::Tab)) == target {
+                // Give scrolling and the slider's horizontal focus lock a frame.
+                assert_eq!(frame(ctx, settings, None), target);
+                return;
+            }
+        }
+        panic!("D-pad could not reach {target}");
+    }
+
+    #[test]
+    fn pad_alone_reaches_tuning_and_reset_on_both_tabs() {
+        for controller in [false, true] {
+            let ctx = tuning_context();
+            let mut s = Settings::default();
+            frame(&ctx, &mut s, None);
+            let tab = if controller {
+                "Controller options"
+            } else {
+                "Gameplay options"
+            };
+            down_to(&ctx, &mut s, tab);
+            frame(&ctx, &mut s, Some(Key::Enter));
+            if controller {
+                for axis in [
+                    Axis::Sensitivity,
+                    Axis::Vertical,
+                    Axis::MoveResponse,
+                    Axis::AimResponse,
+                    Axis::MoveDeadzone,
+                    Axis::AimDeadzone,
+                    Axis::Rumble,
+                ] {
+                    down_to(&ctx, &mut s, axis.label());
+                    frame(&ctx, &mut s, Some(Key::ArrowRight));
+                }
+                assert_eq!(s.controller_sticks.vertical_scale, 1.05);
+                assert_eq!(s.controller_sticks.move_response, 1.05);
+                assert_eq!(s.controller_sticks.aim_response, 1.75);
+                assert_eq!(s.mouse_vertical_scale, 1.);
+                down_to(&ctx, &mut s, RESET_STICKS);
+                frame(&ctx, &mut s, Some(Key::Enter));
+                assert_eq!(s.controller_sticks, Sticks::default());
+                assert_eq!(s.controller_sensitivity, 1.05);
+            } else {
+                down_to(&ctx, &mut s, "Mouse sensitivity");
+                frame(&ctx, &mut s, Some(Key::ArrowRight));
+                assert_eq!(s.sensitivity, 1.05);
+                down_to(&ctx, &mut s, "Mouse vertical scale");
+                frame(&ctx, &mut s, Some(Key::ArrowRight));
+                assert_eq!(s.mouse_vertical_scale, 1.05);
+                assert_eq!(s.controller_sticks, Sticks::default());
+                down_to(&ctx, &mut s, "Reset mouse vertical scale");
+                frame(&ctx, &mut s, Some(Key::Enter));
+                assert_eq!(s.mouse_vertical_scale, 1.);
+                assert_eq!(s.sensitivity, 1.05);
+            }
+        }
+    }
 }

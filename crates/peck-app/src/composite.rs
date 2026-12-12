@@ -24,6 +24,7 @@ impl Input {
 }
 
 pub struct Composite {
+    split: u32,
     pipe: wgpu::RenderPipeline,
     sampler: wgpu::Sampler,
 }
@@ -59,7 +60,11 @@ impl Composite {
             min_filter: wgpu::FilterMode::Linear,
             ..Default::default()
         });
-        Self { pipe, sampler }
+        Self {
+            pipe,
+            sampler,
+            split: 0,
+        }
     }
     pub fn bind(
         &self,
@@ -129,6 +134,6 @@ impl Composite {
         });
         pass.set_pipeline(&self.pipe);
         pass.set_bind_group(0, &input.group, &[]);
-        pass.draw(0..3, 0..1);
+        pass.draw(0..3, self.split..self.split + 1);
     }
 }

@@ -1,6 +1,6 @@
 //! A hosted room's arena rotation: what "Back to the room" moves the room
 //! to after each match. Off keeps the arena; Cycle arenas steps through the
-//! three in order; Random picks one of the other two.
+//! arenas in order. Random picks any other arena.
 
 use peck_session::ArenaId;
 
@@ -54,7 +54,7 @@ mod tests {
     fn cycle_visits_every_arena_in_turn() {
         let mut map = ArenaId::Coop;
         let mut visited = vec![map];
-        for seed in 0..3 {
+        for seed in 0..4 {
             map = Rotation::Cycle.next(map, seed);
             visited.push(map);
         }
@@ -64,13 +64,14 @@ mod tests {
                 ArenaId::Coop,
                 ArenaId::RedGorge,
                 ArenaId::Thornwatch,
+                ArenaId::CoopXl,
                 ArenaId::Coop
             ]
         );
     }
 
     #[test]
-    fn random_never_repeats_and_reaches_both_others() {
+    fn random_never_repeats_and_reaches_all_others() {
         for current in ArenaId::ALL {
             let picks: Vec<ArenaId> = (0..64).map(|s| Rotation::Random.next(current, s)).collect();
             assert!(
