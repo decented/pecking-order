@@ -30,7 +30,10 @@ $workspace = Join-Path $env:TEMP "Pecking Order installer test $([Guid]::NewGuid
 $shell = New-Object -ComObject WScript.Shell
 
 function Assert-That([bool] $Condition, [string] $Message) {
-    if (!$Condition) { throw $Message }
+    if (!$Condition) {
+        $caller = (Get-PSCallStack | Select-Object -Skip 1 -First 3).Location -join ' from '
+        throw "$Message ($caller)"
+    }
 }
 
 function Assert-Missing([string[]] $Paths) {

@@ -23,6 +23,8 @@ Var PayloadName
 Var DestinationHash
 Var ReplacementHash
 Var TemporaryFile
+; Silent callers can distinguish path (10s), file (20s) and staging (30s) failures.
+Var FailureCode
 
 Name "${APP} ${VERSION}"
 OutFile "${OUT}"
@@ -80,7 +82,7 @@ Function ${PREFIX}LockInstaller
     ${If} $0 == 0
     ${OrIf} $1 == 183 ; ERROR_ALREADY_EXISTS
         MessageBox MB_OK|MB_ICONSTOP "Close the other ${APP} setup or uninstaller and try again." /SD IDOK
-        SetErrorLevel 1
+        SetErrorLevel 10
         Abort
     ${EndIf}
     ; Keep the mutex handle open until this process exits.
@@ -185,14 +187,17 @@ FunctionEnd
 !macroend
 
 !macro CheckLocation
-    ClearErrors
-    GetFullPathName $INSTDIR "$INSTDIR"
-    ${If} ${Errors}
-    ${OrIf} $INSTDIR == ""
+    ; A fresh install can have several non-existent path components.
+    ; Resolve them lexically, then inspect each existing ancestor below.
+    System::Call 'kernel32::GetFullPathNameW(w "$INSTDIR", i ${NSIS_MAX_STRLEN}, w .r0, p 0) i.r1'
+    ${If} $1 == 0
+    ${OrIf} $1 >= ${NSIS_MAX_STRLEN}
+    ${OrIf} $0 == ""
         MessageBox MB_OK|MB_ICONSTOP "Invalid installation folder." /SD IDOK
-        SetErrorLevel 1
+        SetErrorLevel 11
         Abort
     ${EndIf}
+    StrCpy $INSTDIR $0
     ${GetRoot} "$INSTDIR" $2
     StrCpy $3 "$INSTDIR"
     ; A regular leaf can still resolve through a junction higher in the path.
@@ -216,7 +221,7 @@ FunctionEnd
             ${EndIf}
         ${EndIf}
         MessageBox MB_OK|MB_ICONSTOP "Choose a regular folder for ${APP} with no redirected parent folders." /SD IDOK
-        SetErrorLevel 1
+        SetErrorLevel 12
         Abort
     ${EndWhile}
 !macroend
@@ -231,7 +236,7 @@ Function un.onInit
     ReadRegStr $0 HKCU "${OWNERSHIP_KEY}" "InstallLocation"
     ${If} $0 != $INSTDIR
         MessageBox MB_OK|MB_ICONSTOP "Setup could not verify the files in this ${APP} folder." /SD IDOK
-        SetErrorLevel 1
+        SetErrorLevel 13
         Abort
     ${EndIf}
 FunctionEnd
@@ -252,7 +257,7 @@ Function CheckDestination
     ${If} $R1 != ""
     ${AndIf} $R1 != $INSTDIR
         MessageBox MB_OK|MB_ICONSTOP "${APP} is already managed in $R1. Choose this folder or uninstall that copy first." /SD IDOK
-        SetErrorLevel 1
+        SetErrorLevel 14
         Abort
     ${EndIf}
     StrCpy $Legacy 0
@@ -264,7 +269,7 @@ Function CheckDestination
         ${VersionCompare} "$2" "0.9.61" $3
         ${If} $3 == 2
             MessageBox MB_OK|MB_ICONSTOP "Setup cannot safely upgrade this older installation. Do not run its old uninstaller. See the Windows upgrade guide." /SD IDOK
-            SetErrorLevel 1
+            SetErrorLevel 15
             Abort
         ${EndIf}
     ${EndIf}
@@ -272,12 +277,12 @@ Function CheckDestination
         ${If} $0 == ""
         ${OrIf} $1 != '$\"$0\Uninstall.exe$\"'
             MessageBox MB_OK|MB_ICONSTOP "Setup could not verify the registered 0.9.61 uninstall path. Do not run the old uninstaller. See the Windows upgrade guide." /SD IDOK
-            SetErrorLevel 1
+            SetErrorLevel 16
             Abort
         ${EndIf}
         ${If} $0 != $INSTDIR
             MessageBox MB_OK|MB_ICONSTOP "Upgrade the existing 0.9.61 installation in $0 first. Do not run its old uninstaller." /SD IDOK
-            SetErrorLevel 1
+            SetErrorLevel 17
             Abort
         ${EndIf}
         !insertmacro Fingerprint "" "$INSTDIR\Uninstall.exe" $DestinationHash
@@ -300,7 +305,7 @@ Function CheckDestination
             ${EndIf}
             ${If} $Legacy == 0
                 MessageBox MB_OK|MB_ICONSTOP "Setup could not verify the registered 0.9.61 uninstaller in $INSTDIR. Do not run it. See the Windows upgrade guide." /SD IDOK
-                SetErrorLevel 1
+                SetErrorLevel 18
                 Abort
             ${EndIf}
         ${EndIf}
@@ -333,7 +338,7 @@ Function CheckFile
         ${EndIf}
     ${EndIf}
     MessageBox MB_OK|MB_ICONSTOP "Setup cannot replace $INSTDIR\$PayloadName because it could not verify that the installer owns it. Move this item somewhere safe or choose another folder." /SD IDOK
-    SetErrorLevel 1
+    SetErrorLevel 19
     Abort
 FunctionEnd
 
@@ -355,6 +360,7 @@ FunctionEnd
 
 Function InstallFile
     Call CheckFile
+    StrCpy $FailureCode 20
     !insertmacro Fingerprint "" "$PLUGINSDIR\$PayloadName" $ReplacementHash
     ClearErrors
     ${If} $ReplacementHash == ""
@@ -364,22 +370,28 @@ Function InstallFile
     ${EndIf}
     ; Keep both fingerprints until the rename succeeds, so an interrupted
     ; upgrade can recognize either version on retry.
+    StrCpy $FailureCode 21
     WriteRegStr HKCU "${OWNERSHIP_KEY}" "$PayloadName" "$DestinationHash"
     WriteRegStr HKCU "${OWNERSHIP_KEY}" "$PayloadName.pending" "$ReplacementHash"
     IfErrors file_failed
+    StrCpy $FailureCode 22
     GetTempFileName $TemporaryFile "$INSTDIR"
     IfErrors file_failed
+    StrCpy $FailureCode 23
     System::Call 'kernel32::CopyFileW(w "$PLUGINSDIR\$PayloadName", w "$TemporaryFile", i 0) i.r0'
     StrCmp $0 0 file_failed
     ; Move without replacement for a fresh file, even if one appeared during setup.
     StrCpy $1 0
     ${If} $DestinationHash != "missing"
+        StrCpy $FailureCode 24
         !insertmacro Fingerprint "" "$INSTDIR\$PayloadName" $0
         StrCmp $0 $DestinationHash 0 file_failed
         StrCpy $1 1 ; MOVEFILE_REPLACE_EXISTING
     ${EndIf}
+    StrCpy $FailureCode 25
     System::Call 'kernel32::MoveFileExW(w "$TemporaryFile", w "$INSTDIR\$PayloadName", i r1) i.r0'
     StrCmp $0 0 file_failed
+    StrCpy $FailureCode 26
     StrCpy $TemporaryFile ""
     ClearErrors
     WriteRegStr HKCU "${OWNERSHIP_KEY}" "$PayloadName" "$ReplacementHash"
@@ -391,7 +403,7 @@ Function InstallFile
         Delete "$TemporaryFile"
     ${EndIf}
     MessageBox MB_OK|MB_ICONSTOP "Setup could not install $PayloadName. Close ${APP}, if it is open, and run setup again." /SD IDOK
-    SetErrorLevel 1
+    SetErrorLevel $FailureCode
     Abort
 FunctionEnd
 
@@ -516,14 +528,17 @@ Section "${APP}" SecGame
     SetShellVarContext current
     Call CheckDestination ; Also runs for silent setup and after the directory page.
     ClearErrors
+    StrCpy $FailureCode 30
     InitPluginsDir
     IfErrors install_failed
     ClearErrors
+    StrCpy $FailureCode 31
     SetOutPath "$PLUGINSDIR"
     !insertmacro Payload StageFile
     IfErrors install_failed
     ReadRegStr $0 HKCU "${OWNERSHIP_KEY}" "InstallLocation"
     ClearErrors
+    StrCpy $FailureCode 32
     ${If} $0 == ""
         System::Call 'kernel32::GetFileAttributesW(w "$INSTDIR") i.r0'
         ${If} $0 == -1
@@ -532,11 +547,13 @@ Section "${APP}" SecGame
         WriteRegStr HKCU "${OWNERSHIP_KEY}" "InstallLocation" "$INSTDIR"
     ${EndIf}
     IfErrors install_failed
+    StrCpy $FailureCode 33
     SetOutPath "$INSTDIR"
     IfErrors install_failed
     ${If} $Legacy == 1
         ; Record verified legacy files before making the safe uninstaller available.
         ; That uninstaller can clean up even if the rest of this upgrade fails.
+        StrCpy $FailureCode 34
         !insertmacro GamePayload AdoptLegacyFile
         WriteRegStr HKCU "${OWNERSHIP_KEY}" "DisplayVersion" "0.9.61"
         IfErrors install_failed
@@ -557,7 +574,7 @@ Section "${APP}" SecGame
     Goto install_done
     install_failed:
     MessageBox MB_OK|MB_ICONSTOP "Setup could not prepare the ${APP} installation." /SD IDOK
-    SetErrorLevel 1
+    SetErrorLevel $FailureCode
     Abort
     install_done:
 SectionEnd
@@ -594,7 +611,7 @@ FunctionEnd
 
 Function un.RemovalFailed
     MessageBox MB_OK|MB_ICONSTOP "Could not remove $PayloadName. Close ${APP} and any program using the file, then run the uninstaller again." /SD IDOK
-    SetErrorLevel 1
+    SetErrorLevel 40
     Abort
 FunctionEnd
 
