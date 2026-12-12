@@ -26,7 +26,10 @@ $startLink = Join-Path ([Environment]::GetFolderPath('Programs')) 'Pecking Order
 $desktopLink = Join-Path ([Environment]::GetFolderPath('DesktopDirectory')) 'Pecking Order.lnk'
 $defaultInstall = Join-Path $env:LOCALAPPDATA 'Programs\Pecking Order'
 $profileDirectory = Join-Path $env:LOCALAPPDATA 'pecking-order'
-$workspace = Join-Path $env:TEMP "Pecking Order installer test $([Guid]::NewGuid())"
+# TEMP can contain an 8.3 user name. WScript.Shell expands shortcut
+# targets to long paths. Use the same profile root as the real installer
+# so the fixture writes identical paths to the shortcut and the registry.
+$workspace = Join-Path $env:LOCALAPPDATA "Pecking Order installer test $([Guid]::NewGuid())"
 $shell = New-Object -ComObject WScript.Shell
 
 function Assert-That([bool] $Condition, [string] $Message) {
@@ -80,7 +83,8 @@ function Assert-OwnedRegistration([string] $Directory) {
     $expectedCommand = '"' + $game + '" "%1"'
     Assert-That ((Get-Item -LiteralPath $command).GetValue('') -eq $expectedCommand) 'Expected the game protocol handler'
     Assert-That ((Get-ItemProperty -LiteralPath $appEntry).InstallLocation -eq $Directory) 'Expected the installed app entry'
-    Assert-That ($shell.CreateShortcut($startLink).TargetPath -eq $game) 'Expected the game Start menu shortcut'
+    $target = $shell.CreateShortcut($startLink).TargetPath
+    Assert-That ($target -eq $game) "Expected the game Start menu shortcut to target '$game', found '$target'"
 }
 
 function Write-ForeignShortcut([string] $Path) {
