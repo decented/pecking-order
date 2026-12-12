@@ -306,7 +306,7 @@ pub const ACTIONS: [usize; 15] = [
     4,
     5,
     USE_ACTION,
-    8,
+    crate::controls::CYCLE_WEAPON,
     12,
     13,
     14,

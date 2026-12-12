@@ -18,8 +18,8 @@ pub struct GuestHud {
     pub scores: Vec<peck_session::ScoreEntry>,
     /// The kill feed as this player's game has told it.
     pub kills: Vec<KillRecord>,
-    /// What the guest's controller calls Use, for the Breakaway gadget.
-    pub use_key: &'static str,
+    /// The guest's own shortcuts for the slot, gadget and remount hints.
+    pub bindings: crate::gamepad::Bindings,
     /// How to lower the beak on the guest's controller: "Hold RB".
     pub peck_verb: String,
     /// This player's Run forward is latched (a toggle or Cruise).
@@ -678,11 +678,12 @@ fn guest_panels(p: &Panel<'_>, rect: Rect, hud: &GuestHud) {
         painter.rect_filled(back, 3., fill);
         painter.galley(back.center() - text.size() * 0.5, text, ink);
     };
+    let use_key = hud.bindings.label(crate::controls::USE_ACTION);
     if thrown {
         let line = if s.version >= CRATE_WEAPONS_VERSION
-            && !matches!(hud.use_key, "" | "Unbound" | "Use")
+            && let Some(key) = use_key
         {
-            format!("THROWN · Run back and jump on or press {}", hud.use_key)
+            format!("THROWN · Run back and jump on or press {key}")
         } else {
             "THROWN · run back and jump into the saddle".to_owned()
         };
@@ -728,7 +729,7 @@ fn guest_panels(p: &Panel<'_>, rect: Rect, hud: &GuestHud) {
         None,
         s,
         aim,
-        (hud.use_key, lane == Some(CentreCue::Pickup)),
+        (use_key.unwrap_or("Use"), lane == Some(CentreCue::Pickup)),
         super::breakaway_hud::crate_labels(s, false),
     );
     // The joust: a gold arc on the side a lowered beak comes from.
@@ -789,16 +790,22 @@ fn guest_panels(p: &Panel<'_>, rect: Rect, hud: &GuestHud) {
     } else {
         format!("{hp} HP")
     };
-    let left = 196. + 8.;
+    let show_slots = s.version >= LOADOUT_VERSION && !s.practice && s.own.hp > 0;
+    let compact = show_slots && w < 750.;
+    let left = if compact { 20. } else { 204. };
     p.text(
         left,
-        h - pad - 46.,
-        22.,
+        h - pad - if compact { 98. } else { 46. },
+        if compact { 16. } else { 22. },
         &label,
         if danger { ORANGE } else { PAPER },
         true,
     );
-    let bar = p.rect(left, h - pad - 14., 96., 7.);
+    let bar = if compact {
+        p.rect(left, h - pad - 76., 176., 5.)
+    } else {
+        p.rect(left, h - pad - 14., 96., 7.)
+    };
     painter.rect_filled(bar, 2., Color32::from_rgba_unmultiplied(20, 30, 35, 200));
     let mut fill = bar;
     fill.set_width(bar.width() * (f32::from(hp) / 100.).clamp(0., 1.));
@@ -807,27 +814,31 @@ fn guest_panels(p: &Panel<'_>, rect: Rect, hud: &GuestHud) {
     let right = rect.right() - pad * scale;
     let bottom = rect.bottom() - pad * scale;
     let kit = &s.own.kit;
-    let weapon = match kit.selected {
-        0 => "Laser eyes".to_owned(),
-        n => kit
-            .slots
-            .get(usize::from(n) - 1)
-            .filter(|slot| slot.ammo > 0)
-            .map_or("Laser eyes".to_owned(), |slot| {
-                format!("{} · {}", slot.weapon.name(), slot.ammo)
-            }),
-    };
-    painter.text(
-        pos2(right, bottom),
-        Align2::RIGHT_BOTTOM,
-        weapon,
-        font(15.),
-        PAPER,
-    );
-    if s.version >= LOADOUT_VERSION && !s.practice && s.own.hp > 0 {
-        let y = h - pad - 73.;
-        let slots = loadout_strip(p, w - pad, y, *kit, primary, &["1", "2", "3", "4"]);
-        super::breakaway_hud::held_gadget_row(p, s, slots, hud.use_key);
+    // In the compact grid the active cell already names the weapon and ammo.
+    if !compact {
+        let weapon = match kit.selected {
+            0 => "Laser eyes".to_owned(),
+            n => kit
+                .slots
+                .get(usize::from(n) - 1)
+                .filter(|slot| slot.ammo > 0)
+                .map_or("Laser eyes".to_owned(), |slot| {
+                    format!("{} · {}", slot.weapon.name(), slot.ammo)
+                }),
+        };
+        painter.text(
+            pos2(right, bottom),
+            Align2::RIGHT_BOTTOM,
+            weapon,
+            font(15.),
+            PAPER,
+        );
+    }
+    if show_slots {
+        let y = h - pad - if compact { 57. } else { 73. };
+        let hints = SlotHints::new(s.version, |action| hud.bindings.label(action));
+        let slots = loadout_strip(p, w - pad, y, *kit, primary, hints, compact);
+        super::breakaway_hud::held_gadget_row(p, s, slots, use_key.unwrap_or("Use"));
     }
     feed();
     if s.gallery.is_some() {
@@ -843,10 +854,14 @@ fn guest_panels(p: &Panel<'_>, rect: Rect, hud: &GuestHud) {
             ranked.len()
         );
         painter.text(
-            pos2(right, bottom - 22. * scale),
+            if compact {
+                p.xy(196., h - pad - 79.)
+            } else {
+                pos2(right, bottom - 22. * scale)
+            },
             Align2::RIGHT_BOTTOM,
             line,
-            display(20.),
+            display(if compact { 15. } else { 20. }),
             PAPER,
         );
     }
@@ -1131,12 +1146,16 @@ mod tests {
         let mut hud = GuestHud {
             number: 4,
             frame: Some(frame),
-            use_key: "D-pad down",
             ..Default::default()
         };
-        for (key, control) in [("D-pad down", "HOLD D-pad down"), ("Use", "BIND USE")] {
-            hud.use_key = key;
-            for window in [vec2(800., 600.), vec2(1280., 720.)] {
+        hud.bindings
+            .assign(crate::controls::USE_ACTION, gilrs::Button::DPadDown);
+        for control in ["HOLD D-pad down", "BIND USE"] {
+            if control == "BIND USE" {
+                hud.bindings
+                    .assign(crate::controls::THIRD_PICKUP, gilrs::Button::DPadDown);
+            }
+            for window in [vec2(660., 440.), vec2(800., 600.), vec2(1280., 720.)] {
                 let screen = Rect::from_min_size(Pos2::ZERO, window);
                 let part = part_rect(screen, split_parts(4)[3]);
                 let ctx = super::super::hud_audit::audit_context();

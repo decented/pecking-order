@@ -26,10 +26,11 @@ pub const KEYS: [(&str, &str); 21] = [
 ];
 
 pub const USE_ACTION: usize = 6;
+pub const CYCLE_WEAPON: usize = 8;
 pub const PRIMARY_FIRE: usize = 16;
 pub const THIRD_PICKUP: usize = 19;
 pub const GADGET: usize = 20;
-const WEAPON_SLOTS: [usize; 4] = [12, 13, 14, THIRD_PICKUP];
+pub(crate) const WEAPON_SLOTS: [usize; 4] = [12, 13, 14, THIRD_PICKUP];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum BindingEdit {
@@ -737,7 +738,7 @@ pub fn ride_input(
         | (u8::from(bound(9)) * 16)
         | (u8::from(bound(USE_ACTION)) * USE)
         | (u8::from(bound(7)) * MELEE)
-        | (u8::from(bound(8)) * CYCLE);
+        | (u8::from(bound(CYCLE_WEAPON)) * CYCLE);
     let mut forward = axis(0, 1);
     let mut side = axis(3, 2);
     let analog = forward == 0 && side == 0 && drive != glam::Vec2::ZERO;

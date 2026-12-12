@@ -3252,7 +3252,7 @@ fn paint_page_body(ui: &mut Ui, m: Menu<'_>) -> Option<Choice> {
                                 },
                                 format!("{aim}  •  Aim"),
                                 format!("{}  •  Fire / charge", key(PRIMARY_FIRE)),
-                                format!("{}  •  Cycle weapon", key(8)),
+                                format!("{}  •  Cycle weapon", key(crate::controls::CYCLE_WEAPON)),
                                 peck,
                                 format!("{}  •  {use_action}", key(6)),
                                 format!("{}  •  {jump_action}", key(4)),
@@ -3287,7 +3287,10 @@ fn paint_page_body(ui: &mut Ui, m: Menu<'_>) -> Option<Choice> {
                                 } else {
                                     ""
                                 };
-                                keys.push(format!("{}{wheel}  •  Cycle weapon", key(8)));
+                                keys.push(format!(
+                                    "{}{wheel}  •  Cycle weapon",
+                                    key(crate::controls::CYCLE_WEAPON)
+                                ));
                             }
                             keys
                         };
@@ -7718,7 +7721,63 @@ fn weapon_slot_count(version: u8) -> usize {
 
 impl Settings {
     fn weapon_slot_keys(&self) -> [&str; 4] {
-        [12, 13, 14, crate::controls::THIRD_PICKUP].map(|action| self.key(action))
+        crate::controls::WEAPON_SLOTS.map(|action| self.key(action))
+    }
+}
+
+/// A direct shortcut is optional. In particular, the fourth slot on
+/// a default pad is reached by cycling, even when no button selects it.
+struct SlotHints<'a> {
+    direct: [Option<&'a str>; 4],
+    cycle: Option<&'a str>,
+    count: usize,
+}
+
+impl<'a> SlotHints<'a> {
+    fn new(version: u8, key: impl Fn(usize) -> Option<&'a str>) -> Self {
+        Self {
+            direct: crate::controls::WEAPON_SLOTS.map(&key),
+            cycle: key(crate::controls::CYCLE_WEAPON),
+            count: weapon_slot_count(version),
+        }
+    }
+
+    fn label(&self, index: usize) -> String {
+        let compact = |name| match name {
+            "D-pad left" => "D-left",
+            "D-pad up" => "D-up",
+            "D-pad right" => "D-right",
+            "D-pad down" => "D-down",
+            name => name,
+        };
+        match (self.direct[index], self.cycle) {
+            (Some(key), _) => compact(key).into(),
+            (None, Some(key)) => format!("{} cycle", compact(key)),
+            (None, None) => "Unbound".into(),
+        }
+    }
+}
+
+/// Keep the actual bound button intact in small couch views. The two
+/// labels are separate galleys, so measure them as they will be painted.
+fn equipment_line(p: &Panel<'_>, rect: Rect, size: f32, key: &str, detail: &str, ink: Color32) {
+    let painter = p.ui.painter();
+    let pad = 4. * p.scale;
+    let room = (rect.width() - 2. * pad).max(1.);
+    let mut height = size * p.scale;
+    loop {
+        let font = fonts::new(height, FontFamily::Name("Display".into()));
+        let head = painter.layout_no_wrap(key.into(), font.clone(), ink);
+        let tail = painter.layout_no_wrap(detail.into(), font, ink);
+        let width = head.size().x + tail.size().x;
+        if width <= room || height <= 6. {
+            let at = pos2(rect.left() + pad, rect.center().y - head.size().y * 0.5);
+            let next = at + vec2(head.size().x, 0.);
+            painter.galley(at, head, ink);
+            painter.galley(next, tail, ink);
+            return;
+        }
+        height = (height * (room / width).min(0.95)).max(6.);
     }
 }
 
@@ -7729,12 +7788,13 @@ fn loadout_strip(
     y: f32,
     kit: peck_session::Loadout,
     primary: Weapon,
-    keys: &[&str],
+    hints: SlotHints<'_>,
+    grid: bool,
 ) -> Rect {
     let mut bounds = Rect::NOTHING;
     let painter = p.ui.painter();
     let mut edge = p.xy(right, y);
-    for (index, key) in keys.iter().enumerate().rev() {
+    for index in (0..hints.count).rev() {
         let active = usize::from(kit.selected) == index;
         let slot = index
             .checked_sub(1)
@@ -7757,20 +7817,41 @@ fn loadout_strip(
         } else {
             PAPER
         };
+        let detail = match slot {
+            Some(slot) if hints.count == 4 => format!("{name} {}", slot.ammo),
+            _ => name.to_owned(),
+        };
+        let fill = if active { MINT } else { INK };
+        if grid {
+            // In a narrow guest view the gauge owns the first 196 units.
+            // Two rows leave the centre of the screen clear at full load.
+            let width = ((right - 204. - 3.) * 0.5).clamp(1., 144.);
+            let x = right - width - if index % 2 == 0 { width + 3. } else { 0. };
+            let top = y + (index / 2) as f32 * 30.;
+            let rect = p.rect(x, top, width, 27.);
+            bounds = bounds.union(rect);
+            painter.rect_filled(rect, 2. * p.scale, fill);
+            equipment_line(
+                p,
+                rect,
+                14.,
+                &hints.label(index),
+                &format!("  ·  {detail}"),
+                ink,
+            );
+            continue;
+        }
         let key =
-            painter.layout_no_wrap((*key).to_owned(), fonts::proportional(13. * p.scale), ink);
+            painter.layout_no_wrap(hints.label(index), fonts::proportional(13. * p.scale), ink);
         let label = painter.layout_no_wrap(
-            match slot {
-                Some(slot) if keys.len() == 4 => format!("{name} {}", slot.ammo),
-                _ => name.to_owned(),
-            },
+            detail,
             fonts::new(16. * p.scale, FontFamily::Name("Display".into())),
             ink,
         );
         let width = (key.size().x + label.size().x + 25. * p.scale).max(76. * p.scale);
         let rect = Rect::from_min_size(edge - vec2(width, 0.), vec2(width, 27. * p.scale));
         bounds = bounds.union(rect);
-        painter.rect_filled(rect, 2. * p.scale, if active { MINT } else { INK });
+        painter.rect_filled(rect, 2. * p.scale, fill);
         let center = rect.center().y;
         let left = rect.left() + 7. * p.scale;
         let divider = left + key.size().x + 5. * p.scale;

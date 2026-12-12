@@ -35,16 +35,7 @@ pub(super) fn held_gadget_row(p: &Panel<'_>, s: &Snapshot, slots: Rect, use_key:
         vec2(slots.width(), 23. * p.scale),
     );
     p.ui.painter().rect_filled(row, 2., gadget_colour(gadget));
-    let origin = p.xy(0., 0.);
-    p.fit_text_level(
-        (row.left() - origin.x) / p.scale + 6.,
-        (row.center().y - origin.y) / p.scale,
-        13.,
-        (&control, &action),
-        INK,
-        true,
-        row.width() / p.scale - 12.,
-    );
+    equipment_line(p, row, 13., &control, &action, INK);
     slots.union(row)
 }
 

@@ -1104,14 +1104,14 @@ fn riding_hud(p: Panel<'_>, screen: Rect, scale: f32, m: Menu<'_>) -> Option<Cho
     let slots_aside = recap_card && m.settings.newcomer();
     if !s.practice && s.own.hp > 0 {
         if !slots_aside {
-            let keys = m.settings.weapon_slot_keys();
             slots = loadout_strip(
                 &p,
                 w - 20.,
                 h - 144.,
                 kit,
                 primary,
-                &keys[..weapon_slot_count(s.version)],
+                SlotHints::new(s.version, |action| m.settings.bound_key(action)),
+                false,
             );
             let gadget_key = m.settings.gadget_binding(s.version).unwrap_or("Unbound");
             slots = breakaway_hud::held_gadget_row(&p, s, slots, gadget_key);

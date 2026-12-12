@@ -18,6 +18,8 @@ Open **Settings → Game options → Gameplay** to tune mouse sensitivity and ve
 
 These are interface test renders. The plain backdrop in the menu captures isolates the controls. The guest's position count and scroll indicator stay visible without hovering. The guest test steps through the whole list on a 330 × 220 surface and checks that every slider and the reset button fit when selected. At this size, Pause stacks the weekly challenges and combat tips below the controls. Tab and Down scroll both headings fully into the player's view.
 
+Each rider sees their own shortcuts in the inventory. A slot without a direct shortcut shows the cycle button if one is bound. The fourth slot on a default pad reads **Y cycle**. A narrow guest view puts the four slots in two rows beside the health gauge. Layout checks cover a full inventory, remapped buttons and the largest text setting.
+
 ## Ride difficulty
 
 In Standard Speed Kills, Rookie bots wait to reacquire a thrown opponent. Club bots with only their starter also pause briefly. Bots take time to remount. Human recovery, protection and damage use the normal game rules. Earlier recordings keep the old timing. Clearing training no longer jumps a newcomer straight to seven Club bots.
@@ -59,6 +61,8 @@ The shaped loopback test uses real local clients with a fixed simulation seed an
 - Rules 66 can now send just the changed bytes of a confirmed snapshot when that saves space. Independent refreshes still arrive at the same cadence. In the eight-second checks, both Standard and Classic passed on the 50 ms and bandwidth-capped profiles.
 - The revised ten-minute eight-seat cap trial passed with 82,910 checked snapshots, a 3.22 m maximum correction and all 36,026 ticks replayed. The sixteen-seat trial was interrupted. It had already crossed the limit at tick 4,894. Four riders were thrown together as a stationary EMP went off. One client's predicted position changed by 4.07 m, including 1.07 m immediately. The next investigation is whether the existing countdown can help predict the throw for riders who are still in range.
 
+The sustained matrix started with two more ten-minute passes for eight riders. The clean link peaked at 2.51 m of correction. At 50 ms round trip, the peak was 2.30 m and the 99th percentile snapshot age was 33.2 ms. Both recordings replayed to the final tick.
+
 See the [run log](network-r66.csv) for each build, including failed and interrupted trials. The durations are requested durations. An interrupted trial has no final statistics. The 100 ms age criterion applies only to the 50 ms round-trip profile. Recordings are kept out of the public log.
 
 To run the full twelve-case matrix on a host with local socket access, allow about two hours and free space for recordings.
@@ -76,6 +80,6 @@ Results tests cover Ride, Cup retry, Team Frag, Cake, Nobody Dies and Furthest R
 
 The render checks exercise each quality preset, the four arenas, controller and mouse options, guest sheets and bright-seat isolation in two to four views. Software Vulkan checks correctness. The [earlier device measurements](gpu-0.9.61.md) remain historical. The next hardware checks are a quiet GPU run, two real pads with reconnect and a Windows upgrade using the published older installer.
 
-The local release workspace suite passed 1,056 tests with 75 opt-in tests skipped. Separate runs passed 65 offline render, sound and capture checks, the second-launch handoff, the full Ride difficulty test and six design, tournament and network harness tests. Live relay probes and six diagnostic simulations were left out.
+The local release workspace suite passed 1,057 tests with 75 opt-in tests skipped. Separate runs passed 65 offline render, sound and capture checks, the second-launch handoff, the full Ride difficulty test and six design, tournament and network harness tests. Live relay probes and six diagnostic simulations were left out.
 
-Club and Council Linux packages both ran the Standard and Classic smoke tests. The Council package produced 77 asset previews. Each edition's Windows installer and ZIP contained identical game executables. Extracting the archives on Linux does not exercise Windows setup or removal.
+Club and Council Linux packages both ran the Standard and Classic smoke tests. The Council package produced 77 asset previews. Each edition's Windows installer and ZIP contained identical game executables. On Windows, CI exercised installation, upgrade and removal with inert fixtures. A separate test with an actual older installation remains open.

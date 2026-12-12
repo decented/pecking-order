@@ -1600,6 +1600,48 @@ fn draw_guest(ctx: &egui::Context, size: (f32, f32), hud: &GuestHud) -> (Vec<Ink
     (texts, part)
 }
 
+#[test]
+fn slot_hints_use_each_riders_own_pad_and_cycle_binding() {
+    use crate::controls::{CYCLE_WEAPON, THIRD_PICKUP};
+    use gilrs::Button;
+    let (mut frame, mut settings) = crate_frame(135.);
+    frame.own.kit.slots = [Weapon::Egg, Weapon::Seed, Weapon::Zap]
+        .map(|weapon| peck_session::Slot { weapon, ammo: 12 });
+    frame.own.kit.selected = 3;
+    let player =
+        |settings: &Settings| draw_with(&frame, &[], &[], settings, Default::default()).texts;
+    let mouse = player(&settings);
+    assert!(mouse.iter().any(|label| label == "4"));
+    settings.controller_active = true;
+    let pad = player(&settings);
+    assert!(pad.iter().any(|label| label == "Y cycle"));
+    assert!(!pad.iter().any(|label| label == "Unbound"));
+    let mut guest = GuestHud {
+        number: 2,
+        frame: Some(frame),
+        scores: guest_frame(12.).1,
+        ..Default::default()
+    };
+    let ctx = audit_context();
+    // Move cycle to D-pad left, then give Y to the fourth slot.
+    for (action, button, expected) in [
+        (CYCLE_WEAPON, Button::DPadLeft, "D-left cycle"),
+        (THIRD_PICKUP, Button::North, "Y"),
+    ] {
+        guest.bindings.assign(action, button);
+        for size in [(330., 220.), (400., 300.), (540., 324.), (640., 360.)] {
+            let (text, part) = draw_guest(&ctx, size, &guest);
+            assert!(
+                text.iter().any(|line| line.text == expected),
+                "{expected:?}"
+            );
+            assert!(!text.iter().any(|line| line.text == "Unbound"));
+            let faults = guest_faults(&text, part);
+            assert!(faults.is_empty(), "{size:?}: {faults:?}");
+        }
+    }
+}
+
 /// Every text lies inside the part, none on another, and the frame speaks
 /// one speed vocabulary.
 fn guest_faults(texts: &[Inked], part: Rect) -> Vec<String> {

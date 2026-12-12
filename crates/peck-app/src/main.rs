@@ -5436,11 +5436,7 @@ impl GameApp {
                         grid_ticks == 0,
                     ),
                     frame,
-                    use_key: settings
-                        .guest_pad(g.slot())
-                        .bindings
-                        .label(6)
-                        .unwrap_or("Use"),
+                    bindings: settings.guest_pad(g.slot()).bindings.clone(),
                     peck_verb: {
                         let mine = settings.guest_pad(g.slot());
                         let key = mine.bindings.label(controls::PECK).unwrap_or("Peck");
