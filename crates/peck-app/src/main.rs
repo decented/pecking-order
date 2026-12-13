@@ -29,6 +29,7 @@ mod garage;
 mod ghost;
 mod gpu;
 mod guest;
+mod joystick;
 mod keeps;
 mod level_rewards;
 #[cfg(test)]
@@ -441,6 +442,7 @@ struct GameApp {
     before_settings: Page,
     controls: controls::RideControls,
     gamepad: Option<gamepad::Pad>,
+    phone_active: bool,
     pad_controls: controls::RideControls,
     pad_drive: glam::Vec2,
     pad_look: glam::Vec2,
@@ -687,6 +689,7 @@ impl GameApp {
             before_settings: Page::Home,
             controls: Default::default(),
             gamepad: None,
+            phone_active: false,
             pad_controls: Default::default(),
             pad_drive: glam::Vec2::ZERO,
             pad_look: glam::Vec2::ZERO,
@@ -2973,18 +2976,52 @@ impl GameApp {
 
     fn update_gamepad(&mut self) -> Result<()> {
         use gilrs::Button;
-        let Some(gamepad) = &mut self.gamepad else {
-            return Ok(());
+        let phone = joystick::poll();
+        // Poll physical controllers even while the phone drives. Each guest
+        // keeps their own input, disconnect notices and controller settings.
+        let mut pad = if let Some(gamepad) = &mut self.gamepad {
+            let mut pad = gamepad.poll(self.settings.controller_sticks, |id| {
+                guest_sticks(&self.guests, &self.settings, id)
+            });
+            let main_pad = gamepad.active();
+            self.pad_connected = pad.connected;
+            self.update_guest_pads(main_pad, &mut pad)?;
+            pad
+        } else {
+            gamepad::State::default()
         };
-        let mut pad = gamepad.poll(self.settings.controller_sticks, |id| {
-            guest_sticks(&self.guests, &self.settings, id)
-        });
-        let main_pad = gamepad.active();
-        self.pad_connected = pad.connected;
-        self.update_guest_pads(main_pad, &mut pad)?;
-        if pad.changed_device {
+        // Only the main rider can use the phone. Menus stay on the desktop.
+        let use_phone = phone.connected && self.riding_input();
+        if self.phone_active != use_phone || (pad.changed_device && !use_phone) {
             self.clear_pad_controls();
             self.settings.controller_active = false;
+            self.phone_active = use_phone;
+        }
+        self.pad_connected = pad.connected || use_phone;
+        if use_phone {
+            pad.drive = glam::vec2(phone.axes[0] as f32, -(phone.axes[1] as f32)) / 127.;
+            pad.look = glam::vec2(phone.axes[2] as f32, -(phone.axes[3] as f32)) / 127.;
+            let pause = pad.buttons.contains(&(Button::Start, true));
+            pad.buttons.clear();
+            for (mask, button) in [
+                (16, Button::South),
+                (32, Button::RightTrigger2),
+                (64, Button::East),
+                (128, Button::RightTrigger),
+            ] {
+                if phone.pressed & mask != 0 {
+                    pad.buttons.push((button, true));
+                }
+                if phone.released & mask != 0 && phone.held & mask == 0 {
+                    pad.buttons.push((button, false));
+                }
+            }
+            // A physical pause must never turn a phone tap into a menu press.
+            if pause {
+                pad.buttons.push((Button::Start, true));
+            }
+        } else if self.gamepad.is_none() {
+            return Ok(());
         }
         if self.lost_focus.is_some() {
             return Ok(());
@@ -6695,6 +6732,8 @@ fn open_account(relays: &relays::Relays) -> account::Account {
 }
 
 fn run_desktop() -> Result<()> {
+    // Drain the optional controller pipe even while a menu is open.
+    let _ = joystick::poll();
     let result = (|| {
         let events = EventLoop::<AccessibilityEvent>::with_user_event().build()?;
         events.set_control_flow(ControlFlow::Poll);
