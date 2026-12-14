@@ -325,7 +325,11 @@ impl Cup {
         match self.stage() {
             0 => false,
             stage => {
-                self.heats[stage - 1] = None;
+                // Older profiles stored the heat but had no credit ledger.
+                let i = stage - 1;
+                if let Some(heat) = self.heats[i].take() {
+                    self.credited[i] = self.credited[i].max(heat.frags);
+                }
                 true
             }
         }

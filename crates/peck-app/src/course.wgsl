@@ -4,6 +4,9 @@ struct ShadowBone { a:vec4f, b:vec4f };
 struct RiderShadow { centre:vec4f, bones:array<ShadowBone,9> };
 // animation: x clock, y rider shadow casters, z crowd roar, w detail tier
 // (0 Ultra low, 1 Low, 2 Medium and up) for the turf and track paint.
+// layout_scale: xy authored course coordinates, z backdrop calm (0 off, 1 in play),
+// w the venue's air: above zero the strength of heat shimmer off the ground, below
+// zero a dusk whose distance darkens to ember.
 struct Track { vp:mat4x4f, flashes:array<Flash,4>, sun:mat4x4f, eye:vec4f, animation:vec4f, finish:vec4f, layout_scale:vec4f, riders:array<RiderShadow,4> };
 @group(0) @binding(0) var<uniform> track:Track;
 @group(0) @binding(1) var sunlight:texture_depth_2d;
@@ -11,8 +14,19 @@ struct Track { vp:mat4x4f, flashes:array<Flash,4>, sun:mat4x4f, eye:vec4f, anima
 @group(0) @binding(3) var surface:texture_2d<f32>;
 @group(0) @binding(4) var repeating:sampler;
 @group(0) @binding(5) var board_ink:texture_2d<f32>;
-struct Out { @builtin(position) clip:vec4f, @location(0) world:vec3f, @location(1) normal:vec3f, @location(2) color:vec3f, @location(3) kind:f32, @location(4) sun:vec3f, @location(5) crease:vec3f, @location(6) @interpolate(flat) has_crease:u32 };
-@vertex fn vs(@location(0) p:vec3f,@location(1) n:vec3f,@location(2) c:vec3f,@location(3) kind:f32,@location(4) crease:vec4f)->Out {
+struct Out { @builtin(position) clip:vec4f, @location(0) world:vec3f, @location(1) normal:vec3f, @location(2) color:vec3f, @location(3) kind:f32, @location(4) sun:vec3f, @location(5) crease:vec3f, @location(6) @interpolate(flat) has_crease:u32, @location(7) calm:f32 };
+// Distant scenery fades towards a pale, quiet tone so that riders, which are drawn by
+// their own renderer, stand out against it. Distances are metres from the eye and
+// heights metres above the floor. Nothing is revealed: only scenery colour changes.
+const CALM_NEAR = 24.;
+const CALM_FAR = 46.;
+const CALM_LOW = 1.2;
+const CALM_HIGH = 3.;
+const CALM_GREY = .38;
+const CALM_WASH = .44;
+const CALM_CROWD = 1.3;
+const CALM_TONE = vec3f(.82,.78,.65);
+@vertex fn vs(@builtin(instance_index) draw_index:u32, @location(0) p:vec3f,@location(1) n:vec3f,@location(2) c:vec3f,@location(3) kind:f32,@location(4) crease:vec4f)->Out {
  var world = p;
  var normal = n;
  var material = kind;
@@ -52,11 +66,14 @@ struct Out { @builtin(position) clip:vec4f, @location(0) world:vec3f, @location(
     let lift = crease.x; let arm = crease.y; let seed = crease.z;
     let phase = 6.2832 * seed + .17 * p.z;
     if track.finish.w > .5 {
-        // Shaded blocks of seats, with a few brighter supporters per row.
-        let section = floor((p.z * track.layout_scale.y + 43.) / 8.);
+        // Colour variation builds towards the back of the stand. Keep
+        // the lower seats in a common, cooler shade behind the riders.
+        let upper = smoothstep(3.6, 8.5, p.y);
+        let section = floor((p.z * track.layout_scale.y + 45.) / 8.4);
         let warm = .5 + .5 * sin(section * 2.4 + sign(p.x));
-        pigment *= mix(vec3f(.73,.86,.91),vec3f(.98,.83,.69),warm)
-            * (.91 + .17 * seed);
+        let fabric = mix(vec3f(.76,.87,.95),vec3f(1.,.87,.72),warm);
+        pigment *= mix(vec3f(.79,.85,.87), fabric, upper)
+            * (1. + (.07 + .14 * upper) * (seed - .5));
     }
     // A slow ripple runs along the stand while each fan rocks on their own beat.
     let ripple = sin(.31 * p.z - .9 * t) * .5 + sin(.9 * p.z + .6 * t) * .2;
@@ -73,6 +90,10 @@ struct Out { @builtin(position) clip:vec4f, @location(0) world:vec3f, @location(
  var o:Out;
  o.clip=track.vp*vec4f(world,1.);o.world=world;o.crease=crease.xyz;o.has_crease=select(u32(crease.w),0u,kind>26.5 && kind<30.5);
  o.normal=normal;o.color=pigment;o.kind=material;
+ // Instance 0 is the fixed arena. Instance 1 is boards and per-frame pieces such as
+ // targets and reins, which keep their full colour. Fans take a little more calming.
+ let fan = (kind>26.5 && kind<28.5) || (kind>29.5 && kind<30.5);
+ o.calm = select(0., select(1., CALM_CROWD, fan), draw_index==0u) * track.layout_scale.z;
  o.sun=(track.sun*vec4f(world,1.)).xyz;return o;
 }
 fn line(x:f32,period:f32,width:f32)->f32 {
@@ -168,6 +189,8 @@ fn rider_shade(p:vec3f, sun:vec3f)->f32 {
     var sky=mix(vec3f(.965,.817,.634),vec3f(.27,.59,.66),high);
     if kind>20.5 {sky=mix(vec3f(.94,.83,.65),vec3f(.42,.63,.73),high);}
     if kind>23.5 {sky=mix(vec3f(.98,.77,.57),vec3f(.30,.52,.63),high);}
+    // A dome can carry a tint; the old ones are white.
+    sky*=i.color;
     let q=aim.xz/max(.07,aim.y+.08);
     let wisps=noise(q*vec2f(1.5,6.))+noise(q*vec2f(4.,13.))*.36;
     sky=mix(sky,vec3f(.96,.88,.72),smoothstep(.86,1.14,wisps)*smoothstep(.015,.13,h)*.29);
@@ -206,6 +229,7 @@ fn rider_shade(p:vec3f, sun:vec3f)->f32 {
  }
  let paper=vec3f(.95,.85,.64);let oxide=vec3f(.73,.275,.15);let teal=vec3f(.13,.41,.40);let asphalt=vec3f(.32,.34,.31);
  var c=i.color;
+ var polish=0.;
  let grain=noise(p.xz*2.1)*.04+noise(p.xz*.13)*.056;
  let material=textureSample(surface,repeating,p.xz*.13).rgb;
  // Keep the course markings in authored coordinates and the grain in world metres.
@@ -329,6 +353,8 @@ fn rider_shade(p:vec3f, sun:vec3f)->f32 {
         let lane = abs(radial - 52. + .46 * (eroded.x-.5));
         let wear = (1.-smoothstep(.38,2.7,lane)) * (.56 + .44*eroded.y);
         c = mix(c,c*vec3f(.76,.79,.83),wear);
+        // Only compacted clay catches the light. Keep the lane paint matte.
+        polish = .11 * wear * (1.-clamp(paint,0.,1.));
     }
     let kerb=painted_band(radial-46.7,.415,.455,across);
     let kerb_phase = (p.x+p.z)*.14;
@@ -457,6 +483,11 @@ fn rider_shade(p:vec3f, sun:vec3f)->f32 {
     } else if kind>19.5 && kind<20.5 {
         // Flush ground detail: mud plates, pebbles, rubble and dust. Vertex colour carries the shading.
         c=i.color*(.90+.20*noise(p.xz*6.1)+.06*grain2);
+        if kind>20.2 {
+            // Mown turf: broad stripes one way and a mottle over them.
+            let stripe=smoothstep(-.25,.25,sin((p.x+p.z)*.2));
+            c=i.color*(.82+.10*stripe+.18*noise(p.xz*.8)+.08*noise(p.xz*7.));
+        }
     } else {
         c=i.color*(.86+.14*grain2);
         if n.y>.7 {c=mix(c,paper,.35*line(p.x+p.z,4.5,.07));}
@@ -492,9 +523,14 @@ fn rider_shade(p:vec3f, sun:vec3f)->f32 {
  if CAST_RIDERS {light*=(1.-.88*rider_shade(p,sun_dir));}
  let diffuse=max(0.,dot(n,sun_dir));
  var lit=c*(vec3f(.49,.58,.66)+vec3f(.65,.53,.37)*diffuse*light);
+ if kind>4.2 && kind<4.3 {
+    // Cloth lets the sun through: either face is lit, and its own shade does not fall on it.
+    lit=c*(vec3f(.49,.58,.66)+vec3f(.65,.53,.37)*(.42+.3*abs(dot(n,sun_dir))));
+ }
  if track.finish.y > .5 {
     lit += c * vec3f(.096,.052,.021) * (1.-max(n.y,0.)) * (1.-.6*diffuse);
  }
+ let crease_span = fwidth(i.crease);
  if track.finish.x > .5 && !stencil {
     let close = 1.-smoothstep(9.,46.,distance(track.eye.xyz,p));
     let grain_uv = p.xz + p.y * vec2f(.43,.91);
@@ -504,14 +540,26 @@ fn rider_shade(p:vec3f, sun:vec3f)->f32 {
         let view = normalize(track.eye.xyz-p);
         let gloss = pow(max(0.,dot(n,normalize(view+sun_dir))),22.);
         lit += vec3f(.23,.19,.13)*gloss*light*close*(.55+tooth);
+    } else if kind > 4.125 && kind < 4.375 {
+        // REIN_LEATHER (4.25): the rubbed edges move with the strap. Fade
+        // them as the face narrows instead of sliding world grain over it.
+        let rim = smoothstep(.48,1.,abs(2.*i.crease.x-1.));
+        polish = .24 * rim * (1.-smoothstep(.12,.50,crease_span.x));
     } else if n.y > .55 {
         lit *= 1.+.15*close*(tooth-.58);
+    }
+    if polish > 0. {
+        // A broad, warm reflection at grazing angles, muted in shade.
+        let grazing = 1.-clamp(dot(n,-aim),0.,1.);
+        let sun = smoothstep(.35,.95,dot(aim,reflect(sun_dir,n)));
+        let sheen = (.25+.75*grazing*grazing) * (.55+.45*sun);
+        lit = mix(lit,paper,polish*sheen*close*(.25+.75*light));
     }
  }
  for(var k=0u;k<4u;k++){let f=track.flashes[k];if f.pos.w>0. {let d=f.pos.xyz-p;let fall=max(0.,1.-length(d)/f.pos.w);
     lit+=f.color.xyz*fall*fall*(.16+.62*max(0.,dot(n,d/max(length(d),.001))));}}
  // Screen-space distance to selected physical edges, measured in pixels.
- let edge=i.crease/max(fwidth(i.crease),vec3f(.0001));
+ let edge=i.crease/max(crease_span,vec3f(.0001));
  let px=min(edge.x,min(edge.y,edge.z)); let range=distance(track.eye.xyz,p);
  let ink=(1.-smoothstep(.45,1.6,px))*(1.-smoothstep(38.,115.,range))*track.eye.w;
  if i.has_crease != 0u { lit=mix(lit,vec3f(.061,.067,.061),ink*.81); }
@@ -522,7 +570,30 @@ fn rider_shade(p:vec3f, sun:vec3f)->f32 {
     let dust = (1.-smoothstep(2.,24.,p.y))*smoothstep(42.,135.,range);
     haze += dust*(.09+.11*forward*forward);
  }
- return vec4f(mix(lit,vec3f(.90,.76,.60),haze),1.);
+ let air = track.layout_scale.w;
+ let dusk = air < 0.;
+ if dusk {
+    // The last light comes low over the rim and catches every edge turned from the eye.
+    let glance = 1.-max(0.,dot(n,normalize(track.eye.xyz-p)));
+    lit += vec3f(.30,.115,.03)*glance*glance*glance*(.35+.65*smoothstep(0.,14.,p.y));
+ }
+ var shown = mix(lit,select(vec3f(.90,.76,.60),vec3f(.46,.24,.17),dusk),haze);
+ if air > 0. {
+    // Heat off the salt: far, low ground wavers, and pools like water that is not there.
+    let far = smoothstep(55.,150.,range)*(1.-smoothstep(.4,5.,p.y));
+    let t = track.animation.x*air;
+    let wave = noise(vec2f(dot(p.xz,vec2f(.21,.13))+t*.6,p.y*2.4-t*1.7));
+    shown = mix(shown,vec3f(.80,.88,.93),air*far*smoothstep(.52,.78,wave)*.34);
+    shown *= 1.+air*far*(wave-.5)*.16;
+ }
+ // The riding surfaces and their paint keep their contrast at every distance.
+ let underfoot = kind<.5 || (kind>5.5 && kind<6.5);
+ let calm = i.calm * smoothstep(CALM_NEAR,CALM_FAR,range) * smoothstep(CALM_LOW,CALM_HIGH,p.y)
+    * select(1.,0.,underfoot || stencil);
+ let luma = dot(shown,vec3f(.299,.587,.114));
+ shown = mix(shown,vec3f(luma),CALM_GREY*calm);
+ shown = mix(shown,select(CALM_TONE,vec3f(.33,.27,.26),dusk),CALM_WASH*calm);
+ return vec4f(shown,1.);
 }
 
 @fragment fn energy_fs(i:Out)->@location(0) vec4f {

@@ -416,6 +416,8 @@ pub struct Seat {
     pub hurt_side: i8,
     /// Arena rein grip and the scale of the rider's response to the mount, zero for reduced motion.
     pub arena_motion: Option<f32>,
+    /// How far the mount leans, for the head to stay level above it.
+    pub level: crate::scene::lean::Tilt,
 }
 
 /// A jockey's finished pose.
@@ -1032,7 +1034,10 @@ impl State {
         } else {
             0.7 * (1. - go)
         };
-        let layers = self.layers(look, self.pitch, (s.hurt_age, s.hurt_side), s.heading, calm);
+        let mut layers = self.layers(look, self.pitch, (s.hurt_age, s.hurt_side), s.heading, calm);
+        layers.head = Quat::from_rotation_z(-s.level.bank * 0.85)
+            * Quat::from_rotation_x(-s.level.pitch * 0.85)
+            * layers.head;
         let response = s.arena_motion.unwrap_or(1.);
         let canter = (s.speed / 24.).clamp(0., 1.);
         let bob = 0.014 * canter * (2. * TAU * self.stride).sin() * response;
@@ -1874,6 +1879,7 @@ mod tests {
                     hurt_age: 2,
                     hurt_side: -1,
                     arena_motion: None,
+                    level: Default::default(),
                 },
             );
             assert!(seat.palette.iter().all(|m| m.is_finite()));
@@ -1982,6 +1988,7 @@ mod tests {
                         hurt_age: (tick % 50) as u8,
                         hurt_side: -1,
                         arena_motion: None,
+                        level: Default::default(),
                     },
                 );
                 assert!(solved.palette.iter().all(|m| m.is_finite()), "{name}");
@@ -2011,6 +2018,7 @@ mod tests {
                     hurt_age: u8::MAX,
                     hurt_side: 1,
                     arena_motion: None,
+                    level: Default::default(),
                 },
             )
         };
@@ -2054,6 +2062,7 @@ mod tests {
             hurt_age: u8::MAX,
             hurt_side: 1,
             arena_motion: Some(0.),
+            level: Default::default(),
         };
         let mut state = State::new(9);
         let forward = state.seated(&rig, &asset, &seat).reins.unwrap();
@@ -2109,6 +2118,7 @@ mod tests {
                             hurt_age: (frame % 40) as u8,
                             hurt_side: 1,
                             arena_motion: None,
+                            level: Default::default(),
                         },
                     );
                 } else {

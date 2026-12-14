@@ -109,7 +109,14 @@ pub(super) fn zap_trip(map: ArenaId, pos: Vec3) -> f32 {
             Vec3::new(25. * side, 5.9, 28. * end),
         ),
         // No ramp to the pad: it sits on the ground.
-        ArenaId::Gallery | ArenaId::GorgeRun | ArenaId::Narrows => (pad, pad),
+        ArenaId::Gallery
+        | ArenaId::GorgeRun
+        | ArenaId::Narrows
+        | ArenaId::Clover
+        | ArenaId::Serpent
+        | ArenaId::Quarry
+        | ArenaId::Polder
+        | ArenaId::Cinder => (pad, pad),
     };
     if pos.y > lip.y - 1. {
         return pos.distance(pad);

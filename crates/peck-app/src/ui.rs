@@ -14,7 +14,10 @@ const LOW_HEALTH: i16 = 30;
 mod breakaway_hud;
 mod cake_hud;
 mod gallery_hud;
+mod guide;
+use guide::field_guide;
 mod guest_sheet;
+mod hit_marks;
 #[cfg(test)]
 pub(crate) mod hud_audit;
 mod hurt;
@@ -30,6 +33,7 @@ mod progress;
 mod replay_hud;
 mod run_hud;
 mod split_hud;
+mod stick_meter;
 pub use guest_sheet::{GuestSheet, paint_guest_sheets};
 pub use notify::{AUDIO_SECONDS, SystemNotices};
 pub use split_hud::{
@@ -157,6 +161,8 @@ pub enum Choice {
     },
     ReplaySpeed,
     ReplayCamera,
+    /// Fold the replay controls into a strip, or open them again.
+    ReplayPanel,
     /// Killer's view in the replay viewer, on or off.
     ReplayKillerView,
     /// Enter or leave photo mode in the replay viewer.
@@ -518,6 +524,10 @@ pub struct Accessibility {
     pub reduce_flashes: bool,
     pub directional_captions: bool,
     pub large_hud: bool,
+    /// No numbers over the riders you hit.
+    pub hide_damage_numbers: bool,
+    /// The map leaves out rivals far away or out of sight.
+    pub hide_far_riders: bool,
     /// A bit per entry in [`KEYS`] for the actions set to toggle, not hold
     /// (only [`crate::controls::TOGGLEABLE`] count).
     pub toggles: u32,
@@ -753,6 +763,8 @@ pub struct Settings {
     /// While riding, a room invite or friend request shows a chip at the
     /// top of the screen and chimes. Off: they wait for Pause and the menus.
     pub alerts_in_play: bool,
+    /// The replay viewer shows a thin strip in place of its full panel.
+    pub replay_slim: bool,
     /// The name a player who isn't signed in rides under, on this machine:
     /// their name tag and the standings. Empty: the character's name.
     pub rider_name: String,
@@ -844,6 +856,7 @@ impl Default for Settings {
             ride_step: None,
             ride_lasts: 0,
             alerts_in_play: true,
+            replay_slim: false,
             rider_name: String::new(),
             check_updates: false,
             newest_seen: String::new(),
@@ -2261,13 +2274,13 @@ pub struct Menu<'a> {
     pub companion: Option<CompanionGuide>,
     pub circuit_crop: Rect,
     pub crest: TextureId,
-    pub plans: [TextureId; 3],
+    pub plans: [TextureId; PLANS],
     pub menu_art: &'a egui::TextureHandle,
     pub portraits: TextureId,
     pub status: &'a str,
     pub binding: Option<crate::controls::BindingEdit>,
     pub binding_note: Option<&'static str>,
-    pub pad_connected: bool,
+    pub pad_sample: Option<crate::gamepad::StickSample>,
     /// The gamepad action waiting for a button press, and what the last
     /// press did.
     pub pad_binding: Option<usize>,
@@ -2716,17 +2729,22 @@ fn paint_menu(ui: &mut Ui, m: Menu<'_>) -> Option<Choice> {
     choice.or(notice)
 }
 
-/// The room roster's names, with this player's own local rider name on
-/// their seat when they aren't signed in (or their persona has no name).
-/// Shown on this machine only: nothing of it is sent to the room.
+/// The room roster's names, with this player's own name on their seat when
+/// the roster has none for it: their My Signet name, else the one typed in
+/// Settings. A replay keeps the names its card saved.
 fn own_names<'a>(m: &'a Menu<'_>) -> std::borrow::Cow<'a, std::collections::BTreeMap<u64, String>> {
     let names = &m.account.roster_names;
     let watching = m.page == Page::Replay || m.replay.is_some();
     let own = m.frame.map(|s| s.id).or(m.lobby_rider);
-    match (own, m.settings.local_name()) {
-        (Some(id), Some(name))
-            if !watching && m.account.name.is_none() && !names.contains_key(&id) =>
-        {
+    let own_name = m
+        .account
+        .name
+        .as_deref()
+        .map(crate::account::clean)
+        .filter(|name| !name.is_empty())
+        .or_else(|| m.settings.local_name());
+    match (own, own_name) {
+        (Some(id), Some(name)) if !watching && !names.contains_key(&id) => {
             let mut names = names.clone();
             names.insert(id, name);
             std::borrow::Cow::Owned(names)
@@ -2836,6 +2854,12 @@ fn paint_page_body(ui: &mut Ui, m: Menu<'_>) -> Option<Choice> {
             Color32::from_gray(170),
         );
     }
+    // Couch guests draw from their own HUD, which has no settings to read.
+    hit_marks::set_hidden(p.ui.ctx(), m.settings.accessibility.hide_damage_numbers);
+    // The couch guests' sights follow the same choice of reticle.
+    let reticle = m.settings.accessibility.reticle;
+    p.ui.ctx()
+        .data_mut(|d| d.insert_temp(egui::Id::new(split_hud::RETICLE), reticle));
     if m.page == Page::Replay {
         return replay_hud(p, screen, scale, m);
     }
@@ -2847,23 +2871,31 @@ fn paint_page_body(ui: &mut Ui, m: Menu<'_>) -> Option<Choice> {
         let h = screen.height() / scale;
         if reduced || m.frame.is_none_or(crate::scene::opening_title_visible) {
             let name = m.frame.filter(|_| !reduced).map(|s| {
-                &crate::garage::COUNCIL[peck_session::Appearance::unpack(s.own.livery).rider].name
+                roster::name(s.id).unwrap_or_else(|| {
+                    crate::garage::COUNCIL[peck_session::Appearance::unpack(s.own.livery).rider]
+                        .name
+                        .clone()
+                })
             });
-            panel(&p, 29., h - 176., 341., 104.);
+            // Keep the lower third clear of the feet even in a 4:3 window.
+            let width = (screen.width() / scale * 0.32 - 29.).clamp(120., 341.);
+            panel(&p, 29., h - 176., width, 104.);
             p.ui.painter()
                 .rect_filled(p.rect(29., h - 176., 4., 104.), 0., ORANGE);
-            p.text(
-                43.,
-                h - 167.,
+            p.text_mid_in(
+                (43., h - 155., Some(width - 26.)),
                 15.,
-                &format!(
-                    "THE COOP    /    {}",
-                    name.map_or("RACE DAY", String::as_str)
-                ),
+                &format!("THE COOP    /    {}", name.as_deref().unwrap_or("RACE DAY")),
                 MINT,
                 false,
             );
-            p.text(41., h - 139., 51., "PECKING ORDER", PAPER, true);
+            p.text_mid_in(
+                (41., h - 109., Some(width - 24.)),
+                51. * (width - 24.) / 317.,
+                "PECKING ORDER",
+                PAPER,
+                true,
+            );
         }
         let skip = if m.settings.controller_active {
             "Skip opening   [A]"
@@ -3449,6 +3481,13 @@ fn paint_page_body(ui: &mut Ui, m: Menu<'_>) -> Option<Choice> {
                     ) {
                         return Some(Choice::ReconnectAudio);
                     }
+                    if let Some(sample) = m.pad_sample
+                        && p.ui
+                            .data(|data| data.get_temp::<options::Tab>(options::tab_id()))
+                            == Some(options::Tab::Controller)
+                    {
+                        stick_meter::primary(&p, m.settings.controller_sticks, sample);
+                    }
                     if p.button(40., base + 606., bw, "Back to settings", true) {
                         return Some(Choice::Settings);
                     }
@@ -3465,7 +3504,7 @@ fn paint_page_body(ui: &mut Ui, m: Menu<'_>) -> Option<Choice> {
                                 &mut Panel { ui, origin, scale },
                                 screen,
                                 base,
-                                (m.pad_connected, m.pad_binding, m.pad_note),
+                                (m.pad_sample.is_some(), m.pad_binding, m.pad_note),
                                 m.settings,
                             )
                         })
@@ -3949,14 +3988,16 @@ fn paint_page_body(ui: &mut Ui, m: Menu<'_>) -> Option<Choice> {
                         if editing {
                             arena::lobby_arena(&mut p, base + 149., bw, m.settings);
                         } else {
-                            p.text(40., base + 151., 27., lobby.arena.title(), MINT, true);
+                            held_at_largest(|| {
+                                p.text(40., base + 151., 27., lobby.arena.title(), MINT, true)
+                            });
                         }
                         // The count already stands large: it holds Largest
                         // text at most, clear of the rules line under it.
                         held_at_largest(|| {
-                            p.text(
+                            p.text_mid(
                                 40.,
-                                base + 195.,
+                                base + 214.,
                                 37.,
                                 &format!("{} / {} riders", lobby.riders.len(), lobby.seats),
                                 PAPER,
@@ -5031,12 +5072,8 @@ fn room_roster(
             .iter()
             .any(|other| other.id != id && other.character == entry.character);
         let rider = character_label(id, character, shared).into_owned();
-        // A signed-in rider whose My Signet attestation this host checked,
-        // or this player under their own local rider name.
-        let rider = match roster::name(id) {
-            Some(name) => format!("{} · {rider}", crate::account::clean(&name)),
-            None => rider,
-        };
+        // Their own name, when the room knows it, in place of the character.
+        let rider = roster::name(id).map_or(rider, |name| crate::account::clean(&name));
         // The host may remove any guest (never its own players).
         let actions = !you && removable.contains(&id);
         p.accessible_label(
@@ -5372,19 +5409,30 @@ fn accessibility_menu(
         (
             &mut options.directional_captions,
             "Directional combat captions",
-            "Shows the direction of nearby shots and egg blasts.",
+            "Shows the direction of nearby shots, egg blasts and jousts.",
         ),
         (
             &mut options.large_hud,
             "Larger match HUD",
             "Enlarges the speed, health, equipment and race information while riding; the death recap and riding notices take the menu text size.",
         ),
+        (
+            &mut options.hide_damage_numbers,
+            "Hide damage numbers",
+            "Turns off the numbers over the riders you hit.",
+        ),
+        (
+            &mut options.hide_far_riders,
+            "Hide distant riders on the map",
+            "The map then shows only rivals in sight within 60 metres. Otherwise it shows everyone.",
+        ),
     ];
     // 73 a row; a larger menu text size takes what it needs, and the list
     // scrolls above the Back button when it no longer fits.
-    let list = p.rect(36., base + 302., 344., 296.);
+    // The room under it takes the "More" chevron.
+    let list = p.rect(36., base + 302., 344., 278.);
     p.ui.scope_builder(egui::UiBuilder::new().max_rect(list), |ui| {
-        egui::ScrollArea::vertical()
+        let scrolled = egui::ScrollArea::vertical()
             .id_salt("comfort options")
             .max_height(list.height())
             .auto_shrink([false, false])
@@ -5421,6 +5469,7 @@ fn accessibility_menu(
                     ui.allocate_space(vec2(334. * scale, (row - left).max(0.)));
                 }
             });
+        options::scroll_hints(ui, scale, &scrolled);
     });
     let canvas = screen.width() / p.scale;
     let x = (canvas + 490.) * 0.5;
@@ -5483,26 +5532,29 @@ fn motor_options(
             .rect_filled(p.rect(card_x, base + top, card_w, height), 3., INK);
     }
     let (x, width) = (card_x + 10., card_w - 20.);
-    p.ui.scope_builder(
-        egui::UiBuilder::new().max_rect(p.rect(x, base + 156., width, 30.)),
-        |ui| {
-            widgets::choices(
-                ui,
-                scale,
-                Some(("Menu text", 84.)),
-                &mut options.text_size,
-                &[
-                    (TextSize::Standard, "Standard"),
-                    (TextSize::Large, "Large"),
-                    (TextSize::Largest, "Largest"),
-                    (TextSize::Huge, "Huge"),
-                ],
-                |title| format!("{title} menu text"),
-                &widgets::ON_INK,
-            );
-        },
-    );
-    p.text(x, base + 335., 24., "Hold or toggle", MINT, true);
+    // This row already fills the card at Largest.
+    held_at_largest(|| {
+        p.ui.scope_builder(
+            egui::UiBuilder::new().max_rect(p.rect(x, base + 156., width, 30.)),
+            |ui| {
+                widgets::choices(
+                    ui,
+                    scale,
+                    Some(("Menu text", 84.)),
+                    &mut options.text_size,
+                    &[
+                        (TextSize::Standard, "Standard"),
+                        (TextSize::Large, "Large"),
+                        (TextSize::Largest, "Largest"),
+                        (TextSize::Huge, "Huge"),
+                    ],
+                    |title| format!("{title} menu text"),
+                    &widgets::ON_INK,
+                );
+            },
+        );
+    });
+    p.text_mid(x, base + 349., 24., "Hold or toggle", MINT, true);
     for (row, (index, name)) in [
         (crate::controls::RUN_FORWARD, "Run forward"),
         (crate::controls::PRIMARY_FIRE, "Fire / charge"),
@@ -5776,306 +5828,6 @@ fn controller_reference(
         settings.aim_assist = !settings.aim_assist;
     }
     chosen
-}
-
-/// Every word the riding HUD uses, as the Field guide's "Reading the HUD"
-/// tab explains it. A test holds the HUD to this list.
-pub const HUD_GLOSSARY: &[(&str, &str)] = &[
-    (
-        "WALK · TROT · GALLOP · REDLINE",
-        "Your speed band, on the speed gauge and in your bird's eyes. Below a trot nothing fires: RUN TO FIRE. The faster the band, the harder your hits, and the gauge's DMG is what a hit lands now. SLIDING and CROUCHED show instead while you slide or crouch; CRUISE while Run forward is latched.",
-    ),
-    (
-        "LASER EYES",
-        "Always in slot 1. LASER shows the DMG they land now: per second in DMG/S while you ride, growing with speed. HEAT fills as they fire: full, they are COOLING for a moment. EMPTY means RUN TO REFILL. A GALLOP KILL or REDLINE KILL is a frag at speed.",
-    ),
-    (
-        "HP",
-        "Your health; LOW HEALTH warns you. At 0 you are knocked off. ON FOOT you fire the SLING (SLINGSHOT) until you remount. SHIELD: back in the saddle after a frag, shielded until you fire.",
-    ),
-    (
-        "WEAPON CRATES",
-        "Ride over a landed parachute crate to equip or refill the EGG LAUNCHER, SEED SHOTGUN or ZAP CANNON. Classic and practice use weapon pads. Press 1–4 or scroll the mouse wheel to switch. Pickups fill slots 2–4. A FULL EGG makes a BIG BLAST. SHOT is launch speed. Hold fire to CHARGE the ZAP. CHARGING shows progress. READY means you can fire again.",
-    ),
-    (
-        "PECK",
-        "Your beak, for CLOSE RANGE: ride into a rival and peck. BEAK DOWN means you are lowering it for a joust; no shooting until it is up. A gold JOUST arc and its distance mean a rival is lined up on you; thick, with gold brackets, their beak is down: turn off their line.",
-    ),
-    (
-        "SLIPSTREAM",
-        "Ride straight at a rival running away from you, close behind and both at a trot or faster: their wake pulls you on past the redline. The chip by the gauge and the streaks of air say you are in it.",
-    ),
-    (
-        "GADGET CRATES",
-        "Ride over a landed gadget crate to replace or refill your gadget. Tap to lasso a rider (LASSO WORM), call an EMP (LIGHTNING ROD) or plant a HOT POTATO EGG nearby. Aim at a wall and hold to swing with the GRAPPLING HOOK. The row shows uses left. Bind Use gadget in Controls.",
-    ),
-    (
-        "EMP",
-        "A LIGHTNING ROD calls it. EMP! RIDE OUT OF THE RING before the count ends.",
-    ),
-    (
-        "HOT EGG",
-        "Planted on your saddle: ride past a rival to pass it on before it goes off.",
-    ),
-    (
-        "YOUR OSTRICH",
-        "Knocked off, find your bird: the marker and the strip under the sight point to YOUR OSTRICH (BIRD). UNARMED, RUN BACK under house rules.",
-    ),
-    (
-        "TURN IN",
-        "On The Coop's banked edge: turn in before the lip. Over it, follow AROUND THE BANK, AROUND THE SPRING, EASE OFF & TURN and SPRING TO ARENA back.",
-    ),
-    (
-        "SEED POUCH",
-        "Dropped when you are knocked off: pick it up to get your seeds back. BUNTING lines across the track unseat a rider who hits them.",
-    ),
-    (
-        "FRAGS",
-        "Your score against the target, and the clock. FINAL SECONDS at the end; KOs under house rules. The feed names each frag.",
-    ),
-    (
-        "MEDALS",
-        "Called in the feed, each paying XP: FIRST BLOOD, DOUBLE FRAG, TRIPLE FRAG, FRAG CHAIN, REVENGE, SPEED DEMON, LONG SHOT, AIRBORNE, PECK FINISH, COMEBACK and CAKE THIEF. UNSEATED marks a rider knocked off their bird.",
-    ),
-];
-
-fn field_guide(p: &mut Panel<'_>, screen: Rect, base: f32, settings: &Settings) -> Option<Choice> {
-    let stock = Color32::from_rgb(239, 223, 184);
-    let carbon = Color32::from_rgb(35, 44, 40);
-    let rule = Color32::from_rgb(160, 151, 122);
-    let green = Color32::from_rgb(49, 95, 86);
-    let red = Color32::from_rgb(164, 56, 34);
-    let canvas = screen.width() / p.scale;
-    let width = canvas.min(1030.);
-    let x = (canvas - width) * 0.5;
-    let painter = p.ui.painter();
-    painter.rect_filled(screen, 0., stock);
-    let line = |x: f32, y: f32, w: f32| {
-        painter.line_segment([p.xy(x, y), p.xy(x + w, y)], Stroke::new(p.scale, rule));
-    };
-    p.text(x + 38., base + 41., 19., "PECKING ORDER", green, true);
-    p.text(x + 35., base + 62., 71., "FIELD GUIDE", carbon, true);
-    line(x + 39., base + 154., width - 78.);
-    // Two tabs: how to ride, and what every word on the HUD means.
-    let tab_id = egui::Id::new("field guide tab");
-    let mut hud_tab = p.ui.ctx().data(|d| {
-        d.get_temp::<bool>(tab_id)
-            .unwrap_or(guide_hud_tab_default())
-    });
-    let tabs_x = x + width - 39. - 340.;
-    if chip(p, [tabs_x, base + 112., 160., 32.], "How to ride", !hud_tab) {
-        hud_tab = false;
-    }
-    if chip(
-        p,
-        [tabs_x + 170., base + 112., 170., 32.],
-        "Reading the HUD",
-        hud_tab,
-    ) {
-        hud_tab = true;
-    }
-    p.ui.ctx().data_mut(|d| d.insert_temp(tab_id, hud_tab));
-    if hud_tab {
-        return hud_glossary(p, x, base, width, carbon, red);
-    }
-    let painter = p.ui.painter();
-    let line = |x: f32, y: f32, w: f32| {
-        painter.line_segment([p.xy(x, y), p.xy(x + w, y)], Stroke::new(p.scale, rule));
-    };
-
-    let keys = |actions: &[usize]| {
-        actions
-            .iter()
-            .map(|&action| settings.key(action))
-            .collect::<Vec<_>>()
-            .join(" / ")
-    };
-    let (steer, camera) = settings.controller_sticks.names();
-    let movement = if settings.controller_active {
-        format!("{steer} / {camera}")
-    } else {
-        keys(&[0, 2, 1, 3])
-    };
-    let speed = settings.twists.breakaway();
-    let aim = if settings.controller_active {
-        format!("{steer} moves and strafes. {camera} aims freely.")
-    } else {
-        format!(
-            "{}. Move the mouse to look and aim.",
-            movement_label(settings.twists)
-        )
-    };
-    let jump = settings.key(4);
-    let fire = settings.key(crate::controls::PRIMARY_FIRE);
-    let tips = combat_tips(settings);
-    let remount = remount_controls(settings);
-    let beak = settings.verb(crate::controls::PECK, settings.key(crate::controls::PECK));
-    let sections = [
-        (
-            if speed { "Arena FPS" } else { "Build speed" },
-            [
-                (movement.as_str(), aim.as_str()),
-                (
-                    jump,
-                    "Jump, then release and press again in the air to flap.",
-                ),
-            ],
-        ),
-        (
-            "Take the shot",
-            [
-                (
-                    fire,
-                    if speed {
-                        "Reach a trot to fire. Gallop for steady fire and harder hits."
-                    } else {
-                        "Aim at a rival and fire Laser Eyes."
-                    },
-                ),
-                if speed && settings.twists.joust_at(peck_session::VERSION) {
-                    (
-                        beak.as_str(),
-                        "Lower the beak and ride through a rival at a gallop to joust.",
-                    )
-                } else if speed {
-                    (
-                        settings.key(crate::controls::PECK),
-                        "Peck a nearby rival from the saddle.",
-                    )
-                } else {
-                    (tips[0].control.as_str(), tips[0].detail.as_str())
-                },
-            ],
-        ),
-        (
-            "Stay in the fight",
-            [
-                (
-                    remount.as_str(),
-                    "Get beside your bird and jump on to remount at full health.",
-                ),
-                (
-                    tips[2].control.as_str(),
-                    if speed {
-                        "Ride over landed crates to pick up gear. Hold to hook a wall. Tap for other gadgets."
-                    } else {
-                        tips[2].detail.as_str()
-                    },
-                ),
-            ],
-        ),
-    ];
-    let inset = x + 39.;
-    let card_width = (width - 110.) / 3.;
-    for (index, (title, rows)) in sections.into_iter().enumerate() {
-        let left = inset + index as f32 * (card_width + 16.);
-        let top = base + 179.;
-        painter.rect_filled(p.rect(left, top, card_width, 281.), 2., PAPER);
-        painter.rect_filled(p.rect(left, top, card_width, 5.), 0., green);
-        p.text(left + 15., top + 15., 32., title, carbon, true);
-        for (i, (binding, detail)) in rows.into_iter().enumerate() {
-            let y = top + 70. + i as f32 * 105.;
-            line(left + 15., y - 8., card_width - 30.);
-            p.accessible_label(
-                p.rect(left + 15., y, card_width - 30., 97.),
-                egui::Id::new(("field guide instruction", index, i)),
-                &format!("{binding}. {detail}"),
-            );
-            let paragraph = |value: &str, size: f32, colour| {
-                fit_layout(
-                    &painter,
-                    value.to_owned(),
-                    fonts::proportional(size * p.scale),
-                    colour,
-                    (card_width - 30.) * p.scale,
-                )
-            };
-            let label = paragraph(binding, 17., red);
-            let label_height = label.size().y;
-            painter.galley(p.xy(left + 15., y), label, red);
-            painter.galley(
-                p.xy(left + 15., y + 6.) + vec2(0., label_height),
-                paragraph(detail, 18., carbon),
-                carbon,
-            );
-        }
-    }
-    p.text_in(
-        (inset, base + 485., width - 78.),
-        19.,
-        "Learn to ride in Basic training, then try the movement course, the firing range and the gorges in Courses.",
-        carbon,
-        false,
-    );
-    if p.primary_button(inset, base + 531., 230., "Basic training") {
-        return Some(Choice::BasicTraining);
-    }
-    if p.button(
-        inset + 246.,
-        base + 531.,
-        284.,
-        "Ride the movement course",
-        false,
-    ) {
-        return Some(Choice::Practice);
-    }
-    if p.button(inset + 546., base + 531., 150., "Courses", false) {
-        return Some(Choice::Courses);
-    }
-    p.button(inset + 712., base + 531., 121., "Back", false)
-        .then_some(Choice::LeaveFieldGuide)
-}
-
-/// The Field guide's second tab: every HUD word, two columns of terms.
-fn hud_glossary(
-    p: &mut Panel<'_>,
-    x: f32,
-    base: f32,
-    width: f32,
-    carbon: Color32,
-    red: Color32,
-) -> Option<Choice> {
-    let inset = x + 39.;
-    let column = (width - 78. - 24.) / 2.;
-    let mut y = [base + 172.; 2];
-    for (i, (term, detail)) in HUD_GLOSSARY.iter().enumerate() {
-        // Each entry goes under the shorter column, so both end level above
-        // the Back button.
-        let col = usize::from(y[1] < y[0]);
-        let left = inset + col as f32 * (column + 24.);
-        let painter = p.ui.painter();
-        let label = fit_layout(
-            &painter,
-            (*term).to_owned(),
-            fonts::new(14. * p.scale, FontFamily::Name("Display".into())),
-            red,
-            column * p.scale,
-        );
-        let body = fit_layout(
-            &painter,
-            (*detail).to_owned(),
-            fonts::proportional(12.5 * p.scale),
-            carbon,
-            column * p.scale,
-        );
-        let tall = (label.size().y + body.size().y) / p.scale + 7.;
-        p.accessible_label(
-            p.rect(left, y[col], column, tall),
-            egui::Id::new(("hud glossary", i)),
-            &format!("{term}. {detail}"),
-        );
-        let painter = p.ui.painter();
-        let label_height = label.size().y;
-        painter.galley(p.xy(left, y[col]), label, red);
-        painter.galley(
-            p.xy(left, y[col] + 2.) + vec2(0., label_height),
-            body,
-            carbon,
-        );
-        y[col] += tall;
-    }
-    p.button(inset, base + 591., 121., "Back", false)
-        .then_some(Choice::LeaveFieldGuide)
 }
 
 /// The ghost of your best run on this course, for the HUD.
@@ -7176,7 +6928,23 @@ fn combat_tips_for(
     let use_key = settings.bound_key(6);
     let joust = twists.joust_at(version);
     let peck_toggles = settings.press(crate::controls::PECK) == crate::controls::Press::Toggle;
-    let (peck_control, peck_detail) = if let Some(peck) = settings.bound_key(7)
+    let charged = joust && version >= peck_session::WEAPONS_VERSION;
+    let (peck_control, peck_detail) = if let Some(right) =
+        settings.bound_key(crate::controls::GADGET)
+        && charged
+    {
+        (
+            format!("Tap or hold {right}"),
+            format!(
+                "With no gadget, tap to peck. Hold to charge: the head drops after a second, and a second more is full power, which takes out any rival you ride through.{}",
+                settings
+                    .bound_key(crate::controls::PECK)
+                    .map_or(String::new(), |drop| format!(
+                        " {drop} throws a gadget away."
+                    ))
+            ),
+        )
+    } else if let Some(peck) = settings.bound_key(7)
         && joust
         && peck_toggles
     {
@@ -7665,7 +7433,7 @@ impl WeaponReadiness {
                 left: rider.recharge,
                 duration: rider.kit.last_weapon.refire_ticks(),
             }
-        } else if primary == Weapon::Zap && rider.kit.charge > 0 {
+        } else if primary == Weapon::Zap && rider.kit.charge > 0 && !rules.zap_arcs() {
             Self::Charging(
                 f32::from(rider.kit.charge)
                     / f32::from(rules.charge_ticks(rider.laser_power()).max(1)),
@@ -7795,7 +7563,8 @@ fn loadout_strip(
     let painter = p.ui.painter();
     let mut edge = p.xy(right, y);
     for index in (0..hints.count).rev() {
-        let active = usize::from(kit.selected) == index;
+        let active = usize::from(kit.selected) == index
+            || index == 0 && kit.selected == peck_session::Loadout::SLING_SLOT;
         let slot = index
             .checked_sub(1)
             .and_then(|i| kit.slots.get(i))
@@ -7968,9 +7737,19 @@ impl RecoveryGuide {
 
 // XL shares the Coop's north-up plan, including its scaled two-metre border.
 fn course_uv(arena: peck_session::ArenaId, x: f32, z: f32) -> Pos2 {
+    if let Some(spec) = arena.spec() {
+        // A data arena's plan is its own footprint and a two-metre border.
+        return pos2(
+            0.5 + x / (spec.half.0 * 2. + 4.),
+            0.5 - z / (spec.half.1 * 2. + 4.),
+        );
+    }
     let span = arena.scale_xz(glam::Vec3::new(140., 0., 222.));
     pos2(0.5 + x / span.x, 0.5 - z / span.z)
 }
+
+/// The baked map plans, in the order `circuit_map` picks them.
+pub const PLANS: usize = 8;
 
 const FULL_COURSE_MAP: Rect = Rect {
     min: Pos2::ZERO,
@@ -8054,6 +7833,13 @@ fn circuit_map(
     companion: Option<CompanionGuide>,
 ) -> Rect {
     let map = Rect::from_center_size(p.xy(width - 73., 91.), vec2(140., 222.) * (0.63 * p.scale));
+    // A data arena's plan takes its own shape, hung from the same top edge.
+    let map = s.arena.map.spec().map_or(map, |spec| {
+        let tall = (spec.half.1 * 2. + 4.) / (spec.half.0 * 2. + 4.) * 140.;
+        let shrink = (222. / tall).min(1.);
+        let size = vec2(140., tall) * (shrink * 0.63 * p.scale);
+        Rect::from_center_size(pos2(map.center().x, map.top() + size.y * 0.5), size)
+    });
     let crop = m.circuit_crop;
     let projection = egui::emath::RectTransform::from_to(crop, map);
     let plot = |x, z| projection * course_uv(s.arena.map, x, z);
@@ -8062,10 +7848,17 @@ fn circuit_map(
     p.ui.painter().rect_filled(bounds, 3., INK);
     // Drawing just the intersection keeps empty space beyond the rails clear.
     let terrain = crop.intersect(FULL_COURSE_MAP);
-    let plan = peck_session::ArenaId::ORIGINAL
-        .iter()
-        .position(|&arena| arena == s.arena.map)
-        .unwrap_or(0); // XL uses the Coop plan.
+    let plan = match s.arena.map {
+        peck_session::ArenaId::Clover => 3,
+        peck_session::ArenaId::Serpent => 4,
+        peck_session::ArenaId::Quarry => 5,
+        peck_session::ArenaId::Polder => 6,
+        peck_session::ArenaId::Cinder => 7,
+        map => peck_session::ArenaId::ORIGINAL
+            .iter()
+            .position(|&arena| arena == map)
+            .unwrap_or(0), // XL uses the Coop plan.
+    };
     painter.image(
         m.plans[plan],
         projection.transform_rect(terrain),
@@ -8084,6 +7877,35 @@ fn circuit_map(
             let footprint =
                 Rect::from_two_pos(plot(ramp.min.x, ramp.min.z), plot(ramp.max.x, ramp.max.z));
             painter.rect_filled(footprint, 0., Color32::from_rgb(182, 169, 146));
+        }
+    }
+    // What moves: a boulder as a disc, a log, gate or sail as the bar it is.
+    for mover in s.arena.map.movers() {
+        use peck_session::movers::Shape;
+        let pose = mover.pose(s.tick, 0.);
+        let hazard = Color32::from_rgb(242, 189, 20);
+        match mover.shape {
+            Shape::Sphere { radius } | Shape::Cylinder { radius, .. } => {
+                let at = plot(pose.pos.x, pose.pos.z);
+                let reach = (plot(pose.pos.x + radius, pose.pos.z).x - at.x).abs();
+                painter.circle(
+                    at,
+                    reach.max(2.2 * p.scale),
+                    hazard,
+                    Stroke::new(p.scale, INK),
+                );
+            }
+            Shape::Block { half } => {
+                let (long, yaw) = if half.z > half.x {
+                    (half.z, pose.yaw + std::f32::consts::FRAC_PI_2)
+                } else {
+                    (half.x, pose.yaw)
+                };
+                let reach = glam::Vec3::new(yaw.cos(), 0., yaw.sin()) * long;
+                let ends = [pose.pos - reach, pose.pos + reach].map(|at| plot(at.x, at.z));
+                painter.line_segment(ends, Stroke::new(3.4 * p.scale, INK));
+                painter.line_segment(ends, Stroke::new(2. * p.scale, hazard));
+            }
         }
     }
     let deck_detail = ((0.65 - crop.width()) / 0.13).clamp(0., 1.);
@@ -8169,17 +7991,30 @@ fn circuit_map(
         ));
     }
     let rows = m.team_rows();
-    for rider in &s.others {
-        let pos = peck_session::unpack(rider.xyz);
-        let team = team_of(rows, rider.id);
-        // Teammates stay on the map at any range the snapshot carries.
+    let everyone = !m.settings.accessibility.hide_far_riders;
+    let seen = s
+        .others
+        .iter()
+        .filter(|rider| rider.hp > 0)
+        .map(|rider| (rider.id, peck_session::unpack(rider.xyz), true));
+    // Riders behind a wall or too far to be sent in full still have a place.
+    let unseen = s.spotted.iter().map(|spot| {
+        let at = peck_session::unpack([spot.xz[0], 0, spot.xz[1]]);
+        (spot.id, at, false)
+    });
+    for (id, pos, in_sight) in seen.chain(unseen) {
+        let team = team_of(rows, id);
+        // Teammates stay on the map at any range.
         let ally = team.is_some() && team == team_of(rows, s.id);
-        if rider.id != s.id && rider.hp > 0 && (ally || pos.distance_squared(s.own.pos) < 60. * 60.)
-        {
+        let near = in_sight && pos.distance_squared(s.own.pos) < 60. * 60.;
+        if id != s.id && (everyone || ally || near) {
+            // A rider off the edge of a zoomed map waits on its rim.
+            let at = map.shrink(3. * p.scale).clamp(plot(pos.x, pos.z));
             match team {
-                Some(team) => team_glyph(&painter, plot(pos.x, pos.z), 7.5 * p.scale, team),
+                Some(team) => team_glyph(&painter, at, 7.5 * p.scale, team),
                 None => {
-                    painter.circle_filled(plot(pos.x, pos.z), 2.6 * p.scale, ORANGE);
+                    painter.circle_filled(at, 3.6 * p.scale, INK);
+                    painter.circle_filled(at, 2.6 * p.scale, ORANGE);
                 }
             }
         }
@@ -8418,7 +8253,14 @@ pub(crate) fn rider_name(scores: &[ScoreEntry], id: u64, rider: u8) -> String {
     }
 }
 
-/// Positive values shift the Results podium by a fraction of half the viewport width.
+pub(crate) fn graphics_tab(ctx: &egui::Context) -> bool {
+    ctx.data(|data| {
+        data.get_temp::<options::Tab>(options::tab_id())
+            .unwrap_or_default()
+    }) == options::Tab::Graphics
+}
+
+/// Positive values shift a staged shot by a fraction of half the viewport width.
 /// Home carries the negative screen fraction of its paper card so the scene can frame
 /// the rider using both panel edges, even when the render scale differs from the UI scale.
 pub(crate) fn backdrop_pan(page: Page, points: egui::Vec2) -> f32 {
@@ -8426,6 +8268,8 @@ pub(crate) fn backdrop_pan(page: Page, points: egui::Vec2) -> f32 {
     match page {
         // Between the slanted panel and the standings board.
         Page::Results => 145. * scale / points.x.max(1.),
+        // Centre the rider in the space to the right of the Graphics panel.
+        Page::Advanced => 500. * scale / points.x.max(1.),
         Page::Home => -race::CARD_WIDTH * scale / points.x.max(1.),
         _ => 0.,
     }
@@ -8442,11 +8286,11 @@ pub(crate) fn home_backdrop_gap(left: f32) -> (f32, f32) {
 }
 
 /// A rider as the standings, the death card and the killer marker name
-/// them: "Sam Jones · arbadacarba" when the room's roster knows the person,
-/// else the character (numbered when two riders share it).
+/// them: the person's own name when the room knows it, else the character
+/// (numbered when two riders share it).
 fn race_name(scores: &[ScoreEntry], id: u64, character: usize) -> std::borrow::Cow<'static, str> {
     if let Some(person) = roster::name(id) {
-        return format!("{person} · {}", crate::garage::COUNCIL[character].name).into();
+        return person.into();
     }
     let shared = scores
         .iter()
@@ -8500,7 +8344,7 @@ fn latest_feed_entries(
         .iter()
         .rev()
         .take_while(|r| tick.saturating_sub(r.tick) < FEED_TICKS)
-        .filter(|r| r.is_frag() || r.killer == me || r.victim == me)
+        .filter(|r| r.is_frag() || r.killer == me || r.victim == me || r.by_obstacle())
         .take(most)
         .collect();
     rows.reverse();
@@ -8532,6 +8376,9 @@ fn feed_sentence(r: &KillRecord, roster: &[ScoreEntry], awards: &[MedalAward]) -
         feed_name(roster, r.victim, r.victim_rider),
         side(r.victim)
     );
+    if r.by_obstacle() {
+        return format!("{victim} {}", obstacle_words(r));
+    }
     let verb = match (r.is_frag(), wording::knock_offs()) {
         (true, true) => "knocked off",
         (true, false) => "fragged",
@@ -8543,6 +8390,19 @@ fn feed_sentence(r: &KillRecord, roster: &[ScoreEntry], awards: &[MedalAward]) -
         line.push_str(&award.label());
     }
     line
+}
+
+/// What an obstacle did to the victim of its record: "was flattened by a
+/// boulder".
+fn obstacle_words(r: &KillRecord) -> &'static str {
+    use peck_session::movers::MoverKind;
+    match r.obstacle_kind() {
+        Some(MoverKind::Boulder) => "was flattened by a boulder",
+        Some(MoverKind::Log) => "was swatted by a log",
+        Some(MoverKind::Gate) => "was shut out by the gate",
+        Some(MoverKind::Sail) => "was swept off by a sail",
+        None => "was struck by the arena",
+    }
 }
 
 /// A small pictogram for each weapon, drawn inside a square of `size`.
@@ -8608,6 +8468,13 @@ fn weapon_glyph(painter: &egui::Painter, center: Pos2, size: f32, weapon: Weapon
             for pair in bolt.windows(2) {
                 painter.line_segment([pair[0], pair[1]], stroke);
             }
+        }
+        // A warning triangle.
+        Weapon::Hazard => {
+            let sign = [at(0., -0.9), at(0.95, 0.8), at(-0.95, 0.8)];
+            painter.add(egui::Shape::closed_line(sign.to_vec(), stroke));
+            painter.line_segment([at(0., -0.3), at(0., 0.25)], stroke);
+            painter.circle_filled(at(0., 0.55), s * 0.1, ink);
         }
     }
 }
@@ -8711,6 +8578,26 @@ fn feed_panel(
                 1.,
                 (if mine { MINT } else { ORANGE }).gamma_multiply(fade),
             );
+        }
+        if r.by_obstacle() {
+            // Nobody scored: the victim, a warning sign and what struck.
+            let ink = if against { ORANGE } else { PAPER }.gamma_multiply(fade);
+            let centre = row.center().y;
+            let left = row.left() + px(10., 8.);
+            weapon_glyph(
+                painter,
+                pos2(left + glyph * 0.5, centre),
+                glyph,
+                r.weapon,
+                ink,
+            );
+            let name = feed_name(roster, r.victim, r.victim_rider);
+            let line = format!("{name} {}", obstacle_words(r));
+            let room = row.width() - px(18., 14.) - glyph - gap;
+            let line = fitted(painter, &line, &font, ink, room);
+            let at = pos2(left + glyph + gap, centre - line.size().y * 0.5);
+            painter.galley(at, line, PAPER);
+            continue;
         }
         let dim = if r.is_frag() { 1. } else { 0.62 };
         // Team Frag tints each name by side, teammates and rivals alike, and
@@ -9038,6 +8925,9 @@ fn medal_list(p: &Panel<'_>, x: f32, y: f32, width: f32, height: f32, items: &[S
 }
 
 fn arena_briefing(map: peck_session::ArenaId) -> &'static str {
+    if let Some(spec) = map.spec() {
+        return spec.brief;
+    }
     if map == peck_session::ArenaId::CoopXl {
         return "Build speed on the longer straights.";
     }
@@ -9047,6 +8937,9 @@ fn arena_briefing(map: peck_session::ArenaId) -> &'static str {
         .unwrap_or(0);
     crate::cup::LINES[index]
 }
+
+/// Arena cards to a column on the skirmish and host pages.
+const ARENA_ROWS: usize = 5;
 
 fn arena_keyboard(ui: &Ui, cards: &[egui::Id], selected: usize) -> (usize, bool) {
     let focus = ui.memory(|memory| memory.focused());
@@ -9082,6 +8975,20 @@ fn arena_keyboard(ui: &Ui, cards: &[egui::Id], selected: usize) -> (usize, bool)
                     }
                     selected = cursor;
                     moved = true;
+                    false
+                }
+                // The cards stand in columns: across to the same row.
+                egui::Key::ArrowLeft | egui::Key::ArrowRight => {
+                    let across = if *key == egui::Key::ArrowRight {
+                        cursor + ARENA_ROWS
+                    } else {
+                        cursor.wrapping_sub(ARENA_ROWS)
+                    };
+                    if across < cards.len() {
+                        cursor = across;
+                        selected = cursor;
+                        moved = true;
+                    }
                     false
                 }
                 egui::Key::Enter if cursor == selected => {
@@ -9820,8 +9727,16 @@ mod race_hud_tests {
         let up = (Key::ArrowUp, Modifiers::NONE);
         let enter = (Key::Enter, Modifiers::NONE);
         assert_eq!(keys(0, None, &[down, down, enter]), ((2, true), 0));
-        assert_eq!(keys(0, None, &[up, enter]), ((3, true), 0));
-        assert_eq!(keys(3, Some(cards[3]), &[down]), ((0, false), 0));
+        let last = cards.len() - 1;
+        assert_eq!(keys(0, None, &[up, enter]), ((last, true), 0));
+        assert_eq!(keys(last, Some(cards[last]), &[down]), ((0, false), 0));
+        // Across to the second column and back; nothing beyond it.
+        let right = (Key::ArrowRight, Modifiers::NONE);
+        let left = (Key::ArrowLeft, Modifiers::NONE);
+        assert_eq!(keys(0, None, &[right]), ((ARENA_ROWS, false), 0));
+        assert_eq!(keys(ARENA_ROWS, None, &[left]), ((0, false), 0));
+        let lone = cards.len() - ARENA_ROWS;
+        assert_eq!(keys(lone, None, &[right]), ((lone, false), 0));
         assert_eq!(keys(0, Some(cards[1]), &[enter]), ((0, false), 1));
         assert_eq!(
             keys(1, Some(egui::Id::new("opponents")), &[down, enter]),
@@ -10209,7 +10124,8 @@ mod race_hud_tests {
         rider.recharge = 1;
         assert_eq!(laser(&rider), Ready);
 
-        let rules = peck_session::Balance::current();
+        // The charged Zap, before the arc of v68.
+        let rules = peck_session::Balance::at(peck_session::WEAPONS_VERSION - 1);
         rider.kit.charge = rules.charge_ticks(rider.laser_power()) / 2;
         assert_eq!(
             WeaponReadiness::current(Weapon::Zap, &rider, rules),
@@ -11059,21 +10975,6 @@ struct MenuCapture<'a> {
     lan_role: Option<LanRole>,
 }
 
-/// The Field guide's tab before any press: How to ride, or in a capture
-/// test, Reading the HUD.
-#[cfg(not(test))]
-fn guide_hud_tab_default() -> bool {
-    false
-}
-#[cfg(test)]
-fn guide_hud_tab_default() -> bool {
-    GUIDE_HUD_TAB.with(std::cell::Cell::get)
-}
-#[cfg(test)]
-thread_local! {
-    static GUIDE_HUD_TAB: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
-}
-
 /// The camera a test draws the riding HUD through, in place of the
 /// identity a menu page needs.
 #[cfg(test)]
@@ -11183,6 +11084,7 @@ fn capture_menus(
         Default::default(),
     );
     let mut backdrop = None;
+    let mut loaded_quality = None;
     let mut finale = crate::finale::Finale::default();
     for (path, width, height, shot) in shots.iter_mut() {
         let (width, height) = (*width, *height);
@@ -11209,6 +11111,9 @@ fn capture_menus(
                 data.remove::<hurt::LastDeath>(hurt::last_death_id(0));
             }
         });
+        if shot.page == Page::Advanced {
+            ctx.data_mut(|data| data.insert_temp(options::tab_id(), options::Tab::Graphics));
+        }
         for (name, tab) in [
             ("-audio", options::Tab::Audio),
             ("-gameplay", options::Tab::Gameplay),
@@ -11222,6 +11127,20 @@ fn capture_menus(
         let file = path
             .file_stem()
             .map_or(String::new(), |f| f.to_string_lossy().into_owned());
+        ctx.data_mut(|d| {
+            let id = egui::Id::new("stick sample");
+            if file.starts_with("game-options-controller-live") {
+                d.insert_temp(
+                    id,
+                    crate::gamepad::StickSample {
+                        left: glam::vec2(0.09, -0.07),
+                        right: glam::vec2(0.49, 0.61),
+                    },
+                );
+            } else {
+                d.remove::<crate::gamepad::StickSample>(id);
+            }
+        });
         if let Some(shelf) = TEST_GARAGE_SHELF.with(|s| s.borrow().clone())
             && shot.page == Page::Garage
         {
@@ -11327,6 +11246,12 @@ fn capture_menus(
                     .ok_or("missing Home scene")?;
                 Some((pose.frame, pose.clock, pose.camera))
             }
+            Page::Advanced if shot.frame.is_none() && graphics_tab(&ctx) => {
+                let pose = finale
+                    .quality_preview(shot.settings.livery)
+                    .ok_or("missing Graphics scene")?;
+                Some((pose.frame, pose.clock, pose.camera))
+            }
             Page::Intro => shot.frame.map(|s| {
                 (
                     s.clone(),
@@ -11337,10 +11262,16 @@ fn capture_menus(
             _ => None,
         };
         if let Some((frame, clock, camera)) = pose {
-            let scene = match &mut backdrop {
-                Some(scene) => scene,
-                None => backdrop.insert(crate::scene::Scene::new(&device, &queue, format, 512)?),
-            };
+            // A preset changes GPU assets as well as the uniforms passed to prepare.
+            let limit = 256 << shot.settings.texture.min(2);
+            let filtering = crate::scene::anisotropy(&shot.settings);
+            if loaded_quality != Some((limit, filtering)) {
+                backdrop = Some(crate::scene::Scene::with_anisotropy(
+                    &device, &queue, format, limit, filtering,
+                )?);
+                loaded_quality = Some((limit, filtering));
+            }
+            let scene = backdrop.as_mut().expect("menu scene loaded");
             scene.view_shift = backdrop_pan(shot.page, screen.size());
             scene.prepare(
                 &queue,
@@ -11433,6 +11364,8 @@ thread_local! {
     /// A couch guest's controls sheet, drawn over the whole screen in place
     /// of the page (as in a player's part).
     pub(crate) static TEST_GUEST_SHEET: std::cell::RefCell<Option<(GuestSheet, crate::controls::PadControls)>> = const { std::cell::RefCell::new(None) };
+    /// Render a single guest at the actual size of their split part.
+    pub(crate) static TEST_GUEST_VIEW: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// Home's update chip.
     pub(crate) static TEST_UPDATE: std::cell::RefCell<Option<crate::update::Notice>> = const { std::cell::RefCell::new(None) };
 }
@@ -11457,6 +11390,39 @@ fn paint_page_with(
     blank: &egui::TextureHandle,
     events: Vec<egui::Event>,
 ) -> egui::FullOutput {
+    paint_page_and_guests(ctx, screen, shot, blank, events, None)
+}
+
+#[cfg(test)]
+fn paint_page_and_guests(
+    ctx: &egui::Context,
+    screen: Rect,
+    shot: &mut MenuCapture<'_>,
+    blank: &egui::TextureHandle,
+    events: Vec<egui::Event>,
+    guests: Option<(&[[f32; 4]], &[GuestHud])>,
+) -> egui::FullOutput {
+    if TEST_GUEST_VIEW.with(std::cell::Cell::get) {
+        let hud = GuestHud {
+            number: 4,
+            frame: shot.frame.cloned(),
+            scores: shot.scores.to_vec(),
+            bindings: shot.settings.controller_bindings.clone(),
+            still: shot.settings.accessibility.reduce_motion,
+            peck_verb: "Hold RB".into(),
+            ..Default::default()
+        };
+        let scale =
+            split_hud::split_hud_scale(screen.size(), shot.settings.accessibility.large_hud);
+        return ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(screen),
+                events,
+                ..Default::default()
+            },
+            |ui| split_hud::guest_hud(ui, screen, &hud, scale),
+        );
+    }
     if let Some((mut sheet, mut mine)) = TEST_GUEST_SHEET.with(|s| s.borrow().clone()) {
         let p1 = shot.settings.pad_controls();
         let text_size = shot.settings.accessibility.text_size;
@@ -11529,13 +11495,20 @@ fn paint_page_with(
                     companion: None,
                     circuit_crop: FULL_COURSE_MAP,
                     crest: blank.id(),
-                    plans: [blank.id(); 3],
+                    plans: [blank.id(); PLANS],
                     menu_art: blank,
                     portraits: blank.id(),
                     status: "",
                     binding: None,
                     binding_note: None,
-                    pad_connected: TEST_PAD.with(std::cell::Cell::get).0,
+                    pad_sample: ctx
+                        .data(|d| d.get_temp(egui::Id::new("stick sample")))
+                        .or_else(|| {
+                            TEST_PAD
+                                .with(std::cell::Cell::get)
+                                .0
+                                .then_some(Default::default())
+                        }),
                     pad_binding: TEST_PAD.with(std::cell::Cell::get).1,
                     pad_note: TEST_PAD.with(std::cell::Cell::get).2,
                     pickup_label: TEST_PICKUP.with(std::cell::Cell::get),
@@ -11602,11 +11575,74 @@ fn paint_page_with(
                 },
             );
             split_hud::test_couch_note(ui, shot.settings.accessibility.large_hud);
+            if let Some((parts, guests)) = guests {
+                paint_guests(ui, parts, guests, shot.settings.accessibility.large_hud);
+            }
         },
     );
     TEST_ADDRESS.with(|a| *a.borrow_mut() = address);
     TEST_REPLAYS.with(|r| *r.borrow_mut() = replays);
     TEST_CHOICE.with(|c| c.set(choice));
+    output
+}
+
+/// Draw a single HUD frame over the saddle views in the couch capture.
+#[cfg(test)]
+pub(crate) fn capture_couch_hud(
+    ctx: &egui::Context,
+    screen: Rect,
+    (host, viewpoint): (&GuestHud, crate::scene::Viewpoint),
+    guests: &[GuestHud],
+    parts: &[[f32; 4]],
+    settings: Settings,
+) -> egui::FullOutput {
+    let blank = ctx.load_texture(
+        "capture HUD fallback",
+        egui::ColorImage::new([1, 1], vec![INK]),
+        Default::default(),
+    );
+    let mut shot = MenuCapture {
+        page: Page::Play,
+        frame: host.frame.as_ref(),
+        scores: &host.scores,
+        kills: &host.kills,
+        settings,
+        heat: false,
+        award: None,
+        xp_seconds: 0.,
+        now: 0,
+        training: Default::default(),
+        account: Default::default(),
+        relays: Default::default(),
+        lobby: None,
+        next_ride: None,
+        replay_available: false,
+        lan_role: None,
+    };
+    let camera = TestCamera {
+        matrix: host.matrix,
+        viewpoint,
+        aim: host.frame.as_ref().map_or(glam::Vec3::Z, |frame| {
+            peck_session::Input {
+                yaw: frame.own.yaw,
+                pitch: frame.own.pitch,
+                ..Default::default()
+            }
+            .direction()
+        }),
+    };
+    let previous_part = TEST_SPLIT_PART.with(|part| part.replace(Some(parts[0])));
+    let previous_camera = TEST_CAMERA.with(|cam| cam.replace(Some(camera)));
+    let output = paint_page_and_guests(
+        ctx,
+        screen,
+        &mut shot,
+        &blank,
+        vec![],
+        Some((parts, guests)),
+    );
+    TEST_CAMERA.with(|cam| cam.set(previous_camera));
+    TEST_SPLIT_PART.with(|part| part.set(previous_part));
     output
 }
 

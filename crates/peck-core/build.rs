@@ -26,48 +26,257 @@ fn main() {
         if symbol == "COOP_XL" {
             expand_coop(&mut data);
         }
-        output.push_str(&format!(
-            "#[allow(clippy::approx_constant)]\npub static {symbol}: &[Hull] = &[\n"
-        ));
-        for h in &data {
-            let planes = h["planes"]
+        hulls(&mut output, symbol, &data);
+    }
+    // Arenas built wholly from data: their hulls and their spec.
+    let folder = "../../assets/runtime/arenas";
+    println!("cargo:rerun-if-changed={folder}");
+    let mut files: Vec<_> = fs::read_dir(folder)
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .filter(|path| path.extension().is_some_and(|e| e == "json"))
+        .collect();
+    files.sort();
+    let mut specs = String::new();
+    for path in files {
+        println!("cargo:rerun-if-changed={}", path.display());
+        let file: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        let spec = &file["spec"];
+        let symbol = spec["slug"]
+            .as_str()
+            .unwrap()
+            .replace('-', "_")
+            .to_uppercase();
+        hulls(&mut output, &symbol, file["hulls"].as_array().unwrap());
+        let points = |key: &str| {
+            spec[key]
                 .as_array()
                 .unwrap()
                 .iter()
                 .map(|p| format!("[{}]", floats(p)))
                 .collect::<Vec<_>>()
-                .join(",");
-            let vertices = h["vertices"]
+                .join(",")
+        };
+        let vectors = |key: &str| {
+            spec[key]
                 .as_array()
                 .unwrap()
                 .iter()
                 .map(|p| format!("Vec3::from_array([{}])", floats(p)))
                 .collect::<Vec<_>>()
-                .join(",");
-            let bounds = |minimum: bool| {
-                std::array::from_fn::<f32, 3, _>(|axis| {
-                    h["vertices"]
-                        .as_array()
-                        .unwrap()
-                        .iter()
-                        .map(|v| v[axis].as_f64().unwrap() as f32)
-                        .reduce(if minimum { f32::min } else { f32::max })
-                        .unwrap()
-                })
-            };
-            let (lo, hi) = (bounds(true), bounds(false));
-            output += &format!(
-                "Hull{{min:Vec3::from_array({lo:?}),max:Vec3::from_array({hi:?}),name:{},kind:{},planes:&[{planes}],vertices:&[{vertices}],triangles:&{}}},\n",
-                h["name"], h["kind"], h["triangles"]
-            );
-        }
-        output += "];";
+                .join(",")
+        };
+        let starts = spec["starts"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|s| {
+                let f = |i: usize| s[i].as_f64().unwrap() as f32;
+                format!(
+                    "Start{{at:Vec3::from_array([{:?},{:?},{:?}]),yaw:{:?}}}",
+                    f(0),
+                    f(1),
+                    f(2),
+                    f(3)
+                )
+            })
+            .collect::<Vec<_>>()
+            .join(",");
+        let rounds = spec["rounds"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|r| {
+                let f = |i: usize| r[i].as_f64().unwrap() as f32;
+                format!(
+                    "Round{{centre:Vec3::from_array([{:?},0.,{:?}]),radius:{:?}}}",
+                    f(0),
+                    f(1),
+                    f(2)
+                )
+            })
+            .collect::<Vec<_>>()
+            .join(",");
+        let ramps = spec["ramps"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|r| {
+                let f = |i: usize| r[i].as_f64().unwrap() as f32;
+                format!(
+                    "Ramp{{foot:Vec3::from_array([{:?},{:?},{:?}]),top:Vec3::from_array([{:?},{:?},{:?}]),half:{:?}}}",
+                    f(0),
+                    f(1),
+                    f(2),
+                    f(3),
+                    f(4),
+                    f(5),
+                    f(6)
+                )
+            })
+            .collect::<Vec<_>>()
+            .join(",");
+        let lanes = spec["lanes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|lane| {
+                let points = lane
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .map(|p| format!("Vec3::from_array([{}])", floats(p)))
+                    .collect::<Vec<_>>()
+                    .join(",");
+                format!("&[{points}]")
+            })
+            .collect::<Vec<_>>()
+            .join(",");
+        let roads = spec["roads"]
+            .as_array()
+            .map(|list| {
+                list.iter()
+                    .map(|road| {
+                        let points = road
+                            .as_array()
+                            .unwrap()
+                            .iter()
+                            .map(|p| format!("Vec3::from_array([{}])", floats(p)))
+                            .collect::<Vec<_>>()
+                            .join(",");
+                        format!("&[{points}]")
+                    })
+                    .collect::<Vec<_>>()
+                    .join(",")
+            })
+            .unwrap_or_default();
+        let v3 = |p: &Value| format!("Vec3::from_array([{}])", floats(p));
+        let num = |v: &Value| format!("{:?}", v.as_f64().unwrap() as f32);
+        let movers = spec["movers"]
+            .as_array()
+            .map(|list| {
+                list.iter()
+                    .map(|m| {
+                        let kind = match m["kind"].as_str().unwrap() {
+                            "boulder" => "Boulder",
+                            "log" => "Log",
+                            "gate" => "Gate",
+                            "sail" => "Sail",
+                            other => panic!("unknown mover kind {other}"),
+                        };
+                        let s = &m["shape"];
+                        let shape = match s[0].as_str().unwrap() {
+                            "sphere" => format!("Shape::Sphere{{radius:{}}}", num(&s[1])),
+                            "cylinder" => format!(
+                                "Shape::Cylinder{{radius:{},height:{}}}",
+                                num(&s[1]),
+                                num(&s[2])
+                            ),
+                            "block" => format!("Shape::Block{{half:{}}}", v3(&s[1])),
+                            other => panic!("unknown mover shape {other}"),
+                        };
+                        let p = &m["path"];
+                        let path = match p[0].as_str().unwrap() {
+                            "slide" => format!(
+                                "Path::Slide{{a:{},b:{},travel:{},dwell_a:{},dwell_b:{}}}",
+                                v3(&p[1]),
+                                v3(&p[2]),
+                                p[3],
+                                p[4],
+                                p[5]
+                            ),
+                            "orbit" => format!(
+                                "Path::Orbit{{centre:{},radius:{},period:{}}}",
+                                v3(&p[1]),
+                                num(&p[2]),
+                                p[3]
+                            ),
+                            "spin" => format!(
+                                "Path::Spin{{pivot:{},arm:{},period:{}}}",
+                                v3(&p[1]),
+                                num(&p[2]),
+                                p[3]
+                            ),
+                            "swing" => format!(
+                                "Path::Swing{{pivot:{},length:{},reach:{},heading:{},period:{}}}",
+                                v3(&p[1]),
+                                num(&p[2]),
+                                num(&p[3]),
+                                num(&p[4]),
+                                p[5]
+                            ),
+                            other => panic!("unknown mover path {other}"),
+                        };
+                        format!(
+                            "Mover{{kind:MoverKind::{kind},shape:{shape},path:{path},phase:{},yaw:{}}}",
+                            m["phase"],
+                            num(&m["yaw"])
+                        )
+                    })
+                    .collect::<Vec<_>>()
+                    .join(",")
+            })
+            .unwrap_or_default();
+        specs += &format!(
+            "pub const {symbol}_HALF: (f32, f32) = ({:?}, {:?});\n\
+             pub static {symbol}: ArenaSpec = ArenaSpec{{slug:{},title:{},brief:{},description:{},\
+             half:{symbol}_HALF,pads:crate::maps::layout([{}]),\
+             signs:[{}],starts:[{starts}],cake:[{}],crates:&[{}],rounds:&[{rounds}],ramps:&[{ramps}],lanes:&[{lanes}],roads:&[{roads}],movers:&[{movers}]}};\n",
+            spec["half"][0].as_f64().unwrap() as f32,
+            spec["half"][1].as_f64().unwrap() as f32,
+            spec["slug"],
+            spec["title"],
+            spec["brief"],
+            spec["description"],
+            points("pads"),
+            vectors("signs"),
+            vectors("cake"),
+            vectors("crates"),
+        );
     }
-    fs::write(
-        PathBuf::from(env::var_os("OUT_DIR").unwrap()).join("course.rs"),
-        output,
-    )
-    .unwrap();
+    let out = PathBuf::from(env::var_os("OUT_DIR").unwrap());
+    fs::write(out.join("course.rs"), output).unwrap();
+    fs::write(out.join("arenas.rs"), specs).unwrap();
+}
+
+/// One arena's hulls as a static slice.
+fn hulls(output: &mut String, symbol: &str, data: &[Value]) {
+    output.push_str(&format!(
+        "#[allow(clippy::approx_constant)]\npub static {symbol}: &[Hull] = &[\n"
+    ));
+    for h in data {
+        let planes = h["planes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|p| format!("[{}]", floats(p)))
+            .collect::<Vec<_>>()
+            .join(",");
+        let vertices = h["vertices"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|p| format!("Vec3::from_array([{}])", floats(p)))
+            .collect::<Vec<_>>()
+            .join(",");
+        let bounds = |minimum: bool| {
+            std::array::from_fn::<f32, 3, _>(|axis| {
+                h["vertices"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .map(|v| v[axis].as_f64().unwrap() as f32)
+                    .reduce(if minimum { f32::min } else { f32::max })
+                    .unwrap()
+            })
+        };
+        let (lo, hi) = (bounds(true), bounds(false));
+        *output += &format!(
+            "Hull{{min:Vec3::from_array({lo:?}),max:Vec3::from_array({hi:?}),name:{},kind:{},planes:&[{planes}],vertices:&[{vertices}],triangles:&{}}},\n",
+            h["name"], h["kind"], h["triangles"]
+        );
+    }
+    *output += "];";
 }
 
 // Use the authored loading ramp, including its capsule bevel planes. Turn it

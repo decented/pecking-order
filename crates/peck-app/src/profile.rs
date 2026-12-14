@@ -202,6 +202,32 @@ mod tests {
     }
 
     #[test]
+    fn retrying_a_legacy_heat_only_credits_the_improvement() -> Result<()> {
+        // The old save has heat scores and career totals but no credit ledger.
+        let json = old_profile(&format!(r#"{{"heats":{}}}"#, heats([2, 2, 5])));
+        let mut settings = load_old("retry", &json);
+        let xp = settings.progress.xp;
+        let cup = &mut settings.cup;
+        let mut finish = cup.heats[2].unwrap();
+        assert!(cup.retry_last());
+        let def = crate::cup::def(0);
+        finish.frags = 3;
+        assert_eq!(cup.finish(def, cup.next_map(def), finish), 0);
+        assert_eq!(cup.best, Some(9));
+
+        let dir = std::env::temp_dir().join(format!("peck-retry-{}", std::process::id()));
+        save(&dir, &settings)?;
+        let (mut saved, warning) = load(&dir);
+        fs::remove_dir_all(dir)?;
+        assert!(warning.is_empty(), "{warning}");
+        assert_eq!((saved.frags, saved.progress.xp), (31, xp));
+        assert!(saved.cup.retry_last());
+        finish.frags = 7;
+        assert_eq!(saved.cup.finish(def, saved.cup.next_map(def), finish), 2);
+        Ok(())
+    }
+
+    #[test]
     fn an_old_profile_below_bronze_or_part_way_through_leaves_the_ladder_closed() {
         let json = old_profile(&format!(r#"{{"heats":{},"best":2}}"#, heats([1, 1, 0])));
         let settings = load_old("finisher", &json);

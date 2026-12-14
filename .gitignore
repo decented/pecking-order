@@ -8,6 +8,7 @@
 /output
 /tools/qa
 /tools/*.py
+!/tools/lint-baseline.py
 /assets/source/*.blend
 /assets/source/*.png
 /assets/source/mantle.svg

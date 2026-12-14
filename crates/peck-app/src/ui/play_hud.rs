@@ -357,33 +357,60 @@ fn riding_hud(p: Panel<'_>, screen: Rect, scale: f32, m: Menu<'_>) -> Option<Cho
             }
         }
     }
-    let beak = s.couched || lower_the_beak(s);
     let bunting = s.bunting > 0 && s.own.kit.foot_ticks == 0 && !s.couched;
+    let hint = breakaway_hud::GadgetHint::for_rider(
+        p.ui.ctx(),
+        s,
+        m.aim,
+        m.settings.gadget_binding(s.version).unwrap_or("Unbound"),
+        m.settings.accessibility.reduce_motion || m.settings.accessibility.reduce_flashes,
+        !m.settings.controller_active && s.version >= CRATE_WEAPONS_VERSION,
+    );
+    let frag = frag_showing(s, m.target_practice);
+    let beak = hint.show_beak(s, !bunting && turn_in.is_none() && !frag);
     // Who holds the lane: a frag, then the joust, then TURN IN, then a pickup.
     let lane = lane_holder([
-        frag_showing(s, m.target_practice).then_some(CentreCue::Frag),
+        frag.then_some(CentreCue::Frag),
         beak.then_some(CentreCue::Joust),
         turn_in.map(|_| CentreCue::TurnIn),
         Some(CentreCue::Pickup),
     ]);
     // The joust (v48): riding at a rival ahead, a reminder of the beak; with
     // the beak down, no shooting until it's up. Under a frag, beside the sight.
+    let charged = s.version >= peck_session::WEAPONS_VERSION;
+    if s.charging() {
+        tunnel(
+            p.ui.painter(),
+            screen,
+            m.settings.accessibility.reduce_motion,
+        );
+    }
     if beak {
+        let full = s.charging() && charge_full(p.ui.ctx(), s);
         let painter = p.ui.painter();
         let (text, fill) = if s.couched {
             (
                 painter.layout_no_wrap(
-                    "BEAK DOWN".into(),
+                    if full { "FULL POWER" } else { "BEAK DOWN" }.into(),
                     FontId::new(15. * scale, FontFamily::Name("Display".into())),
                     INK,
                 ),
                 run_hud::CROWN_GOLD,
             )
         } else {
+            let action = if charged {
+                crate::controls::GADGET
+            } else {
+                crate::controls::PECK
+            };
             let hint = format!(
-                "{}  ·  Lower the beak",
-                m.settings
-                    .verb(crate::controls::PECK, m.settings.key(crate::controls::PECK))
+                "{}  ·  {}",
+                m.settings.verb(action, m.settings.key(action)),
+                if charged {
+                    "Hold to charge"
+                } else {
+                    "Lower the beak"
+                }
             );
             (
                 painter.layout_no_wrap(
@@ -424,7 +451,7 @@ fn riding_hud(p: Panel<'_>, screen: Rect, scale: f32, m: Menu<'_>) -> Option<Cho
     // gadget's prompt is a pickup's: it waits for the lane, and the
     // bunting's prompt, sharing its place, goes first.
     let prompt = lane == Some(CentreCue::Pickup) && !bunting;
-    breakaway_hud::breakaway_hud(&p, screen, scale, centre, &project, s, &m, prompt);
+    breakaway_hud::breakaway_hud(&p, screen, scale, centre, &project, s, &m, hint, prompt);
     // Bunting (v49): every line within 45 m is marked, so a rider at
     // full speed has a fair second's warning.
     for line in s
@@ -837,10 +864,15 @@ fn riding_hud(p: Panel<'_>, screen: Rect, scale: f32, m: Menu<'_>) -> Option<Cho
         }))
     .then(|| format!("Loose bird nearby · {} to honk it away", m.settings.key(9)));
     let back_off = wall_wedge_notice(m.wall_wedged, m.settings.key(1));
+    // Thrown by a moving obstacle: name it.
+    let swept = (knocked_off(s) && s.own.hit_by == peck_session::Weapon::Hazard)
+        .then(|| format!("{} · Run back to your bird", obstacle_verdict(s)));
     let rider_notice = if m.connection_stalled {
         Some(("Waiting for host updates", ORANGE))
     } else if let Some(back_off) = &back_off {
         Some((back_off.as_str(), ORANGE))
+    } else if let Some(swept) = &swept {
+        Some((swept.as_str(), ORANGE))
     } else if knocked_off(s) && s.twists.nobody_dies() {
         Some(("Thrown · Run back to your bird", ORANGE))
     } else if knocked_off(s) {
@@ -1077,9 +1109,13 @@ fn riding_hud(p: Panel<'_>, screen: Rect, scale: f32, m: Menu<'_>) -> Option<Cho
         );
     }
     let kit = s.own.kit;
-    let armed = kit.handheld();
+    let armed = s.in_hand();
     speed_gauge(&p, h, s, primary, m.cruise);
-    let weapon = if kit.selected > 0 {
+    let carried = (1..=kit.slots.len()).contains(&usize::from(kit.selected));
+    let weapon = if carried && armed == Weapon::Zap && s.version >= peck_session::WEAPONS_VERSION {
+        let ammo = kit.slots[(kit.selected - 1) as usize].ammo;
+        format!("{}   /   {:.1} s", armed.name(), f32::from(ammo) / 10.)
+    } else if carried {
         let ammo = kit.slots[(kit.selected - 1) as usize].ammo;
         format!(
             "{}   /   {ammo} {}",
@@ -1088,7 +1124,7 @@ fn riding_hud(p: Panel<'_>, screen: Rect, scale: f32, m: Menu<'_>) -> Option<Cho
         )
     } else if kit.foot_ticks > 0 && s.twists.nobody_dies() {
         "UNARMED   /   RUN BACK".into()
-    } else if kit.foot_ticks > 0 {
+    } else if armed == Weapon::Sling && primary != Weapon::Peck {
         "SLINGSHOT   /   15 DMG".into()
     } else if primary == Weapon::Peck {
         "PECK   /   CLOSE RANGE".into()
@@ -1113,8 +1149,7 @@ fn riding_hud(p: Panel<'_>, screen: Rect, scale: f32, m: Menu<'_>) -> Option<Cho
                 SlotHints::new(s.version, |action| m.settings.bound_key(action)),
                 false,
             );
-            let gadget_key = m.settings.gadget_binding(s.version).unwrap_or("Unbound");
-            slots = breakaway_hud::held_gadget_row(&p, s, slots, gadget_key);
+            slots = breakaway_hud::held_gadget_row(&p, s, slots, hint);
             HudLoad::panel(p.ui.ctx(), slots);
         }
         if kit.foot_ticks > 0 && s.version >= 19 {
@@ -1319,6 +1354,12 @@ fn riding_hud(p: Panel<'_>, screen: Rect, scale: f32, m: Menu<'_>) -> Option<Cho
             f32::from(s.own.kit.foot_ticks.min(cap)) / f32::from(cap),
             MINT,
         )
+    } else if readiness == WeaponReadiness::Ready && breakaway_hud::below_trot(s) {
+        (
+            "RUN TO FIRE".into(),
+            s.own.speed() / peck_session::PULSE_SPEED,
+            ORANGE,
+        )
     } else {
         weapon_meter(primary, &s.own, readiness)
     };
@@ -1374,6 +1415,7 @@ fn riding_hud(p: Panel<'_>, screen: Rect, scale: f32, m: Menu<'_>) -> Option<Cho
         p.text(w - 145., h - 70., 14., "SHIELD", MINT, true);
         meter(w - 145., h - 40., 110., 3., shield, MINT);
     }
+    breakaway_hud::heading_strip(p.ui.painter(), screen, scale, s, m.aim, slots);
     // Below the sight, every panel drawn so far (the heading strip too):
     // a marker behind the rider sits low, and a plate on a panel is blanked.
     let lower: Vec<Rect> = [slots, remount, equipment]
@@ -1476,17 +1518,33 @@ fn riding_hud(p: Panel<'_>, screen: Rect, scale: f32, m: Menu<'_>) -> Option<Cho
             m.settings.accessibility.reduce_flashes,
         );
     }
+    let dealt = hit_marks::tally(p.ui.ctx(), s, 0);
+    hit_marks::draw(
+        p.ui.painter(),
+        &dealt,
+        s.tick,
+        &project,
+        screen,
+        scale,
+        m.settings.accessibility.reduce_motion,
+    );
     if s.own.confirmed_hit > 0 && s.tick.saturating_sub(s.own.confirmed_hit) < 13 {
         let t = s.tick.saturating_sub(s.own.confirmed_hit) as f32 / 13.;
+        // A heavier hit makes a bigger, thicker X.
+        let weight = hit_marks::marker_weight(dealt.landed(s.own.confirmed_hit));
         for d in [vec2(1., 1.), vec2(-1., 1.), vec2(-1., -1.), vec2(1., -1.)] {
             let line = [
                 hit_centre + d * (6. + 3. * t) * scale,
-                hit_centre + d * (12. + 3. * t) * scale,
+                hit_centre + d * (6. + 6. * weight + 3. * t) * scale,
             ];
-            p.ui.painter()
-                .line_segment(line, Stroke::new(3.8 * scale, INK.gamma_multiply(1. - t)));
-            p.ui.painter()
-                .line_segment(line, Stroke::new(2. * scale, PAPER.gamma_multiply(1. - t)));
+            p.ui.painter().line_segment(
+                line,
+                Stroke::new(3.8 * weight * scale, INK.gamma_multiply(1. - t)),
+            );
+            p.ui.painter().line_segment(
+                line,
+                Stroke::new(2. * weight * scale, PAPER.gamma_multiply(1. - t)),
+            );
         }
     }
     frag_moment(
@@ -1589,8 +1647,7 @@ pub(super) fn speed_gauge(p: &Panel<'_>, h: f32, s: &Snapshot, primary: Weapon, 
     HudLoad::panel(p.ui.ctx(), rect);
     p.ui.painter()
         .rect_filled(rect, 2., Color32::from_rgba_unmultiplied(20, 30, 35, 224));
-    let kit = s.own.kit;
-    let armed = kit.handheld();
+    let armed = s.in_hand();
     // The gauge names the speed band rivals read from your bird's eyes.
     let band = peck_session::SpeedBand::of(s.own.speed());
     let (movement, shade) = if s.own.belly_sliding() {
@@ -1621,7 +1678,7 @@ pub(super) fn speed_gauge(p: &Panel<'_>, h: f32, s: &Snapshot, primary: Weapon, 
             "CHARGE  {:.1} s",
             f32::from(peck_session::Balance::at(s.version).charge_ticks(s.own.laser_power())) / 60.
         )
-    } else if kit.foot_ticks > 0 {
+    } else if s.own.kit.foot_ticks > 0 {
         "ON FOOT".into()
     } else if s.breakaway.is_some() {
         // Breakaway below a trot: nothing fires.
@@ -1697,11 +1754,50 @@ pub(super) fn speed_gauge(p: &Panel<'_>, h: f32, s: &Snapshot, primary: Weapon, 
     }
 }
 
+/// Whether the charge is at full power: a second after the head went down.
+pub(super) fn charge_full(ctx: &egui::Context, s: &Snapshot) -> bool {
+    let id = egui::Id::new(("charging since", s.id));
+    let since = ctx.data_mut(|data| {
+        let since = data.get_temp::<(u32, u32)>(id);
+        // A gap or a rewind starts the count afresh.
+        let start = since
+            .filter(|&(_, seen)| s.tick >= seen && s.tick - seen <= 12)
+            .map_or(s.tick, |(start, _)| start);
+        data.insert_temp(id, (start, s.tick));
+        start
+    });
+    s.tick - since >= u32::from(peck_session::CHARGE_FULL_TICKS - peck_session::CHARGE_DOWN_TICKS)
+}
+
+/// The tunnel a charging rider sees: the edges of the view close in. Softer
+/// with reduced motion.
+pub(super) fn tunnel(painter: &egui::Painter, screen: Rect, calm: bool) {
+    let edge = Color32::from_rgba_unmultiplied(12, 6, 4, if calm { 110 } else { 185 });
+    let inner = screen.shrink2(screen.size() * if calm { 0.14 } else { 0.24 });
+    let corners = |r: Rect| {
+        [
+            r.left_top(),
+            r.right_top(),
+            r.right_bottom(),
+            r.left_bottom(),
+        ]
+    };
+    let mut mesh = egui::Mesh::default();
+    for (outer, inside) in corners(screen).into_iter().zip(corners(inner)) {
+        mesh.colored_vertex(outer, edge);
+        mesh.colored_vertex(inside, Color32::TRANSPARENT);
+    }
+    for i in 0..4_u32 {
+        let (a, b) = (i * 2, (i + 1) % 4 * 2);
+        mesh.add_triangle(a, b, a + 1);
+        mesh.add_triangle(b, b + 1, a + 1);
+    }
+    painter.add(egui::Shape::mesh(mesh));
+}
+
 /// The joust (v48): riding fast enough at a mounted rival close ahead with
 /// the beak still up, so the HUD reminds the rider to lower it.
 pub(super) fn lower_the_beak(s: &Snapshot) -> bool {
-    let (x, z) = (f32::from(s.own.yaw) / 10430.378).sin_cos();
-    let nose = glam::Vec3::new(x, 0., z);
     // From v58 the joust is on under kills too, where it kills at a gallop.
     let joust_rules = s.twists.joust_at(s.version) && !s.practice;
     let joust_from = if s.twists.joust_kills(s.version) {
@@ -1709,15 +1805,24 @@ pub(super) fn lower_the_beak(s: &Snapshot) -> bool {
     } else {
         peck_session::SpeedBand::TROT + 2.
     };
-    let rival_ahead = s.others.iter().any(|o| {
+    if !joust_rules || s.couched || s.own.kit.foot_ticks != 0 || s.own.speed() < joust_from {
+        return false;
+    }
+    let (x, z) = (f32::from(s.own.yaw) / 10430.378).sin_cos();
+    let nose = glam::Vec3::new(x, 0., z);
+    s.others.iter().any(|o| {
         let gap = (o.position() - s.own.pos).with_y(0.);
-        o.mounted && gap.length() < 25. && nose.dot(gap.normalize_or_zero()) > 0.85
-    });
-    joust_rules
-        && !s.couched
-        && s.own.kit.foot_ticks == 0
-        && s.own.speed() >= joust_from
-        && rival_ahead
+        o.mounted
+            && o.hp > 0
+            && !o.motion.shielded()
+            && !s.allies.contains(&o.id)
+            && gap.length() < 25.
+            && nose.dot(gap.normalize_or_zero()) > 0.85
+            && !s.arena.map.occluded(
+                s.own.eye(),
+                o.position() + glam::Vec3::Y * o.motion.eye_height(o.mounted),
+            )
+    })
 }
 
 /// Pinned head-on against a wall: under run to fire a stopped rider can't
@@ -1737,7 +1842,20 @@ pub(super) fn death_record<'k>(
     kills
         .iter()
         .rev()
-        .find(|r| r.victim == s.id && r.tick <= s.tick && r.tick + 30 >= down)
+        // An obstacle's record names no rival: the card words that itself.
+        .find(|r| r.victim == s.id && r.tick <= s.tick && r.tick + 30 >= down && !r.by_obstacle())
+}
+
+/// What the arena did to the rider of frame `s`, in the words of the
+/// obstacle that was nearest when it struck: "Flattened by a boulder".
+pub(super) fn obstacle_verdict(s: &Snapshot) -> &'static str {
+    s.arena
+        .map
+        .movers()
+        .iter()
+        .map(|m| (m.pose(s.own.hurt_tick, 0.).pos.distance(s.own.pos), m.kind))
+        .min_by(|a, b| a.0.total_cmp(&b.0))
+        .map_or("Struck by the arena", |(_, kind)| kind.verdict())
 }
 
 /// The "eliminated by" header's line: who, and the weapon in the recap
@@ -1748,6 +1866,9 @@ pub(super) fn death_cause(
     scores: &[ScoreEntry],
 ) -> String {
     let weapon = hurt::death_weapon(record, s.own.hit_by);
+    if record.is_none() && s.own.hit_by == peck_session::Weapon::Hazard {
+        return obstacle_verdict(s).to_owned();
+    }
     match s
         .own
         .attacker_rider
@@ -1835,6 +1956,27 @@ pub(super) fn keep_death(
     );
 }
 
+/// A recap's first line cut to `width` panel units by shortening the
+/// killer's name, so that a long one does not cost their speed and range.
+fn name_first(p: &Panel<'_>, how: &str, size: f32, width: f32) -> String {
+    let (name, rest) = how.split_at(how.find("  ·  ").unwrap_or(how.len()));
+    let font = fonts::proportional(size * p.scale);
+    let wide = |line: &str| {
+        p.ui.painter()
+            .layout_no_wrap(line.to_owned(), font.clone(), PAPER)
+            .size()
+            .x
+    };
+    let mut line = how.to_owned();
+    let mut kept = name.chars().count();
+    while !rest.is_empty() && kept > 3 && wide(&line) > width * p.scale {
+        kept -= 1;
+        let short: String = name.chars().take(kept).collect();
+        line = format!("{}…{rest}", short.trim_end());
+    }
+    line
+}
+
 /// The death recap card under the "eliminated by" panel, its top left at
 /// `(x, y)`: the killer, their weapon, speed and range; your speed; the
 /// damage of the last 3 s by who dealt it; and one tip. `player` is the
@@ -1862,7 +2004,15 @@ pub(super) fn death_recap(
         .rect_filled(rect, 2., Color32::from_rgba_unmultiplied(20, 30, 35, 224));
     let inner = wide - 24.;
     let mut at = y + 8.;
-    p.fit_text(x + 12., at, 15., (&recap.how, ""), ORANGE, false, inner);
+    p.fit_text(
+        x + 12.,
+        at,
+        15.,
+        (&name_first(p, &recap.how, 15., inner), ""),
+        ORANGE,
+        false,
+        inner,
+    );
     at += 20. * k;
     p.fit_text(x + 12., at, 15., (&recap.you, ""), PAPER, false, inner);
     at += 20. * k;
@@ -1934,7 +2084,15 @@ pub(super) fn after_death_card(
     let inner = w - 24.;
     let (how, tip) = (&last.recap.how, last.recap.tip);
     let ink = |c: Color32| c.gamma_multiply(opacity);
-    p.fit_text(x + 12., y + 7., 14., (how, ""), ink(ORANGE), false, inner);
+    p.fit_text(
+        x + 12.,
+        y + 7.,
+        14.,
+        (&name_first(p, how, 14., inner), ""),
+        ink(ORANGE),
+        false,
+        inner,
+    );
     let at = y + 7. + 19. * k;
     p.fit_text(x + 12., at, 13., (tip, ""), ink(MINT), false, inner);
     fonts::set(outer);
@@ -2033,6 +2191,10 @@ pub(super) fn gauge_damage(s: &Snapshot, weapon: Weapon) -> Option<String> {
             tier => tier,
         },
     };
+    // Too slow for the laser there is nothing to quote for it.
+    if weapon == Weapon::Laser && tier == LaserTier::Cold {
+        return None;
+    }
     let (damage, refire) =
         peck_session::shot_damage(s.version, &s.own, weapon, tier, speed_hits(s))?;
     match (weapon, tier) {
@@ -2088,7 +2250,8 @@ mod gauge_tests {
             };
             let per_second = f32::from(beam) * 60. / f32::from(refire);
             assert_eq!(laser.unwrap(), format!("LASER  {per_second:.0} DMG/s"));
-            let pecked = (25. * peck_session::hit_scale(speed)).round();
+            let pecked =
+                (f32::from(peck_session::PECK_DAMAGE) * peck_session::hit_scale(speed)).round();
             assert_eq!(peck.unwrap(), format!("PECK  {pecked} DMG"));
         }
     }

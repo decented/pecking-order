@@ -11,6 +11,13 @@ pub const EGG_JUMP: u8 = 8;
 pub const ANALOG_MOVEMENT: u8 = 128;
 /// Camera-relative mounted drive in Breakaway from rules 62.
 pub const ARENA_MOVEMENT: u8 = 64;
+/// Set by the authority and by prediction, never trusted from a client: the
+/// rider's head is down for a charged joust (v68).
+pub const CHARGING_MOVEMENT: u8 = 32;
+/// The top speed of a charging bird, a quarter past a gallop.
+pub const CHARGE_TOP: f32 = 30.;
+/// Extra forward pull while charging, m/s².
+pub const CHARGE_PULL: f32 = 8.;
 #[path = "arena_drive.rs"]
 mod arena_drive;
 pub const RADIUS: f32 = 0.48;
@@ -29,7 +36,7 @@ pub struct Input {
 }
 impl Input {
     pub fn equipment_slot(self) -> u8 {
-        self.slot & !(ANALOG_MOVEMENT | ARENA_MOVEMENT)
+        self.slot & !(ANALOG_MOVEMENT | ARENA_MOVEMENT | CHARGING_MOVEMENT)
     }
     pub fn analog_movement(self) -> bool {
         self.slot & ANALOG_MOVEMENT != 0
@@ -238,6 +245,15 @@ impl Rider {
     }
     pub(crate) fn grid_start(map: ArenaId, id: u64, life: u32) -> Self {
         let mut r = Self::spawn(id, life);
+        if let Some(spec) = map.spec() {
+            // A data arena says which way each start faces.
+            let turn = id.wrapping_sub(1).wrapping_add(life as u64) as usize;
+            let start = &spec.starts[turn % spec.starts.len()];
+            r.pos = start.at + Vec3::Y * 0.01;
+            r.yaw = (start.yaw * 10430.378) as i32 as i16;
+            r.vel = Vec3::new(libm::sinf(start.yaw), 0., libm::cosf(start.yaw)) * 8.;
+            return r;
+        }
         let locations = match map {
             ArenaId::RedGorge => [
                 (-11., 0., -57.),
@@ -261,8 +277,16 @@ impl Rider {
                 r.pos = map.scale_xz(r.pos);
                 return r;
             }
-            // The Gallery places its own rider and targets.
-            ArenaId::Gallery | ArenaId::GorgeRun | ArenaId::Narrows => return r,
+            // The Gallery places its own rider and targets. A data arena
+            // was placed above.
+            ArenaId::Gallery
+            | ArenaId::GorgeRun
+            | ArenaId::Narrows
+            | ArenaId::Clover
+            | ArenaId::Serpent
+            | ArenaId::Quarry
+            | ArenaId::Polder
+            | ArenaId::Cinder => return r,
             ArenaId::Thornwatch => [
                 (-12., 0., -51.),
                 (9., 0., 48.),
@@ -442,15 +466,19 @@ pub fn move_on(map: ArenaId, r: &mut Rider, i: Input, practice: bool) {
 /// (v50): about 115 degrees a second.
 pub const COUCHED_TURN: f32 = 2.;
 
+/// The same for a charging rider (v68), who can barely steer at all.
+pub const CHARGED_TURN: f32 = 0.7;
+
 /// The joust's cost (v50): with the beak down, the bird's line of travel
-/// swings no faster than [`COUCHED_TURN`]. The view turns freely.
-pub fn couched_carve(r: &mut Rider, before: Vec3) {
+/// swings no faster than [`COUCHED_TURN`], or [`CHARGED_TURN`] when
+/// `charging`. The view turns freely.
+pub fn couched_carve(r: &mut Rider, before: Vec3, charging: bool) {
     let (old, new) = (before.with_y(0.), r.vel.with_y(0.));
     if old.length_squared() < 4. || new.length_squared() < 4. {
         return;
     }
     let angle = old.angle_between(new);
-    let limit = COUCHED_TURN * DT;
+    let limit = if charging { CHARGED_TURN } else { COUCHED_TURN } * DT;
     if angle <= limit {
         return;
     }
@@ -691,7 +719,17 @@ pub(crate) fn move_drafting(
             } else {
                 wish
             };
-            arena_drive::drive(r, direction, throttle, drafting, support, practice);
+            let charging = i.slot & CHARGING_MOVEMENT != 0;
+            arena_drive::drive_on(
+                r,
+                direction,
+                throttle,
+                drafting,
+                charging,
+                support,
+                practice,
+                map.spec().is_some(),
+            );
         }
     } else if r.grounded {
         r.flapped = false;
@@ -706,19 +744,29 @@ pub(crate) fn move_drafting(
             // Keep braking and sideways grip strong. Forward thrust builds over several footfalls.
             // Side steps and reversing stay controlled. A forward run has room to open up.
             let drafting = drafting && modern && i.forward > 0;
+            let charging = i.slot & CHARGING_MOVEMENT != 0 && i.forward > 0;
+            // An arena built for speed: its bankings and descents (v68).
+            let ground = support.filter(|_| map.spec().is_some() && i.forward > 0);
+            let bank = ground.map_or(0., |n| arena_drive::banked(n, wish));
+            let fall = ground.map_or(0., |n| arena_drive::descent(n, wish));
             let drive = (if drafting {
                 SLIPSTREAM_TOP
+            } else if charging {
+                CHARGE_TOP
             } else if modern && i.forward > 0 {
                 GALLOP_SPEED
             } else {
                 8.
-            }) * throttle;
+            } + arena_drive::BANK_GAIN * bank)
+                .min(MAX_RIDE_SPEED - 2.)
+                * throttle;
             let drag = if r.slide > 0 { 0.26 } else { 6.8 };
             let current = r.vel.dot(wish);
             let along = if carry && current > drive && r.slide == 0 {
                 // The excess over the drive fades at CARRY_FADE, not at the
                 // drag: solve for the share the drag step gives back.
-                let excess = (current - drive) * (1. - CARRY_FADE * DT);
+                let fade = CARRY_FADE * (1. - fall / 2.).max(0.);
+                let excess = (current - drive) * (1. - fade * DT) + fall * DT;
                 (drive + excess - current * (1. - drag * DT)) / (drag * DT)
             } else {
                 current.clamp(0., drive)
@@ -731,12 +779,18 @@ pub(crate) fn move_drafting(
                 let grade = support.map_or(0., |n| (-wish.dot(n) / n.y.max(0.68)).clamp(0., 1.));
                 let thrust = if drafting {
                     4.5 + SLIPSTREAM_PULL
+                } else if charging {
+                    4.5 + CHARGE_PULL
                 } else if modern && i.forward > 0 {
                     4.5
                 } else {
                     10.
                 };
+                let thrust = thrust + arena_drive::BANK_PULL * bank;
                 accelerate(&mut r.vel, wish, drive, thrust + 35. * grade, 1.);
+                if current <= drive {
+                    r.vel += wish * (fall * DT);
+                }
             }
             r.vel.y = r.vel.y.min(0.);
         }
@@ -765,6 +819,17 @@ pub(crate) fn move_drafting(
         r.vel += forward * (4. * taper(speed));
         r.hp -= 20;
         r.grounded = false;
+    }
+    // Speed holds a mounted rider up on a banking (v68, arenas built for it).
+    if let Some(n) = support.filter(|_| map.spec().is_some())
+        && r.grounded
+        && r.kit.foot_ticks == 0
+        && r.speed() > 10.
+    {
+        let pace = r.speed();
+        let grip = arena_drive::banked(n, r.vel.with_y(0.) / pace) * ((pace - 10.) / 10.).min(1.);
+        let slope = libm::sqrtf((1. - n.y * n.y).max(0.));
+        r.vel += (Vec3::Y - n * n.y).normalize_or_zero() * (23. * DT * slope * grip);
     }
     r.vel.y -= 23. * DT;
     hold(r);

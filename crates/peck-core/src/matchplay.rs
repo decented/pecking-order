@@ -18,8 +18,8 @@ mod breakaway;
 pub use breakaway::{
     ARMED_VERSION, BEAM_DAMAGE, BEAM_REFIRE, BEAM_SPEED, BLINK_DAMAGE, BREAKAWAY_VERSION,
     BreakawayView, CHARGED_VERSION, CRATE_DROP_HEIGHT, CRATE_FALL_TICKS, EGG_FULL, EGG_FULL_SPEED,
-    EMP_BLAST_RADIUS, EMP_WARNING_TICKS, Gadget, LaserTier, PULSE_SPEED, charged_blast,
-    egg_charge_target, object_charge, swing,
+    EMP_BLAST_RADIUS, EMP_WARNING_TICKS, Gadget, LASSO_PLUCK_SPEED, LaserTier, PULSE_SPEED,
+    charged_blast, egg_charge_target, object_charge, swing,
 };
 #[path = "gallery.rs"]
 pub mod gallery;
@@ -35,14 +35,17 @@ pub use bunting::{
 };
 #[path = "joust.rs"]
 mod joust;
+#[path = "zap.rs"]
+mod zap;
+pub use zap::{ZAP_BITE, ZAP_EVERY, ZAP_FAR, ZAP_NEAR, zap_live, zap_reach};
 #[path = "mischief.rs"]
 mod mischief;
 pub use furthest::{
     FURLONG_CLOCK_TICKS, FURLONG_SHARE, FURTHEST_VERSION, RunView, TROT_SPEED, distance_target,
 };
 pub use joust::{
-    COUCH_TICKS, COUCHED_TURN_VERSION, JOUST_KILL_SPEED, JOUST_MARGIN, JOUST_REACH, JOUST_SPEED,
-    JOUST_VERSION,
+    CHARGE_DOWN_TICKS, CHARGE_FULL_TICKS, COUCH_TICKS, COUCHED_TURN_VERSION, JOUST_KILL_SPEED,
+    JOUST_MARGIN, JOUST_REACH, JOUST_SPEED, JOUST_VERSION,
 };
 use mischief::beside;
 pub use mischief::{
@@ -61,8 +64,16 @@ pub use cake::{
     CAKE_TARGET_TICKS, CAKE_TOUCH, CAKE_VERSION, CakeEvent, CakeEventKind, CakeView,
     cake_reset_ticks, cake_spawns, cake_target_points, cake_target_ticks,
 };
-pub use weapons::shot_damage;
-pub const VERSION: u8 = 66;
+pub use weapons::{PECK_DAMAGE, shot_damage};
+/// Current wire protocol and deterministic match rules. New recordings
+/// carry this value. Old recordings use the rules in their own header.
+pub const VERSION: u8 = 68;
+/// Rules v68, the weapons redesign: a rider knocked off their bird loses every
+/// weapon and gadget, the slingshot can always be picked and stands in for a
+/// laser too slow to fire, and a gadget already held stacks its uses.
+pub const WEAPONS_VERSION: u8 = 68;
+/// Additional Coop bank drops for standard Club and Pro bot matches.
+pub const COOP_BANK_VERSION: u8 = 67;
 /// Per-skill remount delays, Rookie reactions and the longer mixed-field target.
 pub const REACTION_VERSION: u8 = 66;
 pub const COOP_XL_VERSION: u8 = 65;
@@ -784,6 +795,13 @@ impl FragHistory {
     }
 }
 
+/// Where a rider out of sight is, for the map and nothing else.
+#[derive(Clone, Copy, Default, Serialize, Deserialize, Debug, PartialEq, Eq)]
+pub struct Spot {
+    pub id: u64,
+    /// East and south, packed as [`pack`] does.
+    pub xz: [i16; 2],
+}
 #[derive(Clone, Serialize, Deserialize, Debug)]
 pub struct Snapshot {
     pub arena: ArenaView,
@@ -817,6 +835,9 @@ pub struct Snapshot {
     /// From v60: the rider is in a rival's wake as the next tick begins, by
     /// the rules' own test over every rider, carried or not.
     pub drafting: bool,
+    /// From v68: the living riders `others` leaves out, behind a wall or
+    /// trimmed to fit, so the map can still place them.
+    pub spotted: Vec<Spot>,
     /// Teammates of this rider in Team Frag. Not sent: an in-process frame
     /// fills it from the game and a client fills it from the standings.
     #[serde(skip)]
@@ -838,6 +859,8 @@ impl Snapshot {
             && s.last_frag.tick <= s.tick
             && (s.last_frag.tick == 0) == (s.last_frag.points == 0)
             && s.others.len() <= 32
+            // Every seat of the largest room, less the riders sent in full.
+            && s.spotted.len() <= 64
             && s.own.pos.is_finite()
             && s.own.vel.is_finite()
             && s.own.beam.is_finite()
@@ -1020,6 +1043,9 @@ pub struct Game {
     // Diagnostics only: line crossings for the design probe.
     #[serde(skip)]
     crossings: Vec<bunting::Crossing>,
+    // Diagnostics only: blows from the arena's moving obstacles that hurt.
+    #[serde(skip)]
+    pub mover_hits: u32,
     // Riders seated since the last tick, who are owed the current feed window.
     #[serde(skip)]
     joined: Vec<u64>,
@@ -1072,6 +1098,7 @@ impl Game {
     ) -> Result<Self, AuthorityError> {
         if !(8..=VERSION).contains(&schema)
             || (rules.map == ArenaId::CoopXl && schema < COOP_XL_VERSION)
+            || (rules.map.spec().is_some() && schema < WEAPONS_VERSION)
         {
             return Err(AuthorityError::new(
                 ErrorCode::InvalidConfig,
@@ -1131,6 +1158,7 @@ impl Game {
             lines: (schema >= BUNTING_VERSION).then(Vec::new),
             trapping: false,
             crossings: Vec::new(),
+            mover_hits: 0,
             joined: Vec::new(),
             breakaway: (schema >= BREAKAWAY_VERSION).then(Default::default),
             gallery: (schema >= GALLERY_VERSION).then(|| {
@@ -1395,7 +1423,10 @@ impl Game {
                     }
                 }
             }
-            seat.r.face_around(self.rules.map);
+            // A data arena's starts already face along their loop.
+            if self.rules.map.spec().is_none() {
+                seat.r.face_around(self.rules.map);
+            }
             if self.straight_starts() {
                 seat.r.straighten(self.rules.map);
             }
@@ -1633,7 +1664,8 @@ impl Game {
             .get(&id)
             .and_then(|s| (s.seen != 0).then_some(s.seen))
     }
-    fn snapshot_with_arena(&self, id: u64, s: &Seat, arena: ArenaView) -> Snapshot {
+    fn snapshot_with_arena(&self, id: u64, s: &Seat, mut arena: ArenaView) -> Snapshot {
+        self.confirm_stationary_emp(id, s, &mut arena);
         Snapshot {
             arena,
             version: self.schema,
@@ -1650,6 +1682,7 @@ impl Game {
                 && s.r.shot == s.r.confirmed_hit
                 && s.last_peck_hit == Some(s.r.shot),
             others: Vec::new(),
+            spotted: Vec::new(),
             trial: s.trial,
             outcome: self.outcome,
             practice: self.rules.practice,
@@ -1771,6 +1804,39 @@ impl Game {
             bytes -= removed;
         }
         debug_assert_eq!(bytes, bincode::serialized_size(&snapshot).unwrap());
+        // The map places everyone still riding, in what room is left.
+        let spot_bytes = bincode::serialized_size(&Spot::default()).unwrap();
+        for (&key, seat) in &self.seats {
+            if key == id || seat.r.dead > 0 || snapshot.others.iter().any(|o| o.id == key) {
+                continue;
+            }
+            // A rider's place matters more than far scenery in flight.
+            // Crates and warnings keep their places.
+            while bytes + spot_bytes > MAX_BYTES
+                && let Some(spare) = snapshot.arena.objects.iter().rposition(|o| {
+                    !matches!(
+                        o.kind,
+                        ObjectKind::Crate
+                            | ObjectKind::EmpWarning
+                            | ObjectKind::EmpBlast
+                            | ObjectKind::HotEgg
+                    )
+                })
+                && spare >= reserved
+            {
+                let dropped = snapshot.arena.objects.remove(spare);
+                bytes -= bincode::serialized_size(&dropped).unwrap();
+            }
+            if bytes + spot_bytes > MAX_BYTES {
+                break;
+            }
+            let [x, _, z] = pack(seat.r.pos);
+            snapshot.spotted.push(Spot {
+                id: key,
+                xz: [x, z],
+            });
+            bytes += spot_bytes;
+        }
         // Fill spare bytes with nearby flying grain after riders, eggs and pickups have their places.
         if self
             .field
@@ -1976,6 +2042,9 @@ impl Game {
         // From v60 Basic training's Rookie keeps its own easing off: the
         // Breakaway bot steering below otherwise holds every bot at a run.
         let trainer_eases = self.trainer() && self.schema >= ARENA_VERSION;
+        let trainer = self.trainer();
+        // Riders who threw a gadget away this tick: that press is not a peck.
+        let mut dropped = std::collections::BTreeSet::new();
         for (id, (mut input, mind)) in brains {
             let map = self.rules.map;
             let s = self.seats.get_mut(&id).unwrap();
@@ -1989,12 +2058,15 @@ impl Game {
                     input.forward = 0;
                 }
             }
+            // A bot presses Peck itself, so it needs no right click mapped to
+            // it, and it keeps its gadget.
             s.last = input;
             s.mind = mind;
             s.seen = tick;
         }
         let mut arrivals = self.respawn_sites();
         let mut triggers = Vec::new();
+        let mut bumps = Vec::new();
         let carrier = self.cake_carrier();
         // The slipstream (v58): every rider's wake as this tick begins, read
         // as a snapshot carries it so a client predicts the same wake.
@@ -2030,6 +2102,10 @@ impl Game {
                         ..Appearance::unpack(input.livery)
                     }
                     .pack();
+                }
+                // Right click and the Peck key, as v68 reads them.
+                if self.schema >= WEAPONS_VERSION && joust::claws(s, &mut input) {
+                    dropped.insert(id);
                 }
                 s.last = input;
             }
@@ -2112,6 +2188,10 @@ impl Game {
                     ..Trial::default()
                 };
             }
+            i.slot &= !crate::CHARGING_MOVEMENT;
+            if self.schema >= WEAPONS_VERSION && s.joust.is_some_and(|j| j.down) {
+                i.slot |= crate::CHARGING_MOVEMENT;
+            }
             let previous = s.r;
             // A Use press sampled on foot belongs to remounting, even when
             // the saddle is regained before gadgets are processed this tick.
@@ -2149,7 +2229,17 @@ impl Game {
                 )
             };
             if self.schema >= COUCHED_TURN_VERSION && s.joust.is_some_and(|j| j.down) {
-                couched_carve(&mut s.r, previous.vel);
+                couched_carve(
+                    &mut s.r,
+                    previous.vel,
+                    i.slot & crate::CHARGING_MOVEMENT != 0,
+                );
+            }
+            // The arena's moving obstacles, where they are this tick (v68).
+            if self.schema >= WEAPONS_VERSION
+                && let Some(bump) = crate::movers::collide(self.rules.map, tick, &mut s.r)
+            {
+                bumps.push((id, bump));
             }
             if previous.livery != s.r.livery
                 && crate::Appearance::unpack(previous.livery).rider
@@ -2208,6 +2298,9 @@ impl Game {
         for id in gallery_resets {
             self.reset_gallery(id);
         }
+        for (id, bump) in bumps {
+            self.struck_by_mover(id, bump);
+        }
         let bodies: Vec<_> = self
             .seats
             .iter()
@@ -2226,7 +2319,16 @@ impl Game {
                 jumps.push(id);
             }
             let (input, edge) = self.restrain_carrier(id, input, edge);
-            let input = self.beak_input(id, input);
+            let mut input = self.beak_input(id, input);
+            // From v68 a peck is a fresh press with no gadget in hand: held
+            // on, it winds up the joust.
+            if self.schema >= WEAPONS_VERSION
+                && (edge & crate::MELEE == 0
+                    || dropped.contains(&id)
+                    || (!self.seats[&id].bot && self.gadget(id) != crate::Gadget::None))
+            {
+                input.buttons &= !crate::MELEE;
+            }
             let seat = self.seats.get_mut(&id).unwrap();
             let view = input
                 .view
@@ -2275,6 +2377,16 @@ impl Game {
             };
             if let Some(shot) = (!unarmed)
                 .then(|| {
+                    // Basic training's Rookie has Laser Eyes only: no sling
+                    // stands in for them below a trot.
+                    let mut input = input;
+                    if trainer
+                        && bot
+                        && tier == LaserTier::Cold
+                        && seat.r.kit.handheld() == Weapon::Laser
+                    {
+                        input.buttons &= !FIRE;
+                    }
                     weapons::trigger(
                         id,
                         &mut seat.r,
@@ -2394,11 +2506,28 @@ impl Snapshot {
         (self.version >= SADDLE_RESPAWN_VERSION && !self.practice && left > 0)
             .then(|| left as f32 / SPAWN_SHIELD_TICKS as f32)
     }
+    /// What this rider would fire now, as the server's trigger decides it.
+    pub fn in_hand(&self) -> Weapon {
+        let cold = self.version >= WEAPONS_VERSION
+            && self.own.kit.foot_ticks == 0
+            && self
+                .breakaway
+                .is_some_and(|b| !b.beam && self.own.speed() < breakaway::PULSE_SPEED);
+        self.own.kit.in_hand(cold)
+    }
+
+    /// The head is down for a charged joust: the view holds still (v68).
+    pub fn charging(&self) -> bool {
+        self.version >= WEAPONS_VERSION && self.couched && self.own.kit.foot_ticks == 0
+    }
+
     fn assisted_peck(&self, aim: Vec3) -> Option<Vec3> {
-        if self.version < 18
+        // From v68 the trigger no longer turns into a peck.
+        if self.version >= WEAPONS_VERSION
+            || self.version < 18
             || self.own.hp <= 0
             || self.own.kit.foot_ticks != 0
-            || self.own.kit.handheld() != Weapon::Laser
+            || self.in_hand() != Weapon::Laser
         {
             return None;
         }
@@ -2440,9 +2569,9 @@ impl Snapshot {
     pub fn primary_sight(&self, aim: Vec3) -> PrimarySight {
         let (weapon, line) = self
             .assisted_peck(aim)
-            .map_or((self.own.kit.handheld(), aim), |line| (Weapon::Peck, line));
+            .map_or((self.in_hand(), aim), |line| (Weapon::Peck, line));
         let hit = weapons::fire_line(
-            self.arena.map,
+            (self.arena.map, self.tick),
             &self.arena.sign_damage,
             self.own.eye(),
             line,
@@ -2601,7 +2730,10 @@ impl Authority for Game {
                             && i.seq <= s.last.seq.saturating_add(180)
                             && i.slot & !slot_mask == 0
                             && i.equipment_slot()
-                                <= if self.schema >= INVENTORY_VERSION {
+                                <= if self.schema >= WEAPONS_VERSION {
+                                    // The slingshot's own slot.
+                                    Loadout::SLING_SLOT + 1
+                                } else if self.schema >= INVENTORY_VERSION {
                                     4
                                 } else {
                                     3
@@ -2654,6 +2786,9 @@ impl Authority for Game {
 #[path = "arena_control_tests.rs"]
 mod arena_control_tests;
 #[cfg(test)]
+#[path = "arena_golden_tests.rs"]
+mod arena_golden_tests;
+#[cfg(test)]
 #[path = "breakaway_tests.rs"]
 mod breakaway_tests;
 #[cfg(test)]
@@ -2680,6 +2815,9 @@ mod joust_tests;
 #[cfg(test)]
 #[path = "mischief_tests.rs"]
 mod mischief_tests;
+#[cfg(test)]
+#[path = "mover_tests.rs"]
+mod mover_tests;
 #[cfg(test)]
 #[path = "nobody_dies_tests.rs"]
 mod nobody_dies_tests;

@@ -38,7 +38,8 @@ pub(super) fn line(kills: &[KillRecord], id: u64) -> Line {
     let mut out = Line::default();
     let mut streak = 0u16;
     let mut by: Vec<(u64, u8, u16)> = Vec::new();
-    for r in kills {
+    // What an obstacle did is nobody's unseat.
+    for r in kills.iter().filter(|r| !r.by_obstacle()) {
         if r.killer == id {
             if is_frag(r) {
                 out.frags += 1;
@@ -136,7 +137,7 @@ mod tests {
             at(0, 100, 1, true),
             at(1, 124, 1, false), // 24 ticks
             at(2, 200, 2, true),
-            at(3, 500, 2, true), // got back up, thrown again
+            at(3, 500, 2, true),  // got back up, thrown again
             at(4, 560, 2, false), // 60 ticks
             at(5, 600, 3, false), // a kill with no throw
             at(6, 700, 4, true),  // still running at the end

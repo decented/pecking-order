@@ -19,6 +19,17 @@ pub enum ArenaId {
     /// need a held beam and a dust storm on the rider's heels (v56).
     Narrows,
     CoopXl,
+    /// Clover Downs: four banked loops round a hub (v68). The first arena
+    /// built wholly from data: see [`crate::arenas`].
+    Clover,
+    /// Mirage Serpent: a wide ribbon across a salt flat (v68).
+    Serpent,
+    /// Quarry Run: three terraces, with boulders, logs and a gate that move (v68).
+    Quarry,
+    /// Polder Mill: a dike circuit round a windmill whose sails sweep (v68).
+    Polder,
+    /// Cinder Cone: a banked road down the inside of a volcano (v68).
+    Cinder,
 }
 impl std::str::FromStr for ArenaId {
     type Err = &'static str;
@@ -32,17 +43,71 @@ impl std::str::FromStr for ArenaId {
             "gallery" => Ok(Self::Gallery),
             "gorge-run" => Ok(Self::GorgeRun),
             "narrows" => Ok(Self::Narrows),
-            _ => Err("Choose coop, coop-xl, red-gorge, or thornwatch."),
+            "clover" => Ok(Self::Clover),
+            "serpent" => Ok(Self::Serpent),
+            "quarry" => Ok(Self::Quarry),
+            "polder" => Ok(Self::Polder),
+            _ => Err(
+                "Choose coop, coop-xl, red-gorge, thornwatch, clover, serpent, quarry or polder.",
+            ),
         }
     }
 }
 impl ArenaId {
-    pub const ALL: [Self; 4] = [Self::Coop, Self::RedGorge, Self::Thornwatch, Self::CoopXl];
+    /// The arenas offered in menus, rooms and rotation. Cinder Cone waits
+    /// until it rides as fast as the others.
+    pub const ALL: [Self; 8] = [
+        Self::Coop,
+        Self::RedGorge,
+        Self::Thornwatch,
+        Self::CoopXl,
+        Self::Clover,
+        Self::Serpent,
+        Self::Quarry,
+        Self::Polder,
+    ];
+    /// One more than the last discriminant, for tables indexed by arena.
+    pub const COUNT: usize = Self::Cinder as usize + 1;
     pub const fn half_width(self) -> f32 {
+        match self {
+            Self::Clover => return crate::arenas::CLOVER_HALF.0,
+            Self::Serpent => return crate::arenas::SERPENT_HALF.0,
+            Self::Quarry => return crate::arenas::QUARRY_HALF.0,
+            Self::Polder => return crate::arenas::POLDER_HALF.0,
+            Self::Cinder => return crate::arenas::CINDER_HALF.0,
+            _ => {}
+        }
         self.scale_xz(Vec3::new(arena::HALF_WIDTH, 0., 0.)).x
     }
     pub const fn half_length(self) -> f32 {
+        match self {
+            Self::Clover => return crate::arenas::CLOVER_HALF.1,
+            Self::Serpent => return crate::arenas::SERPENT_HALF.1,
+            Self::Quarry => return crate::arenas::QUARRY_HALF.1,
+            Self::Polder => return crate::arenas::POLDER_HALF.1,
+            Self::Cinder => return crate::arenas::CINDER_HALF.1,
+            _ => {}
+        }
         self.scale_xz(Vec3::new(0., 0., arena::HALF_LENGTH)).z
+    }
+    /// The spec of an arena that has one; the arenas before v68 do not.
+    pub(crate) fn data(self) -> &'static crate::arenas::ArenaSpec {
+        self.spec().expect("an arena built from data")
+    }
+    /// The command-line name.
+    pub fn slug(self) -> &'static str {
+        match self {
+            Self::CoopXl => "coop-xl",
+            Self::Coop => "coop",
+            Self::RedGorge => "red-gorge",
+            Self::Thornwatch => "thornwatch",
+            Self::Gallery => "gallery",
+            Self::GorgeRun => "gorge-run",
+            Self::Narrows => "narrows",
+            Self::Clover | Self::Serpent | Self::Quarry | Self::Polder | Self::Cinder => {
+                self.data().slug
+            }
+        }
     }
     pub const fn scale_xz(self, pos: Vec3) -> Vec3 {
         if matches!(self, Self::CoopXl) {
@@ -65,6 +130,9 @@ impl ArenaId {
             Self::Gallery => "Gallop Gallery",
             Self::GorgeRun => "Gorge Run",
             Self::Narrows => "The Narrows",
+            Self::Clover | Self::Serpent | Self::Quarry | Self::Polder | Self::Cinder => {
+                self.data().title
+            }
         }
     }
     pub fn description(self) -> &'static str {
@@ -88,6 +156,9 @@ impl ArenaId {
             Self::Narrows => {
                 "Feds fire back, fuses want a held beam, and a dust storm rides your heels."
             }
+            Self::Clover | Self::Serpent | Self::Quarry | Self::Polder | Self::Cinder => {
+                self.data().description
+            }
         }
     }
     pub fn hulls(self) -> &'static [arena::Hull] {
@@ -99,6 +170,11 @@ impl ArenaId {
             Self::Gallery => arena::GALLERY,
             Self::GorgeRun => arena::GORGE_RUN,
             Self::Narrows => arena::NARROWS_RUN,
+            Self::Clover => arena::CLOVER,
+            Self::Serpent => arena::SERPENT,
+            Self::Quarry => arena::QUARRY,
+            Self::Polder => arena::POLDER,
+            Self::Cinder => arena::CINDER,
         }
     }
     pub fn pads(self) -> &'static [(Item, Vec3); 9] {
@@ -141,6 +217,9 @@ impl ArenaId {
             Self::Gallery => &crate::gallery::PADS,
             Self::GorgeRun => &crate::gallery::GORGE_PADS,
             Self::Narrows => &crate::gallery::NARROWS_PADS,
+            Self::Clover | Self::Serpent | Self::Quarry | Self::Polder | Self::Cinder => {
+                &self.data().pads
+            }
         }
     }
     pub fn signs(self) -> &'static [Vec3; 6] {
@@ -177,10 +256,13 @@ impl ArenaId {
             Self::Gallery => &crate::gallery::SIGNS,
             Self::GorgeRun => &crate::gallery::GORGE_SIGNS,
             Self::Narrows => &crate::gallery::NARROWS_SIGNS,
+            Self::Clover | Self::Serpent | Self::Quarry | Self::Polder | Self::Cinder => {
+                &self.data().signs
+            }
         }
     }
 }
-const fn layout(points: [[f32; 3]; 9]) -> [(Item, Vec3); 9] {
+pub(crate) const fn layout(points: [[f32; 3]; 9]) -> [(Item, Vec3); 9] {
     let mut pads = PADS;
     let mut i = 0;
     while i < 9 {

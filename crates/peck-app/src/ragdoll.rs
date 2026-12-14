@@ -70,21 +70,23 @@ pub struct Blow {
     pub weapon: Option<Weapon>,
     /// Horizontal unit vector, graphics space, the way the body is pushed.
     pub dir: Vec3,
+    /// A charged joust: straight up, not away.
+    pub skyward: bool,
 }
 
 /// Horizontal speed, vertical speed and tumble rate for a weapon.
 pub fn launch(weapon: Option<Weapon>) -> (f32, f32, f32) {
     match weapon {
-        Some(Weapon::Egg) => (8.5, 6.6, 7.0),
-        Some(Weapon::Zap) => (9.0, 5.6, 8.0),
-        Some(Weapon::Laser) => (4.6, 3.7, 5.0),
-        Some(Weapon::Peck) => (5.0, 3.0, 4.0),
-        Some(Weapon::Seed) => (4.2, 3.4, 5.0),
-        Some(Weapon::Sling) => (2.0, 2.0, 2.5),
-        Some(Weapon::Lasso | Weapon::Hook) => (6.0, 4.0, 6.0),
-        Some(Weapon::HotEgg) => (7.5, 6.5, 7.0),
-        Some(Weapon::Rod) => (9.5, 7.0, 8.0),
-        None => (4.0, 3.4, 4.0),
+        Some(Weapon::Egg) => (11.5, 9.5, 8.5),
+        Some(Weapon::Zap) => (12.0, 8.5, 9.5),
+        Some(Weapon::Laser) => (6.5, 6.0, 6.0),
+        Some(Weapon::Peck) => (7.0, 5.0, 5.0),
+        Some(Weapon::Seed) => (6.0, 5.5, 6.0),
+        Some(Weapon::Sling) => (3.0, 3.5, 3.0),
+        Some(Weapon::Lasso | Weapon::Hook) => (8.0, 6.0, 7.0),
+        Some(Weapon::HotEgg) => (10.0, 9.5, 8.5),
+        Some(Weapon::Rod | Weapon::Hazard) => (12.5, 10.0, 9.5),
+        None => (5.5, 5.5, 5.0),
     }
 }
 
@@ -271,9 +273,14 @@ pub fn simulate(
     for (p, r) in pos.iter_mut().zip(RADIUS) {
         lift_out(map, p, r);
     }
-    let (push, up, spin) = launch(blow.weapon);
+    let (push, up, spin) = if blow.skyward {
+        (0.6, 12., 3.)
+    } else {
+        launch(blow.weapon)
+    };
     let power = push / 4.;
     let dir = blow.dir.with_y(0.).try_normalize().unwrap_or(Vec3::Z);
+    let carry = if blow.skyward { Vec3::ZERO } else { carry };
     let base = carry * 0.5 + dir * push + Vec3::Y * up;
     let pivot = pos[PELVIS] + Vec3::Y * 0.25;
     // Mostly an over-the-head tumble away from the shot, sometimes the other way.
@@ -359,7 +366,9 @@ pub fn simulate(
         }
         let moved = (0..N).map(|i| pos[i].distance(start[i])).fold(0., f32::max);
         still = if moved < 0.004 { still + 1 } else { 0 };
-        if (still >= 6 && tick > 12) || tick >= SLEEP_TICK {
+        // The top of a flight straight up is not rest, and it lands late.
+        let settled = still >= 6 && tick > if blow.skyward { 70 } else { 12 };
+        if settled || tick >= if blow.skyward { FRAMES - 1 } else { SLEEP_TICK } {
             rest_tick = tick;
             prev = pos;
         }
@@ -606,10 +615,32 @@ mod tests {
             Blow {
                 weapon: Some(weapon),
                 dir: Vec3::new(angle.sin(), 0., angle.cos()),
+                skyward: false,
             },
             seed,
         )
     }
+    #[test]
+    fn a_charged_joust_throws_the_rider_straight_up_and_back_down() {
+        let blow = Blow {
+            weapon: Some(Weapon::Peck),
+            dir: Vec3::X,
+            skyward: true,
+        };
+        let feet = Vec3::new(0., 0., -18.);
+        let t = simulate(ArenaId::Coop, feet, 0., Vec3::Z * 20., blow, 3);
+        let high = (0..FRAMES)
+            .map(|age| t.at(age)[PELVIS].y)
+            .fold(0_f32, f32::max);
+        let last = t.at(FRAMES - 1)[PELVIS];
+        assert!(high > 3.8, "{high}");
+        let before = t.at(FRAMES - 8)[PELVIS];
+        assert!(
+            last.y < 1.3 && (last - feet).with_y(0.).length() < 3.,
+            "{before} {last} {high}"
+        );
+    }
+
     fn travel(t: &Trajectory) -> f32 {
         t.at(0)[PELVIS]
             .with_y(0.)
@@ -700,6 +731,11 @@ mod tests {
                         ArenaId::Coop | ArenaId::CoopXl => map.scale_xz(Vec3::new(0., 0.001, -39.)),
                         ArenaId::RedGorge => Vec3::new(27.71, 0.782, -39.568),
                         ArenaId::Thornwatch => Vec3::new(-25.481, 0.001, -28.519),
+                        ArenaId::Clover => Vec3::new(72., 0.001, 22.),
+                        ArenaId::Serpent => Vec3::new(20., 0.001, 90.),
+                        ArenaId::Quarry => Vec3::new(0., 0.001, 50.),
+                        ArenaId::Polder => Vec3::new(60., 0.001, 30.),
+                        ArenaId::Cinder => Vec3::new(24., 0.001, -6.),
                         ArenaId::Gallery | ArenaId::GorgeRun | ArenaId::Narrows => unreachable!(),
                     };
                     let t = simulate(
@@ -708,6 +744,7 @@ mod tests {
                         s as f32,
                         Vec3::ZERO,
                         Blow {
+                            skyward: false,
                             weapon: Some(w),
                             dir: Vec3::new(1., 0., 0.3 * s as f32).normalize(),
                         },

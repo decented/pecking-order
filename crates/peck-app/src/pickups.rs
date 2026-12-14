@@ -127,10 +127,13 @@ pub fn nearby_prompt(frame: &Snapshot, use_key: Option<&str>) -> Option<NearbyPi
         });
 
     let (_, weapon, source, action, at) = best?;
+    // From v68 a crate keeps quiet about what is inside until it is taken.
+    let mystery = source == Source::Crate && frame.version >= peck_session::WEAPONS_VERSION;
     let name = weapon.map_or("Seed pouch", Weapon::name);
-    let actionable = action.actionable();
+    let actionable = action.actionable() || (mystery && !matches!(action, Action::Swap(_)));
     let pending_reclaim = matches!(action, Action::ReclaimDelay(_));
     let instruction = match action {
+        Action::Equip | Action::Refill | Action::AmmoFull if mystery => "Move over to open".into(),
         Action::Equip => "Move over to equip".into(),
         Action::Refill => "Move over to refill".into(),
         Action::Swap(old) => use_key.map_or_else(
@@ -150,6 +153,7 @@ pub fn nearby_prompt(frame: &Snapshot, use_key: Option<&str>) -> Option<NearbyPi
         name: match source {
             Source::Pad => name.into(),
             Source::Drop => format!("Dropped {name}"),
+            Source::Crate if mystery => "Mystery crate".into(),
             Source::Crate => format!("{name} crate"),
         },
         instruction,

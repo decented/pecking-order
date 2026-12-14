@@ -89,8 +89,17 @@ fn arena_prediction_matches_authority_from_first_step_across_all_maps() {
                 assert_eq!(truth.ack, seq);
                 assert_eq!(truth.livery, r.livery);
                 assert!(truth.vel.is_finite() && r.vel.is_finite());
-                worst =
-                    worst.max(r.pos.distance(truth.pos) + r.vel.distance(truth.vel) / HZ as f32);
+                // A blow from a moving obstacle is the authority's to give, and
+                // a rider it threw walks beside a loose bird this test does not
+                // show the predictor.
+                let struck = truth.hit_by == Weapon::Hazard
+                    && (truth.hurt_tick == g.tick_no
+                        || truth.kit.foot_ticks > 0
+                        || snap.own.kit.foot_ticks > 0);
+                if !struck {
+                    worst = worst
+                        .max(r.pos.distance(truth.pos) + r.vel.distance(truth.vel) / HZ as f32);
+                }
                 slow = if truth.speed() < 2. { slow + 1 } else { 0 };
                 longest_stall = longest_stall.max(slow);
                 if truth.speed() >= 10. {

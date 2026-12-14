@@ -15,15 +15,105 @@ pub const DEFAULT_WINDOW_SIZE: LogicalSize<f64> = LogicalSize::new(1200., 720.);
 /// block boundary doubled the reservation; on an iGPU that memory is taken from system RAM.
 pub const MEMORY: wgpu::MemoryHints = wgpu::MemoryHints::MemoryUsage;
 #[derive(Default)]
-struct Views {
+pub(super) struct Views {
     drawn: bool,
-    emissive: bool,
+    pub(super) emissive: bool,
 }
 
 impl Views {
     fn record(&mut self, emissive: bool) {
         self.drawn = true;
         self.emissive |= emissive;
+    }
+
+    /// Both live split screen and the offscreen benchmark use the same clears,
+    /// depth buffer, scissors and per-frame glow decision.
+    pub(super) fn draw(
+        &mut self,
+        scene: &Scene,
+        enc: &mut wgpu::CommandEncoder,
+        world: &wgpu::TextureView,
+        depth: &wgpu::TextureView,
+        [x, y, w, h]: [u32; 4],
+        timestamp_writes: Option<wgpu::RenderPassTimestampWrites<'_>>,
+    ) -> (u32, u64) {
+        let mut pass = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: Some("arena view"),
+            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                view: world,
+                depth_slice: None,
+                resolve_target: None,
+                ops: wgpu::Operations {
+                    load: if !self.drawn {
+                        wgpu::LoadOp::Clear(wgpu::Color {
+                            r: 0.67,
+                            g: 0.79,
+                            b: 0.79,
+                            a: 1.,
+                        })
+                    } else {
+                        wgpu::LoadOp::Load
+                    },
+                    store: wgpu::StoreOp::Store,
+                },
+            })],
+            depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                view: depth,
+                depth_ops: Some(wgpu::Operations {
+                    load: wgpu::LoadOp::Clear(crate::scene::DEPTH_CLEAR),
+                    store: wgpu::StoreOp::Discard,
+                }),
+                stencil_ops: None,
+            }),
+            timestamp_writes,
+            ..Default::default()
+        });
+        pass.set_viewport(x as f32, y as f32, w as f32, h as f32, 0., 1.);
+        pass.set_scissor_rect(x, y, w, h);
+        let counts = scene.draw(&mut pass);
+        self.record(scene.emissive());
+        counts
+    }
+}
+
+/// Round the shared edges once. On odd render sizes the right or lower
+/// half has one pixel less and its projection must use that smaller size.
+pub(super) fn view_pixels((width, height): (u32, u32), [x, y, w, h]: [f32; 4]) -> Option<[u32; 4]> {
+    let edge = |part: f32, span: u32| ((part * span as f32).round() as u32).min(span);
+    let (left, top) = (edge(x, width), edge(y, height));
+    let (right, bottom) = (edge(x + w, width), edge(y + h, height));
+    if left >= right || top >= bottom {
+        return None;
+    }
+    Some([left, top, right - left, bottom - top])
+}
+
+#[test]
+fn split_cameras_share_odd_edges_and_skip_empty_views() {
+    for size in [(1, 1), (1, 5), (13, 1), (13, 9), (853, 479), (1280, 720)] {
+        for players in 1..=4 {
+            let mut covered = vec![false; (size.0 * size.1) as usize];
+            for part in crate::ui::split_parts(players) {
+                let Some([x, y, w, h]) = view_pixels(size, part) else {
+                    continue;
+                };
+                assert!(w > 0 && h > 0 && x + w <= size.0 && y + h <= size.1);
+                for row in y..y + h {
+                    for col in x..x + w {
+                        assert!(!std::mem::replace(
+                            &mut covered[(row * size.0 + col) as usize],
+                            true
+                        ));
+                    }
+                }
+            }
+            let vacant = if players == 3 {
+                (size.0 / 2) * (size.1 / 2)
+            } else {
+                0
+            };
+            assert_eq!(covered.iter().filter(|p| !**p).count(), vacant as usize);
+        }
     }
 }
 
@@ -82,7 +172,7 @@ pub struct Display {
     pub ctx: egui::Context,
     pub crest: egui::TextureHandle,
     pub portraits: egui::TextureHandle,
-    pub plans: [egui::TextureHandle; 3],
+    pub plans: [egui::TextureHandle; crate::ui::PLANS],
     pub menu_art: egui::TextureHandle,
     pub recommended_graphics: crate::ui::GraphicsPreset,
     /// The refresh rate of the monitor the window is on, when known.
@@ -345,7 +435,7 @@ impl Display {
             egui::TextureOptions::LINEAR,
         );
         let mut plans = Vec::new();
-        for (name, bytes) in [
+        let baked: [(&str, &[u8]); crate::ui::PLANS] = [
             (
                 "Coop",
                 include_bytes!(concat!(env!("OUT_DIR"), "/course-plan.png")).as_slice(),
@@ -358,7 +448,28 @@ impl Display {
                 "Thornwatch",
                 include_bytes!(concat!(env!("OUT_DIR"), "/thornwatch-plan.png")).as_slice(),
             ),
-        ] {
+            (
+                "Clover",
+                include_bytes!(concat!(env!("OUT_DIR"), "/clover-plan.png")).as_slice(),
+            ),
+            (
+                "Serpent",
+                include_bytes!(concat!(env!("OUT_DIR"), "/serpent-plan.png")).as_slice(),
+            ),
+            (
+                "Quarry",
+                include_bytes!(concat!(env!("OUT_DIR"), "/quarry-plan.png")).as_slice(),
+            ),
+            (
+                "Polder",
+                include_bytes!(concat!(env!("OUT_DIR"), "/polder-plan.png")).as_slice(),
+            ),
+            (
+                "Cinder",
+                include_bytes!(concat!(env!("OUT_DIR"), "/cinder-plan.png")).as_slice(),
+            ),
+        ];
+        for (name, bytes) in baked {
             let im = image::load_from_memory(bytes)?.to_rgba8();
             plans.push(ctx.load_texture(
                 name,
@@ -400,7 +511,7 @@ impl Display {
             crest,
             menu_art,
             portraits,
-            plans: plans.try_into().ok().expect("three courses"),
+            plans: plans.try_into().ok().expect("a handle for each plan"),
             recommended_graphics,
             refresh_millihertz,
             viewport: [0., 0., 1., 1.],
@@ -553,11 +664,8 @@ impl Display {
         settings: &crate::ui::Settings,
         camera: crate::scene::Camera,
     ) {
-        let [_, _, w, h] = self.viewport;
-        let size = (
-            ((self.render_size.0 as f32 * w).round() as u32).max(1),
-            ((self.render_size.1 as f32 * h).round() as u32).max(1),
-        );
+        let size =
+            view_pixels(self.render_size, self.viewport).map_or((1, 1), |[_, _, w, h]| (w, h));
         if let Some(scene) = &mut self.scene {
             scene.prepare(&self.q, f, size, clock, camera, settings);
         }
@@ -570,54 +678,13 @@ impl Display {
         let (Some(scene), Some(world)) = (self.scene.as_ref(), self.post.target()) else {
             return;
         };
-        let [x, y, w, h] = self.viewport;
-        let (width, height) = (self.render_size.0 as f32, self.render_size.1 as f32);
+        let Some(pixels) = view_pixels(self.render_size, self.viewport) else {
+            return;
+        };
         let mut enc = self.d.create_command_encoder(&Default::default());
-        {
-            let mut pass = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
-                label: Some("arena view"),
-                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    view: world,
-                    depth_slice: None,
-                    resolve_target: None,
-                    ops: wgpu::Operations {
-                        load: if !self.views.drawn {
-                            wgpu::LoadOp::Clear(wgpu::Color {
-                                r: 0.67,
-                                g: 0.79,
-                                b: 0.79,
-                                a: 1.,
-                            })
-                        } else {
-                            wgpu::LoadOp::Load
-                        },
-                        store: wgpu::StoreOp::Store,
-                    },
-                })],
-                depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
-                    view: &self.depth,
-                    depth_ops: Some(wgpu::Operations {
-                        load: wgpu::LoadOp::Clear(crate::scene::DEPTH_CLEAR),
-                        store: wgpu::StoreOp::Discard,
-                    }),
-                    stencil_ops: None,
-                }),
-                ..Default::default()
-            });
-            let (px, py) = ((x * width).round(), (y * height).round());
-            let (pw, ph) = (
-                (w * width).round().min(width - px).max(1.),
-                (h * height).round().min(height - py).max(1.),
-            );
-            if px >= width || py >= height {
-                return;
-            }
-            pass.set_viewport(px, py, pw, ph, 0., 1.);
-            pass.set_scissor_rect(px as u32, py as u32, pw as u32, ph as u32);
-            scene.draw(&mut pass);
-        }
+        self.views
+            .draw(scene, &mut enc, world, &self.depth, pixels, None);
         self.q.submit([enc.finish()]);
-        self.views.record(scene.emissive());
     }
     pub fn draw(&mut self, output: egui::FullOutput, draw_world: bool) {
         let views = std::mem::take(&mut self.views);

@@ -21,7 +21,9 @@ struct Ride {
 fn steer(game: &mut Game, spot: u64, seconds: u32, seed: u64, from: u32) -> Ride {
     let mut rng = seed.wrapping_mul(6364136223846793005).wrapping_add(spot);
     let mut next = || {
-        rng = rng.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        rng = rng
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
         (rng >> 33) as u32
     };
     let mut yaw = f32::from(game.rider(spot).unwrap().yaw) / 10430.378;
@@ -141,7 +143,8 @@ fn starts(map: ArenaId, schema: u8) -> (Ride, u32, f32) {
 }
 
 fn decks(schema: u8) -> Ride {
-    sum((0..coop_return::DECKS.len()).flat_map(|d| [3, 11].map(|seed| from_deck(schema, d, seed)))).0
+    sum((0..coop_return::DECKS.len()).flat_map(|d| [3, 11].map(|seed| from_deck(schema, d, seed))))
+        .0
 }
 
 fn pct(a: u32, b: u32) -> f32 {
@@ -177,10 +180,23 @@ fn holding_forward_stays_in_the_coop_and_above_a_trot_from_v60() {
     let lane = pct(r.lane, r.mounted);
     let slow = pct(r.slow, r.mounted);
     assert!(lane <= 10., "service lane {lane:.1}% of mounted time");
-    assert_eq!(over, 0, "runs over a quarter in the lane (worst {:.0}%)", worst * 100.);
+    assert_eq!(
+        over,
+        0,
+        "runs over a quarter in the lane (worst {:.0}%)",
+        worst * 100.
+    );
     assert!(slow <= 12., "below a trot {slow:.1}% of mounted time");
     assert_eq!(r.stalls, 0, "stalls below 2 m/s");
-    for map in [ArenaId::Thornwatch, ArenaId::RedGorge] {
+    for map in [
+        ArenaId::Thornwatch,
+        ArenaId::RedGorge,
+        ArenaId::Clover,
+        ArenaId::Serpent,
+        ArenaId::Quarry,
+        ArenaId::Polder,
+        ArenaId::Cinder,
+    ] {
         let (r, ..) = starts(map, VERSION);
         let slow = pct(r.slow, r.mounted);
         assert!(slow <= 10., "{map:?}: below a trot {slow:.1}%");
@@ -192,7 +208,11 @@ fn holding_forward_stays_in_the_coop_and_above_a_trot_from_v60() {
 fn a_spring_lands_a_mounted_bird_running_on_the_oval_from_v60() {
     let d = decks(VERSION);
     assert_eq!(d.stalls, 0, "a spring landing stalled");
-    assert!(pct(d.slow, d.mounted) <= 12., "below a trot {:.1}%", pct(d.slow, d.mounted));
+    assert!(
+        pct(d.slow, d.mounted) <= 12.,
+        "below a trot {:.1}%",
+        pct(d.slow, d.mounted)
+    );
     // Each deck: thrown in, the bird lands inside the lip and runs on.
     for deck in 0..coop_return::DECKS.len() {
         let mut g = game(ArenaId::Coop, VERSION, 3);
@@ -262,8 +282,14 @@ fn the_lip_turns_a_bird_back_from_v60_and_let_it_over_before() {
         assert_eq!(inside, kept, "v{schema}: at {:?}", r.pos);
         if kept {
             let met = met.expect("the bird met the lip");
-            assert!(met >= SpeedBand::TROT - 0.1, "v{schema}: met the lip at {met:.2}");
-            assert!(slowest >= GLANCE_FLOOR - 0.1, "v{schema}: slowed to {slowest:.2}");
+            assert!(
+                met >= SpeedBand::TROT - 0.1,
+                "v{schema}: met the lip at {met:.2}"
+            );
+            assert!(
+                slowest >= GLANCE_FLOOR - 0.1,
+                "v{schema}: slowed to {slowest:.2}"
+            );
         }
     }
 }
@@ -279,13 +305,22 @@ fn the_client_predicts_the_lip_as_the_authority_rides_it() {
         motion.observe_rivals(&snap, None);
         let mut rider = g.rider(1).unwrap();
         let tick = g.tick_no + 1;
-        motion.step_with_rivals(&mut rider, east(seq), false, tick, &snap.arena, &snap.others, &[]);
+        motion.step_with_rivals(
+            &mut rider,
+            east(seq),
+            false,
+            tick,
+            &snap.arena,
+            &snap.others,
+            &[],
+        );
         g.seats.get_mut(&1).unwrap().last = east(seq);
         g.tick(Time::at_tick(u64::from(g.tick_no) + 1, HZ).unwrap())
             .unwrap();
         let truth = g.rider(1).unwrap();
         railed |= coop_return::radial(truth.pos).length() > coop_return::LIP - 0.05;
-        worst = worst.max(rider.pos.distance(truth.pos) + rider.vel.distance(truth.vel) / HZ as f32);
+        worst =
+            worst.max(rider.pos.distance(truth.pos) + rider.vel.distance(truth.vel) / HZ as f32);
     }
     assert!(railed, "the bird reached the lip");
     assert!(worst < 1e-3, "the prediction strayed {worst} m");

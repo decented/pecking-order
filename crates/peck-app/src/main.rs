@@ -154,21 +154,28 @@ pub(crate) fn breakaway_rider(view: Option<&peck_session::ClientView>) -> Option
 }
 
 /// The previous usable weapon as a selection index, with the starter at zero.
-pub(crate) fn previous_weapon(kit: &peck_session::Loadout) -> Option<u8> {
-    let slot_count = kit.slots.len() as u8 + 1;
+pub(crate) fn previous_weapon(kit: &peck_session::Loadout, sling: bool) -> Option<u8> {
+    let slot_count = kit.slots.len() as u8 + 1 + u8::from(sling);
     (1..slot_count)
         .map(|i| (kit.selected + slot_count - i) % slot_count)
-        .find(|s| *s == 0 || kit.slots[usize::from(*s - 1)].ammo > 0)
+        .find(|s| {
+            *s == 0
+                || sling && *s == peck_session::Loadout::SLING_SLOT
+                || kit
+                    .slots
+                    .get(usize::from(*s) - 1)
+                    .is_some_and(|x| x.ammo > 0)
+        })
 }
 
 /// One-based direct selection. None means there is no alternative.
-fn wheel_slot(mut kit: peck_session::Loadout, steps: i32) -> Option<u8> {
-    previous_weapon(&kit)?;
+fn wheel_slot(mut kit: peck_session::Loadout, steps: i32, sling: bool) -> Option<u8> {
+    previous_weapon(&kit, sling)?;
     for _ in 0..steps.unsigned_abs() {
         if steps < 0 {
-            kit.selected = previous_weapon(&kit)?;
+            kit.selected = previous_weapon(&kit, sling)?;
         } else {
-            kit.choose(0, true);
+            kit.choose(0, true, sling);
         }
     }
     Some(kit.selected + 1)
@@ -343,7 +350,7 @@ fn parse_invitation(text: &str) -> Result<(SocketAddr, &str)> {
 enum Link {
     Local(Box<Offline>),
     Playback(viewer::Viewer),
-    Exhibition(Exhibition),
+    Exhibition(scene::Opening),
     Lan {
         host: Option<Box<DesktopHost>>,
         client: Option<Client>,
@@ -412,13 +419,19 @@ fn local_card(game: &peck_session::Game) -> replay_files::ReplayMeta {
 fn save_result(
     card: Option<(PathBuf, replay_files::ReplayMeta)>,
     result: replay_files::ReplayResult,
+    names: std::collections::BTreeMap<u64, String>,
 ) {
     let Some((path, fallback)) = card else {
         return;
     };
-    if let Err(error) =
-        replay_files::update_meta(&path, || fallback, |meta| meta.result = Some(result))
-    {
+    if let Err(error) = replay_files::update_meta(
+        &path,
+        || fallback,
+        |meta| {
+            meta.result = Some(result);
+            meta.names.extend(names);
+        },
+    ) {
         crate::diag!("replays: couldn’t note the result: {error}");
     }
 }
@@ -453,7 +466,7 @@ struct GameApp {
     gallery_recorded: Option<(u16, u32)>,
     /// Runs, hits and rockfalls broken last frame, to ring for new ones.
     gallery_heard: Option<(u16, u16, u8)>,
-    pad_connected: bool,
+    pad_sample: Option<gamepad::StickSample>,
     pad_navigation: Vec<egui::Event>,
     /// Pad presses for the on-screen keyboard, for the next frame.
     pad_keys: Vec<ui::pad_keyboard::PadPress>,
@@ -475,6 +488,7 @@ struct GameApp {
     pitch: f32,
     status: String,
     profile_warning: String,
+    result_save_pending: bool,
     address: String,
     host_invite: Option<(String, String)>,
     animation_clock: f32,
@@ -588,6 +602,8 @@ struct GameApp {
     /// Verified persona names of the room's riders, by rider id (this
     /// player's own among them), and the personas they were checked from.
     roster_names: std::collections::BTreeMap<u64, String>,
+    /// The names guests of this room typed for themselves, by rider id.
+    typed_names: std::collections::BTreeMap<u64, String>,
     roster_checked: std::collections::BTreeMap<u64, peck_session::PeerPersona>,
     roster_at: Option<Instant>,
     /// A guest's packets lost lately, for the connection glyph.
@@ -696,7 +712,7 @@ impl GameApp {
             empty_wheel_until: 0.,
             gallery_recorded: None,
             gallery_heard: None,
-            pad_connected: false,
+            pad_sample: None,
             pad_navigation: Vec::new(),
             pad_keys: Vec::new(),
             binding: None,
@@ -713,6 +729,7 @@ impl GameApp {
             pitch: 0.,
             status: String::new(),
             profile_warning,
+            result_save_pending: false,
             address,
             host_invite: None,
             animation_clock: 0.,
@@ -788,6 +805,7 @@ impl GameApp {
             before_account: Page::Home,
             invite_picker: false,
             roster_names: Default::default(),
+            typed_names: Default::default(),
             roster_checked: Default::default(),
             roster_at: None,
             loss_window: Default::default(),
@@ -1134,9 +1152,14 @@ impl GameApp {
         self.profile_warning = match profile::save(dir, &self.settings) {
             Ok(()) => {
                 self.guest_controls_dirty = false;
+                self.result_save_pending = false;
                 String::new()
             }
-            Err(error) => format!("Couldn’t save your profile. {error}"),
+            Err(error) => {
+                // Keep the settled result pending even if replay clears the report.
+                self.result_save_pending |= self.xp_report.is_some();
+                format!("Couldn’t save your profile. {error}")
+            }
         };
     }
     /// Act on a menu choice, with its cue: the start bell only for starting
@@ -1240,7 +1263,7 @@ impl GameApp {
                 if self.page == Page::Settings {
                     self.save();
                 }
-                self.link = Some(Link::Exhibition(Exhibition::new()));
+                self.link = Some(Link::Exhibition(scene::Opening::new()?));
                 self.reset();
                 self.set_page(Page::Intro);
                 if let Some(sound) = &self.sound {
@@ -1318,7 +1341,6 @@ impl GameApp {
                 let local = Offline::new(self.settings.cup_at(id).rules(cup::def(id)))?;
                 self.link = Some(Link::Local(Box::new(local)));
                 self.mode = opt;
-                self.cup_peak = 0.;
                 self.cup_rewards = 0;
                 self.reset();
                 self.grid_ticks = GRID_TICKS;
@@ -1673,22 +1695,26 @@ impl GameApp {
             Choice::StopReconnecting => {
                 // Leave the reconnect: the Join page offers Rejoin while the
                 // host still holds the seat.
-                let dropped = match &self.link {
-                    Some(Link::Lan {
-                        host: None,
-                        client: Some(c),
-                    }) => c
-                        .reconnecting()
-                        .map(|r| (r.dropped, c.lan_token().map(str::to_owned))),
-                    _ => None,
-                };
-                if let (Some((dropped, token)), Some(mut room)) = (dropped, self.last_room.clone())
+                if let Some(Link::Lan {
+                    host: None,
+                    client: Some(c),
+                }) = &mut self.link
+                    && let Some(back) = c.reconnecting()
+                    && let Some(mut room) = self.last_room.clone()
                 {
                     // A LAN room's token as the beacon last told it.
-                    if let (rejoin::Door::Dial(_, old), Some(token)) = (&mut room.door, token) {
-                        *old = token;
+                    if let (rejoin::Door::Dial(_, old), Some(token)) =
+                        (&mut room.door, c.lan_token())
+                    {
+                        token.clone_into(old);
                     }
-                    self.rejoin = Some(rejoin::Rejoin::new(room, dropped));
+                    self.rejoin = Some(rejoin::Rejoin::after_drop(
+                        room,
+                        back.dropped,
+                        &mut c.view,
+                        self.match_peak,
+                        self.rejoin.take().filter(|_| self.mode == Choice::Rejoin),
+                    ));
                 }
                 self.link = None;
                 self.mode = Choice::Browse;
@@ -1727,6 +1753,8 @@ impl GameApp {
                         self.join_room(door, me, Choice::Address);
                     }
                 }
+                // Only the explicit Rejoin may use this offer's old combat log.
+                self.mode = Choice::Rejoin;
             }
             Choice::Replay | Choice::ReplayDeath(_) => {
                 self.from_cup = self.mode == Choice::Heat && self.page == Page::Results;
@@ -1830,6 +1858,10 @@ impl GameApp {
                 self.replay_from_library = true;
                 self.reset();
                 self.set_page(Page::Replay);
+            }
+            Choice::ReplayPanel => {
+                self.settings.replay_slim = !self.settings.replay_slim;
+                self.save();
             }
             Choice::ReplayPhoto => {
                 if let Some(Link::Playback(viewer)) = &mut self.link {
@@ -2586,6 +2618,7 @@ impl GameApp {
         self.spawn_tick = 0;
         self.last_seen = LastSeen::default();
         self.match_peak = 0.;
+        self.cup_peak = 0.;
         self.xp_report = None;
         self.xp_shown = None;
         self.live_challenges.reset();
@@ -2655,6 +2688,11 @@ impl GameApp {
             progression::now(),
         ));
         self.xp_shown = Some(Instant::now());
+    }
+    fn charging(&self) -> bool {
+        self.view()
+            .and_then(|v| v.latest.as_ref())
+            .is_some_and(|s| s.charging())
     }
     fn aim(&self) -> Input {
         Input {
@@ -2980,7 +3018,7 @@ impl GameApp {
             guest_sticks(&self.guests, &self.settings, id)
         });
         let main_pad = gamepad.active();
-        self.pad_connected = pad.connected;
+        self.pad_sample = pad.sample;
         self.update_guest_pads(main_pad, &mut pad)?;
         if pad.changed_device {
             self.clear_pad_controls();
@@ -2989,10 +3027,7 @@ impl GameApp {
         if self.lost_focus.is_some() {
             return Ok(());
         }
-        if pad.drive != glam::Vec2::ZERO
-            || pad.look != glam::Vec2::ZERO
-            || pad.buttons.iter().any(|(_, pressed)| *pressed)
-        {
+        if pad.active_input() {
             self.settings.controller_active = true;
         }
         if self.riding_input() {
@@ -3106,6 +3141,7 @@ impl GameApp {
                     Button::South if !focused => Some(Choice::ReplayToggle),
                     Button::DPadLeft => Some(Choice::ReplayRewind),
                     Button::DPadRight => Some(Choice::ReplayNext),
+                    Button::North => Some(Choice::ReplayPanel),
                     _ => None,
                 };
                 if let Some(choice) = choice {
@@ -3208,6 +3244,7 @@ impl GameApp {
                         sheet.enter_from(other.drive);
                         sheet
                     });
+                    sheet.sample = Some(other.sample);
                     // The Start that opened it doesn't also close it.
                     if !fresh {
                         let before = mine.clone();
@@ -3347,11 +3384,17 @@ impl GameApp {
             self.controls.observe(own.spawn_tick, down);
             self.pad_controls.observe(own.spawn_tick, down);
         }
+        // Stick reverse also releases a keyboard-latched run before sampling.
+        if self.pad_drive.y <= -controls::STICK_BRAKE {
+            self.controls.brake();
+        }
         let mut keyboard = self.controls.next_tick();
         let mounted_gadgets = self.view().is_some_and(|v| {
             v.latest.as_ref().is_some_and(|frame| {
                 let rider = v.predicted.unwrap_or(frame.own);
-                pickups::weapon_crate_rules(frame)
+                // From v68 right click pecks in every mode, crates or not.
+                (pickups::weapon_crate_rules(frame)
+                    || (frame.version >= peck_session::WEAPONS_VERSION && !frame.practice))
                     && rider.hp > 0
                     && rider.dead == 0
                     && rider.kit.foot_ticks == 0
@@ -3384,7 +3427,11 @@ impl GameApp {
                 .and_then(|v| v.predicted.or_else(|| v.latest.as_ref().map(|s| s.own)))
             && r.hp > 0
         {
-            if let Some(slot) = wheel_slot(r.kit, steps) {
+            let sling = self
+                .view()
+                .and_then(|v| v.latest.as_ref())
+                .is_some_and(|s| s.version >= peck_session::WEAPONS_VERSION);
+            if let Some(slot) = wheel_slot(r.kit, steps, sling) {
                 input.slot |= slot;
                 self.empty_wheel_until = 0.;
             } else {
@@ -3818,6 +3865,26 @@ impl GameApp {
     /// guest meets the host and the other signed-in riders the host passed
     /// on (each attestation checked here: a host can't make one up).
     fn check_roster(&mut self) {
+        // Tell the room this player's own name; a My Signet name travels
+        // with its persona instead.
+        let typed = if self.account.signed_in() {
+            None
+        } else {
+            self.settings.local_name()
+        };
+        match &mut self.link {
+            Some(Link::Lan {
+                client: Some(c), ..
+            }) => {
+                c.set_name(typed.as_deref().unwrap_or_default());
+                self.typed_names = c
+                    .names()
+                    .iter()
+                    .map(|(&id, name)| (id, account::clean(name)))
+                    .collect();
+            }
+            _ => self.typed_names.clear(),
+        }
         if let Some(Link::Lan {
             host: None,
             client: Some(c),
@@ -3909,6 +3976,31 @@ impl GameApp {
             }
         }
     }
+    /// The names to show in place of characters: a saved replay's, else
+    /// what the room's riders typed, with checked My Signet names on top.
+    fn shown_names(&self) -> std::collections::BTreeMap<u64, String> {
+        if let Some(Link::Playback(viewer)) = &self.link {
+            return viewer.names.clone();
+        }
+        let mut names = self.typed_names.clone();
+        names.extend(self.roster_names.clone());
+        names
+    }
+    /// The names a replay card keeps: the room's, and this player's own.
+    fn card_names(&self) -> std::collections::BTreeMap<u64, String> {
+        let mut names = self.shown_names();
+        let own = self
+            .account
+            .signed_in()
+            .then(|| self.account.display_name())
+            .flatten()
+            .map(|n| account::clean(&n))
+            .or_else(|| self.settings.local_name());
+        if let (Some(snapshot), Some(name)) = (self.view().and_then(|v| v.latest.as_ref()), own) {
+            names.entry(snapshot.id).or_insert(name);
+        }
+        names
+    }
     /// The seats of this window's own players: its own client and its
     /// split-screen guests.
     fn own_seats(&self) -> Vec<u64> {
@@ -3950,7 +4042,7 @@ impl GameApp {
             .remove(&event.id)
         });
         checked
-            .or_else(|| self.roster_names.get(&event.id).cloned())
+            .or_else(|| self.shown_names().remove(&event.id))
             .map(|n| account::clean(&n))
             .filter(|n| !n.is_empty())
             .unwrap_or_else(|| {
@@ -4062,10 +4154,14 @@ impl GameApp {
             return;
         }
         let path = path.to_owned();
-        if let Some((recording, meta)) = self.link.as_ref().and_then(Link::start_card)
+        let names = self.card_names();
+        if let Some((recording, mut meta)) = self.link.as_ref().and_then(Link::start_card)
             && recording.is_file()
             && replay_files::read_meta(&recording).is_none()
-            && let Err(error) = replay_files::write_meta(&recording, &meta)
+            && let Err(error) = {
+                meta.names = names;
+                replay_files::write_meta(&recording, &meta)
+            }
         {
             crate::diag!("replays: couldn’t write a replay card: {error}");
         }
@@ -4077,7 +4173,7 @@ impl GameApp {
         {
             let result =
                 replay_files::ReplayResult::from_standings(summary, view.scores.values().copied());
-            save_result(Some(card), result);
+            save_result(Some(card), result, self.card_names());
         }
         if self.mode != Choice::Practice {
             let settled = settlement::finish(
@@ -4255,7 +4351,13 @@ impl GameApp {
                             && c.id.is_some()
                             && let Some(room) = self.last_room.clone()
                         {
-                            self.rejoin = Some(rejoin::Rejoin::new(room, Instant::now()));
+                            self.rejoin = Some(rejoin::Rejoin::after_drop(
+                                room,
+                                Instant::now(),
+                                &mut c.view,
+                                self.match_peak,
+                                self.rejoin.take().filter(|_| self.mode == Choice::Rejoin),
+                            ));
                         }
                         return Err(error);
                     } else {
@@ -4293,8 +4395,18 @@ impl GameApp {
                     && c.reconnecting().is_none()
                     && c.view.latest.is_none()
                     && c.lobby.is_some();
-                if host.is_none() && c.id.is_some() {
-                    // Seated again: no Rejoin to offer.
+                // The seat reply, first snapshot and catch-up feed can arrive
+                // in separate polls, even on the finishing tick.
+                if host.is_none()
+                    && c.id.is_some()
+                    && let Some(offer) = &self.rejoin
+                    && (self.mode != Choice::Rejoin
+                        || c.lobby.is_some()
+                        || offer.resume(&mut c.view, &mut self.match_peak))
+                {
+                    if self.mode == Choice::Rejoin {
+                        self.mode = Choice::Address;
+                    }
                     self.rejoin = None;
                 }
                 c.view.elapse(dt);
@@ -4388,6 +4500,7 @@ impl GameApp {
                         v.latest.as_ref().map(|s| aim_assist::targets(s, &scores))
                     })
                     .unwrap_or_default();
+                let held = self.charging().then_some((self.yaw, self.pitch));
                 let (mut yaw, mut pitch) = (self.yaw, self.pitch);
                 pad.aim(
                     &mut self.aim_assist,
@@ -4396,7 +4509,7 @@ impl GameApp {
                     &targets,
                     DT,
                 );
-                (self.yaw, self.pitch) = (yaw, pitch);
+                (self.yaw, self.pitch) = held.unwrap_or((yaw, pitch));
             } else {
                 self.aim_assist.reset();
             }
@@ -4405,6 +4518,9 @@ impl GameApp {
                     self.grid_ticks -= 1;
                     self.controls.settle();
                     self.pad_controls.settle();
+                    for guest in &mut self.guests {
+                        guest.settle_grid();
+                    }
                     if let Some(sound) = &self.sound {
                         if self.grid_ticks == 0 {
                             sound.call(0, self.settings.race_calls_volume());
@@ -4420,8 +4536,7 @@ impl GameApp {
             match &mut self.link {
                 Some(Link::Playback(play)) if !seeking => play.advance()?,
                 Some(Link::Exhibition(demo)) => {
-                    demo.step()?;
-                    if demo.game.tick_no >= 312 {
+                    if demo.step()? {
                         ended = true;
                         break;
                     }
@@ -4555,9 +4670,12 @@ impl GameApp {
                                 .recording_error()
                                 .is_none()
                                 .then(|| (o.runner.path.clone(), local_card(&o.runner.game)));
+                            let name = self.settings.local_name();
+                            let names = o.view.latest.as_ref().map(|s| s.id).zip(name);
                             save_result(
                                 card,
                                 replay_files::ReplayResult::from_summary(&heat.summary),
+                                names.into_iter().collect(),
                             );
                             self.xp_report = Some(heat.report);
                             self.save();
@@ -4590,7 +4708,11 @@ impl GameApp {
                     {
                         self.lan_shot = Some((weapon, self.animation_clock));
                         if let (Some(rider), Some(sound)) = (&client.view.predicted, &self.sound) {
-                            sound.fire(weapon, rider.laser_power(), self.settings.effects_volume());
+                            // The arc's crackle repeats, so it plays softly.
+                            let arc = weapon == peck_session::Weapon::Zap;
+                            let volume =
+                                self.settings.effects_volume() * if arc { 0.35 } else { 1. };
+                            sound.fire(weapon, rider.laser_power(), volume);
                         }
                     }
                 }
@@ -4785,7 +4907,7 @@ impl GameApp {
             if let Some(sound) = &mut self.sound {
                 sound.suspend();
             }
-            self.captions.update(None, Default::default());
+            self.captions.update(None, Default::default(), &[]);
             return;
         }
         let mut frame = match &self.link {
@@ -5069,6 +5191,16 @@ impl GameApp {
             });
         let staged = match self.page {
             Page::Results => self.finale.shot(living),
+            // A paused match keeps its own view, including every couch viewport.
+            Page::Advanced
+                if self.link.is_none()
+                    && self
+                        .display
+                        .as_ref()
+                        .is_some_and(|d| d.scene.is_some() && ui::graphics_tab(&d.ctx)) =>
+            {
+                self.finale.quality_preview(self.settings.livery)
+            }
             Page::Home if living => self.finale.lounge(
                 self.settings.livery,
                 self.backdrop_clock,
@@ -5152,6 +5284,7 @@ impl GameApp {
             _ => None,
         };
         let couch_live = self.couch_live();
+        let shown_names = self.shown_names();
         let Some(d) = &mut self.display else { return };
         // The Graphics tab's Monitor row: asked for only while it can show.
         let monitors = if self.page == Page::Advanced {
@@ -5359,18 +5492,20 @@ impl GameApp {
         }
         if let (Some(sound), Some(scene)) = (&mut self.sound, &d.scene) {
             sound.update(
-                frame.as_ref(),
                 &self.settings,
-                audio_mode,
-                collected,
-                &scene.strides,
-                scene.viewpoint,
-                sound::CrowdFeed {
-                    kills: &kills,
-                    started,
-                    heat_ticks: (self.mode == Choice::Heat)
-                        .then(|| cup::def(self.settings.pick()).heat_ticks()),
-                    scores: &scores,
+                sound::AudioFrame {
+                    snapshot: frame.as_ref(),
+                    mode: audio_mode,
+                    collected,
+                    strides: &scene.strides,
+                    view: scene.viewpoint,
+                    feed: sound::CrowdFeed {
+                        kills: &kills,
+                        started,
+                        heat_ticks: (self.mode == Choice::Heat)
+                            .then(|| cup::def(self.settings.pick()).heat_ticks()),
+                        scores: &scores,
+                    },
                 },
             );
         }
@@ -5393,6 +5528,7 @@ impl GameApp {
                     && s.own.hp > 0
             }),
             viewpoint,
+            &kills,
         );
         let xp_seconds = {
             let overlay = self.finale.overlay();
@@ -5498,8 +5634,7 @@ impl GameApp {
         };
         let hosted_online = hosted_online.as_ref();
         let large_hud = self.settings.accessibility.large_hud;
-        let mut account_view =
-            account_view(&mut self.account, &self.roster_names, self.invite_picker);
+        let mut account_view = account_view(&mut self.account, &shown_names, self.invite_picker);
         account_view.social = social::view(
             &mut self.account,
             &self.social,
@@ -5612,7 +5747,7 @@ impl GameApp {
                     status: &status,
                     binding: self.binding,
                     binding_note: self.binding_note,
-                    pad_connected: self.pad_connected,
+                    pad_sample: self.pad_sample,
                     pad_binding: self.pad_binding,
                     pad_note: self.pad_note.as_deref(),
                     pickup_label: pickup_label.as_deref(),
@@ -6081,6 +6216,12 @@ impl ApplicationHandler<AccessibilityEvent> for GameApp {
                         && event.state == ElementState::Pressed
                         && let Some(Link::Playback(viewer)) = &mut self.link
                     {
+                        if k == KeyCode::KeyH && !event.repeat && viewer.photo.is_none() {
+                            if let Err(e) = self.choose(Choice::ReplayPanel) {
+                                self.status = e.to_string();
+                            }
+                            return;
+                        }
                         if k == KeyCode::KeyP && !event.repeat {
                             if let Err(e) = self.choose(Choice::ReplayPhoto) {
                                 self.status = e.to_string();
@@ -6220,7 +6361,10 @@ impl ApplicationHandler<AccessibilityEvent> for GameApp {
             if x.abs() + y.abs() > 0.2 {
                 self.settings.controller_active = false;
             }
-            (self.yaw, self.pitch) = mouse_look(&self.settings, self.yaw, self.pitch, x, y);
+            // A charging rider has eyes only for what is ahead (v68).
+            if !self.charging() {
+                (self.yaw, self.pitch) = mouse_look(&self.settings, self.yaw, self.pitch, x, y);
+            }
         }
     }
     fn about_to_wait(&mut self, ev: &ActiveEventLoop) {
@@ -6236,7 +6380,7 @@ impl ApplicationHandler<AccessibilityEvent> for GameApp {
                 // A running backdrop behind a menu does not need the full frame rate.
                 self.settings.cap.clamp(30, 240).min(30)
             } else if still_menu {
-                if self.pad_connected {
+                if self.pad_sample.is_some() {
                     30
                 } else if self.page == Page::Join {
                     5 // Keep pace with the browser's 200 ms discovery refresh.
@@ -6291,9 +6435,10 @@ impl ApplicationHandler<AccessibilityEvent> for GameApp {
     }
 }
 impl GameApp {
-    /// Save pending guest edits and changes made on pages that save on leaving.
+    /// Retry unsaved results and save pending edits on exit.
     fn save_unsaved(&mut self, dir: &Path) {
-        if self.guest_controls_dirty
+        if self.result_save_pending
+            || self.guest_controls_dirty
             || matches!(
                 self.page,
                 Page::Settings
@@ -6301,6 +6446,11 @@ impl GameApp {
                     | Page::Accessibility
                     | Page::Controls
                     | Page::Garage
+                    // A match set up but not started keeps its bots, mode and arena.
+                    | Page::SkirmishSelect
+                    | Page::HostSelect
+                    | Page::Courses
+                    | Page::Home
             )
         {
             self.save_at(dir);
@@ -6382,8 +6532,17 @@ fn help_text() -> String {
             "Time a bot match without a window (1-600 s, default 600)",
         ),
         ("  --rules PROFILE", "  standard (default) or classic"),
-        ("  --arena NAME", "  coop, red-gorge, thornwatch or coop-xl"),
+        (
+            "  --arena NAME",
+            "  coop, red-gorge, thornwatch, coop-xl, clover, serpent, quarry or polder",
+        ),
         ("  --bots N", "  1-16 bots (default 8)"),
+        ("  --views N", "  Follow 1-4 riders using the couch layouts"),
+        ("  --preset NAME", "  ultra-low, low, medium, high or ultra"),
+        (
+            "  --warmup SECONDS",
+            "  Unmeasured warm-up before both windows (0-600)",
+        ),
         ("  --1080p", "  Render at 1920x1080 instead of 1280x720"),
         ("  --scale PERCENT", "  Render scale, 40-100"),
         (
@@ -6474,82 +6633,7 @@ fn launch() -> Result<()> {
     }
     let args: Vec<_> = std::env::args().collect();
     if args.get(1).is_some_and(|s| s == "--benchmark") {
-        let mut options = args.iter().skip(2).peekable();
-        let mut seconds = 600;
-        if let Some(value) = options.next_if(|arg| !arg.starts_with("--")) {
-            seconds = value
-                .parse::<u32>()
-                .map_err(|_| usage(format!("Benchmark seconds must be a number, not {value}.")))?
-                .clamp(1, 600);
-        }
-        let mut bots = 8;
-        let mut profile = benchmark::RulesProfile::default();
-        let mut map = ArenaId::default();
-        let mut output = (1280, 720);
-        let mut scale = None;
-        let mut high_shadows = false;
-        let mut antialias = false;
-        let mut recommended = false;
-        let mut software = false;
-        while let Some(option) = options.next() {
-            match option.as_str() {
-                "--rules" => {
-                    profile = options
-                        .next()
-                        .and_then(|name| benchmark::RulesProfile::parse(name))
-                        .ok_or_else(|| usage("Choose standard or classic for --rules."))?;
-                }
-                "--arena" => {
-                    let name = options.next().ok_or_else(|| usage("Missing arena name."))?;
-                    map = name.parse().map_err(|e| usage(format!("{e}")))?;
-                }
-                "--scale" => {
-                    let percent = options
-                        .next()
-                        .ok_or_else(|| usage("Missing render scale."))?
-                        .parse::<u8>()
-                        .ok()
-                        .filter(|p| (40..=100).contains(p))
-                        .ok_or_else(|| usage("Choose a render scale from 40 to 100 percent."))?;
-                    scale = Some(f32::from(percent) / 100.);
-                }
-                "--bots" => {
-                    bots = options
-                        .next()
-                        .ok_or_else(|| usage("Missing bot count."))?
-                        .parse::<u8>()
-                        .map_err(|_| usage("The bot count must be a number from 1 to 16."))?
-                        .clamp(1, 16);
-                }
-                "--high-shadows" => high_shadows = true,
-                "--antialias" => antialias = true,
-                "--recommended" => recommended = true,
-                "--software" => software = true,
-                "--1080p" => output = (1920, 1080),
-                _ => {
-                    return Err(usage(format!(
-                        "Unknown benchmark option {option}. See --help."
-                    )));
-                }
-            }
-        }
-        let rules = Rules {
-            map,
-            seats: bots,
-            bots,
-            ..Default::default()
-        };
-        return benchmark::run(
-            seconds,
-            rules,
-            profile,
-            output,
-            scale,
-            high_shadows,
-            antialias,
-            recommended,
-            software,
-        );
+        return benchmark::run(&args[2..]);
     }
     if args.get(1).is_some_and(|s| s == "--asset-check") {
         if args.len() > 3 || args.get(2).is_some_and(|path| path.starts_with("--")) {
@@ -6765,22 +6849,22 @@ mod binding_edit_tests {
     #[test]
     fn wheel_steps_combine_in_both_directions_and_skip_empty_slots() {
         let mut kit = peck_session::Loadout::default();
-        assert_eq!(wheel_slot(kit, 1), None);
-        assert_eq!(wheel_slot(kit, -1), None);
+        assert_eq!(wheel_slot(kit, 1, false), None);
+        assert_eq!(wheel_slot(kit, -1, false), None);
         kit.slots[2].ammo = 2;
         for direction in [1, -1] {
-            let choice = wheel_slot(kit, direction).unwrap();
+            let choice = wheel_slot(kit, direction, false).unwrap();
             let i = Input {
                 slot: peck_session::ARENA_MOVEMENT | peck_session::ANALOG_MOVEMENT | choice,
                 ..Default::default()
             };
             assert_eq!(i.equipment_slot(), 4);
-            assert_eq!(wheel_slot(kit, 2 * direction), Some(1));
+            assert_eq!(wheel_slot(kit, 2 * direction, false), Some(1));
         }
         kit.slots[0].ammo = 1;
-        assert_eq!(wheel_slot(kit, -2), Some(2));
-        assert_eq!(wheel_slot(kit, 2), Some(4));
-        assert_eq!(wheel_slot(kit, -3), Some(1));
+        assert_eq!(wheel_slot(kit, -2, false), Some(2));
+        assert_eq!(wheel_slot(kit, 2, false), Some(4));
+        assert_eq!(wheel_slot(kit, -3, false), Some(1));
     }
 
     #[test]
@@ -6790,11 +6874,11 @@ mod binding_edit_tests {
             slot.ammo = 1;
         }
         assert_eq!(
-            [1, 2, 3, 4].map(|step| wheel_slot(kit, step)),
+            [1, 2, 3, 4].map(|step| wheel_slot(kit, step, false)),
             [Some(2), Some(3), Some(4), Some(1)]
         );
         assert_eq!(
-            [-1, -2, -3, -4].map(|step| wheel_slot(kit, step)),
+            [-1, -2, -3, -4].map(|step| wheel_slot(kit, step, false)),
             [Some(4), Some(3), Some(2), Some(1)]
         );
     }
@@ -6802,13 +6886,13 @@ mod binding_edit_tests {
     #[test]
     fn the_wheel_steps_back_past_empty_slots() {
         let mut kit = peck_session::Loadout::default();
-        assert_eq!(previous_weapon(&kit), None, "only the beak");
+        assert_eq!(previous_weapon(&kit, false), None, "only the beak");
         kit.slots[1].ammo = 3;
-        assert_eq!(previous_weapon(&kit), Some(2));
+        assert_eq!(previous_weapon(&kit, false), Some(2));
         kit.selected = 2;
-        assert_eq!(previous_weapon(&kit), Some(0));
+        assert_eq!(previous_weapon(&kit, false), Some(0));
         kit.slots[0].ammo = 1;
-        assert_eq!(previous_weapon(&kit), Some(1));
+        assert_eq!(previous_weapon(&kit, false), Some(1));
     }
 
     #[test]
@@ -6892,6 +6976,7 @@ mod guest_seat_tests {
     fn sample(n: usize, buttons: &[Button]) -> gamepad::Other {
         gamepad::Other {
             id: id(n),
+            sample: Default::default(),
             drive: glam::Vec2::ZERO,
             look: glam::Vec2::ZERO,
             buttons: buttons.iter().map(|&button| (button, true)).collect(),
@@ -7403,7 +7488,7 @@ mod training_flow_tests {
         );
         app.settings.room_rotation = rotation::Rotation::Off;
         assert!(!app.settings.rotate_room(9));
-        assert_eq!(app.room_rules().map, ArenaId::CoopXl);
+        assert_eq!(Some(&app.room_rules().map), ArenaId::ALL.last());
     }
 
     #[test]
@@ -7709,7 +7794,18 @@ mod focus_tests {
         let mut practice = mounted;
         practice.practice = true;
         app.ride_button("KeyF", false);
-        for frame in [foot, legacy, classic, practice] {
+        // From v68 right click pecks in the modes without crates too.
+        {
+            let Some(Link::Local(o)) = &mut app.link else {
+                unreachable!();
+            };
+            o.view.latest = Some(classic);
+            app.ride_button("MouseRight", true);
+            assert_eq!(app.tick_input().buttons & USE, USE);
+            app.ride_button("MouseRight", false);
+            assert_eq!(app.tick_input().buttons & USE, 0);
+        }
+        for frame in [foot, legacy, practice] {
             let Some(Link::Local(o)) = &mut app.link else {
                 unreachable!();
             };
@@ -7727,6 +7823,35 @@ mod focus_tests {
         app.link = None;
         std::fs::remove_dir_all(directory)?;
         Ok(())
+    }
+
+    #[test]
+    fn pad_reverse_cancels_keyboard_cruise_even_during_the_first_tick() {
+        for already_moving in [false, true] {
+            let mut app = GameApp::new();
+            app.settings = Settings::default();
+            app.set_page(Page::Play);
+            app.settings.accessibility.cruise = true;
+            app.ride_button("KeyW", true);
+            app.ride_button("KeyW", false);
+            if already_moving {
+                assert_eq!(app.tick_input().forward, 127);
+                app.pad_drive = glam::vec2(0., -0.49);
+                assert_eq!(app.tick_input().forward, 127);
+            }
+            assert!(app.controls.cruising());
+            app.ride_button("Space", true);
+            app.ride_button("Space", false);
+            app.pad_drive = -glam::Vec2::Y;
+            let reverse = app.tick_input();
+            assert_eq!(reverse.forward, -127);
+            assert!(reverse.analog_movement());
+            assert_ne!(reverse.buttons & JUMP, 0);
+            assert!(!app.controls.cruising());
+            app.pad_drive = glam::Vec2::ZERO;
+            let neutral = app.tick_input();
+            assert_eq!((neutral.forward, neutral.buttons & JUMP), (0, 0));
+        }
     }
 
     #[test]

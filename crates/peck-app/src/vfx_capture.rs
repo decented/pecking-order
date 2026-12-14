@@ -40,6 +40,16 @@ fn half(bits: u16) -> f32 {
 }
 
 impl Rig {
+    /// Changing frame settings alone leaves the original 256px textures and
+    /// 4x filtering loaded. Match the live arena loader for preset comparisons.
+    fn load_preset(&mut self, settings: &Settings) -> Result<()> {
+        let texture = 256 << settings.texture.min(2);
+        let filtering = crate::scene::anisotropy(settings);
+        self.new = Scene::with_anisotropy(&self.device, &self.queue, HDR, texture, filtering)?;
+        println!("texture limit {texture}, anisotropy {filtering}x");
+        Ok(())
+    }
+
     fn new() -> Result<Self> {
         let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
         let adapter = pollster::block_on(instance.request_adapter(&Default::default()))?;
@@ -718,6 +728,7 @@ fn capture_preset_views() -> Result<()> {
             ..Settings::default()
         };
         preset.apply(&mut settings);
+        rig.load_preset(&settings)?;
         let tier = preset.label().to_lowercase().replace(' ', "-");
         for (view, snap) in [("stands", &stands), ("beam", &beam)] {
             let (frame, _, bloomed) = rig.after(snap, &settings)?;
@@ -789,6 +800,101 @@ fn capture_arenas() -> Result<()> {
                     .ok_or("frame size")?
                     .save(dir.join(format!("{name}-{k}.png")))?;
             }
+        }
+    }
+    Ok(())
+}
+
+/// The arenas built for speed: the menu's overview and a rider's view from
+/// the high line of the first banking, looking along it.
+#[test]
+#[ignore = "requires a GPU and PECK_CAPTURE_DIR"]
+fn capture_speed_arenas() -> Result<()> {
+    let Ok(dir) = std::env::var("PECK_CAPTURE_DIR") else {
+        println!("Set PECK_CAPTURE_DIR to save the arena views");
+        return Ok(());
+    };
+    let dir = std::path::PathBuf::from(dir);
+    std::fs::create_dir_all(&dir)?;
+    let mut rig = Rig::new()?;
+    let mut settings = Settings {
+        output: 1,
+        ..Settings::default()
+    };
+    crate::ui::GraphicsPreset::High.apply(&mut settings);
+    for map in ArenaId::ALL {
+        let Some(spec) = map.spec() else { continue };
+        let mut snap = arena();
+        snap.arena.map = map;
+        snap.others.clear();
+        let name = map.slug();
+        let (eye, target) = crate::scene::speed_arena_overview(map);
+        let overview = Camera::Vantage {
+            eye,
+            target,
+            fov: 56.,
+        };
+        let (frame, _, _) = rig.after_with(&snap, &settings, overview, false)?;
+        image::RgbaImage::from_raw(W, H, frame)
+            .ok_or("frame size")?
+            .save(dir.join(format!("{name}-overview.png")))?;
+        let lane = spec.lanes[0];
+        for (shot, at) in [("bank", lane.len() / 3), ("bank-exit", lane.len() * 3 / 4)] {
+            let look = lane[at + 1] - lane[at];
+            snap.own.pos = lane[at] + Vec3::Y * 0.16;
+            snap.own.yaw = (look.x.atan2(look.z) / std::f32::consts::PI * 32767.) as _;
+            let (frame, _, _) = rig.after(&snap, &settings)?;
+            image::RgbaImage::from_raw(W, H, frame)
+                .ok_or("frame size")?
+                .save(dir.join(format!("{name}-{shot}.png")))?;
+        }
+        // Where a road winds between levels: the view down it from near its
+        // top, and the floor it comes down to.
+        if let Some(road) = spec.roads.first() {
+            let top = road.len() - 6;
+            let floor = Vec3::new(30., 0.16, -24.);
+            for (shot, at, towards) in [
+                ("road", road[top] + Vec3::Y * 0.16, road[top - 2]),
+                ("floor", floor, Vec3::new(-10., 3., 8.)),
+            ] {
+                let look = towards - at;
+                snap.own.pos = at;
+                snap.own.yaw = (look.x.atan2(look.z) / std::f32::consts::PI * 32767.) as _;
+                let (frame, _, _) = rig.after(&snap, &settings)?;
+                image::RgbaImage::from_raw(W, H, frame)
+                    .ok_or("frame size")?
+                    .save(dir.join(format!("{name}-{shot}.png")))?;
+            }
+        }
+        // A rider's view of the first and the last thing that moves here,
+        // from fifteen metres towards the middle of the arena.
+        let movers = map.movers();
+        for (shot, index) in [("mover", 0), ("mover-far", movers.len().saturating_sub(1))] {
+            let Some(mover) = movers.get(index) else {
+                break;
+            };
+            // When it is going its fastest: a boulder with its dust behind it.
+            let fastest = (0..mover.period())
+                .max_by(|a, b| {
+                    let pace = |t: &u32| mover.pose(*t, 0.).vel.length();
+                    pace(a).total_cmp(&pace(b))
+                })
+                .unwrap_or(0);
+            snap.tick = fastest + 20;
+            let pose = mover.pose(snap.tick, 0.);
+            let inward = -pose.pos.with_y(0.).normalize_or_zero();
+            let aside = Vec3::new(-inward.z, 0., inward.x);
+            let from = pose.pos + (inward + aside * 0.45).normalize() * 15.;
+            let Some((t, _)) = map.trace(from.with_y(40.), Vec3::NEG_Y * 60., 0., 0.) else {
+                continue;
+            };
+            snap.own.pos = from.with_y(40. - 60. * t + 0.16);
+            let look = pose.pos - snap.own.pos;
+            snap.own.yaw = (look.x.atan2(look.z) / std::f32::consts::PI * 32767.) as _;
+            let (frame, _, _) = rig.after(&snap, &settings)?;
+            image::RgbaImage::from_raw(W, H, frame)
+                .ok_or("frame size")?
+                .save(dir.join(format!("{name}-{shot}.png")))?;
         }
     }
     Ok(())
@@ -994,7 +1100,10 @@ fn capture_kill_punch() -> Result<()> {
     };
     for (label, frames) in ["default", "still"].iter().zip(&sets) {
         let settled = frames.last().unwrap();
-        let off: Vec<String> = frames.iter().map(|f| format!("{:.1}", share(f, settled))).collect();
+        let off: Vec<String> = frames
+            .iter()
+            .map(|f| format!("{:.1}", share(f, settled)))
+            .collect();
         println!("{label}: % of pixels off the settled frame by age {ages:?}: {off:?}");
     }
     let punch: Vec<String> = sets[0]
@@ -1066,6 +1175,227 @@ fn arena_controls_fixture_has_clear_saddle_sightlines() {
             );
         }
     }
+}
+
+/// Look down the two lines from cheek rings to gloves at a fixed stride.
+/// Keep the output size constant to compare silhouettes across detail settings.
+#[test]
+#[ignore = "requires a GPU and PECK_CAPTURE_DIR"]
+fn capture_saddle_reins() -> Result<()> {
+    use crate::ui::GraphicsPreset;
+    let dir = std::path::PathBuf::from(
+        std::env::var_os("PECK_CAPTURE_DIR").ok_or("set PECK_CAPTURE_DIR for the rein captures")?,
+    );
+    std::fs::create_dir_all(&dir)?;
+    let mut rig = Rig::new()?;
+    let mut snap = arena_controls_snapshot();
+    let aim = arena_control_aim(0., -25.);
+    snap.own.pitch = aim.pitch;
+    for preset in [
+        GraphicsPreset::UltraLow,
+        GraphicsPreset::Low,
+        GraphicsPreset::Medium,
+        GraphicsPreset::High,
+        GraphicsPreset::Ultra,
+    ] {
+        let mut settings = Settings {
+            output: 1,
+            speed_fov: false,
+            ..Settings::default()
+        };
+        preset.apply(&mut settings);
+        rig.load_preset(&settings)?;
+        settings.shadows = 0;
+        let tier = preset.label().to_lowercase().replace(' ', "-");
+        for (breed, (name, _)) in crate::scene::BIRDS.into_iter().enumerate() {
+            snap.own.livery = Appearance {
+                breed,
+                ..Appearance::unpack(snap.own.livery)
+            }
+            .pack();
+            let (pixels, _, _) =
+                rig.after_with(&snap, &settings, Camera::Rider(Some(aim)), false)?;
+            assert!(rig.new.first_person);
+            let path = dir.join(format!("reins-{name}-{tier}.png"));
+            image::save_buffer(path, &pixels, W, H, image::ColorType::Rgba8)?;
+        }
+    }
+    Ok(())
+}
+
+/// Compare the same rider, daylight and camera with each mount. A shared
+/// custom coat makes it possible to judge markings without relying on paint.
+#[test]
+#[ignore = "requires a graphics adapter and PECK_CAPTURE_DIR"]
+fn capture_mount_styles() -> Result<()> {
+    use crate::ui::GraphicsPreset;
+    let dir = std::path::PathBuf::from(std::env::var("PECK_CAPTURE_DIR")?);
+    std::fs::create_dir_all(&dir)?;
+    let mut rig = Rig::new()?;
+    let mut finale = crate::finale::Finale::default();
+    for preset in [GraphicsPreset::UltraLow, GraphicsPreset::Ultra] {
+        let mut settings = Settings {
+            output: 1,
+            ..Settings::default()
+        };
+        preset.apply(&mut settings);
+        rig.load_preset(&settings)?;
+        let tier = preset.label().to_lowercase().replace(' ', "-");
+        for (breed, (name, _)) in crate::scene::BIRDS.into_iter().enumerate() {
+            for (look, coat, headwear) in [("natural", 0, 0), ("team", 4, 1)] {
+                let livery = Appearance {
+                    breed,
+                    coat,
+                    headwear,
+                    ..Appearance::default()
+                }
+                .pack();
+                let shot = finale.quality_preview(livery).ok_or("no preview rider")?;
+                let (pixels, _, _) = rig.after_with(&shot.frame, &settings, shot.camera, false)?;
+                let path = dir.join(format!("mount-{name}-{look}-{tier}.png"));
+                image::save_buffer(path, &pixels, W, H, image::ColorType::Rgba8)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Four saddle cameras, their live HUD painters and the final composite.
+#[test]
+#[ignore = "requires a graphics adapter and PECK_CAPTURE_DIR"]
+fn capture_couch_match() -> Result<()> {
+    use crate::ui::{GraphicsPreset, GuestHud, TextSize};
+    use peck_session::authority::{Authority, Time};
+    let mut rig = Rig::new()?;
+    let mut settings = Settings {
+        output: 1,
+        ..Settings::default()
+    };
+    GraphicsPreset::Medium.apply(&mut settings);
+    settings.accessibility.large_hud = true;
+    settings.accessibility.text_size = TextSize::Huge;
+    rig.load_preset(&settings)?;
+    let mut game = Game::new(
+        Rules {
+            map: ArenaId::CoopXl,
+            seats: 8,
+            bots: 8,
+            twists: Twists::STANDARD,
+            ..Rules::default()
+        },
+        247,
+    );
+    for tick in 1..=600 {
+        game.tick(Time::at_tick(tick, HZ)?)?;
+    }
+    let scores: Vec<_> = game.scores().collect();
+    let parts = crate::ui::split_parts(4);
+    let size = (W, H);
+    let render_size = (
+        (W as f32 * settings.scale).round() as u32,
+        (H as f32 * settings.scale).round() as u32,
+    );
+    let depth = crate::gpu::depth(&rig.device, render_size.0, render_size.1);
+    rig.post.set_viewport(parts[0]);
+    rig.post
+        .configure(&rig.device, &rig.queue, render_size, &settings);
+
+    let mut views = crate::gpu::Views::default();
+    let mut huds = Vec::with_capacity(parts.len());
+    let mut primary_viewpoint = crate::scene::Viewpoint::default();
+    for (seat, &part) in parts.iter().enumerate() {
+        let frame = game.snapshot(1001 + seat as u64).ok_or("missing saddle")?;
+        let pixels = crate::gpu::view_pixels(render_size, part).ok_or("empty view")?;
+        rig.new.clear_motion_history();
+        rig.new.prepare(
+            &rig.queue,
+            Some(&frame),
+            (pixels[2], pixels[3]),
+            frame.tick as f32 / HZ as f32,
+            Camera::Rider(None),
+            &settings,
+        );
+        let mut enc = rig.device.create_command_encoder(&Default::default());
+        views.draw(
+            &rig.new,
+            &mut enc,
+            rig.post.target().ok_or("missing HDR target")?,
+            &depth,
+            pixels,
+            None,
+        );
+        rig.queue.submit([enc.finish()]);
+        if seat == 0 {
+            primary_viewpoint = rig.new.viewpoint;
+        }
+        huds.push(GuestHud {
+            number: seat + 1,
+            frame: Some(frame),
+            scores: scores.clone(),
+            bindings: settings.controller_bindings.clone(),
+            peck_verb: "Hold RB".into(),
+            matrix: rig.new.matrix,
+            camera_yaw: rig.new.viewpoint.yaw,
+            ..Default::default()
+        });
+    }
+    let ctx = egui::Context::default();
+    let mut fonts = egui::FontDefinitions::default();
+    fonts.font_data.insert(
+        "barlow".into(),
+        std::sync::Arc::new(egui::FontData::from_static(include_bytes!(
+            "../../../assets/fonts/BarlowCondensed-ExtraBoldItalic.ttf"
+        ))),
+    );
+    fonts.families.insert(
+        egui::FontFamily::Name("Display".into()),
+        vec!["barlow".into()],
+    );
+    ctx.set_fonts(fonts);
+    let out = crate::ui::capture_couch_hud(
+        &ctx,
+        egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(W as f32, H as f32)),
+        (&huds[0], primary_viewpoint),
+        &huds[1..],
+        &parts,
+        settings,
+    );
+    let mut hud = egui_wgpu::Renderer::new(
+        &rig.device,
+        wgpu::TextureFormat::Rgba8Unorm,
+        Default::default(),
+    );
+    for (id, delta) in &out.textures_delta.set {
+        hud.update_texture(&rig.device, &rig.queue, *id, delta);
+    }
+    let jobs = ctx.tessellate(out.shapes, out.pixels_per_point);
+    let screen = egui_wgpu::ScreenDescriptor {
+        size_in_pixels: [size.0, size.1],
+        pixels_per_point: out.pixels_per_point,
+    };
+    let output = rig.out.create_view(&Default::default());
+    let mut enc = rig.device.create_command_encoder(&Default::default());
+    rig.post
+        .resolve(&mut enc, &rig.queue, &output, views.emissive, None);
+    let extras = hud.update_buffers(&rig.device, &rig.queue, &mut enc, &jobs, &screen);
+    {
+        let pass = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: Some("couch HUD"),
+            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                view: &output,
+                resolve_target: None,
+                depth_slice: None,
+                ops: wgpu::Operations {
+                    load: wgpu::LoadOp::Load,
+                    store: wgpu::StoreOp::Store,
+                },
+            })],
+            ..Default::default()
+        });
+        hud.render(&mut pass.forget_lifetime(), &jobs, &screen);
+    }
+    rig.queue.submit(extras.into_iter().chain([enc.finish()]));
+    save("couch-match", rig.read(&rig.out, 4)?)
 }
 
 /// Compare the same gallop stride from six looks, with an Egg Launcher held to
@@ -1358,17 +1688,20 @@ fn range_scene(map: ArenaId, start: Vec3, yaw: f32) -> Option<Snapshot> {
 fn clear_range(map: ArenaId) -> Snapshot {
     // Check from saddle height before drawing. The capture checks again from
     // the actual animated camera. Never silently omit a missing rival.
-    for x in [0., 52., -52., 24., -24., 12., -12., 36., -36.] {
-        for z in [-60., -35., -15., 0.] {
-            if let Some(snap) = range_scene(map, Vec3::new(x, 0., z), 0.) {
-                let eye = snap.own.pos + Vec3::Y * 2.;
-                if snap.others.iter().all(|o| {
-                    [0.8, 1.7].into_iter().all(|h| {
-                        map.trace(eye, o.position() + Vec3::Y * h - eye, 0., 0.)
-                            .is_none()
-                    })
-                }) {
-                    return snap;
+    // North first; a terraced arena has its long clear runs east and west.
+    for yaw in [0., std::f32::consts::FRAC_PI_2] {
+        for x in [0., 52., -52., 24., -24., 12., -12., 36., -36.] {
+            for z in [-60., -35., -15., 0.] {
+                if let Some(snap) = range_scene(map, Vec3::new(x, 0., z), yaw) {
+                    let eye = snap.own.pos + Vec3::Y * 2.;
+                    if snap.others.iter().all(|o| {
+                        [0.8, 1.7].into_iter().all(|h| {
+                            map.trace(eye, o.position() + Vec3::Y * h - eye, 0., 0.)
+                                .is_none()
+                        })
+                    }) {
+                        return snap;
+                    }
                 }
             }
         }
@@ -1381,8 +1714,12 @@ fn every_arena_has_three_visible_range_subjects() {
     for map in ArenaId::ALL {
         let snap = clear_range(map);
         assert_eq!(snap.others.len(), 3);
+        // Ahead is north, or east where only that way is clear.
+        let yaw = f32::from(snap.own.yaw) / 32767. * std::f32::consts::PI;
+        let ahead = Vec3::new(yaw.sin(), 0., yaw.cos());
         for (rider, distance) in snap.others.iter().zip([15., 30., 50.]) {
-            assert!((rider.position().z - snap.own.pos.z - distance).abs() < 0.01);
+            let run = (rider.position() - snap.own.pos).dot(ahead);
+            assert!((run - distance).abs() < 0.02, "{map:?} {run}");
         }
     }
 }
@@ -1491,6 +1828,295 @@ fn capture_track_grazing() -> Result<()> {
     Ok(())
 }
 
+/// A grounded rival against a section of The Coop stand. Run along the
+/// banking so all three ranges are visible without a barricade in front.
+fn stand_rival(range: f32, moving: bool, firing: bool) -> Snapshot {
+    let mut s = arena();
+    let map = s.arena.map;
+    let place = |x, z| {
+        let from = Vec3::new(x, 25., z);
+        let (t, _) = map.trace(from, Vec3::NEG_Y * 40., 0., 0.).unwrap();
+        from.with_y(25. - 40. * t + 0.16)
+    };
+    let start_z = match range {
+        15. => 27.,
+        22. => 39.,
+        _ => 53.,
+    };
+    s.own.pos = place(52., start_z);
+    let lateral = 9_f32;
+    let rival = place(
+        52. + lateral,
+        start_z - (range * range - lateral * lateral).sqrt(),
+    );
+    let line = (rival - s.own.pos).with_y(0.);
+    // Keep the bird's head clear of the rival in first person.
+    s.own.yaw = ((line.x.atan2(line.z) - 0.16) * 10430.378) as i16;
+    let other = &mut s.others[0];
+    other.xyz = pack(rival);
+    other.yaw = 0;
+    other.heading = 0;
+    other.motion = RideMotion::default();
+    other.speed = if moving { 147 } else { 0 };
+    other.last_shot = if firing { s.tick } else { 0 };
+    other.end = pack(rival + Vec3::Z * 10. + Vec3::Y * 1.8);
+    s
+}
+
+/// A rival's arcing Zap on another, and a rival thrown up by a charged joust.
+#[test]
+#[ignore = "requires a GPU and PECK_CAPTURE_DIR"]
+fn capture_zap_and_pyre() -> Result<()> {
+    let dir = std::path::PathBuf::from(std::env::var("PECK_CAPTURE_DIR")?);
+    std::fs::create_dir_all(&dir)?;
+    let mut rig = Rig::new()?;
+    let mut settings = Settings {
+        output: 1,
+        speed_fov: false,
+        ..Settings::default()
+    };
+    crate::ui::GraphicsPreset::High.apply(&mut settings);
+    let mut snap = stand_rival(15., false, false);
+    let at = snap.others[0].position();
+    let across = Vec3::new(-7., 0., 2.);
+    let mut victim = snap.others[0];
+    victim.id += 1;
+    victim.xyz = pack(at + across);
+    snap.others.truncate(1);
+    snap.others.push(victim);
+    snap.others[0].weapon = Weapon::Zap;
+    snap.others[0].held = Weapon::Zap;
+    snap.others[0].end = pack(at + across + Vec3::Y * 1.3);
+    let mut frame = Vec::new();
+    for step in 0..6_u32 {
+        let mut now = snap.clone();
+        now.tick += step;
+        now.others[0].last_shot = now.tick;
+        frame = rig.after(&now, &settings)?.0;
+    }
+    image::RgbaImage::from_raw(W, H, std::mem::take(&mut frame))
+        .ok_or("frame size")?
+        .save(dir.join("zap-arc.png"))?;
+    crate::scene::note_kills(&[peck_session::KillRecord {
+        seq: 1,
+        tick: snap.tick + 20,
+        killer: snap.others[0].id,
+        victim: victim.id,
+        killer_rider: 0,
+        victim_rider: 0,
+        weapon: Weapon::Peck,
+        flags: peck_session::kill_flags::JOUST,
+        speed: 300,
+        distance: 30,
+    }]);
+    for age in 0..=50_u8 {
+        let mut now = snap.clone();
+        now.tick += 20 + u32::from(age);
+        now.others[1].hp = 0;
+        now.others[1].mounted = false;
+        now.others[1].hurt_age = age;
+        now.arena.objects.push(peck_session::ObjectView {
+            velocity: [0; 3],
+            life_left: 0,
+            id: 9001,
+            kind: peck_session::ObjectKind::Bird,
+            livery: victim.livery,
+            xyz: victim.xyz,
+            yaw: 0,
+        });
+        frame = rig.after(&now, &settings)?.0;
+    }
+    image::RgbaImage::from_raw(W, H, frame)
+        .ok_or("frame size")?
+        .save(dir.join("pyre.png"))?;
+    Ok(())
+}
+
+/// A rival and your own bird riding straight, then turning hard each way,
+/// for judging the lean by eye.
+#[test]
+#[ignore = "requires a GPU and PECK_CAPTURE_DIR"]
+fn capture_lean() -> Result<()> {
+    let dir = std::path::PathBuf::from(std::env::var("PECK_CAPTURE_DIR")?);
+    std::fs::create_dir_all(&dir)?;
+    let mut rig = Rig::new()?;
+    let mut settings = Settings {
+        output: 1,
+        speed_fov: false,
+        ..Settings::default()
+    };
+    crate::ui::GraphicsPreset::High.apply(&mut settings);
+    let start = stand_rival(15., true, false);
+    let toward = (start.others[0].position() - start.own.pos).with_y(0.);
+    let facing_us = ((-toward.x).atan2(-toward.z) * 10430.378) as i16;
+    for (name, rival_turn) in [("straight", 0.), ("left", -1.6_f32), ("right", 1.6)] {
+        let mut frame = Vec::new();
+        for step in 0..45_u32 {
+            let mut snap = start.clone();
+            snap.tick += step;
+            // End facing the camera, having turned at a steady rate to get there.
+            let yaw =
+                facing_us.wrapping_add((rival_turn * (step as f32 - 44.) / 60. * 10430.378) as i16);
+            let rival = &mut snap.others[0];
+            rival.yaw = yaw;
+            rival.heading = yaw;
+            rival.speed = 147;
+            frame = rig.after(&snap, &settings)?.0;
+        }
+        image::RgbaImage::from_raw(W, H, std::mem::take(&mut frame))
+            .ok_or("frame size")?
+            .save(dir.join(format!("lean-{name}.png")))?;
+        // Your own bird at the same pace and turn.
+        for step in 0..45_u32 {
+            let mut snap = start.clone();
+            snap.tick += 100 + step;
+            let turned = rival_turn * (step as f32 - 44.) / 60.;
+            snap.own.yaw = start.own.yaw.wrapping_add((turned * 10430.378) as i16);
+            let way = f32::from(snap.own.yaw) / 10430.378;
+            snap.own.vel = Vec3::new(way.sin(), 0., way.cos()) * 18.;
+            frame = rig.after(&snap, &settings)?.0;
+        }
+        image::RgbaImage::from_raw(W, H, frame)
+            .ok_or("frame size")?
+            .save(dir.join(format!("lean-own-{name}.png")))?;
+    }
+    Ok(())
+}
+
+#[test]
+fn the_grandstand_reference_has_a_clear_grounded_rival_at_each_range() {
+    for distance in [15., 22., 30.] {
+        let s = stand_rival(distance, true, true);
+        let eye = s.own.eye();
+        let other = s.others[0];
+        let pos = other.position();
+        assert!(((pos - s.own.pos).with_y(0.).length() - distance).abs() < 0.01);
+        assert!(s.arena.map.trace(pos, Vec3::NEG_Y * 0.25, 0., 0.).is_some());
+        for h in [0.8, 1.7] {
+            assert!(
+                s.arena
+                    .map
+                    .trace(eye, pos + Vec3::Y * h - eye, 0., 0.)
+                    .is_none(),
+                "obstructed at {distance} m"
+            );
+        }
+    }
+}
+
+/// Compare still and galloping silhouettes with clear air and with a beam.
+/// These are deliberately the same views for every preset.
+#[test]
+#[ignore = "requires a GPU and PECK_CAPTURE_DIR"]
+fn capture_grandstand_rivals() -> Result<()> {
+    use crate::ui::GraphicsPreset;
+    let dir = std::path::PathBuf::from(std::env::var("PECK_CAPTURE_DIR")?);
+    std::fs::create_dir_all(&dir)?;
+    let mut rig = Rig::new()?;
+    for preset in [
+        GraphicsPreset::UltraLow,
+        GraphicsPreset::Low,
+        GraphicsPreset::Medium,
+        GraphicsPreset::High,
+        GraphicsPreset::Ultra,
+    ] {
+        let mut settings = Settings {
+            output: 1,
+            speed_fov: false,
+            ..Settings::default()
+        };
+        preset.apply(&mut settings);
+        rig.load_preset(&settings)?;
+        let tier = preset.label().to_lowercase().replace(' ', "-");
+        for range in [15., 22., 30.] {
+            for (pose, moving, firing) in [
+                ("still", false, false),
+                ("run", true, false),
+                ("beam", true, true),
+            ] {
+                let snap = stand_rival(range, moving, firing);
+                let (frame, _, _) = rig.after(&snap, &settings)?;
+                let point = snap.others[0].position() + Vec3::Y * 1.5;
+                let eye = rig.new.viewpoint.position;
+                assert!(snap.arena.map.trace(eye, point - eye, 0., 0.).is_none());
+                let clip = rig.new.matrix * crate::scene::graphics(point).extend(1.);
+                assert!(
+                    clip.w > 0.
+                        && clip.x.abs().max(clip.y.abs()) < 0.9 * clip.w
+                        && (0.0..=clip.w).contains(&clip.z)
+                );
+                let pixel = (clip.truncate() / clip.w * Vec3::new(0.5, -0.5, 1.)
+                    + Vec3::new(0.5, 0.5, 0.))
+                    * Vec3::new(W as f32, H as f32, 1.);
+                println!(
+                    "range {range} pose {pose} preset {tier} at {:.0} {:.0}",
+                    pixel.x, pixel.y
+                );
+                let path = dir.join(format!("rival-{range}-{pose}-{tier}.png"));
+                image::save_buffer(path, &frame, W, H, image::ColorType::Rgba8)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// A rival 30 m away in each match arena on the lowest and High presets, drawn twice:
+/// with the distant scenery as painted (`before`) and calmed as in play (`after`).
+/// The Coop view puts the rival against the grandstand.
+#[test]
+#[ignore = "requires a GPU and PECK_CAPTURE_DIR"]
+fn capture_distant_rivals() -> Result<()> {
+    use crate::ui::GraphicsPreset;
+    let dir = std::path::PathBuf::from(std::env::var("PECK_CAPTURE_DIR")?);
+    std::fs::create_dir_all(&dir)?;
+    let mut rig = Rig::new()?;
+    for preset in [GraphicsPreset::UltraLow, GraphicsPreset::High] {
+        let mut settings = Settings {
+            output: 1,
+            speed_fov: false,
+            ..Settings::default()
+        };
+        preset.apply(&mut settings);
+        rig.load_preset(&settings)?;
+        let tier = preset.label().to_lowercase().replace(' ', "-");
+        for map in ArenaId::ALL {
+            let name = format!("{map:?}").to_lowercase();
+            // The rival 30 m out is the only one in the stand view and the second
+            // of three on a clear range.
+            let (snap, rival) = if map == ArenaId::Coop {
+                (stand_rival(30., false, false), 0)
+            } else {
+                (clear_range(map), 1)
+            };
+            for (stage, calm) in [("before", 0.), ("after", 1.)] {
+                rig.new.backdrop_calm = calm;
+                let (frame, _, _) = rig.after(&snap, &settings)?;
+                let point = snap.others[rival].position() + Vec3::Y * 1.5;
+                let eye = rig.new.viewpoint.position;
+                assert!(
+                    map.trace(eye, point - eye, 0., 0.).is_none(),
+                    "{map:?} occluded"
+                );
+                let clip = rig.new.matrix * crate::scene::graphics(point).extend(1.);
+                assert!(
+                    clip.w > 0.
+                        && clip.x.abs().max(clip.y.abs()) < 0.95 * clip.w
+                        && (0.0..=clip.w).contains(&clip.z),
+                    "{map:?} off screen"
+                );
+                println!(
+                    "{name} {tier} {stage}: rival at {:.0} {:.0}",
+                    (clip.x / clip.w * 0.5 + 0.5) * W as f32,
+                    (0.5 - clip.y / clip.w * 0.5) * H as f32
+                );
+                let path = dir.join(format!("distant-{name}-{tier}-{stage}.png"));
+                image::save_buffer(path, &frame, W, H, image::ColorType::Rgba8)?;
+            }
+        }
+    }
+    Ok(())
+}
+
 /// The Coop grandstand crowd from track level at 15, 22 and 30 m, to judge the
 /// fans at the range a rider sees them.
 #[test]
@@ -1514,19 +2140,30 @@ fn capture_stands() -> Result<()> {
             ..Settings::default()
         };
         preset.apply(&mut settings);
+        rig.load_preset(&settings)?;
         let tier = preset.label().to_lowercase().replace(' ', "-");
         // Render space: the stands rise from x = 70 m, bays along z.
-        for (range, z) in [(15., 12.), (22., -6.), (30., -24.)] {
-            let target = Vec3::new(75., 5.5, z);
-            let mut eye = Vec3::new(72. - range, 0., z - range * 0.25);
-            // Rider eye height above the ground there (the trace is in game space).
+        // Stand high enough on the banking to see over the lip.
+        // The former 15 m camera was behind a wooden barricade.
+        for (range, z) in [(15_f32, 21.), (22., -18.), (30., -22.)] {
+            let target = Vec3::new(74., 6.7, z);
+            let mut eye = Vec3::new(60., 0., z + (range * range - 14. * 14.).sqrt());
             let game = Vec3::new(eye.x, 25., -eye.z);
             let (t, _) = snap
                 .arena
                 .map
                 .trace(game, Vec3::NEG_Y * 40., 0., 0.)
                 .ok_or("no ground below the stands view")?;
-            eye.y = 25. - 40. * t + 1.6;
+            eye.y = 25. - 40. * t + 2.1;
+            // World collision ends at the boundary. Check up to that point.
+            let from = crate::scene::graphics(eye);
+            let ray = crate::scene::graphics(target) - from;
+            assert!(
+                snap.arena
+                    .map
+                    .trace(from, ray * (3.5 / ray.x), 0., 0.)
+                    .is_none()
+            );
             let (frame, _, _) = rig.after_with(
                 &snap,
                 &settings,

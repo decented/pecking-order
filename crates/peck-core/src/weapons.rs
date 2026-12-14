@@ -36,8 +36,10 @@ pub(super) struct LineHit {
     pub wall: bool,
 }
 
+/// What a shot along `dir` at `tick` meets first: a wall, something that
+/// moves, a rider, a loose bird or a sign.
 pub(super) fn fire_line(
-    map: ArenaId,
+    (map, tick): (ArenaId, u32),
     signs: &[u8; 6],
     eye: Vec3,
     dir: Vec3,
@@ -52,6 +54,11 @@ pub(super) fn fire_line(
     };
     let wall = map.trace(eye, dir * range, 0., 0.);
     let mut distance = wall.map_or(range, |(t, _)| t * range);
+    // A boulder, a gate or a sail in the way is cover (v68).
+    let cover = crate::movers::stop_shot(map, tick, eye, dir * distance);
+    if let Some(t) = cover {
+        distance *= t;
+    }
     let mut target = None;
     for body in bodies {
         if let Some(t) = ray_capsule(eye, dir, &body)
@@ -74,7 +81,7 @@ pub(super) fn fire_line(
         end: eye + dir * distance,
         target,
         sign: sign.map(|(i, _)| i),
-        wall: wall.is_some(),
+        wall: wall.is_some() || cover.is_some(),
     }
 }
 
@@ -117,10 +124,27 @@ pub(super) fn peck_line(
     }
     best
 }
+/// A peck's damage from rules v68; it was 25.
+pub const PECK_DAMAGE: i16 = 15;
+fn peck_damage(schema: u8) -> i16 {
+    if schema >= crate::matchplay::WEAPONS_VERSION {
+        PECK_DAMAGE
+    } else {
+        25
+    }
+}
+
 /// Select the slot before deciding whether this input can use a close target.
 pub(super) fn prepare_attack(r: &mut Rider, input: Input, edge: u8, schema: u8) -> bool {
-    r.kit.choose(input.equipment_slot(), edge & CYCLE != 0);
-    let primary = input.buttons & FIRE != 0 && r.kit.handheld() == Weapon::Laser;
+    r.kit.choose(
+        input.equipment_slot(),
+        edge & CYCLE != 0,
+        schema >= crate::matchplay::WEAPONS_VERSION,
+    );
+    // From v68 the trigger never turns into a peck: that is right click's job.
+    let primary = schema < crate::matchplay::WEAPONS_VERSION
+        && input.buttons & FIRE != 0
+        && r.kit.handheld() == Weapon::Laser;
     let manual = schema >= 28 && input.buttons & MELEE != 0;
     schema >= 18 && r.kit.foot_ticks == 0 && r.recharge <= 1 && (primary || manual)
 }
@@ -138,9 +162,13 @@ pub fn shot_damage(
     tier: LaserTier,
     speed_hits: bool,
 ) -> Option<(i16, u8)> {
-    if tier == LaserTier::Cold {
-        return None;
-    }
+    // From v68 the slingshot stands in for a laser too slow to fire.
+    let stand_in = schema >= crate::matchplay::WEAPONS_VERSION && r.kit.foot_ticks == 0;
+    let weapon = match weapon {
+        Weapon::Laser if tier == LaserTier::Cold && stand_in => Weapon::Sling,
+        _ if tier == LaserTier::Cold && !(stand_in && weapon == Weapon::Sling) => return None,
+        weapon => weapon,
+    };
     let (damage, refire) = match weapon {
         Weapon::Laser => match tier {
             LaserTier::Classic | LaserTier::Pulse => (r.laser_damage(), weapon.refire_ticks()),
@@ -148,7 +176,7 @@ pub fn shot_damage(
             LaserTier::Beam => (BEAM_DAMAGE, BEAM_REFIRE),
             LaserTier::Cold => unreachable!(),
         },
-        Weapon::Peck => (25, weapon.refire_ticks()),
+        Weapon::Peck => (peck_damage(schema), weapon.refire_ticks()),
         Weapon::Sling => (15, weapon.refire_ticks()),
         _ => return None,
     };
@@ -193,7 +221,43 @@ pub(super) fn trigger(
     if charged_egg {
         r.kit.charge = breakaway::grow_egg(r.kit.charge, r.speed());
     }
-    if tier == LaserTier::Cold {
+    let slow_slings = schema >= crate::matchplay::WEAPONS_VERSION && tier == LaserTier::Cold;
+    // Too slow to peck, a rival alongside does not take the slingshot away.
+    let close = close.filter(|_| !slow_slings);
+    let peck = (input.buttons & MELEE != 0 || close.is_some()) && r.kit.foot_ticks == 0;
+    let mut weapon = if peck { Weapon::Peck } else { r.kit.handheld() };
+    // From v68 the slingshot works at any pace, and takes the place of a
+    // laser too slow to fire.
+    // From v68 the Zap arcs while held, at any pace (see `zap`).
+    if schema >= crate::matchplay::WEAPONS_VERSION && weapon == Weapon::Zap {
+        let held = input.buttons & FIRE != 0;
+        if !held {
+            r.kit.charge = 0;
+        }
+        if !held || r.recharge > 0 || !crate::matchplay::zap_live(r.speed(), tick) {
+            return None;
+        }
+        // Marked once a bite, so clients crackle rather than drone.
+        if tick.is_multiple_of(crate::matchplay::ZAP_EVERY) {
+            r.shot = tick;
+        }
+        r.kit.last_weapon = weapon;
+        return Some(Shot {
+            id,
+            eye: r.eye(),
+            dir: input.direction(),
+            velocity: r.vel,
+            weapon,
+            damage: crate::matchplay::ZAP_BITE,
+            view: tick,
+            charge: 0,
+        });
+    }
+    let slinging = schema >= crate::matchplay::WEAPONS_VERSION && !peck;
+    if slinging && tier == LaserTier::Cold && weapon == Weapon::Laser {
+        weapon = Weapon::Sling;
+    }
+    if tier == LaserTier::Cold && !(slinging && weapon == Weapon::Sling) {
         // Breakaway, below a trot: run to fire.
         if !charged_egg {
             r.kit.charge = 0;
@@ -201,8 +265,6 @@ pub(super) fn trigger(
         return None;
     }
     let egg_charge = if charged_egg { r.kit.charge + 1 } else { 0 };
-    let peck = (input.buttons & MELEE != 0 || close.is_some()) && r.kit.foot_ticks == 0;
-    let weapon = if peck { Weapon::Peck } else { r.kit.handheld() };
     let fire = peck || input.buttons & FIRE != 0;
     if r.recharge > 0 {
         return None;
@@ -237,11 +299,13 @@ pub(super) fn trigger(
             }
             damage
         }
-        Weapon::Peck => 25,
+        Weapon::Peck => peck_damage(schema),
         Weapon::Sling => 15,
         Weapon::Egg => 80,
         Weapon::Seed => 9,
-        Weapon::Lasso | Weapon::Hook | Weapon::HotEgg | Weapon::Rod => return None,
+        Weapon::Lasso | Weapon::Hook | Weapon::HotEgg | Weapon::Rod | Weapon::Hazard => {
+            return None;
+        }
     };
     r.kit.charge = 0;
     if weapon.uses_ammo() {
@@ -380,7 +444,13 @@ impl Game {
             Some(_) if crates_only && weapon == Weapon::Laser => {
                 crate_laser_damage(self.schema, damage)
             }
-            Some(k) if self.speed_hits_on() && weapon != Weapon::Laser => {
+            // The Zap bites the same at any pace (v68): speed buys contact.
+            Some(k)
+                if self.speed_hits_on()
+                    && weapon != Weapon::Laser
+                    && !(weapon == Weapon::Zap
+                        && self.schema >= crate::matchplay::WEAPONS_VERSION) =>
+            {
                 libm::roundf(f32::from(damage) * hit_scale(k.speed())) as i16
             }
             _ => damage,
@@ -453,6 +523,16 @@ impl Game {
         };
         let r = &mut seat.r;
         if unseated {
+            if self.schema >= crate::matchplay::WEAPONS_VERSION {
+                r.kit.slots = Default::default();
+                r.kit.selected = 0;
+                r.kit.charge = 0;
+                if let Some(gear) = &mut seat.gear {
+                    gear.gadget = crate::Gadget::None;
+                    gear.uses = 0;
+                    gear.hook = None;
+                }
+            }
             companion::eject(
                 &mut self.field,
                 target,
@@ -547,6 +627,30 @@ impl Game {
             }
         }
     }
+    /// A moving obstacle met a rider: a hard enough blow hurts, and a
+    /// harder one throws them, as a hit that bucks does. Nobody scores.
+    pub(super) fn struck_by_mover(&mut self, id: u64, bump: crate::movers::Bump) {
+        if bump.blow < crate::movers::HURT_BLOW {
+            return;
+        }
+        self.mover_hits += 1;
+        let thrown = bump.blow >= crate::movers::UNSEAT_BLOW;
+        let amount = if thrown { 30 } else { 10 };
+        let up = |game: &Self| {
+            game.rider(id)
+                .is_some_and(|r| r.hp > 0 && r.dead == 0 && r.kit.foot_ticks == 0)
+        };
+        let before = up(self);
+        self.damage(id, id, amount, thrown, Weapon::Hazard, bump.at, false);
+        // Everyone is told who it threw or killed. Nobody scored.
+        if before
+            && !up(self)
+            && let Some(r) = self.rider(id)
+        {
+            let record = crate::KillRecord::obstacle(self.tick_no, (id, &r), bump.kind);
+            self.feed.push(record);
+        }
+    }
     pub(super) fn shoot(&mut self, shot: Shot) {
         if let Some(n) = self.shots.get_mut(shot.weapon as usize) {
             *n += 1;
@@ -561,6 +665,10 @@ impl Game {
             view,
             charge,
         } = shot;
+        if weapon == Weapon::Zap && self.schema >= crate::matchplay::WEAPONS_VERSION {
+            self.zap_arc(id, eye, dir);
+            return;
+        }
         if let Some(speed) = weapon.projectile_speed() {
             let count = if weapon == Weapon::Egg { 1 } else { 10 };
             let tangent = dir.any_orthonormal_vector();
@@ -589,15 +697,15 @@ impl Game {
             self.seats.get_mut(&id).unwrap().r.beam = eye + dir * 2.;
             return;
         }
-        let bodies = &self
+        // The riders and the obstacles as the shooter saw them.
+        let (seen, bodies) = self
             .history
             .iter()
             .rev()
             .find(|(t, _)| *t <= view)
-            .unwrap_or(&self.history[0])
-            .1;
+            .unwrap_or(&self.history[0]);
         let hit = fire_line(
-            self.rules.map,
+            (self.rules.map, *seen),
             &self.field.sign_damage,
             eye,
             dir,
@@ -624,11 +732,13 @@ impl Game {
         } else if let Some(AimTarget::Rider(target)) = hit.target {
             let Some(r) = self.rider(target) else { return };
             let closing = (velocity - r.vel).dot(dir);
-            let amount = if weapon == Weapon::Peck {
-                (25. + 50. * ((closing - 5.) / 15.).clamp(0., 1.)).round() as i16
-            } else {
-                damage
-            };
+            // From v68 a peck is the light poke its shot says it is.
+            let amount =
+                if weapon == Weapon::Peck && self.schema < crate::matchplay::WEAPONS_VERSION {
+                    (25. + 50. * ((closing - 5.) / 15.).clamp(0., 1.)).round() as i16
+                } else {
+                    damage
+                };
             self.damage(
                 id,
                 target,
@@ -775,6 +885,11 @@ impl Game {
                         .map
                         .trace(o.pos, step, 0., 0.)
                         .map(|(t, _)| t * step.length());
+                    // It breaks on a boulder, a gate or a sail as on a wall.
+                    let reach = step * limit.map_or(1., |d| d / step.length().max(1e-6));
+                    if let Some(t) = crate::movers::stop_shot(self.rules.map, tick, o.pos, reach) {
+                        limit = Some(t * reach.length());
+                    }
                     let mut hit = None;
                     for b in &bodies {
                         if b.id != o.owner

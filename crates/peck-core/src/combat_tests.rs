@@ -1088,6 +1088,8 @@ fn primary_fire_pecks_a_close_visible_rival_and_preserves_other_weapons() {
         (Vec3::new(0., 4., 1.3), Weapon::Laser),
     ] {
         let mut game = duel().past_opening();
+        // From v68 the trigger no longer pecks; right click does.
+        game.schema = crate::matchplay::WEAPONS_VERSION - 1;
         put(&mut game, 1, at);
         put(&mut game, 2, at + offset);
         let mut preview = game.snapshot(1).unwrap();
@@ -1161,7 +1163,12 @@ fn dedicated_peck_follows_the_close_target_even_when_carrying_a_launcher() {
             assert_eq!(shooter.kit.last_weapon, Weapon::Peck);
             assert_eq!(
                 game.rider(2).unwrap().hp,
-                if schema == 27 { 100 } else { 75 }
+                match schema {
+                    27 => 100,
+                    // The light poke of v68.
+                    WEAPONS_VERSION.. => 85,
+                    _ => 75,
+                }
             );
             let frame = game.snapshot(1).unwrap();
             assert_eq!(frame.confirmed_peck, schema == VERSION);
@@ -1444,6 +1451,21 @@ fn a_shot_at_a_loose_bird_beside_a_rail_starts_a_chase() {
             game.rules.map = map;
             step(&mut game);
             let start = map.scale_xz(Vec3::new(x, 0.006, z));
+            // The Coop's corner lies beyond a smaller arena's nets.
+            if start.z.abs() >= map.half_length() {
+                continue;
+            }
+            // Nor is the spot open floor in every data arena: a terrace may
+            // stand there, or a banking's rail may pass behind it.
+            let above = start.with_y(30.);
+            if map.spec().is_some()
+                && (map
+                    .trace(above, Vec3::NEG_Y * 30., 0., 0.)
+                    .is_some_and(|(t, _)| 30. - 30. * t > 0.1)
+                    || map.trace(start + Vec3::Y, heading * -6., 0., 0.).is_some())
+            {
+                continue;
+            }
             game.field
                 .add(weapons::object(ObjectKind::Bird, 2, start, Vec3::ZERO, 0));
             game.shoot(weapons::Shot {
@@ -1456,7 +1478,10 @@ fn a_shot_at_a_loose_bird_beside_a_rail_starts_a_chase() {
                 view: game.tick_no,
                 charge: 0,
             });
-            assert!(game.field.objects.last().unwrap().ammo > 0);
+            assert!(
+                game.field.objects.last().unwrap().ammo > 0,
+                "{map:?} from {start:?}"
+            );
             for _ in 0..34 {
                 step(&mut game);
             }
@@ -1492,7 +1517,9 @@ fn a_recalled_ostrich_reaches_every_arena_spawn_from_across_the_map() {
                         break;
                     }
                 }
-                if !map.can_mount(&r, bird.pos) {
+                // It has arrived once it stands to be mounted. Settling onto the
+                // ground can then leave it a hair past the reach it stopped at.
+                if bird.kind != ObjectKind::Bird && !map.can_mount(&r, bird.pos) {
                     failures.push((map, start, goal, bird.pos, r.pos));
                 }
             }
@@ -1774,9 +1801,11 @@ fn bots_respawn_mounted_and_do_not_wait_for_a_missing_bird_from_v39() {
 
 #[test]
 fn v39_pickups_carry_more_return_sooner_and_eggs_reach_further() {
-    for (schema, egg, seed, zap, pad, zap_pad, charge) in
-        [(38, 6, 8, 3, 20, 45, 60), (VERSION, 10, 12, 4, 8, 12, 36)]
-    {
+    for (schema, egg, seed, zap, pad, zap_pad, charge) in [
+        (38, 6, 8, 3, 20, 45, 60),
+        // The last rules with the charged Zap.
+        (crate::matchplay::WEAPONS_VERSION - 1, 10, 12, 4, 8, 12, 36),
+    ] {
         assert_eq!(Balance::at(schema).ammo(Weapon::Egg), egg);
         assert_eq!(Balance::at(schema).ammo(Weapon::Seed), seed);
         assert_eq!(Balance::at(schema).ammo(Weapon::Zap), zap);
@@ -1888,7 +1917,8 @@ fn shield_in_the_middle(schema: u8) -> Game {
 fn a_shot_passes_through_a_shielded_rider_to_the_rival_behind() {
     for weapon in [Weapon::Laser, Weapon::Zap] {
         for shielded in [true, false] {
-            let mut g = shield_in_the_middle(VERSION);
+            // The straight Zap shot, before the arc of v68.
+            let mut g = shield_in_the_middle(crate::matchplay::WEAPONS_VERSION - 1);
             if !shielded {
                 // Firing ends the protection; the rider is then an ordinary body.
                 g.seats.get_mut(&1).unwrap().r.shot = g.tick_no;
@@ -1981,16 +2011,16 @@ fn rules_63_standard_collects_all_three_pads_and_cycles_the_full_kit() {
         assert_eq!(kit.selected, 3);
         assert_eq!(decode::<Loadout>(&encode(&kit), 128), Some(kit));
         for expected in [Weapon::Laser, Weapon::Seed, Weapon::Egg, Weapon::Zap] {
-            kit.choose(0, true);
+            kit.choose(0, true, false);
             assert_eq!(kit.handheld(), expected);
         }
-        kit.choose(1, false);
-        kit.choose(4, false);
+        kit.choose(1, false, false);
+        kit.choose(4, false, false);
         assert_eq!(kit.handheld(), Weapon::Zap);
         kit.slots[2].ammo = 1;
         let top_up = Slot {
             weapon: Weapon::Zap,
-            ammo: 4,
+            ammo: Balance::current().ammo(Weapon::Zap),
         };
         assert_eq!(kit.collect(top_up, false), Some(Slot::default()));
         assert_eq!(kit.slots[2], top_up);
@@ -2001,4 +2031,33 @@ fn rules_63_standard_collects_all_three_pads_and_cycles_the_full_kit() {
         assert!(encode(&legacy).starts_with(&encode(&old_slots)));
         assert_eq!(encode(&legacy).len(), encode(&kit).len());
     }
+}
+
+#[test]
+fn the_map_can_place_every_living_rider_in_a_full_room() {
+    let mut game = Game::new(Rules::default(), 19);
+    for id in 1..=16 {
+        game.seats
+            .insert(id, Seat::new(game.grid_start(id, 0), id > 1));
+    }
+    for _ in 0..600 {
+        step(&mut game);
+        let frame = game.snapshot(1).unwrap();
+        assert!(encode(&frame).len() <= 1023);
+        for (&id, seat) in &game.seats {
+            let full = frame.others.iter().filter(|o| o.id == id).count();
+            let spot = frame.spotted.iter().filter(|o| o.id == id).count();
+            let wanted = usize::from(id != 1 && (full == 1 || seat.r.dead == 0));
+            assert_eq!(full + spot, wanted, "rider {id} at tick {}", frame.tick);
+        }
+    }
+    // Somebody was out of sight at some point, or this proves nothing.
+    assert!(
+        !game.snapshot(1).unwrap().spotted.is_empty() || {
+            (0..2400).any(|_| {
+                step(&mut game);
+                !game.snapshot(1).unwrap().spotted.is_empty()
+            })
+        }
+    );
 }

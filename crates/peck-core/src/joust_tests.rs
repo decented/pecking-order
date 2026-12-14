@@ -10,6 +10,8 @@ fn game(twists: u16) -> Game {
         ..Rules::default()
     };
     let mut game = Game::new(rules, 19).past_opening();
+    // These are the lowered-beak rules before the charge of v68.
+    game.schema = WEAPONS_VERSION - 1;
     for id in [1, 2, 3] {
         let seat = game.start_seat(id, false);
         game.seats.insert(id, seat);
@@ -187,17 +189,17 @@ fn with_the_beak_down_the_line_of_travel_swings_slowly() {
     let mut r = Rider::spawn(1, 0);
     let before = Vec3::Z * 20.;
     r.vel = Vec3::X * 20.;
-    couched_carve(&mut r, before);
+    couched_carve(&mut r, before, false);
     let swung = Vec3::Z.angle_between(r.vel.with_y(0.));
     assert!((swung - COUCHED_TURN * DT).abs() < 1e-3, "{swung}");
     assert!((r.vel.length() - 20.).abs() < 1e-3, "speed is kept");
     // A small change passes untouched, and so does a slow rider.
     let mut r = Rider::spawn(1, 0);
     r.vel = Vec3::new(0.2, 0., 20.);
-    couched_carve(&mut r, before);
+    couched_carve(&mut r, before, false);
     assert_eq!(r.vel, Vec3::new(0.2, 0., 20.));
     r.vel = Vec3::X;
-    couched_carve(&mut r, Vec3::Z);
+    couched_carve(&mut r, Vec3::Z, false);
     assert_eq!(r.vel, Vec3::X);
 }
 
@@ -209,7 +211,10 @@ fn under_kills_the_joust_is_on_with_its_bit_from_v58() {
     game.twists = Some(Twists::STANDARD.with(Twists::JOUST, true));
     assert!(game.joust_on());
     game.schema = ROUND_11_VERSION - 1;
-    assert!(!game.joust_on(), "a v57 recording replays without the joust");
+    assert!(
+        !game.joust_on(),
+        "a v57 recording replays without the joust"
+    );
     game.schema = VERSION;
     game.twists = Some(Twists::STANDARD.with(Twists::JOUST, false));
     assert!(!game.joust_on(), "the house rule switches it off");
@@ -243,4 +248,92 @@ fn under_kills_a_galloping_pass_kills_and_a_trot_only_throws() {
     let victim = g.rider(2).unwrap();
     assert!(thrown(&g, 2) && victim.dead == 0, "thrown, not killed");
     assert_eq!(g.rider(1).unwrap().score, 0);
+}
+
+/// A pass under the charged joust after holding for `ticks`.
+fn charged_pass(ticks: u16) -> Game {
+    let mut game = game(ND);
+    game.schema = VERSION;
+    ride(&mut game, 1, FIELD, NORTH, 14.);
+    ride(&mut game, 2, FIELD + Vec3::Z * 2., EAST, 12.);
+    hold(&mut game, 1, ticks);
+    game.joust();
+    game
+}
+
+#[test]
+fn a_charged_joust_takes_a_rival_out_only_at_full_power() {
+    let early = charged_pass(CHARGE_DOWN_TICKS - 1);
+    assert!(!early.couched(1) && early.rider(2).unwrap().hp == 100);
+    let half = charged_pass(CHARGE_FULL_TICKS - 1);
+    assert!(!thrown(&half, 2), "short of full power it only pecks");
+    let hp = half.rider(2).unwrap().hp;
+    assert!((60..100).contains(&hp), "{hp}");
+    assert!(!half.couched(1), "the pass raises the head");
+    assert!(thrown(&charged_pass(CHARGE_FULL_TICKS), 2));
+}
+
+#[test]
+fn right_click_pecks_only_with_no_gadget_and_the_peck_key_throws_one_away() {
+    let press = |gadget, buttons, before| {
+        let mut game = game(ND);
+        let seat = game.seats.get_mut(&1).unwrap();
+        seat.gear = Some(Default::default());
+        seat.gear.as_mut().unwrap().gadget = gadget;
+        seat.last.buttons = before;
+        let mut input = Input {
+            buttons,
+            ..Default::default()
+        };
+        let dropped = joust::claws(seat, &mut input);
+        (input.buttons, seat.gear.unwrap().gadget, dropped)
+    };
+    let (none, lasso) = (crate::Gadget::None, crate::Gadget::Lasso);
+    assert_eq!(press(none, USE, 0), (MELEE, none, false));
+    // Still the same press that spent the last gadget.
+    assert_eq!(press(none, USE, USE), (USE, none, false));
+    assert_eq!(press(lasso, USE, 0), (USE, lasso, false));
+    assert_eq!(press(lasso, MELEE, 0), (MELEE, none, true));
+    assert_eq!(press(lasso, MELEE, MELEE), (MELEE, lasso, false));
+}
+
+/// Through the path a player's datagram takes, not the helper alone.
+#[test]
+fn a_players_right_click_pecks_charges_and_never_spends_a_crate_it_crossed() {
+    let mut game = game(ND);
+    game.schema = WEAPONS_VERSION;
+    let send = |game: &mut Game, seq: u32, buttons: u8| {
+        let seat = game.seats.get_mut(&1).unwrap();
+        seat.pending.insert(
+            seq,
+            Input {
+                seq,
+                buttons,
+                ..Input::default()
+            },
+        );
+        seat.due = 0;
+        step(game);
+    };
+    for seq in 1..=u32::from(CHARGE_FULL_TICKS) + 2 {
+        send(&mut game, seq, USE);
+    }
+    let last = game.seats[&1].last.buttons;
+    assert_eq!(last & (USE | MELEE), MELEE);
+    assert!(game.couched(1));
+    let gear = game.seats.get_mut(&1).unwrap().gear.get_or_insert_default();
+    (gear.gadget, gear.uses) = (crate::Gadget::Rod, 1);
+    send(&mut game, u32::from(CHARGE_FULL_TICKS) + 3, USE);
+    let gear = game.seats[&1].gear.unwrap();
+    assert_eq!((gear.gadget, gear.uses), (crate::Gadget::Rod, 1));
+    // The Peck key throws it away.
+    send(&mut game, u32::from(CHARGE_FULL_TICKS) + 4, 0);
+    send(&mut game, u32::from(CHARGE_FULL_TICKS) + 5, MELEE);
+    assert_eq!(game.seats[&1].gear.unwrap().gadget, crate::Gadget::None);
+}
+
+fn step(game: &mut Game) {
+    let tick = game.tick_no + 1;
+    game.tick(Time::at_tick(u64::from(tick), crate::HZ).unwrap())
+        .unwrap();
 }

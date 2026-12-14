@@ -53,9 +53,35 @@ pub fn data_dir() -> PathBuf {
         .unwrap_or_else(std::env::temp_dir);
     base.join("pecking-order")
 }
-/// From v43 the header names the rules version. Versions 40 to 42 all wrote
-/// `PECKRE40`; only v40 was released with it, so that header replays as v40.
-const MAGIC: &[u8; 8] = b"PECKRE66";
+// Since v58 every new rules version has a distinct two-digit header.
+// Derive the writer from VERSION so a rules bump cannot label a recording
+// with its predecessor's physics or crate layout.
+const MAGIC: &[u8; 8] = &{
+    assert!(VERSION >= 58 && VERSION < 100);
+    let mut magic = *b"PECKRE00";
+    magic[6] += VERSION / 10;
+    magic[7] += VERSION % 10;
+    magic
+};
+
+fn recording_schema(magic: &[u8; 8]) -> Option<u8> {
+    match magic {
+        b"PECKREC8" => return Some(8),
+        b"PECKREC9" => return Some(9),
+        _ => {}
+    }
+    if !magic.starts_with(b"PECKRE") || !magic[6].is_ascii_digit() || !magic[7].is_ascii_digit() {
+        return None;
+    }
+    match (magic[6] - b'0') * 10 + (magic[7] - b'0') {
+        // v40 to v42 shared PECKRE40. Only v40 shipped with it.
+        v @ (10..=40 | 43..=50 | 58..=VERSION) => Some(v),
+        // v51 to v57 shared PECKRE51. Only the last can be replayed.
+        51 => Some(57),
+        _ => None,
+    }
+}
+
 const MAX_FRAME_BYTES: usize = 1024 * 1024;
 
 fn frame_size(bytes: [u8; 4]) -> Result<usize> {
@@ -189,6 +215,31 @@ mod recorder_tests {
     use super::*;
 
     #[test]
+    fn recording_headers_preserve_shared_and_unissued_versions() {
+        assert_eq!(recording_schema(MAGIC), Some(VERSION));
+        assert_eq!(recording_schema(b"PECKRE67"), Some(COOP_BANK_VERSION));
+        assert_eq!(recording_schema(b"PECKREC8"), Some(8));
+        assert_eq!(recording_schema(b"PECKREC9"), Some(9));
+        for n in 0..100 {
+            let bytes = format!("PECKRE{n:02}").into_bytes();
+            let expected = match n {
+                0..=9 | 41 | 42 | 52..=57 => None,
+                51 => Some(57),
+                _ if n > VERSION => None,
+                _ => Some(n),
+            };
+            assert_eq!(
+                recording_schema(bytes.as_slice().try_into().unwrap()),
+                expected,
+                "{n}"
+            );
+        }
+        for unknown in [b"PECKREC7", b"PECKRE+9", b"PECKRE6A", b"OTHERX67"] {
+            assert_eq!(recording_schema(unknown), None);
+        }
+    }
+
+    #[test]
     fn club_recordings_keep_the_bot_rules_they_were_written_with() -> Result<()> {
         let dir = std::env::temp_dir().join(format!("peck-record-club-{}", std::process::id()));
         let rules = Rules {
@@ -204,17 +255,32 @@ mod recorder_tests {
         drop(runner);
         let header = fs::read(&path)?;
         assert_eq!(&header[..8], format!("PECKRE{VERSION}").as_bytes());
-        for (magic, schema) in [(b"PECKRE60", 60), (b"PECKRE61", 61), (b"PECKRE64", 64)] {
+        for (magic, schema) in [
+            (b"PECKRE60", 60),
+            (b"PECKRE61", 61),
+            (b"PECKRE64", 64),
+            (b"PECKRE66", 66),
+            (MAGIC, VERSION),
+        ] {
             let mut record = header.clone();
             record[..8].copy_from_slice(magic);
             let mut expected = Game::from_recorded_rules(rules, 19, schema)?;
-            let time = Time::at_tick(1, HZ)?;
-            expected.tick_replay(time)?;
-            let frame = encode(&(time.tick, Vec::<Action>::new(), expected.state_hash()?));
-            record.extend_from_slice(&(frame.len() as u32).to_le_bytes());
-            record.extend_from_slice(&frame);
+            // Run beyond the first drop. The same Club seed diverges on
+            // the new bank routes if the reader accidentally uses current rules.
+            let ticks = if schema >= REACTION_VERSION {
+                14 * HZ
+            } else {
+                1
+            };
+            for tick in 1..=ticks {
+                let time = Time::at_tick(u64::from(tick), HZ)?;
+                expected.tick_replay(time)?;
+                let frame = encode(&(time.tick, Vec::<Action>::new(), expected.state_hash()?));
+                record.extend_from_slice(&(frame.len() as u32).to_le_bytes());
+                record.extend_from_slice(&frame);
+            }
             fs::write(&path, record)?;
-            assert_eq!(replay(&path)?, 1);
+            assert_eq!(replay(&path)?, ticks);
         }
         fs::remove_dir_all(dir)?;
         Ok(())
@@ -328,6 +394,24 @@ mod recorder_tests {
         assert_eq!(playback.game.twists(), Twists::STANDARD);
         assert_eq!(playback.game.broadcast_frame(1).unwrap().version, 65);
         assert_eq!(playback.game.seat_input(1).unwrap().0.seq, 4);
+        Ok(())
+    }
+
+    #[test]
+    fn a_rules_66_club_match_replays_through_the_first_crate_wave() -> Result<()> {
+        // Recorded with the v0.9.62 Runner. Eight Club bots, seed 19,
+        // Standard Coop. A rules 67 crate wave would change these hashes.
+        let path = Path::new(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/tests/fixtures/rules66-club.peck"
+        ));
+        let mut playback = Playback::open(path)?;
+        while playback.advance()? {}
+        assert_eq!(playback.game.tick_no, 14 * HZ);
+        assert_eq!(playback.game.arena(), ArenaId::Coop);
+        assert_eq!(playback.game.twists(), Twists::STANDARD);
+        assert_eq!(playback.game.broadcast_frame(1001).unwrap().version, 66);
+        assert!(playback.game.pickups.iter().sum::<u32>() > 0);
         Ok(())
     }
 
@@ -633,58 +717,7 @@ impl Playback {
         let mut file = BufReader::new(open_recording(path)?);
         let mut magic = [0; 8];
         file.read_exact(&mut magic)?;
-        if &magic != MAGIC
-            && &magic != b"PECKRE65"
-            && &magic != b"PECKRE64"
-            && &magic != b"PECKRE63"
-            && &magic != b"PECKRE62"
-            && &magic != b"PECKRE61"
-            && &magic != b"PECKRE60"
-            && &magic != b"PECKRE59"
-            && &magic != b"PECKRE58"
-            && &magic != b"PECKRE51"
-            && &magic != b"PECKRE50"
-            && &magic != b"PECKRE49"
-            && &magic != b"PECKRE48"
-            && &magic != b"PECKRE47"
-            && &magic != b"PECKRE46"
-            && &magic != b"PECKRE45"
-            && &magic != b"PECKRE44"
-            && &magic != b"PECKRE43"
-            && &magic != b"PECKRE40"
-            && &magic != b"PECKRE39"
-            && &magic != b"PECKRE38"
-            && &magic != b"PECKRE37"
-            && &magic != b"PECKRE36"
-            && &magic != b"PECKRE35"
-            && &magic != b"PECKRE34"
-            && &magic != b"PECKRE33"
-            && &magic != b"PECKRE32"
-            && &magic != b"PECKRE31"
-            && &magic != b"PECKRE30"
-            && &magic != b"PECKRE29"
-            && &magic != b"PECKRE28"
-            && &magic != b"PECKRE27"
-            && &magic != b"PECKRE26"
-            && &magic != b"PECKRE25"
-            && &magic != b"PECKRE24"
-            && &magic != b"PECKREC8"
-            && &magic != b"PECKREC9"
-            && &magic != b"PECKRE10"
-            && &magic != b"PECKRE11"
-            && &magic != b"PECKRE12"
-            && &magic != b"PECKRE13"
-            && &magic != b"PECKRE14"
-            && &magic != b"PECKRE20"
-            && &magic != b"PECKRE23"
-            && &magic != b"PECKRE22"
-            && &magic != b"PECKRE21"
-            && &magic != b"PECKRE19"
-            && &magic != b"PECKRE18"
-            && &magic != b"PECKRE17"
-            && &magic != b"PECKRE16"
-            && &magic != b"PECKRE15"
-        {
+        let Some(schema) = recording_schema(&magic) else {
             return Err(if &magic == b"PECKREC7" {
                 "Version 7 recording: replay using the 0.8.0 package"
             } else if &magic == b"PECKREC6" {
@@ -703,100 +736,18 @@ impl Playback {
                 "Unknown recording format"
             }
             .into());
-        }
-        // v38 added the match mode to the header's rules; v40 added King of
-        // the Cake; v44 added the twists. v45 to v66 kept the v44 layout.
-        let (rules, seed): (Rules, u64) = if [
-            MAGIC,
-            b"PECKRE65",
-            b"PECKRE64",
-            b"PECKRE63",
-            b"PECKRE62",
-            b"PECKRE61",
-            b"PECKRE60",
-            b"PECKRE59",
-            b"PECKRE58",
-            b"PECKRE51",
-            b"PECKRE50",
-            b"PECKRE49",
-            b"PECKRE48",
-            b"PECKRE47",
-            b"PECKRE46",
-            b"PECKRE45",
-            b"PECKRE44",
-        ]
-        .contains(&&magic)
-        {
+        };
+        // v38 added the match mode, v44 added twists.
+        let (rules, seed): (Rules, u64) = if schema >= 44 {
             bincode::deserialize_from(&mut file)?
-        } else if &magic == b"PECKRE43"
-            || &magic == b"PECKRE40"
-            || &magic == b"PECKRE39"
-            || &magic == b"PECKRE38"
-        {
+        } else if schema >= 38 {
             let (rules, seed): (Rules43, u64) = bincode::deserialize_from(&mut file)?;
             (rules.into(), seed)
         } else {
             let (rules, seed): (LegacyRules, u64) = bincode::deserialize_from(&mut file)?;
             (rules.into(), seed)
         };
-        let game = Game::from_recorded_rules(
-            rules,
-            seed,
-            match &magic {
-                b"PECKREC8" => 8,
-                b"PECKREC9" => 9,
-                b"PECKRE10" => 10,
-                b"PECKRE11" => 11,
-                b"PECKRE12" => 12,
-                b"PECKRE13" => 13,
-                b"PECKRE14" => 14,
-                b"PECKRE15" => 15,
-                b"PECKRE16" => 16,
-                b"PECKRE17" => 17,
-                b"PECKRE18" => 18,
-                b"PECKRE19" => 19,
-                b"PECKRE20" => 20,
-                b"PECKRE21" => 21,
-                b"PECKRE22" => 22,
-                b"PECKRE23" => 23,
-                b"PECKRE24" => 24,
-                b"PECKRE25" => 25,
-                b"PECKRE26" => 26,
-                b"PECKRE27" => 27,
-                b"PECKRE28" => 28,
-                b"PECKRE29" => 29,
-                b"PECKRE30" => 30,
-                b"PECKRE31" => 31,
-                b"PECKRE32" => 32,
-                b"PECKRE33" => 33,
-                b"PECKRE34" => 34,
-                b"PECKRE35" => 35,
-                b"PECKRE36" => 36,
-                b"PECKRE37" => 37,
-                b"PECKRE38" => 38,
-                b"PECKRE39" => 39,
-                b"PECKRE40" => 40,
-                b"PECKRE43" => 43,
-                b"PECKRE44" => 44,
-                b"PECKRE45" => 45,
-                b"PECKRE46" => 46,
-                b"PECKRE47" => 47,
-                b"PECKRE48" => 48,
-                b"PECKRE49" => 49,
-                b"PECKRE50" => 50,
-                // v51 to v57 all wrote `PECKRE51`; only the last, v57, replays.
-                b"PECKRE51" => 57,
-                b"PECKRE58" => 58,
-                b"PECKRE59" => 59,
-                b"PECKRE60" => 60,
-                b"PECKRE61" => 61,
-                b"PECKRE62" => 62,
-                b"PECKRE63" => 63,
-                b"PECKRE64" => 64,
-                b"PECKRE65" => 65,
-                _ => VERSION,
-            },
-        )?;
+        let game = Game::from_recorded_rules(rules, seed, schema)?;
         Ok(Self {
             file,
             game,

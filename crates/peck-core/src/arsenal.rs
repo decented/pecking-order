@@ -28,6 +28,8 @@ pub enum Weapon {
     Hook,
     HotEgg,
     Rod,
+    /// A moving obstacle of the arena (v68): nobody's weapon.
+    Hazard,
 }
 impl Weapon {
     /// The weapons counted in the match's shot and kill tallies.
@@ -44,6 +46,7 @@ impl Weapon {
             Self::Hook => "Grappling Hook",
             Self::HotEgg => "Hot Potato Egg",
             Self::Rod => "Lightning Rod",
+            Self::Hazard => "Obstacle",
         }
     }
     /// Whether firing spends a round from the selected slot.
@@ -58,7 +61,7 @@ impl Weapon {
             Self::Zap => 90,
             Self::Peck => 42,
             Self::Sling => 27,
-            Self::Lasso | Self::Hook | Self::HotEgg | Self::Rod => 30,
+            Self::Lasso | Self::Hook | Self::HotEgg | Self::Rod | Self::Hazard => 30,
         }
     }
     pub fn projectile_speed(self) -> Option<f32> {
@@ -80,6 +83,7 @@ impl Weapon {
             Self::Hook => "HOOK",
             Self::HotEgg => "HOT EGG",
             Self::Rod => "EMP",
+            Self::Hazard => "OBSTACLE",
         }
     }
 }
@@ -136,13 +140,27 @@ mod inventory_wire {
 }
 
 impl Loadout {
+    /// The selection past the carried slots: the slingshot, from rules v68.
+    pub const SLING_SLOT: u8 = 4;
+
+    /// The weapon that would fire: [`Self::handheld`], or the slingshot where
+    /// a mounted rider is too slow (`cold`) for the laser.
+    pub fn in_hand(self, cold: bool) -> Weapon {
+        match self.handheld() {
+            Weapon::Laser if cold => Weapon::Sling,
+            weapon => weapon,
+        }
+    }
+
     /// The jockey has a brief recovery window after ejection or respawning on foot.
     pub fn recovering_on_foot(self) -> bool {
         (1..=18).contains(&self.foot_ticks)
     }
 
     pub fn handheld(self) -> Weapon {
-        if self.selected > 0 {
+        if self.selected == Self::SLING_SLOT {
+            Weapon::Sling
+        } else if self.selected > 0 {
             self.slots[(self.selected - 1) as usize].weapon
         } else if self.foot_ticks > 0 {
             Weapon::Sling
@@ -169,21 +187,30 @@ impl Loadout {
         let index = self.slots[..rules.pickup_slots()]
             .iter()
             .position(|s| s.weapon == Weapon::Laser)
-            .or_else(|| swap.then_some(self.selected.saturating_sub(1) as usize))?;
+            .or_else(|| {
+                let held = self.selected.saturating_sub(1) as usize;
+                (swap && held < rules.pickup_slots()).then_some(held)
+            })?;
         let old = std::mem::replace(&mut self.slots[index], pickup);
         self.selected = index as u8 + 1;
         self.charge = 0;
         Some(old)
     }
-    pub fn choose(&mut self, slot: u8, cycle: bool) {
-        let count = self.slots.len() as u8 + 1;
+    /// Change selection: `cycle` steps round, else `slot` is one-based.
+    /// `sling` adds the slingshot after the carried slots.
+    pub fn choose(&mut self, slot: u8, cycle: bool, sling: bool) {
+        let count = self.slots.len() as u8 + 1 + u8::from(sling);
+        let usable = |s: u8| {
+            s == 0
+                || (sling && s == Self::SLING_SLOT)
+                || self.slots.get(s as usize - 1).is_some_and(|x| x.ammo > 0)
+        };
         let next = if cycle {
             (1..=count)
                 .map(|i| (self.selected + i) % count)
-                .find(|s| *s == 0 || self.slots[(*s - 1) as usize].ammo > 0)
+                .find(|s| usable(*s))
         } else {
-            slot.checked_sub(1)
-                .filter(|s| *s < count && (*s == 0 || self.slots[(*s - 1) as usize].ammo > 0))
+            slot.checked_sub(1).filter(|s| *s < count && usable(*s))
         };
         if let Some(s) = next
             && self.selected != s
@@ -227,6 +254,10 @@ impl Balance {
     pub const fn current() -> Self {
         Self::at(crate::VERSION)
     }
+    /// Whether the Zap Cannon arcs while held (v68) rather than charging.
+    pub fn zap_arcs(self) -> bool {
+        self.schema >= crate::matchplay::WEAPONS_VERSION
+    }
     pub(crate) fn pickup_slots(self) -> usize {
         if self.schema >= INVENTORY_VERSION {
             3
@@ -245,6 +276,8 @@ impl Balance {
         match weapon {
             Weapon::Egg if v39 => 10,
             Weapon::Seed if v39 => 12,
+            // From v68 the Zap's rounds are tenths of a second of contact.
+            Weapon::Zap if self.schema >= crate::matchplay::WEAPONS_VERSION => 40,
             Weapon::Zap if v39 => 4,
             Weapon::Egg => 6,
             Weapon::Seed => 8,
@@ -368,7 +401,8 @@ pub struct ObjectView {
     pub kind: ObjectKind,
     pub livery: u64,
     pub xyz: [i16; 3],
-    /// Object heading, or the viewer's reclaim delay for weapon drops in v34+.
+    /// Object heading, the viewer's reclaim delay for weapon drops in v34+,
+    /// or confirmation of a stationary EMP for this rider in v67+.
     pub yaw: i16,
 }
 #[derive(Default, Clone, Debug, Serialize, Deserialize)]

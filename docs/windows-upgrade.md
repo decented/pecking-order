@@ -10,7 +10,7 @@
 
 If setup fails or is interrupted, retry in the same folder. Close any program that has files in that folder open. Wait for a successful retry before using Settings → Apps for removal.
 
-If setup flags a modified game or license file, back up the named item and retry. If setup cannot verify the registered uninstaller, stop and use the portable ZIP from a separate folder. Never launch a saved copy of an old uninstaller.
+If setup flags a modified game or license file, move the named item to a safe location outside the installation folder and retry. If setup cannot verify the registered uninstaller, stop and use the portable ZIP from a separate folder. Never launch a saved copy of an old uninstaller.
 
 ## Registered installations of 0.9.60 or earlier
 

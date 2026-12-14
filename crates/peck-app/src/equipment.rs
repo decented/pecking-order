@@ -72,6 +72,114 @@ const STATIONS: [(&str, &[u8]); 4] = [
     ),
 ];
 const SLING_MODEL: usize = 7 + peck_session::RIDERS + GLOVES.len();
+
+/// Use the existing glove UVs. The two mirrored 14-sided sleeves share a
+/// centre line at 10/14. A double chevron wraps over the back of each wrist.
+/// The normal character material samples this once, including its mip chain.
+fn racing_canvas(asset: &mut CharacterAsset, limit: u32) {
+    let Some(canvas) = asset.prims.iter().find(|p| {
+        p.count == 196 * 3 && asset.materials[p.material].name.as_deref() == Some("canvas")
+    }) else {
+        return;
+    };
+    let material = &mut asset.materials[canvas.material];
+    if material.texture.is_some() || material.tint_slot.is_some() {
+        return;
+    }
+    let size = match limit {
+        1024.. => 256,
+        512.. => 128,
+        _ => 64,
+    };
+    // Cover each diagonal and stitch before filtering for small texture
+    // budgets. Sampling just the centres loses a whole stitch between rows.
+    let cloth = image::RgbaImage::from_fn(256, 256, |x, y| {
+        let u = (x as f32 + 0.5) / 256.;
+        let v = (y as f32 + 0.5) / 256.;
+        let side = ((u + 0.5 - 10. / 14.).rem_euclid(1.) - 0.5).abs();
+        let seam = side - 0.22 + 0.055 * v;
+        let band = v + 0.48 * side;
+        let colour = if seam.abs() < 0.012 {
+            [27, 44, 45]
+        } else if (-0.024..-0.012).contains(&seam) && (v * 36.).fract() < 0.6 {
+            [149, 150, 120]
+        } else if seam > 0. {
+            [39, 58, 60]
+        } else if (0.55..0.602).contains(&band) {
+            [196, 115, 62]
+        } else if (0.507..0.53).contains(&band) {
+            [209, 186, 139]
+        } else if !(0.21..0.70).contains(&v) {
+            [41, 62, 61]
+        } else {
+            [53, 85, 82]
+        };
+        let weave = ((x + 2 * y) % 5) as i16 - 2;
+        let [r, g, b] = colour.map(|channel: i16| (channel + weave) as u8);
+        image::Rgba([r, g, b, 255])
+    });
+    let rgba = if size < cloth.width() {
+        image::imageops::resize(&cloth, size, size, image::imageops::FilterType::Triangle)
+            .into_raw()
+    } else {
+        cloth.into_raw()
+    };
+    material.base = [1.; 4];
+    material.texture = Some(asset.images.len());
+    asset.images.push(character_render::Image {
+        w: size,
+        h: size,
+        rgba,
+    });
+}
+
+const FULL_BINDING: &str = "glove binding";
+const CUFF_ONLY: &str = "glove cuff only";
+
+/// Both gloves have a long trim piece whose tips float outside the canvas.
+/// Give the rider camera the cuff alone, sharing the original index buffer.
+fn split_glove_binding(asset: &mut CharacterAsset) {
+    let Some(i) = asset
+        .prims
+        .iter()
+        .position(|p| asset.materials[p.material].name.as_deref() == Some("binding"))
+    else {
+        return;
+    };
+    let binding = &asset.prims[i];
+    const STRIP: u32 = 196 * 3;
+    if binding.count != STRIP + 440 * 3 || asset.parts.len() > 62 {
+        return;
+    }
+    // Check the exported component order on both mirrored meshes. The strip
+    // lies entirely outboard and the wrist band ends at z=0.100 m.
+    let indices = &asset.indices[binding.first as usize..(binding.first + binding.count) as usize];
+    let (strip, cuff) = indices.split_at(STRIP as usize);
+    if !strip
+        .iter()
+        .all(|&v| asset.vertices[v as usize].pos[0].abs() > 0.04)
+        || !cuff
+            .iter()
+            .all(|&v| asset.vertices[v as usize].pos[2] < 0.11)
+    {
+        return;
+    }
+    let full = asset.parts.len();
+    let part = asset.parts[binding.part].clone();
+    for name in [FULL_BINDING, CUFF_ONLY] {
+        asset.parts.push(character_render::Part {
+            name: name.into(),
+            ..part.clone()
+        });
+    }
+    let mut alternate = binding.clone();
+    alternate.first += STRIP;
+    alternate.count -= STRIP;
+    alternate.part = full + 1;
+    asset.prims[i].part = full;
+    asset.prims.insert(i + 1, alternate);
+}
+
 /// Shared colour for a stationary pad and its HUD marker.
 pub fn pit_color(item: Item) -> [f32; 3] {
     item.weapon().map_or([0.96, 0.23, 0.20], weapon_color)
@@ -115,7 +223,24 @@ pub struct Model {
     /// How a fragged jockey's ragdoll is read onto this rig, for the jockey models.
     rig: Option<crate::scene::ragdoll::Rig>,
 }
-pub struct Equipment(pub Vec<Model>);
+/// Both cameras share one mesh and palette. Resolve the glove parts
+/// once when loading the kit, including the original asset fallback.
+#[derive(Clone, Copy)]
+struct GloveParts {
+    saddle: u64,
+    world: u64,
+}
+
+impl GloveParts {
+    fn of(asset: &CharacterAsset) -> Self {
+        Self {
+            saddle: !asset.part_mask(&[FULL_BINDING]),
+            world: !asset.part_mask(&[CUFF_ONLY]),
+        }
+    }
+}
+
+pub struct Equipment(pub Vec<Model>, [GloveParts; GLOVES.len()]);
 /// A standing jockey is this tall in metres.
 pub(crate) const JOCKEY_HEIGHT: f32 = 1.56;
 /// A posed ragdoll waiting to be drawn; the draw borrows its palette.
@@ -200,6 +325,10 @@ impl Equipment {
                 asset.assign_tint_slots(|n| (n == "Pit enamel").then_some(0));
             } else if index >= 7 + peck_session::RIDERS {
                 asset.assign_tint_slots(|n| (n == "binding").then_some(1));
+                if index < SLING_MODEL {
+                    split_glove_binding(&mut asset);
+                    racing_canvas(&mut asset, texture_limit);
+                }
             }
             if index == 0 && asset.part_mask(&["Loaded shell"]) == 0 {
                 return Err("Egg Launcher is missing its chambered shell".into());
@@ -249,7 +378,9 @@ impl Equipment {
                 rig,
             });
         }
-        Ok(Self(models))
+        let parts =
+            std::array::from_fn(|i| GloveParts::of(&models[7 + peck_session::RIDERS + i].asset));
+        Ok(Self(models, parts))
     }
 
     pub fn bounds(&self, handle: usize) -> Option<&SkinBounds> {
@@ -260,8 +391,12 @@ impl Equipment {
             .map(|model| &model.bounds)
     }
     pub fn glove(&self, right: bool, frame: Mat4, appearance: u64) -> CharDraw<'_> {
+        self.glove_draw(right, frame, appearance, self.1[usize::from(right)].saddle)
+    }
+    fn glove_draw(&self, right: bool, frame: Mat4, appearance: u64, parts: u64) -> CharDraw<'_> {
         let m = &self.0[7 + peck_session::RIDERS + usize::from(right)];
         let mut draw = CharDraw::new(m.id, frame, &m.palette);
+        draw.parts = parts;
         draw.tints = crate::garage::paint(appearance);
         draw.outline = false;
         draw
@@ -279,7 +414,12 @@ impl Equipment {
             (-aim).extend(0.),
             (palm - aim * 0.041).extend(1.),
         );
-        Some(self.glove(true, frame * Mat4::from_rotation_z(-0.95), livery))
+        Some(self.glove_draw(
+            true,
+            frame * Mat4::from_rotation_z(-0.95),
+            livery,
+            self.1[1].world,
+        ))
     }
     pub fn held<'a>(
         &'a self,
@@ -434,7 +574,8 @@ impl Equipment {
             map,
             peck_session::ArenaId::GorgeRun | peck_session::ArenaId::Narrows
         );
-        for i in 0..if canyon {
+        // An arena built from data brings its own country.
+        for i in 0..if canyon || map.spec().is_some() {
             0
         } else {
             8 + usize::from(detail) * 4
@@ -604,12 +745,61 @@ pub fn weapon_color(weapon: Weapon) -> [f32; 3] {
         Weapon::Hook => [0.75, 0.78, 0.82],
         Weapon::HotEgg => [1., 0.55, 0.12],
         Weapon::Rod => [0.45, 0.85, 1.],
+        // Safety yellow.
+        Weapon::Hazard => [0.95, 0.74, 0.08],
     }
 }
 
 #[cfg(test)]
 mod visibility_tests {
     use super::*;
+
+    #[test]
+    fn racing_sleeves_follow_texture_detail_without_extra_draws() {
+        for (_, bytes) in GLOVES {
+            for (limit, size) in [(256, 64), (512, 128), (1024, 256)] {
+                let (mut asset, _) = CharacterAsset::load_bytes(bytes, limit).unwrap();
+                let before = (asset.prims.len(), asset.indices.len(), asset.images.len());
+                racing_canvas(&mut asset, limit);
+                let image = asset.images.last().unwrap();
+                assert_eq!((image.w, image.h), (size, size));
+                assert_eq!(image.rgba.len(), (4 * size * size) as usize);
+                // A future authored texture must always take precedence.
+                racing_canvas(&mut asset, limit);
+                assert_eq!(
+                    before,
+                    (
+                        asset.prims.len(),
+                        asset.indices.len(),
+                        asset.images.len() - 1
+                    )
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn glove_views_keep_the_cuff_and_hide_only_the_forearm_strip_up_close() {
+        for (name, bytes) in GLOVES {
+            let (mut asset, _) = CharacterAsset::load_bytes(bytes, 64).unwrap();
+            let original = asset.prims.clone();
+            split_glove_binding(&mut asset);
+            let parts = GloveParts::of(&asset);
+            for (mask, skip) in [(parts.saddle, 196 * 3), (parts.world, 0)] {
+                let mut visible = asset.prims.iter().filter(|p| mask & (1 << p.part) != 0);
+                for src in &original {
+                    let p = visible.next().unwrap();
+                    let binding = asset.materials[src.material].name.as_deref() == Some("binding");
+                    let offset = if binding { skip } else { 0 };
+                    assert_eq!(p.material, src.material, "{name}");
+                    assert_eq!(p.first, src.first + offset, "{name}");
+                    assert_eq!(p.count, src.count - offset, "{name}");
+                }
+                assert!(visible.next().is_none(), "{name}");
+            }
+        }
+    }
+
     #[test]
     fn an_offscreen_rest_pose_can_move_into_view_through_its_joint_palette() {
         let asset = CharacterAsset::ground_disc(1., [1.; 3]);

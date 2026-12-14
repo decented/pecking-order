@@ -11,6 +11,82 @@ pub struct Hull {
     pub triangles: &'static [[usize; 3]],
 }
 include!(concat!(env!("OUT_DIR"), "/course.rs"));
+/// Which hulls stand over each square of an arena, one bit a hull.
+struct Grid {
+    low: (f32, f32),
+    cols: usize,
+    rows: usize,
+    cells: Vec<Near>,
+}
+type Near = [u64; Grid::WORDS];
+impl Grid {
+    const WORDS: usize = 16;
+    const CELL: f32 = 16.;
+    /// A sweep over more squares than this looks at every hull.
+    const MOST: usize = 12;
+    fn new(hulls: &[Hull]) -> Option<Self> {
+        if hulls.is_empty() || hulls.len() > Self::WORDS * 64 {
+            return None;
+        }
+        let (mut low, mut high) = (Vec3::splat(f32::MAX), Vec3::splat(f32::MIN));
+        for hull in hulls {
+            low = low.min(hull.min);
+            high = high.max(hull.max);
+        }
+        let count = |span: f32| ((span / Self::CELL).ceil() as usize).clamp(1, 64);
+        let mut grid = Self {
+            low: (low.x, low.z),
+            cols: count(high.x - low.x),
+            rows: count(high.z - low.z),
+            cells: Vec::new(),
+        };
+        grid.cells = vec![[0; Self::WORDS]; grid.cols * grid.rows];
+        for (index, hull) in hulls.iter().enumerate() {
+            let (xs, zs) = grid.span(hull.min, hull.max);
+            for z in zs {
+                for x in xs.clone() {
+                    grid.cells[z * grid.cols + x][index / 64] |= 1 << (index % 64);
+                }
+            }
+        }
+        Some(grid)
+    }
+    /// The columns and rows a box touches; one outside the grid counts
+    /// as on its edge.
+    fn span(
+        &self,
+        low: Vec3,
+        high: Vec3,
+    ) -> (
+        std::ops::RangeInclusive<usize>,
+        std::ops::RangeInclusive<usize>,
+    ) {
+        let cell = |at: f32, from: f32, count: usize| {
+            (((at - from) / Self::CELL).floor().max(0.) as usize).min(count - 1)
+        };
+        (
+            cell(low.x, self.low.0, self.cols)..=cell(high.x, self.low.0, self.cols),
+            cell(low.z, self.low.1, self.rows)..=cell(high.z, self.low.1, self.rows),
+        )
+    }
+    /// Every hull that could touch a box, or `None` for a box too wide to
+    /// be worth narrowing.
+    fn near(&self, low: Vec3, high: Vec3) -> Option<Near> {
+        let (xs, zs) = self.span(low, high);
+        if xs.clone().count() * zs.clone().count() > Self::MOST {
+            return None;
+        }
+        let mut near = [0; Self::WORDS];
+        for z in zs {
+            for x in xs.clone() {
+                for (all, here) in near.iter_mut().zip(&self.cells[z * self.cols + x]) {
+                    *all |= here;
+                }
+            }
+        }
+        Some(near)
+    }
+}
 /// Sweep a vertical capsule whose origin is the bottom of its feet. Clip its
 /// segment against the outward planes expanded by the capsule support radius.
 pub fn trace(origin: Vec3, delta: Vec3, radius: f32, height: f32) -> Option<(f32, Vec3)> {
@@ -36,7 +112,30 @@ impl crate::ArenaId {
         let margin = Vec3::splat(radius + 0.002);
         let low = origin.min(end) - margin;
         let high = origin.max(end) + margin + Vec3::Y * height;
-        for solid in self.hulls() {
+        // A data arena has several hundred hulls: visit only those in the
+        // squares the sweep crosses, still in index order.
+        let near = self.grid().and_then(|grid| grid.near(low, high));
+        let hulls = self.hulls();
+        let mut word = 0;
+        let mut bits = near.map_or(0, |near| near[0]);
+        let mut next = 0;
+        loop {
+            let solid = if let Some(near) = &near {
+                while bits == 0 && word + 1 < near.len() {
+                    word += 1;
+                    bits = near[word];
+                }
+                if bits == 0 {
+                    break;
+                }
+                let index = word * 64 + bits.trailing_zeros() as usize;
+                bits &= bits - 1;
+                &hulls[index]
+            } else {
+                let Some(solid) = hulls.get(next) else { break };
+                next += 1;
+                solid
+            };
             if low.cmpgt(solid.max).any() || high.cmplt(solid.min).any() {
                 continue;
             }
@@ -80,6 +179,15 @@ impl crate::ArenaId {
             }
         }
         closest
+    }
+    /// The squares of a data arena and the hulls over each.
+    fn grid(self) -> Option<&'static Grid> {
+        static GRIDS: [std::sync::OnceLock<Option<Grid>>; crate::ArenaId::COUNT] =
+            [const { std::sync::OnceLock::new() }; crate::ArenaId::COUNT];
+        self.spec()?;
+        GRIDS[self as usize]
+            .get_or_init(|| Grid::new(self.hulls()))
+            .as_ref()
     }
     pub fn on_surf_bank(self, pos: Vec3) -> bool {
         self.trace(pos, Vec3::NEG_Y * 0.24, crate::RADIUS, crate::HEIGHT)

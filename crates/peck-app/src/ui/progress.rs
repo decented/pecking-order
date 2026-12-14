@@ -374,7 +374,17 @@ pub(super) fn xp_card(
             CalloutKind::Progress | CalloutKind::Next => (PAPER, false),
         };
         let size = if display { 15. } else { 13. };
-        let reserved = if callout.note.is_empty() { 0. } else { 82. };
+        // The note's own width, which grows with the menu text size.
+        let reserved = if callout.note.is_empty() {
+            0.
+        } else {
+            let note = p.ui.painter().layout_no_wrap(
+                callout.note.clone(),
+                fonts::proportional(12.5 * p.scale),
+                ink,
+            );
+            (note.size().x / p.scale + 10.).max(82.)
+        };
         let font = if display {
             fonts::new(size * p.scale, FontFamily::Name("Display".into()))
         } else {

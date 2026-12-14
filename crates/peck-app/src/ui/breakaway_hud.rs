@@ -1,35 +1,200 @@
 //! Breakaway (v52): the laser's level and charge, the gadget in hand, the
 //! EMP's warning, the hot egg's fuse and where the crates are.
 use super::*;
+use peck_session::{Gadget, ObjectKind};
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum Cue {
+    #[default]
+    Idle,
+    Tug,
+    Pluck,
+    Anchor,
+    Swing,
+    Nearby,
+    Plant,
+    Busy,
+    BindGadget,
+}
+
+impl Cue {
+    fn opportunity(self) -> bool {
+        matches!(
+            self,
+            Self::Tug | Self::Pluck | Self::Anchor | Self::Nearby | Self::Plant
+        )
+    }
+
+    fn control(self, gadget: Gadget, key: &str) -> String {
+        if self == Self::BindGadget {
+            return "BIND GADGET".to_owned();
+        }
+        if !use_is_bound(key) {
+            return "BIND USE".to_owned();
+        }
+        match self {
+            Self::Busy => format!("{key} · WAIT"),
+            Self::Swing => format!("RELEASE {key}"),
+            _ if gadget == Gadget::Hook => format!("HOLD {key}"),
+            _ => format!("TAP {key}"),
+        }
+    }
+
+    fn advice(self, gadget: Gadget) -> &'static str {
+        match self {
+            Self::BindGadget => "Set Use gadget in Controls",
+            Self::Tug => "Tug now · 16 m/s to pluck",
+            Self::Pluck => "Pluck now · keep the rider in sight",
+            Self::Anchor => "Hold to swing · release to let go",
+            Self::Swing => "Let go to fly straight",
+            Self::Nearby => "EMP follows you · stay close for 2 s",
+            Self::Plant => "Nearest rider · no aim needed",
+            Self::Busy if gadget == Gadget::Rod => "Wait for the EMP to clear",
+            Self::Busy => "Wait for the hot egg to hatch",
+            Self::Idle => gadget.hint(),
+        }
+    }
+}
+
+fn gadget_cue(s: &Snapshot, aim: glam::Vec3) -> Cue {
+    let Some(b) = s.breakaway else {
+        return Cue::Idle;
+    };
+    if s.own.hp <= 0 || s.own.dead > 0 || s.own.kit.foot_ticks > 0 {
+        return Cue::Idle;
+    }
+    let gadget = b.gadget();
+    if gadget == Gadget::Hook && b.hook.is_some() {
+        return Cue::Swing;
+    }
+    if b.uses == 0 {
+        return Cue::Idle;
+    }
+    let active = |kind| s.arena.objects.iter().any(|o| o.kind == kind);
+    match gadget {
+        Gadget::Rod if b.emp > 0 || active(ObjectKind::EmpWarning) => Cue::Busy,
+        Gadget::HotEgg if b.egg > 0 || active(ObjectKind::HotEgg) => Cue::Busy,
+        _ if !s.gadget_in_range(aim) => Cue::Idle,
+        Gadget::Hook => Cue::Anchor,
+        Gadget::Lasso if s.own.speed() >= peck_session::LASSO_PLUCK_SPEED => Cue::Pluck,
+        Gadget::Lasso => Cue::Tug,
+        Gadget::Rod => Cue::Nearby,
+        Gadget::HotEgg => Cue::Plant,
+        Gadget::None => Cue::Idle,
+    }
+}
 
 pub(super) fn gadget_colour(gadget: peck_session::Gadget) -> Color32 {
     let [r, g, b] = crate::equipment::gadget_color(gadget);
     Color32::from_rgb((r * 255.) as u8, (g * 255.) as u8, (b * 255.) as u8)
 }
 
-pub(super) fn held_gadget_row(p: &Panel<'_>, s: &Snapshot, slots: Rect, use_key: &str) -> Rect {
+/// Compute targeting and timing once per seat. The centre reminder and the
+/// inventory row both describe the same moment, even while the player aims.
+#[derive(Clone, Copy)]
+pub(super) struct GadgetHint<'a> {
+    key: &'a str,
+    cue: Cue,
+    swap_crate: Option<u32>,
+    opacity: f32,
+}
+
+impl<'a> GadgetHint<'a> {
+    pub(super) fn for_rider(
+        ctx: &egui::Context,
+        s: &Snapshot,
+        aim: glam::Vec3,
+        key: &'a str,
+        calm: bool,
+        dedicated_key: bool,
+    ) -> Self {
+        let mut hint = Self {
+            key,
+            cue: Cue::Idle,
+            swap_crate: None,
+            opacity: 0.,
+        };
+        let Some(b) = s.breakaway else {
+            return hint;
+        };
+        let holding = s.own.kit.foot_ticks == 0
+            && s.own.hp > 0
+            && s.own.dead == 0
+            && b.gadget() != Gadget::None;
+        hint.swap_crate = gadget_swap_crate(s, b.gadget());
+        if holding && hint.swap_crate.is_none() {
+            if use_is_bound(key) {
+                hint.cue = gadget_cue(s, aim);
+            } else if dedicated_key {
+                hint.cue = Cue::BindGadget;
+            }
+        }
+        let held = if holding { (b.gadget, b.uses) } else { (0, 0) };
+        let shown = ctx.data_mut(|data| {
+            data.get_temp_mut_or_default::<Prompt>(prompt_id(s.id))
+                .update(s.tick, held, hint.cue, calm)
+        });
+        if holding && hint.swap_crate.is_none() && b.emp == 0 && b.egg == 0 {
+            hint.opacity = shown;
+        }
+        hint
+    }
+
+    /// Only replace the optional beak reminder during an actionable prompt.
+    /// The rider still sees a lowered beak and warnings about incoming riders.
+    pub(super) fn show_beak(&self, s: &Snapshot, lane_free: bool) -> bool {
+        let opportunity =
+            lane_free && self.opacity > 0. && (self.cue.opportunity() || self.cue == Cue::Swing);
+        s.couched || (!opportunity && super::play_hud::lower_the_beak(s))
+    }
+}
+
+pub(super) fn held_gadget_row(
+    p: &Panel<'_>,
+    s: &Snapshot,
+    slots: Rect,
+    hint: GadgetHint<'_>,
+) -> Rect {
     let Some(b) = s
         .breakaway
-        .filter(|b| s.own.kit.foot_ticks == 0 && b.gadget() != peck_session::Gadget::None)
+        .filter(|b| s.own.kit.foot_ticks == 0 && b.gadget() != Gadget::None)
     else {
         return slots;
     };
     let gadget = b.gadget();
-    let swapping = gadget_swap_crate(s, gadget).is_some();
-    let (verb, action) = match (swapping, gadget) {
-        (true, _) => ("TAP", "SWAP GADGET"),
-        (_, peck_session::Gadget::Hook) => ("HOLD", "HOOK WALL"),
-        (_, peck_session::Gadget::Lasso) => ("TAP", "LASSO RIDER"),
-        (_, peck_session::Gadget::Rod) => ("TAP", "CALL EMP"),
-        (_, peck_session::Gadget::HotEgg) => ("TAP", "PLANT HOT EGG"),
-        (_, peck_session::Gadget::None) => return slots,
-    };
-    let control = if use_is_bound(use_key) {
-        format!("{verb} {use_key}")
+    let use_key = hint.key;
+    let cue = hint.cue;
+    let swapping = hint.swap_crate.is_some();
+    let (control, action) = if swapping {
+        let control = if use_is_bound(use_key) {
+            format!("TAP {use_key}")
+        } else {
+            "BIND USE".to_owned()
+        };
+        (control, "SWAP GADGET")
     } else {
-        "BIND USE".to_owned()
+        let action = match (gadget, cue) {
+            (Gadget::Hook, Cue::Swing) => "SWINGING",
+            (Gadget::Hook, Cue::Anchor) => "HOOK WALL NOW",
+            (Gadget::Hook, _) => "HOOK WALL",
+            (Gadget::Lasso, Cue::Pluck) => "LASSO · PLUCK",
+            (Gadget::Lasso, Cue::Tug) => "LASSO · TUG",
+            (Gadget::Lasso, _) => "LASSO RIDER",
+            (Gadget::Rod, Cue::Busy) => "EMP ACTIVE",
+            (Gadget::Rod, Cue::Nearby) => "CALL EMP NOW",
+            (Gadget::Rod, _) => "CALL EMP",
+            (Gadget::HotEgg, Cue::Busy) => "EGG ACTIVE",
+            (Gadget::HotEgg, Cue::Plant) => "PLANT EGG NOW",
+            (Gadget::HotEgg, _) => "PLANT HOT EGG",
+            (Gadget::None, _) => return slots,
+        };
+        (cue.control(gadget, use_key), action)
     };
-    let action = format!("  •  {action}  ·  {} LEFT", b.uses);
+    let action = if cue == Cue::Swing && b.uses == 0 {
+        format!("  •  {action}")
+    } else {
+        format!("  •  {action}  ·  {} LEFT", b.uses)
+    };
     let row = Rect::from_min_size(
         slots.left_top() - vec2(0., 26. * p.scale),
         vec2(slots.width(), 23. * p.scale),
@@ -73,41 +238,43 @@ fn gadget_swap_crate(s: &Snapshot, held: peck_session::Gadget) -> Option<u32> {
         .min()
 }
 
-/// The held gadget's prompt shows for this long after the gadget (or its use
-/// count) changes, ticks…
-const GADGET_PROMPT_TICKS: u32 = 3 * 60;
-/// …and for this long after a rival was last in its reach…
-const GADGET_LINGER_TICKS: u32 = 60;
-/// …then fades out over this long.
-const GADGET_FADE_TICKS: u32 = 30;
-
-/// How much of the held gadget's prompt shows this frame, 0 to 1: full for
-/// three seconds after it changes and while a rival is in reach, then it
-/// fades, so it doesn't sit under the sight for a whole match. `held` is the
-/// gadget's code and use count.
-pub(super) fn gadget_prompt(
-    ctx: &egui::Context,
-    seat: u64,
-    tick: u32,
+#[derive(Clone, Copy, Default)]
+struct Prompt {
     held: (u8, u8),
-    in_range: bool,
-) -> f32 {
-    // What was held, the last tick seen, and the tick the prompt shows until.
-    let id = egui::Id::new(("gadget prompt", seat));
-    let until = ctx.data_mut(|d| {
-        let (was, last, until) =
-            d.get_temp_mut_or_insert_with(id, || (held, tick, tick + GADGET_PROMPT_TICKS));
-        // A new gadget, a use spent, or a new match (the clock went back).
-        if *was != held || tick < *last {
-            *until = tick + GADGET_PROMPT_TICKS;
+    tick: u32,
+    until: u32,
+    cue: Cue,
+}
+
+fn prompt_id(seat: u64) -> egui::Id {
+    egui::Id::new(("gadget prompt", seat))
+}
+
+impl Prompt {
+    // One introduction, then a short cue on acquiring a target. Require
+    // quiet time before another cue so sweeping the sight cannot spam it.
+    fn update(&mut self, tick: u32, held: (u8, u8), cue: Cue, calm: bool) -> f32 {
+        let hz = peck_session::HZ;
+        // Spending a charge should never restart the pickup tutorial.
+        if self.held.0 != held.0 || held.1 > self.held.1 || tick < self.tick {
+            self.until = tick.saturating_add(3 * hz);
+        } else if (cue == Cue::Swing && self.cue != Cue::Swing)
+            || (cue.opportunity()
+                && !self.cue.opportunity()
+                && tick.saturating_sub(self.until) >= 5 * hz)
+        {
+            self.until = self.until.max(tick.saturating_add(hz + hz / 2));
         }
-        if in_range {
-            *until = (*until).max(tick + GADGET_LINGER_TICKS);
+        self.held = held;
+        self.tick = tick;
+        self.cue = cue;
+        let left = self.until.saturating_sub(tick);
+        if calm && left > 0 {
+            1.
+        } else {
+            (left as f32 / (hz / 2) as f32).min(1.)
         }
-        (*was, *last) = (held, tick);
-        *until
-    });
-    (until.saturating_sub(tick) as f32 / GADGET_FADE_TICKS as f32).min(1.)
+    }
 }
 
 fn plate(
@@ -217,6 +384,7 @@ pub(super) fn breakaway_hud(
     project: &dyn Fn(glam::Vec3) -> Option<Pos2>,
     s: &peck_session::Snapshot,
     m: &Menu<'_>,
+    hint: GadgetHint<'_>,
     prompt: bool,
 ) {
     overlay(
@@ -227,18 +395,20 @@ pub(super) fn breakaway_hud(
         Some(project),
         s,
         m.aim,
-        (
-            m.settings.gadget_binding(s.version).unwrap_or("Unbound"),
-            prompt,
-        ),
+        hint,
+        prompt,
         crate_labels(s, m.settings.newcomer()),
+        m.settings.accessibility.reduce_motion || m.settings.accessibility.reduce_flashes,
+        Rect::NOTHING,
     );
 }
 
 /// How many crates get a label: the nearest two, or for a newcomer the
-/// nearest one while riding and none on foot.
+/// nearest one while riding and none on foot, or badly hurt: the way to
+/// health comes first.
 pub(super) fn crate_labels(s: &peck_session::Snapshot, newcomer: bool) -> usize {
-    match (newcomer, s.own.kit.foot_ticks > 0) {
+    let busy = s.own.kit.foot_ticks > 0 || super::recovery_pad(s).is_some();
+    match (newcomer, busy) {
         (false, _) => 2,
         (true, false) => 1,
         (true, true) => 0,
@@ -249,6 +419,128 @@ pub(super) fn crate_labels(s: &peck_session::Snapshot, newcomer: bool) -> usize 
 fn heading_offset(rider: &peck_session::Rider, aim: glam::Vec3) -> Option<f32> {
     let line = crate::steering::heading(rider)?;
     Some(crate::steering::wrap(line - aim.x.atan2(aim.z)))
+}
+
+/// Centre the travel indicator on the sight. Use the actual loadout bounds
+/// so four long bindings, the gadget row and compact couch layouts all fit.
+pub(super) fn heading_strip(
+    painter: &egui::Painter,
+    screen: Rect,
+    scale: f32,
+    s: &Snapshot,
+    aim: glam::Vec3,
+    slots: Rect,
+) {
+    if s.breakaway.is_none() || s.own.kit.foot_ticks != 0 || s.own.hp <= 0 || s.own.dead > 0 {
+        return;
+    }
+    if let Some(off) = heading_offset(&s.own, aim) {
+        let span = 2.1_f32;
+        let mut y = screen.bottom() - 128. * scale;
+        let mut half = (screen.width() * 0.5 - 360. * scale).clamp(45. * scale, 150. * scale);
+        // Allow room for the BIRD caption even with the arrow at an end.
+        if slots.is_positive() && y + 24. * scale > slots.top() && y - 8. * scale < slots.bottom() {
+            let room = slots.left() - screen.center().x - 20. * scale;
+            if room < 45. * scale {
+                y = slots.top() - 27. * scale;
+            } else {
+                half = half.min(room);
+            }
+        }
+        let mid = pos2(screen.center().x, y);
+        let strip = Rect::from_center_size(mid, vec2(half * 2. + 12. * scale, 14. * scale));
+        HudLoad::panel(painter.ctx(), strip);
+        painter.rect_filled(strip, 3., INK.gamma_multiply(0.55));
+        for k in -4..=4 {
+            let x = mid.x + half * (k as f32 * 0.5) / span;
+            let tall = if k == 0 { 6. } else { 3. } * scale;
+            painter.line_segment(
+                [pos2(x, y - tall), pos2(x, y + tall)],
+                Stroke::new(
+                    1.5 * scale,
+                    PAPER.gamma_multiply(if k == 0 { 0.95 } else { 0.4 }),
+                ),
+            );
+        }
+        let away = off.abs() > 0.35;
+        let colour = if away {
+            Color32::from_rgb(255, 170, 60)
+        } else {
+            MINT
+        };
+        let x = mid.x + half * (off / span).clamp(-1., 1.);
+        let tip = if off.abs() > span {
+            // Behind you: an arrow at the end it lies past.
+            let d = off.signum() * 7. * scale;
+            vec![
+                pos2(x + d, y),
+                pos2(x - d * 0.4, y - 6. * scale),
+                pos2(x - d * 0.4, y + 6. * scale),
+            ]
+        } else {
+            vec![
+                pos2(x, y - 7. * scale),
+                pos2(x + 6. * scale, y + 5. * scale),
+                pos2(x - 6. * scale, y + 5. * scale),
+            ]
+        };
+        painter.add(egui::Shape::convex_polygon(tip, colour, Stroke::NONE));
+        if away {
+            let text = painter.layout_no_wrap(
+                "BIRD".to_owned(),
+                FontId::new(10. * scale, FontFamily::Name("Display".into())),
+                colour,
+            );
+            let at = pos2(x - text.size().x * 0.5, y + 8. * scale);
+            let caption = Rect::from_min_size(at, text.size()).expand2(vec2(3., 1.) * scale);
+            painter.rect_filled(caption, 2. * scale, INK.gamma_multiply(0.86));
+            painter.galley(at, text, colour);
+        }
+    }
+}
+
+/// The movement requirement is shared by all four slots. The short beam
+/// grace period still permits a shot while coasting under the threshold.
+pub(super) fn below_trot(s: &Snapshot) -> bool {
+    s.version >= peck_session::ARMED_VERSION
+        && s.breakaway.is_some_and(|b| !b.beam)
+        && s.own.kit.foot_ticks == 0
+        && s.own.dead == 0
+        && s.own.hp > 0
+        && s.own.speed() < peck_session::PULSE_SPEED
+}
+
+/// A single tap is too brief to read. Hold the reason for three quarters of
+/// a second, ending immediately when speed, weapon or eligibility changes.
+fn show_speed_hint(ctx: &egui::Context, s: &Snapshot) -> bool {
+    let id = egui::Id::new(("slow trigger", s.id));
+    ctx.data_mut(|data| {
+        let weapon = s.in_hand();
+        // The slingshot fires at any pace, so it needs no "run to fire".
+        if !below_trot(s)
+            || weapon == Weapon::Sling
+            || s.couched
+            || (weapon == Weapon::Laser && s.own.overheat > 0)
+        {
+            data.remove::<(u32, Weapon)>(id);
+            return false;
+        }
+        if s.own.prev & peck_session::FIRE != 0 {
+            data.insert_temp(id, (s.tick, weapon));
+            return true;
+        }
+        if let Some((start, held)) = data.get_temp::<(u32, Weapon)>(id) {
+            if weapon == held
+                && s.tick
+                    .checked_sub(start)
+                    .is_some_and(|age| age < 3 * peck_session::HZ / 4)
+            {
+                return true;
+            }
+            data.remove::<(u32, Weapon)>(id);
+        }
+        false
+    })
 }
 
 /// The Breakaway HUD inside `screen`, for the main player or a split-screen
@@ -263,22 +555,57 @@ pub(super) fn overlay(
     project: Option<&dyn Fn(glam::Vec3) -> Option<Pos2>>,
     s: &peck_session::Snapshot,
     aim: glam::Vec3,
-    (use_key, prompt): (&str, bool),
+    hint: GadgetHint<'_>,
+    prompt: bool,
     crate_labels: usize,
+    calm: bool,
+    protected: Rect,
 ) {
     let Some(b) = s.breakaway else {
         return;
     };
     let mounted = s.own.kit.foot_ticks == 0 && s.own.hp > 0 && s.own.dead == 0;
     let modern = s.version >= LOADOUT_VERSION;
-    let swap_crate = gadget_swap_crate(s, b.gadget());
-    // Replace the existing sight label only during a blocked trigger press.
-    // A held beam can still fire briefly after dropping below a trot.
-    let blocked = s.own.prev & peck_session::FIRE != 0
-        && s.version >= peck_session::ARMED_VERSION
-        && !b.beam
-        && s.own.speed() < peck_session::PULSE_SPEED;
-    let speed_hint = || format!("TROT TO FIRE · {:.0} m/s", peck_session::PULSE_SPEED);
+    let GadgetHint {
+        key: use_key,
+        cue,
+        swap_crate,
+        opacity: shown,
+    } = hint;
+    let blocked = show_speed_hint(painter.ctx(), s);
+    // Keep one line beneath the ring. The rest of the lane stays available
+    // for pickup, joust and gadget prompts on both full and split screens.
+    let ring_label = |text: String, colour: Color32| {
+        if !blocked {
+            let text = painter.layout_no_wrap(
+                text,
+                FontId::new(11. * scale, FontFamily::Name("Display".into())),
+                colour,
+            );
+            painter.galley(
+                centre + vec2(-text.size().x * 0.5, 28. * scale),
+                text,
+                colour,
+            );
+        }
+    };
+    if blocked {
+        // A full guest inventory lifts the travel strip right up to the
+        // sight in a quarter screen. Leave its arrow and caption visible.
+        let offset = if screen.height() < 510. * scale {
+            -37.
+        } else {
+            37.
+        };
+        plate(
+            painter,
+            centre + vec2(0., offset * scale),
+            format!("TROT TO FIRE · {:.0} m/s", peck_session::PULSE_SPEED),
+            14. * scale,
+            INK,
+            ORANGE,
+        );
+    }
     // Laser Eyes: a ring round the sight, its level and what's left.
     if mounted && s.own.kit.handheld() == Weapon::Laser {
         let tier = match peck_session::LaserTier::at(s.own.speed()) {
@@ -327,29 +654,22 @@ pub(super) fn overlay(
         }
         let label = if s.own.overheat > 0 {
             "EMPTY · RUN TO REFILL".to_owned()
-        } else if blocked {
-            speed_hint()
         } else {
             word.to_owned()
         };
-        let text = painter.layout_no_wrap(
-            label,
-            FontId::new(11. * scale, FontFamily::Name("Display".into())),
-            colour,
-        );
-        painter.galley(
-            centre + vec2(-text.size().x * 0.5, radius + 6. * scale),
-            text,
-            colour,
-        );
+        ring_label(label, colour);
     }
     // The egg launcher (v55): a ring that fills as the egg grows.
     if mounted && s.own.kit.handheld() == Weapon::Egg && s.version >= peck_session::CHARGED_VERSION
     {
         let charge = f32::from(s.own.kit.charge) / f32::from(peck_session::EGG_FULL);
         let full = s.own.kit.charge >= peck_session::EGG_FULL;
-        let cold = s.own.speed() < peck_session::PULSE_SPEED;
-        let pulse = 0.75 + 0.25 * (s.tick as f32 * 0.35).sin();
+        let cold = below_trot(s);
+        let pulse = if calm {
+            1.
+        } else {
+            0.75 + 0.25 * (s.tick as f32 * 0.35).sin()
+        };
         let colour = if full {
             Color32::from_rgb(255, 214, 90).gamma_multiply(pulse)
         } else if cold {
@@ -374,127 +694,36 @@ pub(super) fn overlay(
         if charge > 0. {
             arc(charge, colour, if full { 5. } else { 3. } * scale);
         }
-        let label = if blocked {
-            speed_hint()
-        } else if cold {
+        let label = if cold {
             "RUN TO FIRE".to_owned()
         } else if full {
             "FULL EGG · BIG BLAST".to_owned()
         } else {
             format!("EGG {:.0}%", charge * 100.)
         };
-        let text = painter.layout_no_wrap(
-            label,
-            FontId::new(11. * scale, FontFamily::Name("Display".into())),
-            colour,
-        );
-        painter.galley(
-            centre + vec2(-text.size().x * 0.5, radius + 6. * scale),
-            text,
-            colour,
-        );
-    }
-    // The heading strip: where the bird runs against where you look.
-    if mounted && let Some(off) = heading_offset(&s.own, aim) {
-        let span = 2.1_f32;
-        // Leave the right side free for the loadout, even with a large HUD.
-        let half = (screen.width() * 0.5 - 360. * scale).clamp(45. * scale, 150. * scale);
-        let y = screen.bottom()
-            - if modern && project.is_none() {
-                190.
-            } else {
-                128.
-            } * scale;
-        let mid = pos2(screen.center().x, y);
-        let strip = Rect::from_center_size(mid, vec2(half * 2. + 12. * scale, 14. * scale));
-        HudLoad::panel(painter.ctx(), strip);
-        painter.rect_filled(strip, 3., INK.gamma_multiply(0.55));
-        for k in -4..=4 {
-            let x = mid.x + half * (k as f32 * 0.5) / span;
-            let tall = if k == 0 { 6. } else { 3. } * scale;
-            painter.line_segment(
-                [pos2(x, y - tall), pos2(x, y + tall)],
-                Stroke::new(
-                    1.5 * scale,
-                    PAPER.gamma_multiply(if k == 0 { 0.95 } else { 0.4 }),
-                ),
-            );
-        }
-        let away = off.abs() > 0.35;
-        let colour = if away {
-            Color32::from_rgb(255, 170, 60)
-        } else {
-            MINT
-        };
-        let x = mid.x + half * (off / span).clamp(-1., 1.);
-        let tip = if off.abs() > span {
-            // Behind you: an arrow at the end it lies past.
-            let d = off.signum() * 7. * scale;
-            vec![
-                pos2(x + d, y),
-                pos2(x - d * 0.4, y - 6. * scale),
-                pos2(x - d * 0.4, y + 6. * scale),
-            ]
-        } else {
-            vec![
-                pos2(x, y - 7. * scale),
-                pos2(x + 6. * scale, y + 5. * scale),
-                pos2(x - 6. * scale, y + 5. * scale),
-            ]
-        };
-        painter.add(egui::Shape::convex_polygon(tip, colour, Stroke::NONE));
-        if away {
-            let text = painter.layout_no_wrap(
-                "BIRD".to_owned(),
-                FontId::new(10. * scale, FontFamily::Name("Display".into())),
-                colour,
-            );
-            painter.galley(pos2(x - text.size().x * 0.5, y + 8. * scale), text, colour);
-        }
+        ring_label(label, colour);
     }
     // The gadget in hand, and what Use does with it.
     let gadget = b.gadget();
-    let shown = if mounted && gadget != peck_session::Gadget::None {
-        // A rival in the gadget's reach: for the lasso, in front too; the
-        // rod's EMP wants a crowd, two or more.
-        let in_range = gadget.reach().is_some_and(|reach| {
-            let near = s
-                .others
-                .iter()
-                .filter(|r| {
-                    let to = peck_session::unpack(r.xyz) - s.own.pos;
-                    r.id != s.id
-                        && r.hp > 0
-                        && to.length() < reach
-                        && (gadget != peck_session::Gadget::Lasso
-                            || to.normalize_or_zero().dot(aim.normalize_or_zero()) > 0.9)
-                })
-                .count();
-            near >= if gadget == peck_session::Gadget::Rod {
-                2
-            } else {
-                1
-            }
-        });
-        gadget_prompt(painter.ctx(), s.id, s.tick, (b.gadget, b.uses), in_range)
-    } else {
-        0.
-    };
-    if shown > 0. && prompt && swap_crate.is_none() {
+    if shown > 0. && prompt {
         let mut faded = painter.clone();
         faded.multiply_opacity(shown);
         let painter = &faded;
-        let uses = if gadget.uses() > 1 {
+        let uses = if gadget.uses() > 1 && b.uses > 0 {
             format!(" ×{}", b.uses)
         } else {
             String::new()
         };
-        let control = if use_is_bound(use_key) {
-            use_key
-        } else {
-            "Bind Use"
+        let control = cue.control(gadget, use_key);
+        let title = match gadget {
+            Gadget::Hook if cue == Cue::Swing => "SWINGING",
+            Gadget::Hook => "HOOK 36 m",
+            Gadget::Lasso => "LASSO 30 m",
+            Gadget::HotEgg => "HOT EGG",
+            Gadget::Rod => "LIGHTNING ROD",
+            Gadget::None => unreachable!(),
         };
-        let offset = if centre.y + 110. * scale <= screen.bottom() - 174. * scale {
+        let offset = if centre.y + 110. * scale <= screen.bottom() - 212. * scale {
             72.
         } else {
             -90.
@@ -502,13 +731,13 @@ pub(super) fn overlay(
         let rect = plate(
             painter,
             centre + vec2(0., offset * scale),
-            format!("{control}  ·  {}{uses}", gadget.name().to_uppercase()),
+            format!("{control}  ·  {title}{uses}"),
             14. * scale,
             gadget_colour(gadget),
             INK,
         );
         let hint = painter.layout_no_wrap(
-            gadget.hint().to_owned(),
+            cue.advice(gadget).to_owned(),
             FontId::proportional(12. * scale),
             PAPER,
         );
@@ -522,7 +751,7 @@ pub(super) fn overlay(
     // The EMP: get out of the ring.
     if b.emp > 0 {
         let seconds = f32::from(b.emp) / peck_session::HZ as f32;
-        let flash = (s.tick / 8) % 2 == 0;
+        let flash = !calm && (s.tick / 8).is_multiple_of(2);
         plate(
             painter,
             pos2(screen.center().x, screen.top() + 120. * scale),
@@ -572,6 +801,11 @@ pub(super) fn overlay(
         screen.min + vec2(90., 40.) * scale,
         screen.max - vec2(90., if modern { 207. } else { 110. }) * scale,
     );
+    let compact = screen.height() <= 400.;
+    // Preserve legibility while leaving room in a 320 x 180 part.
+    let minimum = (screen.width() / 30.).min(screen.height() / 17.).min(11.);
+    let sight = Rect::from_center_size(centre, vec2(54., 54.) * scale);
+    let clear = |rect| !protected.intersects(rect) && !sight.intersects(rect);
     let mut occupied = Rect::NOTHING;
     for o in crates.into_iter().take(crate_labels) {
         let gadget = peck_session::Gadget::from_code(o.yaw.clamp(0, 8) as u8);
@@ -597,11 +831,27 @@ pub(super) fn overlay(
             }
             None => (gadget.name(), gadget_colour(gadget)),
         };
-        let name = name.to_uppercase();
-        let kind = if weapon.is_some() {
-            "WEAPON CRATE"
+        let mystery = s.version >= peck_session::WEAPONS_VERSION;
+        let (name, colour) = if mystery {
+            let [r, g, b] = crate::scene::MYSTERY_CRATE;
+            let gold = Color32::from_rgb((r * 255.) as u8, (g * 255.) as u8, (b * 255.) as u8);
+            ("Mystery", gold)
+        } else {
+            (name, colour)
+        };
+        let name = if compact {
+            name.to_owned()
+        } else {
+            name.to_uppercase()
+        };
+        let kind = if mystery {
+            if compact { "box" } else { "CRATE" }
+        } else if weapon.is_some() {
+            if compact { "weapon" } else { "WEAPON CRATE" }
         } else if s.version >= CRATE_WEAPONS_VERSION {
-            "GADGET CRATE"
+            if compact { "gadget" } else { "GADGET CRATE" }
+        } else if compact {
+            "crate"
         } else {
             "CRATE"
         };
@@ -623,19 +873,20 @@ pub(super) fn overlay(
             format!("{name}  {distance:.0} m")
         };
         let layout = |size: f32| {
+            let size = (size * scale).max(minimum);
             let galley = painter.layout_no_wrap(
                 text.clone(),
-                FontId::new(size * scale, FontFamily::Name("Display".into())),
+                FontId::new(size, FontFamily::Name("Display".into())),
                 INK,
             );
-            let plate_size = galley.size() + vec2(14., 6.) * (size * scale / 15.);
+            let plate_size = galley.size() + vec2(14., 6.) * (size / 15.);
             (galley, plate_size)
         };
         let (galley, size) = layout(13.);
         let projected = project
             .and_then(|project| project(at))
             .map(|point| Rect::from_center_size(point, size))
-            .filter(|plate| edge.contains_rect(*plate));
+            .filter(|plate| edge.contains_rect(*plate) && clear(*plate));
         let (galley, plate, arrow) = if let Some(plate) = projected {
             (galley, plate, None)
         } else {
@@ -647,7 +898,8 @@ pub(super) fn overlay(
             (galley, marker.plate, Some(marker.arrow))
         };
         let bounds = arrow.map_or(plate, |points| plate.union(Rect::from_points(&points)));
-        if !edge.expand(0.01).contains_rect(bounds) || occupied.intersects(bounds) {
+        if !edge.expand(0.01).contains_rect(bounds) || !clear(bounds) || occupied.intersects(bounds)
+        {
             continue;
         }
         occupied = bounds;
@@ -669,6 +921,228 @@ pub(super) fn overlay(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    use super::super::hud_audit::gadget_frame;
+
+    #[test]
+    fn slow_trigger_is_brief_and_clears_on_a_shot_window_or_rewind() {
+        let ctx = egui::Context::default();
+        let mut s = super::super::hud_audit::slow_frame(0);
+        let press = |s: &mut Snapshot| {
+            s.own.prev = peck_session::FIRE;
+            assert!(show_speed_hint(&ctx, s));
+            s.own.prev = 0;
+        };
+        press(&mut s);
+        let mut guest = s.clone();
+        guest.id += 1;
+        assert!(!show_speed_hint(&ctx, &guest));
+        s.tick += 3 * peck_session::HZ / 4 - 1;
+        assert!(show_speed_hint(&ctx, &s));
+        s.tick += 1;
+        assert!(!show_speed_hint(&ctx, &s));
+        press(&mut s);
+        s.tick -= 1;
+        assert!(!show_speed_hint(&ctx, &s));
+        press(&mut s);
+        s.own.kit.selected = 2;
+        assert!(!show_speed_hint(&ctx, &s));
+        press(&mut s);
+        s.own.vel = glam::Vec3::Z * peck_session::PULSE_SPEED;
+        assert!(!show_speed_hint(&ctx, &s));
+        s.own.vel = glam::Vec3::ZERO;
+        assert!(!show_speed_hint(&ctx, &s));
+    }
+
+    #[test]
+    fn slow_trigger_respects_grace_beak_cooling_foot_and_older_rules() {
+        let ctx = egui::Context::default();
+        let base = super::super::hud_audit::slow_frame(0);
+        assert!(show_speed_hint(&ctx, &base));
+        for change in [
+            (|s: &mut Snapshot| s.breakaway.as_mut().unwrap().beam = true) as fn(&mut Snapshot),
+            |s| s.own.kit.foot_ticks = 55,
+            |s| s.couched = true,
+            |s| s.own.overheat = 10,
+            |s| s.own.hp = 0,
+            |s| s.own.dead = 1,
+            |s| s.version = peck_session::ARMED_VERSION - 1,
+            |s| s.breakaway = None,
+        ] {
+            let mut s = base.clone();
+            change(&mut s);
+            assert!(!show_speed_hint(&ctx, &s));
+        }
+    }
+
+    #[test]
+    fn a_brief_gadget_opportunity_yields_to_danger_and_a_committed_joust() {
+        use glam::Vec3;
+        let ctx = egui::Context::default();
+        let mut s = gadget_frame(Gadget::Lasso);
+        s.own.vel = Vec3::Z * 24.;
+        s.tick = 100;
+        let read = |s: &Snapshot| GadgetHint::for_rider(&ctx, s, Vec3::Z, "LB", true, false);
+        let hint = read(&s);
+        assert_eq!(hint.cue, Cue::Pluck);
+        assert_eq!(hint.opacity, 1.);
+        assert!(!hint.show_beak(&s, true));
+        assert!(hint.show_beak(&s, false));
+        s.couched = true;
+        assert!(hint.show_beak(&s, true));
+        s.couched = false;
+        s.breakaway.as_mut().unwrap().emp = 1;
+        assert_eq!(read(&s).opacity, 0.);
+        s.breakaway.as_mut().unwrap().emp = 0;
+        s.tick += 3 * peck_session::HZ;
+        let expired = read(&s);
+        assert_eq!(expired.opacity, 0.);
+        assert!(expired.show_beak(&s, true));
+        let other = s.id + 100;
+        s.id = other;
+        assert_eq!(read(&s).opacity, 1.);
+        s.id -= 100;
+        assert_eq!(read(&s).opacity, 0.);
+    }
+
+    #[test]
+    fn an_unbound_action_never_promises_a_gadget_opportunity() {
+        let ctx = egui::Context::default();
+        let s = gadget_frame(Gadget::Lasso);
+        let read =
+            |dedicated| GadgetHint::for_rider(&ctx, &s, glam::Vec3::Z, "Unbound", true, dedicated);
+        assert_eq!(read(true).cue, Cue::BindGadget);
+        assert_eq!(read(false).cue, Cue::Idle);
+    }
+
+    #[test]
+    fn lasso_checks_sight_speed_and_eligible_riders() {
+        use glam::Vec3;
+        let mut s = gadget_frame(Gadget::Lasso);
+        let cue = |s: &Snapshot| gadget_cue(s, Vec3::Z);
+        assert_eq!(cue(&s), Cue::Tug);
+        s.own.vel = Vec3::X * 16.;
+        assert_eq!(cue(&s), Cue::Pluck);
+        assert_eq!(
+            gadget_cue(&s, Vec3::new(0.2, 0., 1.).normalize()),
+            Cue::Idle
+        );
+        s.allies.push(2);
+        assert_eq!(cue(&s), Cue::Idle);
+        s.allies.clear();
+        let rider = s.others[0];
+        s.others[0].mounted = false;
+        assert_eq!(cue(&s), Cue::Idle);
+        s.others[0] = rider;
+        s.others[0].motion = rider.motion.with_shield();
+        assert_eq!(cue(&s), Cue::Idle);
+        s.others[0] = rider;
+        s.others[0].xyz = peck_session::pack(Vec3::Z * 30.);
+        assert_eq!(cue(&s), Cue::Idle);
+        // A rider below the solid floor is in the cone but occluded.
+        s.others[0].xyz = peck_session::pack(Vec3::NEG_Y * 10.);
+        assert_eq!(gadget_cue(&s, Vec3::NEG_Y), Cue::Idle);
+    }
+
+    #[test]
+    fn hook_needs_a_surface_and_horizontal_clearance_even_on_the_last_use() {
+        use glam::Vec3;
+        let mut s = gadget_frame(Gadget::Hook);
+        s.own.pos.y = 10.;
+        assert_eq!(gadget_cue(&s, Vec3::NEG_Y), Cue::Idle);
+        let down = (Vec3::Z - Vec3::Y).normalize();
+        assert_eq!(gadget_cue(&s, down), Cue::Anchor);
+        assert_eq!(gadget_cue(&s, Vec3::Y), Cue::Idle);
+        let b = s.breakaway.as_mut().unwrap();
+        b.hook = Some(([0; 3], 1000));
+        b.uses = 0;
+        assert_eq!(gadget_cue(&s, Vec3::Y), Cue::Swing);
+    }
+
+    #[test]
+    fn egg_ignores_aim_and_rod_counts_one_nearby_rival_even_on_foot() {
+        use glam::Vec3;
+        let mut s = gadget_frame(Gadget::HotEgg);
+        let cue = |s: &Snapshot| gadget_cue(s, Vec3::Z);
+        s.others[0].xyz = peck_session::pack(Vec3::NEG_Z * 9.);
+        assert_eq!(cue(&s), Cue::Idle);
+        s.others[0].xyz = peck_session::pack(Vec3::NEG_Z * 8.);
+        assert_eq!(cue(&s), Cue::Plant);
+        s.arena.objects[0].kind = ObjectKind::HotEgg;
+        assert_eq!(cue(&s), Cue::Busy);
+        s.arena.objects[0].kind = ObjectKind::Crate;
+        s.others[0].mounted = false;
+        assert_eq!(cue(&s), Cue::Idle);
+        s.breakaway.as_mut().unwrap().gadget = Gadget::Rod.code();
+        s.others[0].xyz = peck_session::pack(Vec3::new(17., 8., 0.));
+        assert_eq!(cue(&s), Cue::Idle);
+        s.others[0].xyz = peck_session::pack(Vec3::new(17., 7., 0.));
+        assert_eq!(cue(&s), Cue::Nearby);
+        s.arena.objects[0].kind = ObjectKind::EmpWarning;
+        assert_eq!(cue(&s), Cue::Busy);
+    }
+
+    #[test]
+    fn the_row_tracks_keyboard_rebinding_and_legacy_use() {
+        use crate::controls::{GADGET, KEYS};
+        let mut keys = KEYS.map(|(_, key)| key);
+        keys[6] = "KeyG";
+        keys[GADGET] = "KeyH";
+        let mut settings = Settings {
+            bindings: serde_json::from_value(serde_json::json!(keys)).unwrap(),
+            ..Settings::default()
+        };
+        let (mut s, _) = super::super::hud_audit::crate_frame(135.);
+        let b = s.breakaway.as_mut().unwrap();
+        b.gadget = Gadget::HotEgg.code();
+        b.uses = 1;
+        s.own.pos = s.arena.map.pads()[0].1;
+        let mut rider = s.own;
+        rider.pos += glam::Vec3::Z * 5.;
+        s.others = vec![peck_session::Remote::from_rider(2, rider, s.tick)];
+        for (version, control) in [(LOADOUT_VERSION, "TAP G"), (CRATE_WEAPONS_VERSION, "TAP H")] {
+            s.version = version;
+            let drawn =
+                super::super::hud_audit::draw_with(&s, &[], &[], &settings, Default::default());
+            assert!(drawn.texts.iter().any(|t| t == control));
+            assert!(drawn.texts.iter().any(|t| t.contains("PLANT EGG NOW")));
+        }
+        keys[GADGET] = "";
+        settings.bindings = serde_json::from_value(serde_json::json!(keys)).unwrap();
+        let drawn = super::super::hud_audit::draw_with(&s, &[], &[], &settings, Default::default());
+        assert!(drawn.texts.iter().any(|t| t == "BIND GADGET"));
+        assert!(!drawn.texts.iter().any(|t| t.contains("PLANT EGG NOW")));
+    }
+
+    #[test]
+    fn a_held_target_expires_and_rewind_restores_the_prompt() {
+        let mut prompt = Prompt::default();
+        let held = (Gadget::Lasso.code(), 3);
+        assert_eq!(prompt.update(0, held, Cue::Idle, false), 1.);
+        assert_eq!(prompt.update(165, held, Cue::Idle, false), 0.5);
+        assert_eq!(prompt.update(165, held, Cue::Idle, true), 1.);
+        assert_eq!(prompt.update(180, held, Cue::Tug, true), 0.);
+        assert_eq!(prompt.update(600, held, Cue::Pluck, true), 0.);
+        assert_eq!(prompt.update(601, held, Cue::Idle, true), 0.);
+        assert_eq!(prompt.update(602, held, Cue::Tug, true), 1.);
+        assert_eq!(prompt.update(692, held, Cue::Tug, true), 0.);
+        assert_eq!(prompt.update(1, held, Cue::Tug, true), 1.);
+    }
+
+    #[test]
+    fn charges_do_not_repeat_the_tutorial_and_the_last_swing_still_teaches_release() {
+        let mut prompt = Prompt::default();
+        let lasso = Gadget::Lasso.code();
+        let hook = Gadget::Hook.code();
+        assert_eq!(prompt.update(0, (lasso, 3), Cue::Idle, true), 1.);
+        assert_eq!(prompt.update(200, (lasso, 2), Cue::Tug, true), 0.);
+        assert_eq!(prompt.update(201, (lasso, 1), Cue::Idle, true), 0.);
+        assert_eq!(prompt.update(202, (lasso, 3), Cue::Idle, true), 1.);
+        assert_eq!(prompt.update(203, (hook, 1), Cue::Anchor, true), 1.);
+        assert_eq!(prompt.update(390, (hook, 1), Cue::Anchor, true), 0.);
+        assert_eq!(prompt.update(391, (hook, 0), Cue::Swing, true), 1.);
+        assert_eq!(prompt.update(481, (hook, 0), Cue::Swing, true), 0.);
+    }
 
     #[test]
     fn heading_strip_tracks_strafing_and_wraps_across_the_yaw_boundary() {

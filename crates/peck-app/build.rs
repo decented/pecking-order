@@ -3,6 +3,16 @@ fn main() {
     for name in ["course", "red-gorge", "thornwatch"] {
         course_plan(name);
     }
+    // A data arena's plan is its own footprint, stretched over the same sheet.
+    for name in [
+        "arenas/clover",
+        "arenas/serpent",
+        "arenas/quarry",
+        "arenas/polder",
+        "arenas/cinder",
+    ] {
+        course_plan(name);
+    }
     rider_assets();
     raster_artwork("crest");
     raster_artwork("marshal-boards");
@@ -92,13 +102,32 @@ fn course_plan(name: &str) {
     use std::fmt::Write;
     let path = format!("../../assets/runtime/{name}.json");
     println!("cargo:rerun-if-changed={path}");
-    let hulls: Vec<serde_json::Value> = serde_json::from_slice(&fs::read(path).unwrap()).unwrap();
+    let file: serde_json::Value = serde_json::from_slice(&fs::read(path).unwrap()).unwrap();
+    let half = file.get("spec").map(|spec| {
+        let side = |i: usize| spec["half"][i].as_f64().unwrap() as f32;
+        (side(0), side(1))
+    });
+    let hulls: Vec<serde_json::Value> = match file.get("hulls") {
+        Some(hulls) => serde_json::from_value(hulls.clone()).unwrap(),
+        None => serde_json::from_value(file).unwrap(),
+    };
     let mut faces = Vec::new();
     for hull in hulls {
         let fill = match hull["kind"].as_str().unwrap() {
-            "floor" | "canyon_floor" | "savanna_floor" | "rail" | "net" => continue,
+            "floor" | "canyon_floor" | "savanna_floor" | "rail" | "net" | "turf" | "salt"
+            | "slate" | "polder" | "cinder" => {
+                continue;
+            }
+            "turf_line" | "salt_line" | "dike_line" | "slate_top" | "cinder_line" => "#a9c49a",
+            "cinder_road" => "#8fa58c",
+            "cinder_bank" => "#779781",
+            "flowers" | "hay" | "salt_rock" => "#b6a988",
+            "salt_bank" | "dike_bank" | "slate_face" => "#779781",
+            "dike" | "island" | "slate_mid" => "#8fa58c",
+            "granite" | "mill_stone" | "brick" | "steel" => "#b6a988",
             "oval" => "#52695f",
-            "bank" | "dune" | "launch" => "#779781",
+            "bank" | "dune" | "launch" | "turf_bank" => "#779781",
+            "turf_mound" => "#8fa58c",
             "walkway" | "shale" | "deck" => "#9aaa92",
             "tin" | "enamel" | "timber" => "#b6a988",
             _ => "#68726a",
@@ -114,9 +143,24 @@ fn course_plan(name: &str) {
         }
     }
     faces.sort_by(|a, b| a.0.total_cmp(&b.0));
-    let mut svg = String::from(
-        r##"<svg xmlns="http://www.w3.org/2000/svg" width="280" height="444" viewBox="-70 -111 140 222"><rect x="-68" y="-109" width="136" height="218" fill="#293d3b" stroke="#607871" stroke-width="1"/>"##,
-    );
+    let mut svg = match half {
+        // The same two-metre border round the footprint, filling the sheet.
+        Some((hx, hz)) => {
+            let (w, h) = (hx * 2. + 4., hz * 2. + 4.);
+            format!(
+                r##"<svg xmlns="http://www.w3.org/2000/svg" width="280" height="444" preserveAspectRatio="none" viewBox="{} {} {w} {h}"><rect x="{}" y="{}" width="{}" height="{}" fill="#293d3b" stroke="#607871" stroke-width="1.6"/>"##,
+                -w / 2.,
+                -h / 2.,
+                -hx,
+                -hz,
+                hx * 2.,
+                hz * 2.
+            )
+        }
+        None => String::from(
+            r##"<svg xmlns="http://www.w3.org/2000/svg" width="280" height="444" viewBox="-70 -111 140 222"><rect x="-68" y="-109" width="136" height="218" fill="#293d3b" stroke="#607871" stroke-width="1"/>"##,
+        ),
+    };
     for (_, fill, [a, b, c]) in faces {
         write!(svg,r#"<path d="M{:.2} {:.2}L{:.2} {:.2}L{:.2} {:.2}Z" fill="{fill}" stroke="{fill}" stroke-width=".18"/>"#,a[0],-a[2],b[0],-b[2],c[0],-c[2]).unwrap();
     }
@@ -124,6 +168,7 @@ fn course_plan(name: &str) {
     let tree = resvg::usvg::Tree::from_data(svg.as_bytes(), &Default::default()).unwrap();
     let mut pix = resvg::tiny_skia::Pixmap::new(280, 444).unwrap();
     resvg::render(&tree, Default::default(), &mut pix.as_mut());
+    let name = name.rsplit('/').next().unwrap();
     pix.save_png(PathBuf::from(env::var_os("OUT_DIR").unwrap()).join(format!("{name}-plan.png")))
         .unwrap();
 }

@@ -54,7 +54,7 @@ pub const TOGGLEABLE: [usize; 4] = [
 /// How far forward the pad's steering stick must go to set Cruise, and how
 /// far back to brake out of it.
 const STICK_CRUISE: f32 = 0.9;
-const STICK_BRAKE: f32 = 0.5;
+pub(crate) const STICK_BRAKE: f32 = 0.5;
 
 /// The rider's hold-or-toggle choices, read from the settings on each press.
 /// The default holds everything, exactly as before toggles existed.
@@ -222,8 +222,13 @@ impl RideControls {
     /// Run backward: let go of a latched Run forward and the pad's Cruise.
     pub fn brake(&mut self) {
         if self.latched & (1 << RUN_FORWARD) != 0 {
-            self.latched &= !(1 << RUN_FORWARD);
-            self.set(RUN_FORWARD, false);
+            // A brake wins even when a Cruise tap is still queued for this tick.
+            // Leave unrelated button transitions (jump, fire, etc.) untouched.
+            let forward = 1 << RUN_FORWARD;
+            self.latched &= !forward;
+            self.held &= !forward;
+            self.sampled &= !forward;
+            self.transitions[RUN_FORWARD] = 0;
         }
         self.stick_cruise = false;
     }

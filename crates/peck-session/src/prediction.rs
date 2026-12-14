@@ -227,8 +227,8 @@ impl ClientView {
         self.receive_counted(bytes, None);
     }
     fn receive_counted(&mut self, bytes: &[u8], wire_len: Option<usize>) {
-        let Some(mut s) = Snapshot::read(bytes)
-            .filter(|s| usize::from(s.own.kit.selected) <= s.own.kit.slots.len())
+        let Some(mut s) =
+            Snapshot::read(bytes).filter(|s| s.own.kit.selected <= Loadout::SLING_SLOT)
         else {
             return;
         };
@@ -579,7 +579,7 @@ mod tests {
         assert_eq!(kit.handheld(), Weapon::Zap);
 
         snapshot.tick += 1;
-        snapshot.own.kit.selected = 4;
+        snapshot.own.kit.selected = 5;
         view.receive(&encode(&snapshot));
         assert_eq!(view.latest.unwrap().tick, 25);
     }
@@ -758,6 +758,96 @@ mod tests {
     }
 
     #[test]
+    fn a_confirmed_siren_keeps_pending_strafe_inputs_aligned_through_the_throw() {
+        // Reduced from the 16-seat capped run at tick 4894. The warning's
+        // last tick leads the input acknowledgement by 29 ticks. The next
+        // frame reaches this client with 11 more commands still in flight.
+        let mut s = Game::new(
+            Rules {
+                bots: 1,
+                twists: Twists::STANDARD,
+                ..Rules::default()
+            },
+            42,
+        )
+        .snapshot(1001)
+        .unwrap();
+        s.id = 14;
+        s.tick = 4893;
+        s.others.clear();
+        s.drafting = true;
+        s.own = Rider::spawn(14, 0);
+        s.own.livery = 2;
+        s.own.ack = 4864;
+        s.own.yaw = -6070;
+        s.own.pos = Vec3::new(-13.37229, 1.3271115, -6.082461);
+        s.own.vel = Vec3::new(11.243414, -2.333333, 25.363646);
+        s.own.grounded = false;
+        s.own.hp = 51;
+        s.breakaway = Some(BreakawayView {
+            emp: 1,
+            ..Default::default()
+        });
+        s.arena.objects = vec![ObjectView {
+            kind: ObjectKind::EmpWarning,
+            id: 1036,
+            xyz: pack(Vec3::new(-21.835938, 0., -5.671875)),
+            life_left: 1,
+            velocity: [0; 3],
+            yaw: 1,
+            livery: 0,
+        }];
+        let mut thrown = s.clone();
+        thrown.tick += 1;
+        thrown.drafting = false;
+        thrown.arena.objects.clear();
+        thrown.breakaway = Some(BreakawayView::default());
+        thrown.own.ack += 1;
+        thrown.own.yaw = -6008;
+        thrown.own.pos = Vec3::new(-13.182173, 1.5818336, -5.6609526);
+        thrown.own.vel = Vec3::new(23.42046, 10.633795, 0.042239282);
+        thrown.own.hp = 1;
+        thrown.own.kit.foot_ticks = 1;
+        for confirmed in [false, true] {
+            let mut encoder = snapshot_wire::Encoder::default();
+            let mut view = ClientView {
+                sequence: s.own.ack,
+                ..Default::default()
+            };
+            s.arena.objects[0].yaw = i16::from(confirmed);
+            view.receive_wire(&encoder.packet(s.tick, None, encode(&s)));
+            for n in 1..=12 {
+                view.queue_input(Input {
+                    yaw: s.own.yaw + 62 * n,
+                    side: 127,
+                    slot: ARENA_MOVEMENT,
+                    livery: 2,
+                    ..Default::default()
+                });
+            }
+            let before = view.predicted.unwrap();
+            assert_eq!(before.hp, 51, "health waits for the server");
+            assert_eq!(before.kit.foot_ticks > 0, confirmed);
+            view.receive_wire(&encoder.packet(thrown.tick, Some(s.tick), encode(&thrown)));
+            assert_eq!(view.pending.len(), 11);
+            let settled = view.predicted.unwrap();
+            assert_eq!(settled.hp, 1);
+            assert!(
+                settled
+                    .pos
+                    .distance(Vec3::new(-8.888424, 3.1096966, -5.6532106))
+                    < 0.01
+            );
+            if confirmed {
+                assert!(view.correction < 0.01, "{}", view.correction);
+                assert!(view.immediate_correction() < 0.01);
+            } else {
+                assert!(view.correction > 4., "{}", view.correction);
+            }
+        }
+    }
+
+    #[test]
     fn delayed_unseat_replays_pending_inputs_and_reports_the_visible_jump() {
         // Reduced v61 capped-link trace for rider 7. The EMP unseated the rider
         // at 909. Reconcile the first on-foot snapshot with two delivery delays.
@@ -827,6 +917,7 @@ mod tests {
             eliminated_by: None,
             confirmed_peck: false,
             others: vec![],
+            spotted: vec![],
             trial: Trial::default(),
             outcome: None,
             practice: false,

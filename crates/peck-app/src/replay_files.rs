@@ -59,6 +59,9 @@ pub struct ReplayMeta {
     pub starred: bool,
     /// Worked out from an older recording, not written as it was played.
     pub derived: bool,
+    /// The names riders typed or signed in with, by rider id.
+    #[serde(skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub names: std::collections::BTreeMap<u64, String>,
 }
 
 impl ReplayMeta {
@@ -818,6 +821,7 @@ mod tests {
         let path = dir.join("records").join("match-1.peck");
         fs::write(&path, b"x").unwrap();
         let meta = ReplayMeta {
+            names: [(1001, "Wren Tally".to_owned())].into(),
             kind: Some(ReplayKind::Lan),
             mode: Some("Speed kills".into()),
             arena: Some("The Coop".into()),

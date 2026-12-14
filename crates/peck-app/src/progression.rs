@@ -1282,6 +1282,27 @@ mod tests {
             ..Default::default()
         }
     }
+    #[test]
+    fn a_new_week_starts_every_challenge_afresh_and_keeps_the_xp() {
+        let now = 1_700_000_000;
+        let next = now + 7 * 86_400;
+        let mut progress = Progress::default();
+        progress.sync(now);
+        progress.xp = 500;
+        progress.slots[0].progress = 1;
+        progress.slots[0].paid = true;
+        assert!(progress.challenges(now)[0].done);
+        // Only looking at the next week changes nothing.
+        let ahead = progress.challenges(next);
+        assert!(ahead.iter().all(|c| !c.done && c.progress == 0));
+        assert!(progress.challenges(now)[0].done);
+        progress.sync(next);
+        assert_eq!(progress.week, iso_week(next));
+        assert!(progress.challenges(next).iter().all(|c| !c.done));
+        assert!(progress.slots.iter().all(|s| !s.paid && s.progress == 0));
+        assert_eq!(progress.xp, 500);
+    }
+
     /// A start time inside a week whose challenges include `index`.
     fn week_with(index: usize) -> u64 {
         (0..200u64)

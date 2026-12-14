@@ -392,7 +392,13 @@ fn grandstand(v: &mut Vec<Vertex>) {
             v,
             Vec3::new(x, h - 0.55, -47.),
             Vec3::new(x + 1.48, h, 40.),
-            if j % 3 == 0 { RUST } else { LINEN },
+            // Muted risers under the roof. Bright linen across every
+            // other row used to cut straight through distant silhouettes.
+            if j % 3 == 0 {
+                [0.40, 0.32, 0.26]
+            } else {
+                [0.45, 0.44, 0.37]
+            },
         );
         for bay in 0..10 {
             let z = -45. + bay as f32 * 8.4;
@@ -400,7 +406,7 @@ fn grandstand(v: &mut Vec<Vertex>) {
                 v,
                 Vec3::new(x + 0.45, h, z),
                 Vec3::new(x + 0.76, h + 0.38, z + 6.6),
-                if (bay / 3) % 2 == 0 { SEA } else { RUST },
+                stand_club(bay),
             );
         }
     }
@@ -556,8 +562,29 @@ fn fan_quad(
         });
     }
 }
+/// Blocks of supporters wear the same club colours as their bench.
+/// Keep the closest rows quiet behind riders, with a looser palette
+/// under the high roof. This is baked into the existing fan vertices.
+fn stand_club(bay: u32) -> Paint {
+    if (bay / 3).is_multiple_of(2) {
+        [0.22, 0.39, 0.4]
+    } else {
+        [0.5, 0.29, 0.22]
+    }
+}
+
+fn supporter_colours(row: u32, bay: u32, h: u32) -> (Paint, Paint) {
+    let clothes = |shift: u32| CLOTHES[((h >> shift) % CLOTHES.len() as u32) as usize];
+    let club = Vec3::from(stand_club(bay));
+    let shade = 0.92 + (h & 15) as f32 * 0.012;
+    let individual = 0.18 + 0.032 * row as f32;
+    let coat = club.lerp(clothes(5).into(), individual) * shade;
+    let trim = club.lerp(clothes(20).into(), individual + 0.12);
+    (coat.to_array(), trim.to_array())
+}
+
 /// A seated or standing fan at the centre of a seat. `h` is a hash that picks the silhouette.
-fn fan(v: &mut Vec<Vertex>, bench: Vec3, tread: f32, h: u32) {
+fn fan(v: &mut Vec<Vertex>, bench: Vec3, tread: f32, h: u32, section: Option<(u32, u32)>) {
     let pick = |shift: u32, n: u32| ((h >> shift) % n) as usize;
     let seed = (h & 255) as f32 / 255.;
     let standing = pick(8, 9) == 0;
@@ -567,10 +594,12 @@ fn fan(v: &mut Vec<Vertex>, bench: Vec3, tread: f32, h: u32) {
     } else {
         0.93 + pick(14, 6) as f32 * 0.027
     };
-    let coat = CLOTHES[pick(5, 14)];
+    let (coat, trim) = match section {
+        Some((row, bay)) => supporter_colours(row, bay, h),
+        None => (CLOTHES[pick(5, 14)], CLOTHES[pick(20, 14)]),
+    };
     let skin = SKIN[pick(9, 6)];
     let hair = HAIR[pick(17, 6)];
-    let trim = CLOTHES[pick(20, 14)];
     let hips = if standing { tread + 0.46 } else { bench.y };
     let c = Vec3::new(
         bench.x - 0.02 + if standing { 0.45 } else { 0. },
@@ -912,7 +941,7 @@ pub(super) fn crowd(v: &mut Vec<Vertex>) -> usize {
                     continue;
                 }
                 let bench = Vec3::new(x + 0.62, h + 0.38, z + 0.275 + seat as f32 * 0.55);
-                fan(v, bench, h, mix32(hash ^ 0xA5A5_1234));
+                fan(v, bench, h, mix32(hash ^ 0xA5A5_1234), Some((j, bay)));
                 figures += 1;
             }
         }
@@ -1583,7 +1612,7 @@ fn cloth(v: &mut Vec<Vertex>, p: [Vec3; 3], w: [f32; 3], col: Paint) {
     }
 }
 /// A string of pennants from `a` to `b`, sagging by `sag` in the middle.
-fn bunting(v: &mut Vec<Vertex>, a: Vec3, b: Vec3, sag: f32, seed: u32) {
+pub(super) fn bunting(v: &mut Vec<Vertex>, a: Vec3, b: Vec3, sag: f32, seed: u32) {
     let along = (b - a).normalize_or_zero();
     let across = along.cross(Vec3::Y).normalize_or_zero();
     let point = |t: f32| a + (b - a) * t - Vec3::Y * sag * 4. * t * (1. - t);
@@ -1620,7 +1649,7 @@ fn bunting(v: &mut Vec<Vertex>, a: Vec3, b: Vec3, sag: f32, seed: u32) {
     }
 }
 /// A flagpole with a striped flag streaming along `wind`.
-fn flagpole(v: &mut Vec<Vertex>, foot: Vec3, height: f32, wind: Vec3, seed: u32) {
+pub(super) fn flagpole(v: &mut Vec<Vertex>, foot: Vec3, height: f32, wind: Vec3, seed: u32) {
     beam(v, foot, foot + Vec3::Y * height, 0.07, STEEL);
     let top = foot + Vec3::Y * (height - 0.2);
     let bands = [RUST, LINEN, SEA];
@@ -2608,7 +2637,7 @@ pub(super) fn dress(v: &mut Vec<Vertex>, map: ArenaId) {
     // Distant sky shells are unlit; the color varies with elevation in the shader.
     sky(v, 8.);
 }
-fn sky(v: &mut Vec<Vertex>, kind: f32) {
+pub(super) fn sky(v: &mut Vec<Vertex>, kind: f32) {
     for i in 0..96 {
         let ring = |j: i32, h: f32| {
             let a = j as f32 * std::f32::consts::TAU / 96.;
@@ -2729,7 +2758,7 @@ pub(super) fn paddock(v: &mut Vec<Vertex>) {
     lettering(v, p(2.93, 3.15, -4.15), right, 0.063, "PIT", LINEN);
 }
 
-fn canopy(v: &mut Vec<Vertex>, at: Vec3, r: f32, seed: f32, color: Paint) {
+pub(super) fn canopy(v: &mut Vec<Vertex>, at: Vec3, r: f32, seed: f32, color: Paint) {
     let tip = at + Vec3::Y * r * 0.31;
     let bottom = at - Vec3::Y * r * 0.22;
     for i in 0..14 {
@@ -2960,6 +2989,26 @@ pub(super) fn landscape(v: &mut Vec<Vertex>, map: peck_session::ArenaId) {
                 i as f32 * 2.399963,
             );
         }
+        return;
+    }
+    if map == peck_session::ArenaId::Clover {
+        super::clover::landscape(v);
+        return;
+    }
+    if map == peck_session::ArenaId::Serpent {
+        super::serpent::landscape(v);
+        return;
+    }
+    if map == peck_session::ArenaId::Quarry {
+        super::quarry::landscape(v);
+        return;
+    }
+    if map == peck_session::ArenaId::Polder {
+        super::polder::landscape(v);
+        return;
+    }
+    if map == peck_session::ArenaId::Cinder {
+        super::cinder::landscape(v);
         return;
     }
     let savanna = map == peck_session::ArenaId::Thornwatch;
@@ -4710,7 +4759,7 @@ fn rodeo_bleachers(v: &mut Vec<Vertex>) -> usize {
                     continue;
                 }
                 let bench = Vec3::new(x + 0.62, h + 0.36, z0 + 0.4 + seat as f32 * 0.55);
-                fan(&mut part, bench, h, mix32(hash ^ 0x5EED_0042));
+                fan(&mut part, bench, h, mix32(hash ^ 0x5EED_0042), None);
                 figures += 1;
             }
         }
@@ -5220,6 +5269,11 @@ pub(super) fn dressing(v: &mut Vec<Vertex>, map: peck_session::ArenaId) {
         ArenaId::Gallery | ArenaId::GorgeRun | ArenaId::Narrows => {}
         // The Coop's tail is `trackside`, which brings its own outskirts.
         ArenaId::Coop | ArenaId::CoopXl => {}
+        ArenaId::Clover => super::clover::dress(v),
+        ArenaId::Serpent => super::serpent::dress(v),
+        ArenaId::Quarry => super::quarry::dress(v),
+        ArenaId::Polder => super::polder::dress(v),
+        ArenaId::Cinder => super::cinder::dress(v),
     }
 }
 
@@ -5454,6 +5508,30 @@ mod dressing_tests {
             );
         }
     }
+    #[test]
+    fn the_front_rows_read_as_club_sections_without_repeating_one_colour() {
+        for bay in [0, 3] {
+            let club = Vec3::from(stand_club(bay));
+            let variation = |row| {
+                (0..128)
+                    .map(|seat| {
+                        let (coat, trim) = supporter_colours(row, bay, mix32(seat));
+                        assert!(
+                            coat.into_iter()
+                                .chain(trim)
+                                .all(|c| (0.0..=1.0).contains(&c))
+                        );
+                        Vec3::from(coat).distance(club)
+                    })
+                    .sum::<f32>()
+                    / 128.
+            };
+            let front = variation(0);
+            assert!(front > 0.03 && front < variation(8) * 0.67);
+        }
+        assert_ne!(stand_club(0), stand_club(3));
+    }
+
     #[test]
     fn the_crowd_has_at_least_800_fans_outside_the_playable_volume() {
         let mut v = Vec::new();

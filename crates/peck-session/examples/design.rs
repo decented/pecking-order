@@ -13,6 +13,9 @@
 //! reports human seats and bot seats separately. Bot figures say whether the
 //! rules work; only the human figures say how people play.
 //!
+//! `PROBE=routes` prints paired rules 66/current Standard CSV for Club and Pro.
+//! Coop also runs six further seeds. `PROBE=routes-wide` checks twelve other
+//! seeds on every map. Neither probe changes the existing speed thresholds.
 //! `PROBE=ramp` runs the Ride progression on the original three seeds.
 //! `PROBE=ramp-wide` repeats the checks on twelve independent seeds.
 use peck_session::{authority::*, *};
@@ -386,6 +389,8 @@ struct Summary {
     deaths: u32,
 }
 
+const SPEED_SEEDS: [u64; 3] = [19, 142, 318];
+
 fn bots_run(twists: Twists, difficulty: u8, label: &str) -> Result<(Tally, Summary)> {
     let mut tally = Tally::default();
     let mut kills = [0u32; 6];
@@ -393,7 +398,7 @@ fn bots_run(twists: Twists, difficulty: u8, label: &str) -> Result<(Tally, Summa
     for map in ArenaId::ALL {
         let (before, fired, jousts) = (kills, shots, tally.jousts);
         let mut pads = 0;
-        for seed in [19u64, 142, 318] {
+        for seed in SPEED_SEEDS {
             let rules = Rules {
                 map,
                 bots: 8,
@@ -668,12 +673,23 @@ fn recordings(paths: &[String]) -> Result<()> {
 /// The newcomer's Ride ramp (round 12): each step's field, with a stand-in
 /// for the newcomer that rides like a Rookie and never attacks. Returns
 /// the stand-in's deaths a minute, matches on target, total matches and
-/// the median match length in minutes.
-fn ramp_step(bots: u8, difficulty: u8, label: &str, seeds: &[u64]) -> Result<(f32, u32, u32, f32)> {
+/// the median match length in minutes: over the arenas before v68, and
+/// over the arenas built for speed since.
+fn ramp_step(
+    bots: u8,
+    difficulty: u8,
+    label: &str,
+    seeds: &[u64],
+) -> Result<(f32, u32, u32, [f32; 2])> {
     let (mut deaths, mut on_target) = (0u32, 0u32);
     let (mut thrown, mut frags, mut quick, mut immediate) = (0u32, 0u32, 0u32, 0u32);
     let mut minutes = Vec::new();
+    let mut by_arena = Vec::new();
+    let mut sets = [Vec::new(), Vec::new()];
     for map in ArenaId::ALL {
+        let from = minutes.len();
+        // This arena's frags: how many, the stand-in's, and the scorers' speed.
+        let (mut here_frags, mut here_standin, mut here_speed) = (0u32, 0u32, 0f32);
         for &seed in seeds {
             let rules = Rules {
                 map,
@@ -705,6 +721,9 @@ fn ramp_step(bots: u8, difficulty: u8, label: &str, seeds: &[u64]) -> Result<(f3
                         thrown += u32::from(event.victim == standin);
                     } else if event.is_frag() {
                         frags += 1;
+                        here_frags += 1;
+                        here_standin += u32::from(event.victim == standin);
+                        here_speed += f32::from(event.speed) / 10.;
                         if let Some(when) = throws.remove(&event.victim) {
                             let since = event.tick.saturating_sub(when);
                             quick += u32::from(since < HZ);
@@ -721,6 +740,18 @@ fn ramp_step(bots: u8, difficulty: u8, label: &str, seeds: &[u64]) -> Result<(f3
             minutes.push(g.tick_no as f32 / (60. * HZ as f32));
             on_target += u32::from(g.tick_no < MATCH_TICKS);
         }
+        let mut here = minutes[from..].to_vec();
+        here.sort_by(f32::total_cmp);
+        sets[usize::from(map.spec().is_some())].extend_from_slice(&here);
+        let played: f32 = here.iter().sum();
+        by_arena.push(format!(
+            "{} {:.1} ({:.2} frags a minute at {:.0} m/s, {:.0}% of them the stand-in)",
+            map.slug(),
+            here[here.len() / 2],
+            here_frags as f32 / played,
+            here_speed / here_frags.max(1) as f32,
+            100. * here_standin as f32 / here_frags.max(1) as f32
+        ));
     }
     minutes.sort_by(f32::total_cmp);
     let total: f32 = minutes.iter().sum();
@@ -742,7 +773,16 @@ fn ramp_step(bots: u8, difficulty: u8, label: &str, seeds: &[u64]) -> Result<(f3
         minutes.len(),
         thrown as f32 / total
     );
-    Ok((rate, on_target, minutes.len() as u32, median))
+    println!("  median minutes by arena: {}", by_arena.join(", "));
+    let medians = sets.map(|mut set| {
+        set.sort_by(f32::total_cmp);
+        set.get(set.len() / 2).copied().unwrap_or(median)
+    });
+    println!(
+        "  median over the arenas before v68 {:.1} min, over the speed arenas {:.1} min",
+        medians[0], medians[1]
+    );
+    Ok((rate, on_target, minutes.len() as u32, medians))
 }
 
 /// Parse the optional field override in full. Silently skipping a misspelt
@@ -780,8 +820,12 @@ fn a_bad_ramp_step_cannot_silently_pass_the_probe() {
 }
 
 /// `PROBE=ramp`: the newcomer's Ride ramp, [`RIDE_RAMP`] as the game plays
-/// it. Each step allows one timeout and a median of 4–8 minutes,
-/// and the stand-in's deaths rise by at most half a death a minute per step.
+/// it. Each step allows one timeout and a median of 4–8 minutes over the
+/// arenas before v68, and the stand-in's deaths rise by at most half a
+/// death a minute per step. The arenas built for speed since are judged
+/// apart, as their redline is: under speed kills a hit lands harder the
+/// faster its rider goes, scorers there ride 4–5 m/s faster, and frags
+/// come about a fifth sooner. Their median may be 3.5–8 minutes.
 fn ramp(seeds: &[u64]) -> Result<()> {
     let mut failures = Vec::new();
     let mut last: Option<(f32, String)> = None;
@@ -805,12 +849,18 @@ fn ramp(seeds: &[u64]) -> Result<()> {
         };
         let label = format!("Ramp step {}: {bots} {field} + newcomer", step + 1);
         let label = label.as_str();
-        let (rate, on_target, matches, median) = ramp_step(bots, difficulty, label, seeds)?;
+        let (rate, on_target, matches, [median, speed]) =
+            ramp_step(bots, difficulty, label, seeds)?;
         if on_target + 1 < matches {
             failures.push(format!("{label}: {on_target} of {matches} on target"));
         }
         if !(4. ..=8.).contains(&median) {
             failures.push(format!("{label}: median {median:.1} min"));
+        }
+        if !(3.5..=8.).contains(&speed) {
+            failures.push(format!(
+                "{label}: median {speed:.1} min on the speed arenas"
+            ));
         }
         if let Some((before, from)) = last
             && rate - before > 0.5
@@ -829,6 +879,135 @@ fn ramp(seeds: &[u64]) -> Result<()> {
     }
 }
 
+/// Full broadcast frames include even distant crates. Track horizontal sites
+/// through descent. Expiry runs before collection, so a crate with one tick
+/// left that disappears on the next tick was never collected.
+#[derive(Default)]
+struct Routes {
+    previous: Vec<ObjectView>,
+    sites: BTreeMap<(i16, i16), (u32, u32)>,
+}
+
+impl Routes {
+    fn observe(&mut self, mut objects: Vec<ObjectView>) {
+        objects.retain(|o| o.crate_weapon().is_some());
+        let site = |o: &ObjectView| (o.xyz[0], o.xyz[2]);
+        for o in &objects {
+            if !self.previous.iter().any(|p| p.id == o.id) {
+                self.sites.entry(site(o)).or_default().0 += 1;
+            }
+        }
+        for p in &self.previous {
+            if p.life_left > 1 && !objects.iter().any(|o| o.id == p.id) {
+                self.sites.get_mut(&site(p)).unwrap().1 += 1;
+            }
+        }
+        self.previous = objects;
+    }
+}
+
+// Keep a separate panel for measuring generalisation after a tuning run.
+const WIDE_ROUTE_SEEDS: [u64; 12] = [
+    1741, 2027, 2593, 3217, 4001, 4789, 5521, 6229, 7411, 8537, 9461, 10009,
+];
+
+/// One CSV row per match. Pool counts before calculating arena percentages.
+/// Site entries are x:z=taken/spawned in metres, including unfinished waves.
+fn routes(wide: bool) -> Result<()> {
+    println!(
+        "rules,skill,arena,panel,seed,ticks,laser,scoring_hits,jousts,knock_offs,egg_pickups,seed_pickups,zap_pickups,weapon_spawns,best_score,sites"
+    );
+    let mut schemas = vec![REACTION_VERSION, VERSION];
+    schemas.dedup();
+    for map in ArenaId::ALL {
+        let mut panel = Vec::new();
+        if wide {
+            panel.extend(WIDE_ROUTE_SEEDS);
+        } else {
+            panel.extend(SPEED_SEEDS);
+            if map == ArenaId::Coop {
+                panel.extend([53, 211, 610, 3, 85, 105]);
+            }
+        }
+        for (difficulty, name) in [(1, "Club"), (2, "Pro")] {
+            let rules = Rules {
+                map,
+                difficulty,
+                bots: 8,
+                seats: 8,
+                twists: Twists::STANDARD,
+                ..Rules::default()
+            };
+            for &seed in &panel {
+                for &schema in &schemas {
+                    route_match(rules, name, seed, schema)?;
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn route_match(rules: Rules, name: &str, seed: u64, schema: u8) -> Result<()> {
+    let map = rules.map;
+    let mut g = Game::from_recorded_rules(rules, seed, schema)?;
+    let subject = g.scores().next().unwrap().id;
+    let mut tally = Tally::default();
+    let mut routes = Routes::default();
+    while g.outcome().is_none() && g.tick_no <= MATCH_TICKS {
+        g.tick_replay(Time::at_tick(u64::from(g.tick_no + 1), HZ)?)?;
+        tally.count_knock_offs(0, &g);
+        routes.observe(g.broadcast_frame(subject).unwrap().arena.objects);
+    }
+    let [egg, seeds, zap, _] = g.pickups;
+    let spawned: u32 = routes.sites.values().map(|s| s.0).sum();
+    let taken: u32 = routes.sites.values().map(|s| s.1).sum();
+    if taken != egg + seeds + zap {
+        return Err(format!("crate count mismatch: {schema} {name} {map:?} {seed}").into());
+    }
+    let best_score = g.scores().map(|rider| rider.frags).max().unwrap();
+    let panel = if SPEED_SEEDS.contains(&seed) {
+        "original"
+    } else if WIDE_ROUTE_SEEDS.contains(&seed) {
+        "wide"
+    } else {
+        "further"
+    };
+    print!(
+        "{schema},{name},{map:?},{panel},{seed},{},{},{},{},{},{egg},{seeds},{zap},{spawned},{best_score},",
+        g.tick_no,
+        g.kills[0],
+        g.kills.iter().sum::<u32>(),
+        tally.jousts,
+        tally.knock_offs
+    );
+    for ((x, z), (drops, pickups)) in routes.sites {
+        let p = unpack([x, 0, z]);
+        print!(" {:.2}:{:.2}={pickups}/{drops}", p.x, p.z);
+    }
+    println!();
+    Ok(())
+}
+
+#[test]
+fn routes_distinguish_pickups_expiry_and_the_last_wave() {
+    let item = |id, yaw, life_left, y| ObjectView {
+        id,
+        kind: ObjectKind::Crate,
+        xyz: [10, y, 20],
+        yaw,
+        velocity: [0; 3],
+        life_left,
+        livery: 0,
+    };
+    let mut routes = Routes::default();
+    // Cargo 5 is Egg, 1 is a gadget. Two weapons leave together.
+    routes.observe(vec![item(1, 5, 2, 0), item(2, 5, 1, 0), item(3, 1, 2, 0)]);
+    routes.observe(vec![item(4, 5, 255, 30)]);
+    routes.observe(vec![item(4, 5, 255, 0)]);
+    assert_eq!(routes.sites[&(10, 20)], (3, 1));
+}
+
 fn main() -> Result<()> {
     let paths: Vec<String> = std::env::args().skip(1).collect();
     if !paths.is_empty() {
@@ -836,6 +1015,8 @@ fn main() -> Result<()> {
     }
     // `PROBE=ramp` runs the newcomer's Ride ramp gate.
     match std::env::var("PROBE").as_deref() {
+        Ok("routes") => return routes(false),
+        Ok("routes-wide") => return routes(true),
         Ok("ramp") => return ramp(&[19, 142, 318]),
         Ok("ramp-wide") => {
             return ramp(&[53, 211, 610, 3, 85, 105, 377, 503, 750, 808, 990, 1381]);
@@ -1052,15 +1233,36 @@ fn check_kills_jousts(label: &str, tally: &Tally, failures: &mut Vec<String>) {
     }
 }
 
-/// Speed you can see: no arena more than doubles another's redline time.
+/// Speed you can see: none of the arenas before v68 more than doubles
+/// another's redline time. The speed arenas built since are meant to be
+/// faster: each must reach the redline at least as much as those do on
+/// average.
 fn check_redline(label: &str, tally: &Tally, failures: &mut Vec<String>) {
-    let redlines: Vec<f32> = tally.band_shares().iter().map(|b| b.2).collect();
+    let speed: Vec<String> = ArenaId::ALL
+        .into_iter()
+        .filter(|map| map.spec().is_some())
+        .map(|map| format!("{map:?}"))
+        .collect();
+    let (fast, old): (Vec<_>, Vec<_>) = tally
+        .band_shares()
+        .into_iter()
+        .partition(|(map, ..)| speed.contains(map));
+    let redlines: Vec<f32> = old.iter().map(|b| b.2).collect();
     let lo = redlines.iter().copied().fold(f32::MAX, f32::min);
     let hi = redlines.iter().copied().fold(0., f32::max);
     if lo <= 0. || hi > 2. * lo {
         failures.push(format!(
             "{label}: redline time differs {lo:.2}% to {hi:.2}% across the arenas"
         ));
+    }
+    let floor = redlines.iter().sum::<f32>() / redlines.len().max(1) as f32;
+    for (map, _, redline) in fast {
+        println!("  speed arena {map}: redline {redline:.2}%, floor {floor:.2}%");
+        if redline < floor {
+            failures.push(format!(
+                "{label}: {map} at the redline {redline:.2}% of the time, wanted {floor:.2}%+"
+            ));
+        }
     }
 }
 

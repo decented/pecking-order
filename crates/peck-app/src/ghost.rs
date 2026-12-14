@@ -305,6 +305,21 @@ mod tests {
     }
 
     #[test]
+    fn a_daily_best_is_kept_on_disk_for_its_own_day_only() {
+        let dir = std::env::temp_dir().join(format!("peck-daily-ghost-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(load_daily(&dir, 20_793).is_none());
+        save(
+            &path(&dir, &daily_key(20_793)),
+            &Ghost::from_frames(4_200, 900, Vec::new()),
+        );
+        let back = load_daily(&dir, 20_793).unwrap();
+        assert_eq!((back.score, back.ticks), (4_200, 900));
+        assert!(load_daily(&dir, 20_794).is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn day_labels_read_as_dates() {
         assert_eq!(day_label(0), "1 Jan");
         // 2026-12-06.

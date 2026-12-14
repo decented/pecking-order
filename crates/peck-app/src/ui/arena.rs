@@ -134,9 +134,9 @@ pub(super) fn arena_menu(
         (28., base + 109., 351.),
         15.,
         if hosting {
-            "Up / Down to choose   ·   Enter to host"
+            "Arrows to choose   ·   Enter to host"
         } else {
-            "Up / Down to choose   ·   Enter to start"
+            "Arrows to choose   ·   Enter to start"
         },
         INK,
         false,
@@ -166,10 +166,13 @@ pub(super) fn arena_menu(
     } else {
         arena_keyboard(p.ui, &ids, current)
     };
-    const CARD_HEIGHT: f32 = 57.;
-    let card_y = |i: usize| base + 146. + i as f32 * (CARD_HEIGHT + 7.);
+    const CARD_HEIGHT: f32 = 45.;
+    // Two columns, five and four: room for nine arenas.
+    const CARD_WIDTH: f32 = 164.;
+    let card_x = |i: usize| 27. + (i / ARENA_ROWS) as f32 * (CARD_WIDTH + 8.);
+    let card_y = |i: usize| base + 146. + (i % ARENA_ROWS) as f32 * (CARD_HEIGHT + 6.);
     let cards: [_; ArenaId::ALL.len()] = std::array::from_fn(|i| {
-        let rect = p.rect(27., card_y(i), 336., CARD_HEIGHT);
+        let rect = p.rect(card_x(i), card_y(i), CARD_WIDTH, CARD_HEIGHT);
         let sense = if rules_open {
             egui::Sense::hover()
         } else {
@@ -182,18 +185,52 @@ pub(super) fn arena_menu(
         (rect, response)
     });
     m.settings.map = ArenaId::ALL[selected];
-    for (i, (arena, subtitle)) in ArenaId::ALL
-        .into_iter()
-        .zip([
-            "Banked stadium",
-            "Canyon riverbed",
-            "Savannah relay station",
-            "Extra-wide banked stadium",
-        ])
-        .enumerate()
-        .filter(|_| !rules_open)
+    let subtitles: [&str; ArenaId::ALL.len()] = [
+        "Banked stadium",
+        "Canyon riverbed",
+        "Savannah relay",
+        "Wider and longer",
+        "Four banked loops",
+        "Salt flat ribbon",
+        "Terraces, boulders",
+        "Dike circuit and mill",
+    ];
+    // One text size for every card: the largest at which each one's title
+    // and subtitle fit it.
+    let lines = |i: usize, hot: bool| {
+        let (x, y) = (card_x(i), card_y(i));
+        (
+            (y + CARD_HEIGHT * 0.5, Some(CARD_HEIGHT)),
+            [
+                (
+                    x + 13.,
+                    21.,
+                    ArenaId::ALL[i].title(),
+                    if hot { PAPER } else { INK },
+                    true,
+                    Some(CARD_WIDTH - 19.),
+                ),
+                (
+                    x + 14.,
+                    14.,
+                    subtitles[i],
+                    if hot { MINT } else { INK },
+                    false,
+                    Some(CARD_WIDTH - 20.),
+                ),
+            ],
+        )
+    };
+    while fonts::factor() > 1.
+        && !(0..subtitles.len()).all(|i| {
+            let (room, lines) = lines(i, false);
+            p.stack_at(room, &lines, false)
+        })
     {
-        let y = card_y(i);
+        fonts::set((fonts::factor() - 0.03).max(1.));
+    }
+    for (i, arena) in ArenaId::ALL.into_iter().enumerate().filter(|_| !rules_open) {
+        let (x, y) = (card_x(i), card_y(i));
         let hot = i == selected;
         let (rect, response) = &cards[i];
         response.widget_info(|| {
@@ -214,7 +251,7 @@ pub(super) fn arena_menu(
         p.ui.painter().rect_filled(*rect, 2., bg);
         if hot {
             p.ui.painter()
-                .rect_filled(p.rect(27., y, 5., CARD_HEIGHT), 0., ORANGE);
+                .rect_filled(p.rect(x, y, 5., CARD_HEIGHT), 0., ORANGE);
         }
         if response.has_focus() {
             p.ui.painter().rect_stroke(
@@ -225,27 +262,8 @@ pub(super) fn arena_menu(
             );
         }
         // The title over its subtitle, the two centred in the card.
-        p.text_stack(
-            (y + CARD_HEIGHT * 0.5, Some(CARD_HEIGHT)),
-            &[
-                (
-                    41.,
-                    26.,
-                    arena.title(),
-                    if hot { PAPER } else { INK },
-                    true,
-                    None,
-                ),
-                (
-                    43.,
-                    16.,
-                    subtitle,
-                    if hot { MINT } else { INK },
-                    false,
-                    None,
-                ),
-            ],
-        );
+        let (room, lines) = lines(i, hot);
+        p.text_stack(room, &lines);
     }
     fonts::set(page_factor);
     if rules_open {
@@ -445,7 +463,11 @@ pub(super) fn rules_summary_of(
     }
     // Under kills the joust is its own switch (v58); Nobody dies always has it.
     if !twists.nobody_dies() && twists.joust() != peck_session::Twists::STANDARD.joust() {
-        parts.push(if twists.joust() { "the joust" } else { "no joust" });
+        parts.push(if twists.joust() {
+            "the joust"
+        } else {
+            "no joust"
+        });
     }
     ("HOUSE RULES", parts.join("  ·  "))
 }
@@ -715,22 +737,14 @@ pub(super) fn room_rules_label(
 }
 
 /// A hosted room's lobby before the countdown: the next match's arena as
-/// four chips, at `y` across `width`.
+/// a row of chips, at `y` across `width`.
 pub(super) fn lobby_arena(p: &mut Panel<'_>, y: f32, width: f32, settings: &mut Settings) {
     use peck_session::ArenaId;
     let scale = p.scale;
     let rect = p.rect(40., y, width, 30.);
     let mut row = p.ui.new_child(egui::UiBuilder::new().max_rect(rect));
     // Keep the row inside the 297-unit lobby column, with full spoken names.
-    let arenas = ArenaId::ALL.map(|arena| {
-        let label = match arena {
-            ArenaId::Coop => "Coop",
-            ArenaId::RedGorge => "Gorge",
-            ArenaId::CoopXl => "Coop XL",
-            _ => arena.title(),
-        };
-        (arena, label)
-    });
+    let arenas = ArenaId::ALL.map(|arena| (arena, short_name(arena)));
     held_at_largest(|| {
         widgets::choices(
             &mut row,
@@ -838,4 +852,19 @@ fn room_chip_y() -> f32 {
 thread_local! {
     /// A test's own place for the room chips, to break the layout on purpose.
     pub(super) static TEST_ROOM_CHIP_Y: std::cell::Cell<Option<f32>> = const { std::cell::Cell::new(None) };
+}
+
+/// An arena's name in a word or two, for a row of chips.
+pub(super) fn short_name(arena: peck_session::ArenaId) -> &'static str {
+    match arena {
+        peck_session::ArenaId::Coop => "Coop",
+        peck_session::ArenaId::RedGorge => "Gorge",
+        peck_session::ArenaId::CoopXl => "Coop XL",
+        peck_session::ArenaId::Clover => "Clover",
+        peck_session::ArenaId::Serpent => "Serpent",
+        peck_session::ArenaId::Quarry => "Quarry",
+        peck_session::ArenaId::Polder => "Polder",
+        peck_session::ArenaId::Cinder => "Cinder",
+        _ => arena.title(),
+    }
 }

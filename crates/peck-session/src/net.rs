@@ -19,12 +19,14 @@ mod room_rules;
 mod seats;
 pub use held::{REMOVED, SEAT_HOLD, SeatChange, SeatEvent};
 pub use keep_net::{NoRelay, Probe, Probed, Seen, pass_days, utc_day};
-pub use reconnect::{REDIAL_EVERY, Reconnecting};
+pub use reconnect::{HistoryRecovery, REDIAL_EVERY, Reconnecting};
 pub use relay_tests::{
     KindResult, KindVerdict, TEST_FILE, TEST_FRESH, load_relay_tests, parse_relay_tests,
     relays_for, save_relay_tests, skip_refusing, skip_refusing_in,
 };
 pub use room_rules::{RoomRules, RulesRefused};
+mod names;
+pub use names::{RIDER_NAME_CHARS, clean_rider_name};
 pub use seats::{MAX_SEATS_SHARED, SeatLink};
 const HELLO: &[u8] = &[b'P', b'E', b'C', b'K', VERSION, b'J', b'O', b'I', b'N'];
 const FINAL_FRAME: &[u8] = b"PECKFIN";
@@ -568,6 +570,7 @@ pub struct Host {
     shared: BTreeMap<u64, SharedRiders>,
     /// Statements each seat has passed through this host.
     added_sent: BTreeMap<u64, u16>,
+    names: names::HostNames,
     /// "I have added you" statements for this room's own player (the host's
     /// key), unchecked: the game checks them.
     pub added_you: Vec<String>,
@@ -691,6 +694,7 @@ impl Host {
             shared: BTreeMap::new(),
             added_sent: BTreeMap::new(),
             added_you: Vec::new(),
+            names: Default::default(),
             seat_share: seats::SeatShare::default(),
             holds: held::Holds::default(),
             seat_events: Vec::new(),
@@ -902,6 +906,7 @@ impl Host {
                             self.seat_event(id, SeatChange::Left);
                         }
                         self.personas.remove(&id);
+                        self.name_left(id);
                         self.added_sent.remove(&id);
                         self.holds.resumed.remove(&id);
                         self.share_riders();
@@ -949,6 +954,8 @@ impl Host {
                         self.handle
                             .send_reliable(peer, encode(&(VERSION, id)).into());
                         self.share_riders();
+                        self.names_renew(id);
+                        self.share_names();
                         if self.grid.is_some() {
                             self.publish_grid();
                         } else if back.is_some() {
@@ -964,6 +971,10 @@ impl Host {
                                 SeatChange::Joined
                             },
                         );
+                    } else if let Some(body) = bytes.strip_prefix(names::ROOM_NAMES)
+                        && let Some(from) = self.id(peer)
+                    {
+                        self.take_name(from, body);
                     } else if let Some(rest) = bytes.strip_prefix(ADDED_YOU)
                         && let Some(from) = self.id(peer)
                     {
@@ -1143,10 +1154,12 @@ impl Host {
                 Some(resumed) => resumed.echoed(echoed),
                 None => echoed,
             };
-            self.snapshots
-                .entry(id)
-                .or_default()
-                .due(tick, echoed, overflows, game.rider(id).as_ref())
+            self.snapshots.entry(id).or_default().due(
+                tick,
+                echoed,
+                overflows,
+                game.rider(id).as_ref(),
+            )
         })?;
         let finished = self.finished();
         if idle || finished {
@@ -1246,6 +1259,7 @@ pub struct Client {
     /// a 0.9.57 or later host, so it takes [`ADDED_YOU`].
     pub host_shares_riders: bool,
     riders: RiderBook,
+    names: names::GuestNames,
     /// "I have added you" statements passed on by the host, unchecked: the
     /// game checks them.
     pub added_you: Vec<String>,
@@ -1341,6 +1355,7 @@ impl Client {
             host: None,
             host_shares_riders: false,
             riders: RiderBook::default(),
+            names: Default::default(),
             added_you: Vec::new(),
             keep_passes: Vec::new(),
             seats: Vec::new(),
@@ -1419,6 +1434,7 @@ impl Client {
                     }
                     // The hello, and only the hello, as for any join.
                     self.handle.send_reliable(hello(self.character).into());
+                    self.names_renew();
                 }
                 ClientEvent::Reliable(b) => {
                     let seat = decode::<(u8, u64)>(&b, 32).filter(|&(v, _)| v == VERSION);
@@ -1448,6 +1464,8 @@ impl Client {
                                 self.lobby = None;
                             }
                         }
+                    } else if let Some(body) = b.strip_prefix(names::ROOM_NAMES) {
+                        self.take_names(body);
                     } else if let Some(part) = b.strip_prefix(PERSONA_PART) {
                         self.riders.part(part);
                     } else if let Some(list) = b.strip_prefix(ROOM_RIDERS) {
@@ -1998,6 +2016,174 @@ mod tests {
         }
     }
 
+    #[test]
+    fn typed_names_reach_every_guest_and_are_cleaned() -> Result<()> {
+        assert_eq!(clean_rider_name("  Super\u{7}Morgs \n"), "SuperMorgs");
+        assert_eq!(clean_rider_name(&"x".repeat(40)).len(), RIDER_NAME_CHARS);
+        let dir = std::env::temp_dir().join(format!("peck-names-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let hub = net::relay::FakeRelayHub::new();
+        let mut cfg = online_config(&dir, 4, false);
+        cfg.relays.clear();
+        cfg.stun.clear();
+        let handle = net::host_with_relay(
+            &cfg,
+            &net::Identity::ephemeral().with_attestation("host-attestation".into()),
+            net::RoomInfo {
+                name: "Names".into(),
+                max_players: 4,
+            },
+            Some(Box::new(hub.client())),
+        );
+        let runner = Runner::new_optional(&dir, Rules::default(), 7)?;
+        let mut host = Host::with_handle(Rules::default(), runner, handle, true);
+        let mut code = None;
+        until("the room opens", || {
+            host.poll().unwrap();
+            code = host.room_code().map(str::to_owned);
+            code.is_some()
+        });
+        let code = code.unwrap();
+        let join = || {
+            Client::from_handle(net::join_with_relay(
+                &cfg,
+                &net::Identity::ephemeral(),
+                &code,
+                Box::new(hub.client()),
+            ))
+        };
+        let mut first = join();
+        first.set_name(" SuperMorgs ");
+        until("the first name", || {
+            host.poll().unwrap();
+            first.poll().unwrap();
+            first.id.is_some_and(|id| first.names().contains_key(&id))
+        });
+        let mut second = join();
+        until("a later guest hears it", || {
+            host.poll().unwrap();
+            first.poll().unwrap();
+            second.poll().unwrap();
+            second.names().values().any(|n| n == "SuperMorgs")
+        });
+        first.set_name("");
+        until("the name is withdrawn", || {
+            host.poll().unwrap();
+            first.poll().unwrap();
+            second.poll().unwrap();
+            second.names().is_empty()
+        });
+        let _ = std::fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    /// A relay that can be lost: once down it takes and hands over nothing.
+    struct LosableRelay(
+        net::relay::FakeRelay,
+        std::sync::Arc<std::sync::atomic::AtomicBool>,
+    );
+    impl LosableRelay {
+        fn down(&self) -> bool {
+            self.1.load(std::sync::atomic::Ordering::Relaxed)
+        }
+    }
+    impl net::relay::RendezvousRelay for LosableRelay {
+        fn publish(&self, ev: &nostr::Event) -> std::result::Result<(), String> {
+            if self.down() {
+                return Err("relay lost".into());
+            }
+            self.0.publish(ev)
+        }
+        fn subscribe(&self, filter: net::relay::TagFilter) -> std::result::Result<(), String> {
+            self.0.subscribe(filter)
+        }
+        fn unsubscribe(&self) -> std::result::Result<(), String> {
+            self.0.unsubscribe()
+        }
+        fn try_recv(&self) -> Option<nostr::Event> {
+            self.0.try_recv().filter(|_| !self.down())
+        }
+        fn connected(&self) -> (usize, usize) {
+            (usize::from(!self.down()), 1)
+        }
+        fn set_accept(&self, accept: Option<net::relay::AcceptFn>) {
+            self.0.set_accept(accept);
+        }
+    }
+
+    /// Relays only introduce the two ends. A seated match carries on without
+    /// them, and a host that then closes the room ends it for good.
+    #[test]
+    fn a_seated_match_outlives_its_relay_and_ends_when_the_host_closes() {
+        let dir = std::env::temp_dir().join(format!("peck-relay-loss-{}", std::process::id()));
+        let hub = net::relay::FakeRelayHub::new();
+        let lost = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let relay = || Box::new(LosableRelay(hub.client(), lost.clone()));
+        let rules = Rules::default();
+        let mut cfg = online_config(&dir, 4, false);
+        cfg.relays.clear();
+        cfg.stun.clear();
+        let handle = net::host_with_relay(
+            &cfg,
+            &net::Identity::ephemeral().with_attestation("host-attestation".into()),
+            net::RoomInfo {
+                name: "Code room".into(),
+                max_players: 4,
+            },
+            Some(relay()),
+        );
+        let runner = Runner::new_optional(&dir, rules, 7).unwrap();
+        let mut host = Host::with_handle(rules, runner, handle, true);
+        let mut code = None;
+        until("the room opens", || {
+            host.poll().unwrap();
+            code = host.room_code().map(str::to_owned);
+            code.is_some()
+        });
+        let mut client = Client::from_handle(net::join_with_relay(
+            &cfg,
+            &net::Identity::ephemeral(),
+            &code.unwrap(),
+            relay(),
+        ));
+        until("a seat", || {
+            host.poll().unwrap();
+            client.poll().unwrap();
+            client.id.is_some()
+        });
+
+        lost.store(true, std::sync::atomic::Ordering::Relaxed);
+        let from = client.view.received;
+        // Past the link's 6 s timeout, so nothing coasted on the old state.
+        let until_tick = Instant::now() + Duration::from_secs(8);
+        while Instant::now() < until_tick {
+            host.poll().unwrap();
+            host.step().unwrap();
+            client.step(Input::default());
+            client.poll().unwrap();
+            std::thread::sleep(Duration::from_millis(16));
+        }
+        assert!(client.reconnecting().is_none(), "{}", client.status);
+        assert!(
+            client.view.received > from + 100,
+            "{}",
+            client.view.received
+        );
+        assert_eq!(host.riders(), 1);
+
+        drop(host);
+        let mut said = None;
+        until("the room is reported closed", || {
+            if let Err(error) = client.poll() {
+                said = Some(error.to_string());
+            }
+            said.is_some()
+        });
+        assert_eq!(said.as_deref(), Some("The host closed the room."));
+        assert!(client.reconnecting().is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// Guests learn every other signed-in rider from the host (never their
     /// own key, never an unsigned rider), and "I have added you" statements
     /// pass through the host to the rider they name, or to the host itself.
@@ -2486,14 +2672,15 @@ mod tests {
             ARENA_MOVEMENT,
             ANALOG_MOVEMENT | ARENA_MOVEMENT,
         ] {
-            for slot in 0..=4 {
+            // Up to the slingshot's own slot; the two above it are refused.
+            for slot in 0..=Loadout::SLING_SLOT + 1 {
                 let packet = encode(&Inputs {
                     version: VERSION,
                     received: 0,
                     frames: [
                         (seq + 3, flags | 8),
                         (seq + 2, flags | 7),
-                        (seq + 1, flags | 5),
+                        (seq + 1, flags | 6),
                         (seq, flags | slot),
                     ]
                     .map(|(seq, slot)| Input {

@@ -87,6 +87,40 @@ impl KillRecord {
     pub fn is_frag(&self) -> bool {
         self.flags & kill_flags::UNSEAT == 0
     }
+    /// A moving obstacle threw or killed the victim (v68). Nobody scored:
+    /// the record names the victim as its own killer and is never a frag.
+    pub fn by_obstacle(&self) -> bool {
+        self.weapon == Weapon::Hazard
+    }
+    /// An obstacle's record of `victim`, thrown or killed by a `kind`.
+    pub(crate) fn obstacle(
+        tick: u32,
+        (victim, v): (u64, &Rider),
+        kind: crate::movers::MoverKind,
+    ) -> Self {
+        Self {
+            // No distance to a killer: the field says what struck.
+            distance: kind as u16,
+            ..Self::between(
+                tick,
+                (victim, v),
+                (victim, v),
+                Weapon::Hazard,
+                kill_flags::UNSEAT,
+            )
+        }
+    }
+    /// Which kind of obstacle an obstacle's record is of.
+    pub fn obstacle_kind(&self) -> Option<crate::movers::MoverKind> {
+        use crate::movers::MoverKind::*;
+        self.by_obstacle()
+            .then(|| {
+                [Boulder, Log, Gate, Sail]
+                    .get(usize::from(self.distance))
+                    .copied()
+            })
+            .flatten()
+    }
     pub fn has(&self, flag: u8) -> bool {
         self.flags & flag != 0
     }
@@ -152,7 +186,8 @@ impl KillFeed {
                 .records
                 .iter()
                 // From v49 every flag bit has a meaning, so any flags are valid.
-                .all(|r| r.killer != r.victim))
+                // Only an obstacle's record names one rider twice.
+                .all(|r| (r.killer == r.victim) == r.by_obstacle()))
         .then_some(feed)
     }
 }

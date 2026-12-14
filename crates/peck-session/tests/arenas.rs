@@ -5,10 +5,24 @@ fn coop_xl_is_appended_without_renumbering_other_maps() {
     assert_eq!("coop-xl".parse::<ArenaId>(), Ok(ArenaId::CoopXl));
     use ArenaId::*;
     assert_eq!(ArenaId::ORIGINAL, [Coop, RedGorge, Thornwatch]);
-    assert_eq!(ArenaId::ALL, [Coop, RedGorge, Thornwatch, CoopXl]);
+    assert_eq!(
+        ArenaId::ALL,
+        [
+            Coop, RedGorge, Thornwatch, CoopXl, Clover, Serpent, Quarry, Polder
+        ]
+    );
+    assert_eq!("serpent".parse::<ArenaId>(), Ok(Serpent));
+    assert_eq!("clover".parse::<ArenaId>(), Ok(Clover));
     let order = [
-        Coop, RedGorge, Thornwatch, Gallery, GorgeRun, Narrows, CoopXl,
+        Coop, RedGorge, Thornwatch, Gallery, GorgeRun, Narrows, CoopXl, Clover, Serpent, Quarry,
+        Polder, Cinder,
     ];
+    assert_eq!(order.len(), ArenaId::COUNT);
+    // Cinder Cone is built but not offered yet, so its name is refused.
+    assert!("cinder".parse::<ArenaId>().is_err());
+    for map in order.into_iter().filter(|&map| map != Cinder) {
+        assert_eq!(map.slug().parse::<ArenaId>(), Ok(map));
+    }
     for (index, map) in order.into_iter().enumerate() {
         assert_eq!(
             bincode::serialize(&map).unwrap(),
@@ -160,6 +174,53 @@ fn coop_oval_has_reachable_trackside_cover() {
         for side in [-1., 1.] {
             near_cover(side * 54., -43. + 86. * t);
             near_cover(54. * a.cos(), side * (43. + 54. * a.sin()));
+        }
+    }
+}
+
+#[test]
+fn the_speed_arenas_are_new_to_rules_68_with_clear_starts() {
+    let clover = ArenaId::Clover;
+    assert_eq!((clover.half_width(), clover.half_length()), (124., 124.));
+    assert_eq!(clover.title(), "Clover Downs");
+    assert_eq!(ArenaId::Serpent.title(), "Mirage Serpent");
+    assert!(ArenaId::Serpent.half_width() > ArenaId::Serpent.half_length());
+    assert_eq!(ArenaId::Quarry.title(), "Quarry Run");
+    assert_eq!(ArenaId::Polder.title(), "Polder Mill");
+    assert_eq!("quarry".parse::<ArenaId>(), Ok(ArenaId::Quarry));
+    assert_eq!("polder".parse::<ArenaId>(), Ok(ArenaId::Polder));
+    assert_eq!(ArenaId::Cinder.title(), "Cinder Cone");
+    for map in [
+        clover,
+        ArenaId::Serpent,
+        ArenaId::Quarry,
+        ArenaId::Polder,
+        ArenaId::Cinder,
+    ] {
+        let rules = Rules {
+            map,
+            ..Default::default()
+        };
+        assert!(Game::from_recorded_rules(rules, 1, WEAPONS_VERSION - 1).is_err());
+        assert!(Game::from_recorded_rules(rules, 1, WEAPONS_VERSION).is_ok());
+        clear_starts(map);
+    }
+}
+
+/// Every start faces a clear run.
+fn clear_starts(map: ArenaId) {
+    {
+        for id in 1..=16 {
+            let r = Rider::spawn_for(map, id, 0);
+            let clear = map
+                .trace(
+                    r.pos + Vec3::Y * 0.015,
+                    r.vel.normalize() * 20.,
+                    movement::RADIUS,
+                    movement::HEIGHT,
+                )
+                .is_none();
+            assert!(clear, "start {id} at {:?}", r.pos);
         }
     }
 }
