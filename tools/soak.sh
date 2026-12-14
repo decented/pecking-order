@@ -19,6 +19,11 @@ if [[ -z $bin ]]; then
     esac
     cargo build --locked --profile "$build_profile" -j3 -p peck-session --example soak
 fi
+# A workspace build can replace target/release/examples/soak while the
+# matrix is between cases. Pin the executable for this run before hashing it.
+runner=$(mktemp -d "$report_dir/runner.XXXXXX")
+cp -- "$bin" "$runner/soak"
+bin="$runner/soak"
 sha256sum "$bin" > "$report_dir/binary.sha256"
 jobs=${SOAK_JOBS:-1}
 case "$jobs" in 1|2|3|6) ;; *) echo "Use one, two, three or six simultaneous rooms" >&2; exit 2;; esac

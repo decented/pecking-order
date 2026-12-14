@@ -90,7 +90,11 @@ pub(super) fn band_eyes(
         ),
     };
     let distance = eyes[0].distance(camera);
-    let radius = radius.max(angle * distance);
+    // Within a few metres the long-range marker covered the bird's face.
+    // Keep the angular floor and the original cue at 15 m and beyond.
+    let far = ((distance - 6.) / 9.).clamp(0., 1.);
+    let radius = (radius * (0.31 + far * 0.69)).max(angle * distance);
+    let glow = glow * (0.54 + far * 0.46);
     for centre in eyes {
         flashes.push(Flash {
             color,
@@ -267,8 +271,12 @@ impl Shot {
                     let t = k as f32 / count as f32;
                     let phase = k as f32 * 11.31 + (self.age / 2) as f32 * 7.7;
                     let bend = (std::f32::consts::PI * t).sin() * reach.min(14.) * 0.035;
-                    let next =
-                        start + axis * t + (side * phase.sin() + up * (phase * 1.73).cos()) * bend;
+                    // It leaps up and comes down on its mark.
+                    let leap = Vec3::Y * (std::f32::consts::PI * t).sin() * reach.min(24.) * 0.16;
+                    let next = start
+                        + axis * t
+                        + leap
+                        + (side * phase.sin() + up * (phase * 1.73).cos()) * bend;
                     rays.push(
                         Ray::new(last, next, [0.44, 0.20, 1.], 0.052, self.power)
                             .glow(3.4 + 1.6 * self.heat),
@@ -428,6 +436,15 @@ impl Ray {
             ..self
         }
     }
+    /// The introductory close-up is framed much tighter than a playable
+    /// camera. Preserve the shot path while keeping the two eyes distinct.
+    pub fn frame_opening(&mut self) {
+        if self.mode == 3. || self.mode == 4. {
+            self.width *= 0.52;
+            self.pixels *= 0.72;
+        }
+    }
+
     /// `cap` limits the HDR intensity; 1.0 keeps the effect out of the bloom chain.
     pub fn ribbon(&self, vertices: &mut Vec<Vertex>, eye: Vec3, units_per_pixel: f32, cap: f32) {
         let axis = self.end - self.start;
@@ -480,7 +497,12 @@ pub(super) fn zap_charge(
             .charge_ticks(peck_session::laser_power_at(speed))
             .max(1),
     );
-    let t = (f32::from(charge) / max).min(1.);
+    // An arcing Zap (v68) has no charge to show, only that it has a mark.
+    let t = if rules.zap_arcs() {
+        0.6
+    } else {
+        (f32::from(charge) / max).min(1.)
+    };
     let offset = |x: f32, y: f32, z: f32| gun.transform_point3(Vec3::new(x, y, z));
     let left = offset(-0.13, 0.44, 0.91);
     let right = offset(0.13, 0.44, 0.91);
@@ -619,6 +641,42 @@ pub(super) fn egg_glow(flashes: &mut Vec<Flash>, centre: Vec3, tick: u32) {
         glow: 2.5 + 1.5 * pulse,
         flare: false,
     });
+}
+
+/// Blue sparks spitting off a rider the Zap has hold of, or has just felled.
+pub(super) fn zap_sparks(flashes: &mut Vec<Flash>, at: Vec3, tick: u32) {
+    for i in 0..9_u32 {
+        let t = (tick * 5 + i * 11) % 24;
+        let turn = i as f32 * 2.4 + (tick / 2) as f32 * 1.9;
+        let out = 0.25 + 0.75 * t as f32 / 24.;
+        let lift = ((i * 7 + tick / 3) % 9) as f32 / 9. - 0.4;
+        flashes.push(Flash {
+            centre: at + Vec3::new(turn.sin() * out, lift, turn.cos() * out),
+            color: [0.45, 0.7, 1.],
+            radius: 0.22 * (1. - t as f32 / 24.) + 0.05,
+            strength: 1.,
+            glow: 3.5,
+            flare: false,
+        });
+    }
+}
+
+/// Flames licking round the feet of a bird charging a joust (v68).
+pub(super) fn charge_fire(flashes: &mut Vec<Flash>, feet: Vec3, tick: u32) {
+    for i in 0..14_u32 {
+        let t = (tick * 2 + i * 13) % 40;
+        let turn = i as f32 * 1.9 + tick as f32 * 0.09;
+        let rise = t as f32 / 40.;
+        let out = 0.3 + 0.25 * (i % 3) as f32;
+        flashes.push(Flash {
+            centre: feet + Vec3::new(turn.sin() * out, 0.1 + rise * 1.3, turn.cos() * out),
+            color: [1., 0.62 - 0.45 * rise, 0.05],
+            radius: 0.34 * (1. - rise) + 0.08,
+            strength: 1. - 0.7 * rise,
+            glow: 3.,
+            flare: false,
+        });
+    }
 }
 
 /// An egg's burst; `size` scales a charged Breakaway egg's ring and shell.
@@ -941,6 +999,33 @@ mod tests {
     use peck_session::{Game, ObjectView, Rules};
 
     #[test]
+    fn speed_eyes_keep_distant_cues_without_covering_a_nearby_head() {
+        for (band, radius, glow, angle) in [
+            (SpeedBand::Trot, 0.1, 2.2, 0.006),
+            (SpeedBand::Gallop, 0.17, 3.4, 0.009),
+            (SpeedBand::Redline, 0.26, 4.6, 0.013),
+        ] {
+            let mut last_radius = 0.;
+            for metres in 1..=32 {
+                let mut flashes = Vec::new();
+                let d = metres as f32;
+                band_eyes(&mut flashes, [Vec3::ZERO; 2], band, 0., Vec3::Z * d);
+                assert_eq!(flashes.len(), 2);
+                let f = &flashes[0];
+                assert!(f.radius >= last_radius && f.radius >= d * angle);
+                assert!(f.glow > 1.);
+                if metres <= 6 {
+                    assert!(f.radius < 0.09 && f.glow < glow);
+                } else if metres >= 15 {
+                    assert_eq!(f.glow, glow);
+                    assert_eq!(f.radius, (d * angle).max(radius));
+                }
+                last_radius = f.radius;
+            }
+        }
+    }
+
+    #[test]
     fn weapon_cases_are_wider_and_lower_than_gadget_crates() {
         let colour = crate::equipment::weapon_color(Weapon::Egg);
         let dimensions = |weapon| {
@@ -972,10 +1057,10 @@ mod tests {
         };
         let colour = crate::equipment::weapon_color(Weapon::Egg);
         let mut falling = Vec::new();
-        breakaway_object(&mut falling, &object, ArenaId::Coop, 0.);
+        breakaway_object(&mut falling, &object, ArenaId::Coop, 0., false);
         object.velocity[1] = 0;
         let mut landed = Vec::new();
-        breakaway_object(&mut landed, &object, ArenaId::Coop, 0.);
+        breakaway_object(&mut landed, &object, ArenaId::Coop, 0., false);
         assert!(falling.len() > landed.len());
         for vertices in [falling, landed] {
             assert!(vertices.iter().any(|v| v.p[1] > 25. && v.rgb == colour));
@@ -1172,6 +1257,9 @@ pub(super) fn bunting(out: &mut Vec<Vertex>, object: &peck_session::ObjectView, 
     }
 }
 
+/// The gold of a box that could hold anything.
+pub(crate) const MYSTERY: [f32; 3] = [1., 0.82, 0.25];
+
 /// Breakaway (v52): airdropped crates, the EMP's siren ring and ripple, the
 /// lasso and hook lines and the Hot Potato Egg.
 pub(super) fn breakaway_object(
@@ -1179,6 +1267,8 @@ pub(super) fn breakaway_object(
     object: &peck_session::ObjectView,
     map: peck_session::ArenaId,
     clock: f32,
+    // From rules v68 a crate keeps quiet about what is in it.
+    mystery: bool,
 ) {
     use peck_session::ObjectKind;
     let at = peck_session::unpack(object.xyz);
@@ -1195,6 +1285,7 @@ pub(super) fn breakaway_object(
                 },
                 crate::equipment::weapon_color,
             );
+            let colour = if mystery { MYSTERY } else { colour };
             let falling = if weapon.is_some() {
                 object.velocity[1] < 0
             } else {
@@ -1205,7 +1296,7 @@ pub(super) fn breakaway_object(
             let (s, c) = spin.sin_cos();
             let (x, z) = (Vec3::new(c, 0., s), Vec3::new(-s, 0., c));
             let base = pos + up * 0.02;
-            let (x, z, lid) = crate_body(out, base, x, z, colour, weapon.is_some());
+            let (x, z, lid) = crate_body(out, base, x, z, colour, mystery || weapon.is_some());
             // A beacon you can see from across the arena.
             let pulse = 0.5 + 0.5 * (clock * 4. + object.id as f32).sin();
             super::beam(out, lid, lid + up * 26., 0.06 + 0.04 * pulse, colour);

@@ -36,6 +36,8 @@ fn hurt(weapon: Weapon) -> Pulse {
         Weapon::Seed => Pulse::new(0.45, 0.3, 120),
         Weapon::Laser | Weapon::Sling => Pulse::new(0.5, 0.2, 120),
         Weapon::Lasso | Weapon::HotEgg | Weapon::Rod | Weapon::Hook => Pulse::new(0.9, 0.5, 260),
+        // A boulder or a sail: the heaviest thump there is.
+        Weapon::Hazard => Pulse::new(1., 0.5, 320),
     }
 }
 
@@ -47,6 +49,8 @@ fn fired(weapon: Weapon) -> Pulse {
         Weapon::Peck => Pulse::new(0.15, 0.45, 100),
         Weapon::Laser | Weapon::Sling => Pulse::new(0., 0.3, 60),
         Weapon::Lasso | Weapon::HotEgg | Weapon::Rod | Weapon::Hook => Pulse::new(0.3, 0.5, 120),
+        // Nobody fires an obstacle.
+        Weapon::Hazard => Pulse::new(0., 0., 0),
     }
 }
 

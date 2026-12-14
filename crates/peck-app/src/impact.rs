@@ -59,6 +59,23 @@ pub(super) fn roll(age: u32, side: f32, jockey: bool) -> Mat4 {
         * Mat4::from_rotation_x(-0.18 * eased)
 }
 
+/// How far round its circle a bereft bird is, and the widest that circle
+/// may be at this bearing without running into something, for a rider thrown
+/// up `age` ticks ago over `centre` (game space).
+pub(super) fn circling(map: ArenaId, centre: Vec3, age: u8) -> (Vec3, f32) {
+    let through = f32::from(age.min(120)) / 120.;
+    let angle = through * std::f32::consts::TAU * 1.25;
+    let out = Vec3::new(angle.sin(), 0., angle.cos());
+    let waist = centre + Vec3::Y * 1.1;
+    let reach = 4.5;
+    let radius = map
+        .trace(waist, out * (reach + 1.), 0., 0.)
+        .map_or(reach, |(t, _)| (t * (reach + 1.) - 1.).clamp(0.6, reach));
+    let pos = centre + out * radius;
+    // It runs along the circle, so it faces across the spoke.
+    (pos, angle + std::f32::consts::FRAC_PI_2)
+}
+
 /// The ragdoll for one fragged jockey, shared by the camera, the shadow, the rig and the effects.
 #[derive(Clone)]
 pub(super) struct FallPath {
@@ -66,6 +83,10 @@ pub(super) struct FallPath {
     pub(super) map: ArenaId,
     /// Where the body stood when it was hit, graphics space.
     pub(super) origin: Vec3,
+    /// Thrown straight up in flames by a charged joust.
+    pub(super) skyward: bool,
+    /// Felled by an arcing Zap (v68): lightning bursts off the body.
+    pub(super) zapped: bool,
 }
 
 struct Entry {
@@ -118,7 +139,7 @@ fn record_for(victim: u64, tick: u32) -> Option<KillRecord> {
 
 /// Whether a second reading of the same blow is close enough to keep the tumble running.
 fn same_blow(a: Blow, b: Blow) -> bool {
-    a.weapon == b.weapon && a.dir.dot(b.dir) > 0.98
+    a.weapon == b.weapon && a.skyward == b.skyward && a.dir.dot(b.dir) > 0.98
 }
 
 /// The fall for a rider whose hit points are zero. The first sight of a death works out the
@@ -136,10 +157,9 @@ pub(super) fn fall(map: ArenaId, s: &Snapshot, r: &Remote) -> FallPath {
         };
         let same =
             |e: &Entry| e.id == r.id && e.map == map && tick.is_none_or(|tick| tick == e.tick);
-        // Your own death is known exactly and never reads a record.
-        let record = tick
-            .filter(|_| r.id != s.id)
-            .and_then(|tick| record_for(r.id, tick));
+        // Your own death's direction is known exactly, but only the record says
+        // a charged joust did it.
+        let record = tick.and_then(|tick| record_for(r.id, tick));
         if let Some(at) = falls.iter().rposition(|e| same(e) && near(e.xyz, r.xyz)) {
             let found = &mut falls[at];
             if found.recorded || record.is_none() {
@@ -199,7 +219,11 @@ fn blow(s: &Snapshot, victim: &Remote, record: Option<&KillRecord>) -> Blow {
         let yaw = f32::from(r.yaw) / 10430.378;
         graphics(Vec3::new(yaw.cos(), 0., -yaw.sin())) * -f32::from(r.hurt_side)
     };
+    // A charged joust sends its victim straight up, alight (v68).
+    let skyward = s.version >= peck_session::WEAPONS_VERSION
+        && record.is_some_and(|k| k.flags & peck_session::kill_flags::JOUST != 0);
     let fallback = Blow {
+        skyward,
         weapon: None,
         dir: side(victim).normalize_or_zero(),
     };
@@ -208,6 +232,7 @@ fn blow(s: &Snapshot, victim: &Remote, record: Option<&KillRecord>) -> Blow {
         // The bearing points at the shooter; the body goes the other way.
         let away = graphics(-Vec3::new(bearing.sin(), 0., bearing.cos()));
         return Blow {
+            skyward,
             weapon: Some(s.own.hit_by),
             dir: away.try_normalize().unwrap_or(fallback.dir),
         };
@@ -224,6 +249,7 @@ fn blow(s: &Snapshot, victim: &Remote, record: Option<&KillRecord>) -> Blow {
                 .map(|r| r.position())
         };
         return Blow {
+            skyward,
             weapon: Some(record.weapon),
             dir: killer.and_then(away_from).unwrap_or(fallback.dir),
         };
@@ -253,6 +279,7 @@ fn blow(s: &Snapshot, victim: &Remote, record: Option<&KillRecord>) -> Blow {
             .map(|r| r.position());
         let centre = peck_session::unpack(blast.xyz);
         return Blow {
+            skyward,
             weapon: Some(Weapon::Egg),
             dir: launcher
                 .and_then(away_from)
@@ -269,6 +296,7 @@ fn blow(s: &Snapshot, victim: &Remote, record: Option<&KillRecord>) -> Blow {
         .min_by_key(|r| (peck_session::unpack(r.end).distance(at) >= 3.5, ago(r)))
         .and_then(|shooter| {
             Some(Blow {
+                skyward,
                 weapon: Some(shooter.weapon),
                 dir: away_from(shooter.position())?,
             })
@@ -303,6 +331,8 @@ impl FallPath {
             )),
             map,
             origin,
+            skyward: blow.skyward,
+            zapped: blow.weapon == Some(Weapon::Zap),
         }
     }
 
@@ -467,6 +497,11 @@ pub(super) fn dust(out: &mut Vec<Vertex>, fall: &FallPath, age: u32, detail: u8)
         ArenaId::Thornwatch | ArenaId::Gallery => [0.63, 0.57, 0.37],
         ArenaId::RedGorge | ArenaId::GorgeRun | ArenaId::Narrows => [0.84, 0.62, 0.45],
         ArenaId::Coop | ArenaId::CoopXl => [0.89, 0.72, 0.52],
+        ArenaId::Clover => [0.52, 0.58, 0.36],
+        ArenaId::Serpent => [0.93, 0.88, 0.80],
+        ArenaId::Quarry => [0.62, 0.65, 0.68],
+        ArenaId::Polder => [0.50, 0.56, 0.33],
+        ArenaId::Cinder => [0.34, 0.30, 0.30],
     };
     for impact in &fall.trajectory().impacts {
         let since = age as i32 - i32::from(impact.tick);

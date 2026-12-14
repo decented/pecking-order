@@ -126,7 +126,10 @@ mod tests {
         }
     }
     fn so_far(records: &[KillRecord]) -> MatchSummary {
-        let frags = records.iter().filter(|r| r.killer == ME).count() as i16;
+        let frags = records
+            .iter()
+            .filter(|r| r.killer == ME && !r.by_obstacle())
+            .count() as i16;
         let scores = [
             ScoreEntry {
                 id: ME,

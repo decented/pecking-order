@@ -63,7 +63,22 @@ The shaped loopback test uses real local clients with a fixed simulation seed an
 - Rules 66 can now send just the changed bytes of a confirmed snapshot when that saves space. Independent refreshes still arrive at the same cadence. In the eight-second checks, both Standard and Classic passed on the 50 ms and bandwidth-capped profiles.
 - The revised ten-minute eight-seat cap trial passed with 82,910 checked snapshots, a 3.22 m maximum correction and all 36,026 ticks replayed. The sixteen-seat trial was interrupted. It had already crossed the limit at tick 4,894. Four riders were thrown together as a stationary EMP went off. One client's predicted position changed by 4.07 m, including 1.07 m immediately. The next investigation is whether the existing countdown can help predict the throw for riders who are still in range.
 
-The sustained matrix started with two more ten-minute passes for eight riders. The clean link peaked at 2.51 m of correction. At 50 ms round trip, the peak was 2.30 m and the 99th percentile snapshot age was 33.2 ms. The 100 ms round-trip and packet-loss trials passed at 3.18 m and 2.13 m respectively. All four recordings replayed to the final tick.
+The sustained matrix started with two more ten-minute passes for eight riders. The clean link peaked at 2.51 m of correction. At 50 ms round trip, the peak was 2.30 m and the 99th percentile snapshot age was 33.2 ms. The 100 ms round-trip and packet-loss trials passed at 3.18 m and 2.13 m respectively. The jitter trial passed at 2.05 m. All five recordings replayed to the final tick. The process stopped during the next bandwidth-capped trial.
+
+### Completed 0.9.62 matrix
+
+The repeat on the same rules 66 binary ran all twelve ten-minute Standard rooms, one at a time. All 432,079 recorded ticks replayed successfully. Ten rooms passed. Both failures were corrections over 4 m in the sixteen-player room. At 100 ms round trip a rider went off the saddle at tick 35,787 and the correction reached 5.65 m. Under the cap a throw at tick 1,205 produced a 5.19 m correction. R9 remains open.
+
+| Link | 8 players, maximum correction | 8 players, p99 age | 16 players, maximum correction | 16 players, p99 age |
+| --- | ---: | ---: | ---: | ---: |
+| Clean | 2.50 m | 16.5 ms | 3.15 m | 16.0 ms |
+| 50 ms round trip | 2.50 m | 36.0 ms | 3.85 m | 32.7 ms |
+| 100 ms round trip | 3.73 m | 66.5 ms | **5.65 m** | 66.0 ms |
+| Packet loss | 2.14 m | 32.9 ms | 2.63 m | 32.5 ms |
+| Jitter | 2.48 m | 16.5 ms | 2.90 m | 16.0 ms |
+| 7,000 bytes/s | 2.45 m | 231.8 ms | **5.19 m** | 216.3 ms |
+
+The clients checked 4,507,800 snapshots in total. The largest payload used 1,019 of 1,024 bytes. These results use The Coop, world seed 42, link seed 99 and shaped local UDP. The digest of the tested executable is `f4c1067003501e06a4ad730a5efd14292d2f5de30425f46f1cdad9069b306473`. See rows marked `repeat` in the table of measurements. Real internet recovery and cross-machine results are outstanding.
 
 See the [run log](network-r66.csv) for each build, including failed and interrupted trials. The durations are requested durations. An interrupted trial has no final statistics. The 100 ms age criterion applies only to the 50 ms round-trip profile. Recordings are kept out of the public log.
 

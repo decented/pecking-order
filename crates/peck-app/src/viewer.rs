@@ -441,6 +441,8 @@ pub struct Viewer {
     pub export: Option<ClipExport>,
     track: Playback,
     followed: Option<u64>,
+    /// The riders' own names, as the card beside the recording kept them.
+    pub names: std::collections::BTreeMap<u64, String>,
     /// Killer's view: a knockout's lead-in follows whoever eliminated the
     /// followed rider, then the camera comes back.
     pub killer_view: bool,
@@ -463,6 +465,9 @@ impl Viewer {
         }
         Ok(Self {
             track,
+            names: crate::replay_files::read_meta(path)
+                .map(|meta| meta.names)
+                .unwrap_or_default(),
             length_scan,
             duration: None,
             interrupted: false,

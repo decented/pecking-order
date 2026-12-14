@@ -43,7 +43,8 @@ fn landed(speed: f32, weapon: Weapon) -> Option<(i16, u8)> {
         ..Default::default()
     };
     let shot = weapons::trigger(1, &mut r, input, tick, tick, None, g.schema, tier)?;
-    assert_eq!(shot.weapon, weapon);
+    let stands_in = tier == LaserTier::Cold && weapon == Weapon::Laser;
+    assert_eq!(shot.weapon, if stands_in { Weapon::Sling } else { weapon });
     g.damage(1, 2, shot.damage, false, shot.weapon, FIELD, true);
     Some((100 - g.rider(2).unwrap().hp, r.recharge))
 }
@@ -59,7 +60,8 @@ fn the_gauge_shows_the_damage_a_shot_lands_at_every_speed() {
             let mut beam_until = 0;
             let tier = breakaway::rider_tier(&mut beam_until, &r, g.tick_no, g.schema);
             let shown = shot_damage(g.schema, &r, weapon, tier, g.speed_hits_on());
-            // Below a trot nothing fires, the laser or the peck.
+            // Below a trot the peck is off and the slingshot takes the
+            // laser's place (v68).
             assert_eq!(
                 shown,
                 landed(speed, weapon),

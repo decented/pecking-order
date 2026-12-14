@@ -717,10 +717,12 @@ pub(super) fn results(p: &Panel<'_>, screen: Rect, scale: f32, g: &GalleryView, 
         p.text(nx, foot, 14., &text, colour, false);
         nx += 230.;
     }
-    let (again, menu) = if m.settings.controller_active {
-        ("View", "Start")
+    // Retry course, as this player has it bound on what they are holding.
+    let again = m.settings.key(9);
+    let menu = if m.settings.controller_active {
+        "Start"
     } else {
-        (m.settings.key(9), "Esc")
+        "Esc"
     };
     p.text(
         x + 22.,

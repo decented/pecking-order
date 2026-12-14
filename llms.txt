@@ -1,0 +1,15 @@
+# pecking-order
+
+> Explore an original Rust and wgpu arena game with bot matches, LAN multiplayer and replay verification.
+
+## First check
+
+Check build requirements, test a local practice run and compare the controls with the current release.
+
+## Reference
+
+- [README.md](https://github.com/decented/pecking-order/blob/main/README.md)
+- [Cargo.toml](https://github.com/decented/pecking-order/blob/main/Cargo.toml)
+- [docs](https://github.com/decented/pecking-order/tree/main/docs)
+- [ROADMAP.md](https://github.com/decented/pecking-order/blob/main/ROADMAP.md)
+- [Canonical repository](https://github.com/decented/pecking-order)

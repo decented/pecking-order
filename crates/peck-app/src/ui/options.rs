@@ -108,6 +108,40 @@ pub(super) fn tab_id() -> egui::Id {
     egui::Id::new("game options tab")
 }
 
+/// A single comparison survives repeated pad presses. Only the recommendation
+/// can change the frame limit. Leave a later manual adjustment alone.
+#[derive(Clone, Copy)]
+struct PresetChange {
+    quality: Quality,
+    label: &'static str,
+    cap: Option<(u16, u16)>,
+    redo: bool,
+}
+
+impl PresetChange {
+    fn remember(settings: &Settings) -> Self {
+        Self {
+            quality: Quality::read(settings),
+            label: GraphicsPreset::name_of(settings),
+            cap: None,
+            redo: false,
+        }
+    }
+
+    fn swap(self, settings: &mut Settings) -> Self {
+        let mut other = Self::remember(settings);
+        other.redo = !self.redo;
+        self.quality.restore(settings);
+        if let Some((old, applied)) = self.cap
+            && settings.cap == applied
+        {
+            settings.cap = old;
+            other.cap = Some((applied, old));
+        }
+        other
+    }
+}
+
 pub(super) fn advanced_options(
     p: &mut Panel<'_>,
     base: f32,
@@ -169,7 +203,7 @@ pub(super) fn advanced_options(
                     &format!("Graphics quality  ·  {}", GraphicsPreset::name_of(settings)),
                 );
                 let undo = u.id().with("last-quality");
-                let before = (Quality::read(settings), settings.cap);
+                let mut before = PresetChange::remember(settings);
                 let mut preset = GraphicsPreset::ALL
                     .iter()
                     .position(|preset| preset.matches(settings))
@@ -197,17 +231,22 @@ pub(super) fn advanced_options(
                     &format!("Use recommended  ·  {}", recommended.label()),
                     true,
                 ) {
-                    u.data_mut(|data| data.insert_temp(undo, before));
+                    if settings.cap != 0 && settings.cap != display_cap {
+                        before.cap = Some((settings.cap, display_cap));
+                    }
                     recommended.apply(settings);
                     settings.cap = display_cap;
+                    if before.cap.is_some() || before.quality != Quality::read(settings) {
+                        u.data_mut(|data| data.insert_temp(undo, before));
+                    }
                 }
-                let previous = u.data(|data| data.get_temp::<(Quality, u16)>(undo));
-                if let Some((quality, cap)) = previous
-                    && button(u, scale, "Undo preset", true)
-                {
-                    quality.restore(settings);
-                    settings.cap = cap;
-                    u.data_mut(|data| data.remove::<(Quality, u16)>(undo));
+                if let Some(change) = u.data(|data| data.get_temp::<PresetChange>(undo)) {
+                    let action = if change.redo { "Redo" } else { "Undo" };
+                    let label = format!("{action} preset  ·  {}", change.label);
+                    if button(u, scale, &label, true) {
+                        let other = change.swap(settings);
+                        u.data_mut(|data| data.insert_temp(undo, other));
+                    }
                 }
                 let couch = settings
                     .split_preset
@@ -769,7 +808,7 @@ pub(super) fn twist_toggles(u: &mut egui::Ui, scale: f32, settings: &mut Setting
         u,
         scale,
         &mut joust,
-        "The joust: hold Peck to lower the beak; at a gallop it kills",
+        "The joust: with no gadget, hold right click; at full power it kills",
         !twists.nobody_dies(),
         look,
     )
@@ -942,6 +981,38 @@ mod tests {
             }
         }
         panic!("D-pad could not reach {target}");
+    }
+
+    #[test]
+    fn pad_compares_presets_without_losing_personal_changes() {
+        let ctx = tuning_context();
+        let mut s = Settings {
+            cap: 144,
+            ..Settings::default()
+        };
+        GraphicsPreset::Ultra.apply(&mut s);
+        let original = Quality::read(&s);
+        frame(&ctx, &mut s, None);
+        assert!(graphics_tab(&ctx));
+        down_to(&ctx, &mut s, "Use recommended  ·  Medium");
+        frame(&ctx, &mut s, Some(Key::Enter));
+        assert_eq!(s.cap, 60);
+        let recommended = Quality::read(&s);
+        assert_ne!(original, recommended);
+        s.split_preset = Some(GraphicsPreset::Low);
+        s.accessibility.reduce_motion = true;
+        down_to(&ctx, &mut s, "Undo preset  ·  Ultra");
+        frame(&ctx, &mut s, Some(Key::Enter));
+        assert_eq!((Quality::read(&s), s.cap), (original, 144));
+        assert_eq!(frame(&ctx, &mut s, None), "Redo preset  ·  Medium");
+        s.cap = 90;
+        frame(&ctx, &mut s, Some(Key::Enter));
+        assert_eq!((Quality::read(&s), s.cap), (recommended, 90));
+        assert_eq!(frame(&ctx, &mut s, None), "Undo preset  ·  Ultra");
+        frame(&ctx, &mut s, Some(Key::Enter));
+        assert_eq!((Quality::read(&s), s.cap), (original, 90));
+        assert_eq!(s.split_preset, Some(GraphicsPreset::Low));
+        assert!(s.accessibility.reduce_motion);
     }
 
     #[test]

@@ -284,7 +284,6 @@ mod tests {
         frame.own.dead = 100;
         frame.eliminated_by = Some(2);
         frame.own.attacker_rider = Some(sam_rider);
-        let character = crate::garage::COUNCIL[usize::from(sam_rider)].name.as_str();
         let account = || AccountView {
             roster_names: BTreeMap::from([(2, "Sam Jones".into())]),
             ..AccountView::default()
@@ -303,14 +302,11 @@ mod tests {
         // Riding, just fragged by Sam: the death card and the feed.
         let riding = draw(&frame, Page::Play);
         assert!(
-            riding
-                .iter()
-                .any(|t| t.starts_with(&format!("Sam Jones · {character}  ·  "))),
+            riding.iter().any(|t| t.starts_with("Sam Jones  ·  ")),
             "the death card names Sam: {riding:?}"
         );
-        let marker = format!("SAM JONES · {}", character.to_uppercase());
         assert!(
-            riding.iter().any(|t| t.starts_with(&marker)),
+            riding.iter().any(|t| t.starts_with("SAM JONES  ·  ")),
             "the killer marker names Sam: {riding:?}"
         );
         assert!(
@@ -335,10 +331,8 @@ mod tests {
         let tab = draw(&frame, Page::Play);
         TEST_SCOREBOARD.with(|s| s.set(false));
         TEST_ROOM.with(|r| *r.borrow_mut() = Default::default());
-        // A standings row: the name and character alone (the death card
-        // and its recap carry more after them).
-        let row = format!("Sam Jones · {character}");
-        let rows = |texts: &[String]| texts.iter().filter(|t| **t == row).count();
+        // A standings row: the name alone, never beside the character.
+        let rows = |texts: &[String]| texts.iter().filter(|t| *t == "Sam Jones").count();
         assert!(tab.iter().any(|t| t == "MATCH STANDINGS"), "{tab:?}");
         assert!(
             rows(&tab) > rows(&riding),
@@ -349,6 +343,10 @@ mod tests {
             tab.iter().any(|t| t == "HOST"),
             "the host's own seat: {tab:?}"
         );
+        assert!(
+            !tab.iter().any(|t| t.contains("Sam Jones · ")),
+            "no character beside the name: {tab:?}"
+        );
         // Results: the final standings.
         frame.own.dead = 0;
         let results = draw(&frame, Page::Results);
@@ -357,13 +355,14 @@ mod tests {
             "{results:?}"
         );
         assert!(
-            results.iter().any(|t| t.starts_with("Sam Jones · ")),
+            results.iter().any(|t| t == "Sam Jones"),
             "Results name Sam: {results:?}"
         );
         assert!(
             !results.iter().any(|t| t == "PING"),
             "pings are for the live board"
         );
+        assert!(!results.iter().any(|t| t.contains("Sam Jones · ")));
         // Bots keep their characters' names, in the standings and on Results.
         let names = BTreeMap::from([(2, "Sam Jones".to_owned())]);
         set(&names, &SeatPings::default());

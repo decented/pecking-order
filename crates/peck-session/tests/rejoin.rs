@@ -355,6 +355,65 @@ fn a_guest_back_before_the_host_noticed_takes_its_seat_over() -> Result<()> {
     Ok(())
 }
 
+#[test]
+fn twenty_replacements_keep_both_riders_and_the_score() -> Result<()> {
+    let mut room = Room::open("repeat")?;
+    let me = Identity::ephemeral();
+    let (mut a, mut b) = seated_and_scoring(&mut room, &me)?;
+    let id = a.as_ref().unwrap().id.unwrap();
+    let other = b.as_ref().unwrap().id.unwrap();
+    room.host.take_seat_events();
+    let mut recovery_ms = Vec::with_capacity(20);
+    for attempt in 1..=20 {
+        let before = room.score(id).unwrap();
+        let tick = room.host.runner.game.tick_no;
+        room.shaper.set_offline(true);
+        let cut = Instant::now();
+        // Use a new path. Keep the old path cut until the replacement is
+        // sending inputs, so late traffic cannot stand in for a recovery.
+        let mut replacement = Shaper::spawn(room.local, Profile::both(DirProfile::CLEAN), 3)?;
+        std::mem::swap(&mut room.shaper, &mut replacement);
+        let mut again = Some(room.cuttable(&me));
+        wait("replacement seat and fresh inputs", 10, || {
+            room.turn(&mut [(&mut again, RIDE), (&mut b, Input::default())])?;
+            let c = again.as_ref().expect("the replacement stays connected");
+            Ok(c.id == Some(id)
+                && c.view
+                    .latest
+                    .as_ref()
+                    .is_some_and(|s| s.id == id && s.tick > tick && s.own.ack > 0)
+                && c.view.scores.get(&id).is_some_and(|s| s.frags >= before))
+        })?;
+        recovery_ms.push(cut.elapsed().as_millis());
+        assert_eq!(b.as_ref().unwrap().id, Some(other));
+        assert!(room.score(id).unwrap() >= before);
+        assert!(room.host.held_seats().is_empty());
+        assert_eq!(room.host.riders(), 2);
+        let events = room.host.take_seat_events();
+        assert_eq!(events.len(), 1, "attempt {attempt}: {events:?}");
+        assert_eq!((events[0].id, events[0].change), (id, SeatChange::Back));
+        drop((a.take(), replacement));
+        a = again;
+    }
+    // Process the last old link's timeout and verify the restored seat can
+    // keep playing after all of the older links are gone.
+    let until = Instant::now() + Duration::from_secs(8);
+    while Instant::now() < until {
+        room.turn(&mut [(&mut a, RIDE), (&mut b, Input::default())])?;
+    }
+    assert_eq!(a.as_ref().unwrap().id, Some(id));
+    assert_eq!(b.as_ref().unwrap().id, Some(other));
+    assert_eq!(room.host.riders(), 2);
+    assert!(room.host.held_seats().is_empty());
+    assert!(room.host.take_seat_events().is_empty());
+    drop((a, b));
+    let replay_ticks = room.close()?;
+    println!(
+        "20 seat takeovers, cut to acknowledged input in ms {recovery_ms:?}, {replay_ticks} replay ticks"
+    );
+    Ok(())
+}
+
 impl Room {
     fn client_direct_as(&self, id: &Identity) -> Client {
         Client::dial_as(&self.dir, self.local, &self.token, Some(id))

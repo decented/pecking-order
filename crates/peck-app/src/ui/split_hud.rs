@@ -3,13 +3,16 @@
 
 use super::play_hud::{
     CentreCue, FragStyle, after_death_card, death_cause, death_recap, death_record, frag_moment,
-    frag_showing, joust_side, joust_warning, keep_death, lane_holder, lower_the_beak, recap_of,
-    side_slot, speed_gauge, wall_wedge_notice,
+    frag_showing, joust_side, joust_warning, keep_death, lane_holder, recap_of, side_slot,
+    speed_gauge, wall_wedge_notice,
 };
 use super::*;
 use egui::Vec2;
 
 /// What an extra local player's HUD shows.
+/// Where the frame keeps the chosen reticle style for the guests' views.
+pub(super) const RETICLE: &str = "guest reticle";
+
 #[derive(Default)]
 pub struct GuestHud {
     /// 2 to 4.
@@ -629,13 +632,15 @@ fn guest_panels(p: &Panel<'_>, rect: Rect, hud: &GuestHud) {
     }
     // Back on the grid: how you went down, under the tag and left of the
     // feed, for 6 s or until you fire.
-    if let Some(last) = hurt::last_death(p.ui.ctx(), s, player)
+    let recap = if let Some(last) = hurt::last_death(p.ui.ctx(), s, player)
         && let Some(opacity) = last.card_opacity(s.tick).filter(|_| !s.practice)
     {
         let width = 300_f32.min(w * 0.5 + 140. - pad).min(w - 2. * pad);
         // A guest's part is already scaled to its screen share.
-        after_death_card(p, (pad, pad + 32., width), &last, opacity, player, 1.);
-    }
+        after_death_card(p, (pad, pad + 32., width), &last, opacity, player, 1.)
+    } else {
+        Rect::NOTHING
+    };
     // Hits taken: an arc round the sight towards each shooter.
     let hits = hurt::ledger(p.ui.ctx(), &s.own, s.tick, player);
     hurt::draw(
@@ -648,14 +653,46 @@ fn guest_panels(p: &Panel<'_>, rect: Rect, hud: &GuestHud) {
         scale,
         hud.calm,
     );
-    let ring = egui::Stroke::new(2. * scale, PAPER);
-    painter.circle_stroke(centre, 9. * scale, ring);
-    painter.circle_filled(centre, 1.8 * scale, PAPER);
-    // The lane round the sight, as on the main HUD: a frag over the joust
-    // over a pickup's prompt (round 20).
-    let beak = !thrown && (s.couched || lower_the_beak(s));
+    let style: ReticleStyle =
+        p.ui.ctx()
+            .data(|d| d.get_temp(egui::Id::new(RETICLE)))
+            .unwrap_or_default();
+    match style {
+        ReticleStyle::Dot => {
+            painter.circle_filled(centre, (3.5 * scale).max(2.5), INK);
+            painter.circle_filled(centre, (1.9 * scale).max(1.2), Color32::WHITE);
+        }
+        ReticleStyle::Bold => {
+            painter.circle_stroke(centre, 11. * scale, egui::Stroke::new(5.5 * scale, INK));
+            painter.circle_stroke(centre, 11. * scale, egui::Stroke::new(3. * scale, PAPER));
+            painter.circle_filled(centre, 3.8 * scale, INK);
+            painter.circle_filled(centre, 2.6 * scale, PAPER);
+        }
+        ReticleStyle::Standard => {
+            let ring = egui::Stroke::new(2. * scale, PAPER);
+            painter.circle_stroke(centre, 9. * scale, ring);
+            painter.circle_filled(centre, 1.8 * scale, PAPER);
+        }
+    }
+    let aim = peck_session::Input {
+        yaw: s.own.yaw,
+        pitch: s.own.pitch,
+        ..Default::default()
+    }
+    .direction();
+    let use_key = hud.bindings.label(crate::controls::USE_ACTION);
+    let hint = super::breakaway_hud::GadgetHint::for_rider(
+        p.ui.ctx(),
+        s,
+        aim,
+        use_key.unwrap_or("Use"),
+        hud.still || hud.calm,
+        false,
+    );
+    let frag = s.gallery.is_none() && frag_showing(s, false);
+    let beak = !thrown && hint.show_beak(s, !frag);
     let lane = lane_holder([
-        (s.gallery.is_none() && frag_showing(s, false)).then_some(CentreCue::Frag),
+        frag.then_some(CentreCue::Frag),
         beak.then_some(CentreCue::Joust),
         Some(CentreCue::Pickup),
     ]);
@@ -689,7 +726,6 @@ fn guest_panels(p: &Panel<'_>, rect: Rect, hud: &GuestHud) {
         painter.rect_filled(back, 3., fill);
         painter.galley(back.center() - text.size() * 0.5, text, ink);
     };
-    let use_key = hud.bindings.label(crate::controls::USE_ACTION);
     if thrown {
         let line = if s.version >= CRATE_WEAPONS_VERSION
             && let Some(key) = use_key
@@ -709,7 +745,12 @@ fn guest_panels(p: &Panel<'_>, rect: Rect, hud: &GuestHud) {
         plate(
             44.,
             beside,
-            "BEAK DOWN".to_owned(),
+            if s.charging() && super::play_hud::charge_full(p.ui.ctx(), s) {
+                "FULL POWER"
+            } else {
+                "BEAK DOWN"
+            }
+            .to_owned(),
             (run_hud::CROWN_GOLD, INK),
             display(15.),
         );
@@ -717,7 +758,12 @@ fn guest_panels(p: &Panel<'_>, rect: Rect, hud: &GuestHud) {
         plate(
             44.,
             beside,
-            format!("{}  ·  Lower the beak", hud.peck_verb),
+            match use_key {
+                Some(key) if s.version >= peck_session::WEAPONS_VERSION => {
+                    format!("Hold {key}  ·  Charge the joust")
+                }
+                _ => format!("{}  ·  Lower the beak", hud.peck_verb),
+            },
             (INK.gamma_multiply(0.7), PAPER),
             font(13.),
         );
@@ -725,31 +771,28 @@ fn guest_panels(p: &Panel<'_>, rect: Rect, hud: &GuestHud) {
     if let Some(cue) = wall_wedge_notice(hud.wall_wedged, "Stick back") {
         plate(96., None, cue, (INK.gamma_multiply(0.7), ORANGE), font(15.));
     }
-    // Breakaway: the laser's level, the gadget, the EMP and the crates.
-    let aim = peck_session::Input {
-        yaw: s.own.yaw,
-        pitch: s.own.pitch,
-        ..Default::default()
-    }
-    .direction();
-    super::breakaway_hud::overlay(
-        &painter,
-        rect,
-        scale / 1.4,
-        centre,
-        None,
-        s,
-        aim,
-        (use_key.unwrap_or("Use"), lane == Some(CentreCue::Pickup)),
-        super::breakaway_hud::crate_labels(s, false),
-    );
-    // The joust: a gold arc on the side a lowered beak comes from.
     let project = |world| {
         let clip = hud.matrix * crate::scene::graphics(world).extend(1.);
         (clip.w > 0.001).then(|| {
             rect.center() + vec2(clip.x * rect.width(), -clip.y * rect.height()) / (2. * clip.w)
         })
     };
+    // Breakaway: the laser's level, the gadget, the EMP and the crates.
+    super::breakaway_hud::overlay(
+        &painter,
+        rect,
+        scale / 1.4,
+        centre,
+        Some(&project),
+        s,
+        aim,
+        hint,
+        lane == Some(CentreCue::Pickup),
+        super::breakaway_hud::crate_labels(s, false),
+        hud.still || hud.calm,
+        recap,
+    );
+    // The joust: a gold arc on the side a lowered beak comes from.
     for threat in crate::rider_cues::joust_threats(s).iter().take(2) {
         joust_warning(
             &painter,
@@ -762,16 +805,33 @@ fn guest_panels(p: &Panel<'_>, rect: Rect, hud: &GuestHud) {
             hud.calm,
         );
     }
+    let dealt = super::hit_marks::tally(p.ui.ctx(), s, player);
+    super::hit_marks::draw(
+        &painter,
+        &dealt,
+        s.tick,
+        &project,
+        rect,
+        scale,
+        hud.calm || hud.still,
+    );
     // A hit lands: the main HUD's X, at the part's scale.
     if s.own.confirmed_hit > 0 && s.tick.saturating_sub(s.own.confirmed_hit) < 13 {
         let t = s.tick.saturating_sub(s.own.confirmed_hit) as f32 / 13.;
+        let weight = super::hit_marks::marker_weight(dealt.landed(s.own.confirmed_hit));
         for d in [vec2(1., 1.), vec2(-1., 1.), vec2(-1., -1.), vec2(1., -1.)] {
             let line = [
                 centre + d * (5. + 2. * t) * scale,
-                centre + d * (9. + 2. * t) * scale,
+                centre + d * (5. + 4. * weight + 2. * t) * scale,
             ];
-            painter.line_segment(line, Stroke::new(3. * scale, INK.gamma_multiply(1. - t)));
-            painter.line_segment(line, Stroke::new(1.6 * scale, PAPER.gamma_multiply(1. - t)));
+            painter.line_segment(
+                line,
+                Stroke::new(3. * weight * scale, INK.gamma_multiply(1. - t)),
+            );
+            painter.line_segment(
+                line,
+                Stroke::new(1.6 * weight * scale, PAPER.gamma_multiply(1. - t)),
+            );
         }
     }
     // A frag: the word, the X and the victim; an unseat: UNSEATED.
@@ -826,12 +886,20 @@ fn guest_panels(p: &Panel<'_>, rect: Rect, hud: &GuestHud) {
     // In the compact grid the active cell already names the weapon and ammo.
     if !compact {
         let weapon = match kit.selected {
+            _ if s.in_hand() == Weapon::Sling => "Slingshot".to_owned(),
             0 => "Laser eyes".to_owned(),
             n => kit
                 .slots
                 .get(usize::from(n) - 1)
                 .filter(|slot| slot.ammo > 0)
                 .map_or("Laser eyes".to_owned(), |slot| {
+                    if slot.weapon == Weapon::Zap && s.version >= peck_session::WEAPONS_VERSION {
+                        return format!(
+                            "{} · {:.1} s",
+                            slot.weapon.name(),
+                            f32::from(slot.ammo) / 10.
+                        );
+                    }
                     format!("{} · {}", slot.weapon.name(), slot.ammo)
                 }),
         };
@@ -843,12 +911,22 @@ fn guest_panels(p: &Panel<'_>, rect: Rect, hud: &GuestHud) {
             PAPER,
         );
     }
-    if show_slots {
+    let slots = if show_slots {
         let y = h - pad - if compact { 57. } else { 73. };
         let hints = SlotHints::new(s.version, |action| hud.bindings.label(action));
         let slots = loadout_strip(p, w - pad, y, *kit, primary, hints, compact);
-        super::breakaway_hud::held_gadget_row(p, s, slots, use_key.unwrap_or("Use"));
-    }
+        super::breakaway_hud::held_gadget_row(p, s, slots, hint)
+    } else {
+        Rect::NOTHING
+    };
+    // In the grid layout the rank and health share the inventory's left edge.
+    // Clear them as well when the player looks away from the line of travel.
+    let lower = if compact {
+        slots.union(Rect::from_min_max(pos2(rect.left(), hud_top), rect.max))
+    } else {
+        slots
+    };
+    super::breakaway_hud::heading_strip(&painter, rect, scale / 1.4, s, aim, lower);
     feed();
     if s.gallery.is_some() {
         return;
@@ -1178,7 +1256,11 @@ mod tests {
                     let text = inks(&out.shapes);
                     let (_, cue) = text
                         .iter()
-                        .find(|(t, _)| t.contains("Lower the beak") || t == "BEAK DOWN")
+                        .find(|(t, _)| {
+                            t.contains("Lower the beak")
+                                || t.contains("Charge the joust")
+                                || t == "BEAK DOWN"
+                        })
                         .unwrap();
                     assert!(text.iter().any(|(t, _)| t.contains(" of ")));
                     assert!(part.contains_rect(*cue));
@@ -1199,12 +1281,57 @@ mod tests {
     }
 
     #[test]
+    fn the_travel_caption_clears_a_full_guest_inventory_and_rank() {
+        use super::super::hud_audit::{audit_context, gadget_frame, guest_frame};
+        let ctx = audit_context();
+        let mut frame = gadget_frame(peck_session::Gadget::Lasso);
+        frame.own.kit.slots = [Weapon::Egg, Weapon::Seed, Weapon::Zap]
+            .map(|weapon| peck_session::Slot { weapon, ammo: 12 });
+        frame.own.kit.selected = 3;
+        frame.arena.objects.clear();
+        let mut hud = GuestHud {
+            scores: guest_frame(12.).1,
+            frame: Some(frame),
+            calm: true,
+            still: true,
+            ..Default::default()
+        };
+        for n in 2..=4 {
+            hud.number = n;
+            for window in [vec2(660., 440.), vec2(800., 600.), vec2(1280., 720.)] {
+                let screen = Rect::from_min_size(Pos2::ZERO, window);
+                let part = part_rect(screen, split_parts(n)[n - 1]);
+                for travel in [glam::Vec3::NEG_X, glam::Vec3::X, glam::Vec3::NEG_Z] {
+                    hud.frame.as_mut().unwrap().own.vel = travel * 22.;
+                    let out = ctx.run_ui(
+                        egui::RawInput {
+                            screen_rect: Some(screen),
+                            ..Default::default()
+                        },
+                        |ui| guest_hud(ui, part, &hud, split_hud_scale(part.size(), true)),
+                    );
+                    let text = inks(&out.shapes);
+                    let bird = text.iter().find(|(t, _)| t == "BIRD").unwrap().1;
+                    assert!(part.contains_rect(bird));
+                    for (label, ink) in text {
+                        assert!(
+                            label == "BIRD" || !bird.expand(1.).intersects(ink),
+                            "{n} players {window:?} {travel:?} {bird:?} overlaps {label} {ink:?}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
     fn a_guests_gadget_action_and_range_prompt_fit_their_part() {
         use peck_session::Gadget;
         let (mut frame, _) = super::super::hud_audit::crate_frame(135.);
         let gear = frame.breakaway.as_mut().unwrap();
         gear.gadget = Gadget::Hook.code();
         gear.uses = 4;
+        frame.own.pitch = 32767; // Open sky, no anchor.
         let mut hud = GuestHud {
             number: 4,
             frame: Some(frame),
@@ -1247,7 +1374,13 @@ mod tests {
                         "{window:?}: gadget row overlaps {other}"
                     );
                 }
-                assert!(text.iter().any(|(t, _)| t == Gadget::Hook.hint()));
+                for label in [
+                    format!("{control}  ·  HOOK 36 m ×4"),
+                    "Aim at a wall · hold to swing".into(),
+                ] {
+                    let ink = text.iter().find(|(t, _)| t == &label).unwrap().1;
+                    assert!(part.contains_rect(ink), "{window:?}: {label} {ink:?}");
+                }
             }
         }
     }

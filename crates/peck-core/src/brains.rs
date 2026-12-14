@@ -82,6 +82,14 @@ const EARLY_JOUST_RANGE: f32 = 55.;
 /// From v60, how many spells in how many a bot thinks of the joust, by
 /// skill (Rookie, Club, Pro): it passes up a joust too late to announce.
 const EARLY_JOUST_SPELLS: [(u32, u32); 3] = [(1, 2), (1, 1), (2, 3)];
+/// From v68 a bot too slow for the laser shoots the slingshot no further
+/// than this, by skill (Rookie, Club, Pro): its stones fly straight and at
+/// once, so without a limit a bot would plink from across the arena.
+const SLING_REACH: [f32; 3] = [14., 16., 26.];
+/// ... and only in this many spells of three: a Rookie shoots least.
+const SLING_SPELLS: [u32; 3] = [1, 2, 3];
+/// The length of one such spell, in ticks. A Rookie's pecks use it too.
+const SLING_SPELL: u32 = 90;
 const RECOVERING: u8 = u8::MAX;
 /// `Mind::vitality` for a rider last seen with spawn protection (v39).
 const SHIELDED: u8 = u8::MAX - 1;
@@ -115,6 +123,11 @@ fn route_to(map: ArenaId, r: Rider, goal: Vec3, reach: f32, modern: bool) -> Vec
         Some(waypoint) => waypoint,
         None => goal,
     };
+    let goal = map
+        .road_to(r.pos, goal)
+        .or_else(|| map.way_up(r.pos, goal))
+        .unwrap_or(goal);
+    let goal = map.round_islands(r.pos, goal);
     let delta = goal - r.pos;
     if let Some((_, normal)) = map.trace(
         r.pos + Vec3::Y * 0.55,
@@ -148,7 +161,9 @@ fn ramp_waypoint(map: ArenaId, r: Rider, goal: Vec3, modern: bool) -> Option<Vec
             return Some(map.scale_xz(Vec3::new(x, y, z * end)));
         }
     }
-    if !crate::coop_return::has_oval(map) && goal.y > 7. {
+    // Red Gorge and Thornwatch, and the courses that ride as they do. A data
+    // arena has no ramp written here.
+    if !crate::coop_return::has_oval(map) && map.spec().is_none() && goal.y > 7. {
         let side = if r.pos.x < 0. { -1. } else { 1. };
         let end = if r.pos.z < 0. { -1. } else { 1. };
         let (x, foot, lip, level, crossing) = if map == ArenaId::RedGorge {
@@ -379,7 +394,10 @@ impl Game {
                 .filter(|(_, other)| {
                     let delta = horizontal(other.r.eye() - eye);
                     let in_view = self.schema < 16 || facing.dot(delta) >= 0.174 * delta.length();
-                    in_view && !self.rules.map.occluded(eye, other.r.eye())
+                    in_view
+                        && !self.rules.map.occluded(eye, other.r.eye())
+                        // Nor through a boulder, a gate or a sail (v68).
+                        && !crate::movers::shields(self.rules.map, t, eye, other.r.eye())
                 })
                 .min_by(|a, b| priority(*a.0, a.1).total_cmp(&priority(*b.0, b.1)));
             if let Some((&key, b)) = visible {
@@ -646,7 +664,10 @@ impl Game {
         // beak is down, it stays down through the pass.
         let bearing = horizontal(direction_to_enemy).normalize_or_zero();
         let heading = flat_dir(r.vel).dot(bearing);
-        let committed = self.couched(id);
+        // A charged joust (v68) takes two seconds to wind up, so a bot that
+        // has started one sees it through.
+        let charged = self.schema >= WEAPONS_VERSION;
+        let committed = self.couched(id) || charged && s.joust.is_some_and(|j| j.held > 0);
         // Under kills (v58) a joust kills only at a gallop, and the laser is
         // the everyday weapon: a bot lowers the beak only at a gallop, and
         // only in one spell of [`KILLS_JOUST_SPELLS`].
@@ -660,11 +681,11 @@ impl Game {
                 12.,
                 if self.schema >= crate::ROUND_13_VERSION {
                     let (thinks, of) = if rookie {
-                        (1, 3)
+                        if charged { (3, 5) } else { (1, 3) }
                     } else {
                         EARLY_JOUST_SPELLS[skill_at]
                     };
-                    spell % of < thinks
+                    charged && !rookie || spell % of < thinks
                 } else {
                     spell.is_multiple_of(KILLS_JOUST_SPELLS[skill_at])
                 },
@@ -681,12 +702,20 @@ impl Game {
         let in_range = if early {
             let contact = (range - JOUST_REACH).max(0.) / closing.max(1.);
             // Too late to lower it in time for the rival to see: no joust.
-            range < EARLY_JOUST_RANGE
-                && (EARLY_JOUST_LATEST..EARLY_JOUST_SECONDS).contains(&contact)
+            // It starts a second and a half sooner for the longer wind-up,
+            // and not so late that full power is out of reach.
+            let (lead, spread, reach) = if charged {
+                (0.85, 1.65, 2.)
+            } else {
+                (0., 0., 1.)
+            };
+            range < EARLY_JOUST_RANGE * reach
+                && (EARLY_JOUST_LATEST + lead..EARLY_JOUST_SECONDS + lead + spread)
+                    .contains(&contact)
         } else {
             range < 22. + 6. * skill as f32
         };
-        let hold = if early { EARLY_JOUST_RANGE + 6. } else { 30. };
+        let hold = if early { EARLY_JOUST_RANGE + 6. } else { 30. } * if charged { 2. } else { 1. };
         let jousting = self.joust_on()
             && knows
             && r.kit.foot_ticks == 0
@@ -694,11 +723,18 @@ impl Game {
             && mind.vitality != RECOVERING
             && mind.vitality != SHIELDED
             && if committed {
-                r.speed() >= JOUST_SPEED && range < hold && heading > 0.3
+                r.speed() >= JOUST_SPEED && range < hold && heading > if charged { 0. } else { 0.3 }
             } else {
                 r.speed() >= least
                     && in_range
-                    && heading > if early { 0.5 } else { 0.75 }
+                    && heading
+                        > if charged {
+                            0.
+                        } else if early {
+                            0.5
+                        } else {
+                            0.75
+                        }
                     // Closing on them, not chasing a rival who is as quick.
                     && closing > 3.
                     // A rookie only sometimes thinks of it.
@@ -706,7 +742,8 @@ impl Game {
             };
         if jousting {
             // Ride for where the rival will be, not where they are.
-            let lead = (range / r.speed()).min(1.);
+            // The long wind-up asks for a longer look ahead.
+            let lead = (range / r.speed()).min(if charged { 2. } else { 1. });
             goal = mind.aim + horizontal(mind.velocity) * lead;
             engaging = true;
         }
@@ -888,6 +925,7 @@ impl Game {
             .then(|| crate::coop_return::return_deck_on(map, r.pos))
             .flatten();
         let mut crossing = false;
+        let mut on_line = false;
         let lane = if clear_to_mount {
             goal
         } else if modern && t < mind.detour_until {
@@ -911,8 +949,28 @@ impl Game {
             }
             target
         } else {
+            // With a long way to go, Club and Pro take a banking's high
+            // line: it is the fast one (v68, arenas built for speed).
+            let line = skill > 0 && !trainer && r.kit.foot_ticks == 0;
+            // No rival within a few seconds' ride: time to build speed.
+            let alone = line
+                && !self.seats.iter().any(|(other, o)| {
+                    *other != id
+                        && o.r.hp > 0
+                        && o.r.dead == 0
+                        && horizontal(o.r.pos - r.pos).length() < 32.
+                });
+            let high = line
+                .then(|| map.high_line(r.pos, r.speed(), goal, alone))
+                .flatten();
+            on_line = high.is_some();
+            let goal = high.unwrap_or(goal);
             route_to(self.rules.map, r, goal, look_ahead, modern)
         };
+        // Look ahead to where the arena's moving obstacles will be (v68).
+        let warned = crate::movers::steer_clear(map, t, &r, lane);
+        let lane = warned.map_or(lane, |(clear, _)| clear);
+        let pull_up = warned.is_some_and(|(_, wait)| wait);
         let mut steer = horizontal(lane - r.pos).normalize_or_zero();
         let special = clear_to_mount || return_deck.is_some() || t < mind.detour_until || crossing;
         let momentum_ride = modern && skill > 0 && r.kit.foot_ticks == 0;
@@ -937,7 +995,9 @@ impl Game {
             && age < interval + 2
             && (4. ..=48. + 8. * skill as f32).contains(&range)
             && !self.rules.map.occluded(r.eye(), zap_target);
-        let charging_zap = r.kit.handheld() == Weapon::Zap && r.kit.charge > 0;
+        // From v68 there is no charge to see through: the arc is just held.
+        let charging_zap =
+            self.schema < WEAPONS_VERSION && r.kit.handheld() == Weapon::Zap && r.kit.charge > 0;
         // From v36 a rider keeps a Zap charge through a brief loss of sight and
         // aims it at where the rival should be. A charge fires itself once
         // full, so only a charge about to fire with no clear line is dropped.
@@ -955,6 +1015,9 @@ impl Game {
             .direction();
             facing.dot(horizontal(zap_target - r.eye()).normalize_or_zero()) >= 0.985
         };
+        // Past the arc's reach a Zap (v68) has nothing to bite.
+        let arcs = Balance::at(self.schema).zap_arcs();
+        let zap_reach = crate::matchplay::zap_reach(r.speed());
         let mut slot = 0;
         let mut best = 0.;
         // A Club rider carrying a crate pickup can use it through a mid-range
@@ -980,8 +1043,10 @@ impl Game {
                 Weapon::Zap if zap_hold && !zap_needs_alignment => 3.4,
                 // Club riders snipe with a full charge from range. Pros unseat
                 // with the starter and keep the Zap Cannon for the finish.
+                Weapon::Zap if arcs && range > zap_reach => 0.,
                 Weapon::Zap
                     if modern
+                        && !arcs
                         && !charging_zap
                         && ((skill == 2 && mind.vitality > 40)
                             || (skill == 1 && range < zap_min)) =>
@@ -1245,8 +1310,9 @@ impl Game {
                 // Release, then press again: one flap per airtime.
                 hop = r.prev & JUMP == 0;
             }
-            if bank.is_some() {
-                // Hold the surf rather than hop off it.
+            if bank.is_some() || on_line {
+                // Hold the surf rather than hop off it, and a banking's
+                // high line: its speed is in the hooves.
                 hop = false;
             }
             // A pro belly slides through a close pass instead of braking with
@@ -1272,16 +1338,29 @@ impl Game {
         if slide {
             buttons = (buttons & !JUMP) | SLIDE;
         }
+        // From v68 the slingshot takes the place of a laser too slow to fire,
+        // by the same tier the trigger reads, the beam's hold included.
+        // Basic training's Rookie has no sling: it holds its trigger as before,
+        // and nothing comes of it below a trot.
+        let cold = charged
+            && !trainer
+            && self.breakaway_on()
+            && r.kit.foot_ticks == 0
+            && s.gear.unwrap_or_default().tier(&r, t, self.schema) == LaserTier::Cold;
         // A rider racing to a pickup looks along their escape route. Gunners keep their target in view.
         let attack = match armed {
+            Weapon::Laser if cold => {
+                range < SLING_REACH[skill_at]
+                    && (t / SLING_SPELL + phase) % 3 < SLING_SPELLS[skill_at]
+            }
             Weapon::Seed => range < 17.,
             // A charging egg waits until it is worth the throw.
             Weapon::Egg if charged_eggs => range < 42. && (r.kit.charge >= 60 || finishing),
             Weapon::Egg => range < 42.,
-            Weapon::Zap => true,
+            Weapon::Zap => !arcs || range < zap_reach,
             _ => range < 42. + 10. * skill as f32,
         };
-        if armed == Weapon::Zap && r.kit.charge > 0 {
+        if armed == Weapon::Zap && r.kit.charge > 0 && !arcs {
             buttons |= FIRE;
         }
         if knows
@@ -1290,19 +1369,31 @@ impl Game {
             && age < interval + 2
             && desired.wrapping_sub(yaw).unsigned_abs() < 1500
         {
-            buttons |= if range < 2.45
+            // Below a trot a peck does nothing (v68): the sling answers.
+            let pecking = range < 2.45
                 && r.kit.foot_ticks == 0
-                && (r.speed() > 12. || armed == Weapon::Laser)
+                && !cold
+                && (r.speed() > 12. || armed == Weapon::Laser);
+            buttons |= if !pecking {
+                FIRE
+            } else if !charged {
+                MELEE
+            } else if r.recharge <= 1
+                && s.last.buttons & MELEE == 0
+                && (skill > 0 || (t / SLING_SPELL + phase).is_multiple_of(2))
             {
+                // From v68 a peck is a fresh press, as a player's right click
+                // is: let go, then press again once the beak is ready. A
+                // Rookie is ready for it only half the time.
                 MELEE
             } else {
-                FIRE
+                0
             };
         }
         // A part-charged Zap still finishes a dismounted jockey, and a pro
         // releases early on a badly hurt rider. Release as soon as the charge
         // covers the remaining health.
-        if modern && armed == Weapon::Zap && knows && r.kit.charge > 0 {
+        if modern && !arcs && armed == Weapon::Zap && knows && r.kit.charge > 0 {
             let needed = u16::from(
                 Balance::at(self.schema)
                     .charge_ticks(r.laser_power())
@@ -1323,7 +1414,7 @@ impl Game {
             }
         }
         // Hold fire on a rival last seen shielded. A Zap charge keeps charging.
-        if saddle_respawn && knows && mind.vitality == SHIELDED && r.kit.charge == 0 {
+        if saddle_respawn && knows && mind.vitality == SHIELDED && (r.kit.charge == 0 || arcs) {
             buttons &= !(FIRE | MELEE);
         }
         if jousting && mind.vitality != SHIELDED {
@@ -1400,7 +1491,9 @@ impl Game {
         // Team Frag: hold fire while a teammate is in the line of fire nearby.
         // A Zap charge fires when it fills or when the trigger is released, so
         // it keeps charging if it can and is otherwise abandoned.
-        let zap_charge = r.kit.charge > 0 && r.kit.handheld() == Weapon::Zap;
+        let zap_charge = r.kit.charge > 0
+            && r.kit.handheld() == Weapon::Zap
+            && !Balance::at(self.schema).zap_arcs();
         if teams && (buttons & (FIRE | MELEE) != 0 || zap_charge) {
             let line = Input {
                 yaw,
@@ -1437,7 +1530,7 @@ impl Game {
                 }
             }
         }
-        let (mut forward, side) = if jousting {
+        let (forward, side) = if jousting {
             // Full tilt at the rival: never ease off with the beak down.
             (127, (Vec3::Y.cross(front).dot(steer) * 127.) as i8)
         } else if strafing {
@@ -1448,6 +1541,8 @@ impl Game {
                 (Vec3::Y.cross(front).dot(steer) * 127.) as i8,
             )
         };
+        let (forward, side) = if pull_up { (0, 0) } else { (forward, side) };
+        let mut forward = forward;
         if refocusing {
             // Releasing a charged Zap would still fire. Holster it instead.
             buttons &= !(FIRE | MELEE);
@@ -1522,6 +1617,8 @@ mod tests {
             ..Default::default()
         };
         let mut game = Game::new(rules, 19);
+        // The charged Zap, before the arc of v68.
+        game.schema = WEAPONS_VERSION - 1;
         let (phase, interval) = game.perception(1);
         game.tick_no = interval * 20 - phase % interval;
         let mut bot = Seat::new(game.grid_start(1, 0), true);
@@ -1543,7 +1640,7 @@ mod tests {
         assert_eq!(sighting.vitality, RECOVERING);
         assert_eq!(input.buttons & (FIRE | MELEE), 0);
         assert_eq!(input.slot, 1);
-        bot.r.kit.choose(input.slot, false);
+        bot.r.kit.choose(input.slot, false, true);
         assert_eq!(bot.r.kit.charge, 0);
         assert_eq!(bot.r.kit.slots[0].ammo, 3);
         // Passing the delay between looks must not reveal live target state.
@@ -1619,6 +1716,8 @@ mod tests {
             },
             19,
         );
+        // The charged Zap, before the arc of v68.
+        game.schema = WEAPONS_VERSION - 1;
         game.tick_no = 31;
         let mut bot = Seat::new(game.grid_start(1, 0), true);
         bot.r.pos = Vec3::new(-14., 0., -18.);
@@ -1649,7 +1748,7 @@ mod tests {
         let current = game.think(1, &bot).0;
         assert_eq!(current.slot, 1);
         let mut cancelled = bot.r.kit;
-        cancelled.choose(current.slot, false);
+        cancelled.choose(current.slot, false, true);
         assert_eq!(cancelled.charge, 0);
         assert_eq!(cancelled.slots[0].ammo, 3);
 
@@ -1819,7 +1918,7 @@ mod tests {
         let (input, _) = g.think(1, &bot);
         assert_eq!(input.slot, 3);
         assert_ne!(input.buttons & USE, 0);
-        bot.r.kit.choose(input.slot, false);
+        bot.r.kit.choose(input.slot, false, true);
         bot.last = input;
         g.seats.insert(1, bot);
         g.interact(&[]);
@@ -1964,6 +2063,8 @@ mod tests {
             },
             19,
         );
+        // The charged Zap, before the arc of v68.
+        game.schema = WEAPONS_VERSION - 1;
         game.tick_no = 31;
         let mut bot = Seat::new(game.grid_start(1, 0), true);
         bot.r.pos = Vec3::new(-14., 0., -18.);
@@ -2027,5 +2128,141 @@ mod tests {
         let legacy = game.think(1, &bot).0;
         assert_eq!(legacy.slot, 2);
         assert_ne!(legacy.buttons & FIRE, 0, "v35 bots always charge fully");
+    }
+
+    /// A Coop match with no other bots, and a bot with empty hands that has
+    /// just seen a rival `range` metres dead ahead, moving at `speed`.
+    fn empty_handed(schema: u8, difficulty: u8, range: f32, speed: f32) -> (Game, Seat) {
+        let rules = Rules {
+            bots: 0,
+            difficulty,
+            twists: Twists::STANDARD,
+            ..Rules::default()
+        };
+        let mut game = Game::from_recorded_rules(rules, 19, schema).unwrap();
+        game.tick_no = 540;
+        // No run for the Zap Cannon or new route to take the eyes elsewhere.
+        game.field.pads[4] = 100_000;
+        let mut bot = Seat::new(game.grid_start(1, 0), true);
+        // Short of the first pad, so that even a pro keeps its eyes ahead.
+        bot.r.pos = rules.map.pads()[0].1 - Vec3::Z * 8.;
+        bot.r.yaw = 0;
+        bot.r.vel = Vec3::Z * speed;
+        bot.mind = Mind::sighted(2, bot.r.eye() + Vec3::Z * range, game.tick_no);
+        bot.mind.vitality = 100;
+        bot.mind.plan_until = 100_000;
+        (game, bot)
+    }
+
+    /// The buttons the bot presses over three spells of the slingshot.
+    fn presses(game: &mut Game, bot: &mut Seat) -> Vec<u8> {
+        (540..540 + 3 * SLING_SPELL)
+            .map(|tick| {
+                game.tick_no = tick;
+                bot.mind.last_sensed = tick;
+                game.think(1, bot).0.buttons
+            })
+            .collect()
+    }
+
+    fn count(presses: &[u8], button: u8) -> usize {
+        presses.iter().filter(|&&b| b & button != 0).count()
+    }
+
+    #[test]
+    fn a_slow_bot_slings_within_reach_and_a_rookie_least_from_v68() {
+        let mut shots = [0; 3];
+        for difficulty in 0..3u8 {
+            let reach = SLING_REACH[usize::from(difficulty)];
+            let (mut game, mut bot) = empty_handed(VERSION, difficulty, reach - 3., 0.);
+            shots[usize::from(difficulty)] = count(&presses(&mut game, &mut bot), FIRE);
+            let (mut game, mut bot) = empty_handed(VERSION, difficulty, 40., 0.);
+            assert_eq!(
+                count(&presses(&mut game, &mut bot), FIRE),
+                0,
+                "out of reach"
+            );
+            // At a trot the laser is back, at its own longer range.
+            let (mut game, mut bot) = empty_handed(VERSION, difficulty, 40., 11.);
+            assert!(count(&presses(&mut game, &mut bot), FIRE) > 0);
+            // Older rules hold the trigger as they always did.
+            let (mut game, mut bot) = empty_handed(WEAPONS_VERSION - 1, difficulty, 40., 0.);
+            assert!(count(&presses(&mut game, &mut bot), FIRE) > 0);
+        }
+        assert!(
+            0 < shots[0] && shots[0] < shots[1] && shots[1] < shots[2],
+            "{shots:?}"
+        );
+    }
+
+    #[test]
+    fn a_bot_pecks_with_fresh_presses_from_v68() {
+        let (game, mut bot) = empty_handed(VERSION, 1, 1.8, 14.);
+        let press = game.think(1, &bot).0.buttons;
+        assert_eq!(press & (FIRE | MELEE), MELEE);
+        // Still down from the last tick: let go before pecking again.
+        bot.last.buttons = MELEE;
+        assert_eq!(game.think(1, &bot).0.buttons & (FIRE | MELEE), 0);
+        bot.last.buttons = 0;
+        bot.r.recharge = 20;
+        assert_eq!(game.think(1, &bot).0.buttons & (FIRE | MELEE), 0);
+
+        // A Rookie is ready for it less often than a Club rider.
+        let pecks = |difficulty| {
+            let (mut game, mut bot) = empty_handed(VERSION, difficulty, 1.8, 14.);
+            count(&presses(&mut game, &mut bot), MELEE)
+        };
+        assert!(0 < pecks(0) && pecks(0) < pecks(1));
+
+        // Below a trot no peck lands, so the sling answers instead.
+        let (mut game, mut bot) = empty_handed(VERSION, 1, 1.8, 0.);
+        let slow = presses(&mut game, &mut bot);
+        assert_eq!(count(&slow, MELEE), 0);
+        assert!(count(&slow, FIRE) > 0);
+
+        // Older rules hold Peck down.
+        let (game, mut bot) = empty_handed(WEAPONS_VERSION - 1, 1, 1.8, 14.);
+        bot.last.buttons = MELEE;
+        assert_eq!(game.think(1, &bot).0.buttons & (FIRE | MELEE), MELEE);
+    }
+
+    /// One whole tick of a Club bot and a standing rival `range` metres ahead.
+    fn face_off(range: f32, speed: f32) -> Game {
+        let rules = Rules {
+            bots: 0,
+            difficulty: 1,
+            twists: Twists::STANDARD,
+            ..Rules::default()
+        };
+        let mut game = Game::new(rules, 19);
+        // A tick inside one of the bot's slingshot spells.
+        let spell = (3 - game.perception(1).0 % 3) % 3 + 6;
+        game.tick_no = spell * SLING_SPELL;
+        let at = Vec3::new(0., 0.004, -18.);
+        let mut bot = Seat::new(game.grid_start(1, 0), true);
+        bot.r.pos = at;
+        bot.r.yaw = 0;
+        bot.r.vel = Vec3::Z * speed;
+        let mut rival = Seat::new(game.grid_start(2, 0), false);
+        rival.r.pos = at + Vec3::Z * range;
+        rival.r.vel = Vec3::ZERO;
+        bot.mind = Mind::sighted(2, rival.r.eye(), game.tick_no);
+        bot.mind.vitality = 100;
+        game.seats.insert(1, bot);
+        game.seats.insert(2, rival);
+        let time = Time::at_tick(u64::from(game.tick_no) + 1, HZ).unwrap();
+        game.tick(time).unwrap();
+        game
+    }
+
+    #[test]
+    fn a_bot_fires_the_sling_and_its_trigger_never_pecks_from_v68() {
+        let slow = face_off(8., 0.);
+        assert_eq!(slow.rider(1).unwrap().kit.last_weapon, Weapon::Sling);
+        assert!(slow.rider(2).unwrap().hp < 100);
+        // Just past its own pecking distance, inside a player's old reach.
+        let near = face_off(2.8, 14.);
+        assert_eq!(near.rider(1).unwrap().kit.last_weapon, Weapon::Laser);
+        assert!(near.rider(1).unwrap().shot > 0);
     }
 }

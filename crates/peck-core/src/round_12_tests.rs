@@ -19,7 +19,9 @@ fn hold_forward(map: ArenaId, schema: u8, spot: u64, seed: u64, seconds: u32) ->
     game.seats.insert(spot, seat);
     let mut rng = seed.wrapping_mul(6364136223846793005).wrapping_add(spot);
     let mut next = || {
-        rng = rng.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        rng = rng
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
         (rng >> 33) as u32
     };
     let mut yaw = f32::from(game.rider(spot).unwrap().yaw) / 10430.378;
@@ -78,7 +80,19 @@ fn hold_forward(map: ArenaId, schema: u8, spot: u64, seed: u64, seconds: u32) ->
 
 fn survey(schema: u8) -> Vec<(ArenaId, u64, u64, u32)> {
     let mut wedged = Vec::new();
-    for map in [ArenaId::Coop, ArenaId::Thornwatch, ArenaId::RedGorge] {
+    for map in [
+        ArenaId::Coop,
+        ArenaId::Thornwatch,
+        ArenaId::RedGorge,
+        ArenaId::Clover,
+        ArenaId::Serpent,
+        ArenaId::Quarry,
+        ArenaId::Polder,
+        ArenaId::Cinder,
+    ] {
+        if map.spec().is_some() && schema < WEAPONS_VERSION {
+            continue;
+        }
         for spot in 1..=16 {
             for seed in [3, 11] {
                 let (longest, long) = hold_forward(map, schema, spot, seed, 30);
@@ -103,7 +117,10 @@ fn survey_wedges_by_version() {
 #[test]
 fn holding_forward_never_wedges_a_breakaway_rider_from_v59() {
     let wedged = survey(VERSION);
-    assert!(wedged.is_empty(), "wedged (arena, spot, seed, ticks): {wedged:?}");
+    assert!(
+        wedged.is_empty(),
+        "wedged (arena, spot, seed, ticks): {wedged:?}"
+    );
 }
 
 #[test]
@@ -160,9 +177,15 @@ fn ride_east(game: &mut Game, ticks: u32) -> Option<f32> {
 #[test]
 fn a_galloping_bird_glances_off_a_wall_and_keeps_running() {
     let slowest = ride_east(&mut head_on(VERSION), 240).expect("the rider met a wall");
-    assert!(slowest >= GLANCE_FLOOR - 0.1, "it slowed to {slowest:.2} m/s");
+    assert!(
+        slowest >= GLANCE_FLOOR - 0.1,
+        "it slowed to {slowest:.2} m/s"
+    );
     let stopped = ride_east(&mut head_on(GLANCE_VERSION - 1), 240).expect("a wall");
-    assert!(stopped < 1., "before v59 the wall stops it, at {stopped:.2} m/s");
+    assert!(
+        stopped < 1.,
+        "before v59 the wall stops it, at {stopped:.2} m/s"
+    );
 }
 
 #[test]
@@ -190,7 +213,8 @@ fn the_client_predicts_the_glance_as_the_authority_rides_it() {
             .unwrap();
         let truth = g.rider(1).unwrap();
         glanced |= truth.vel.x.abs() < truth.vel.z.abs() && truth.speed() > 2.;
-        worst = worst.max(rider.pos.distance(truth.pos) + rider.vel.distance(truth.vel) / HZ as f32);
+        worst =
+            worst.max(rider.pos.distance(truth.pos) + rider.vel.distance(truth.vel) / HZ as f32);
     }
     assert!(glanced, "the bird turned along the wall");
     assert!(worst < 1e-3, "the prediction strayed {worst} m");

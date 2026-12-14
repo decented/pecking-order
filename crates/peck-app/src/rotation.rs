@@ -54,7 +54,7 @@ mod tests {
     fn cycle_visits_every_arena_in_turn() {
         let mut map = ArenaId::Coop;
         let mut visited = vec![map];
-        for seed in 0..4 {
+        for seed in 0..ArenaId::ALL.len() as u64 {
             map = Rotation::Cycle.next(map, seed);
             visited.push(map);
         }
@@ -65,6 +65,10 @@ mod tests {
                 ArenaId::RedGorge,
                 ArenaId::Thornwatch,
                 ArenaId::CoopXl,
+                ArenaId::Clover,
+                ArenaId::Serpent,
+                ArenaId::Quarry,
+                ArenaId::Polder,
                 ArenaId::Coop
             ]
         );

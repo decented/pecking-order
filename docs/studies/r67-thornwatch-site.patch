@@ -1,0 +1,13 @@
+--- a/crates/peck-core/src/breakaway.rs
++++ b/crates/peck-core/src/breakaway.rs
+@@ -1158,6 +1158,10 @@
+                 }
+             }
+         }
++        // The one Thornwatch site Pro riders reach least.
++        if map == ArenaId::Thornwatch {
++            sites.retain(|p| p.x.round() != 25. || p.z.round() != 16.);
++        }
+         sites
+     }
+ 

@@ -9,17 +9,12 @@
 //! until it is seated or the hold has run out ([`Client::reconnecting`]).
 //! Only then does `poll` give the error.
 //!
-//! **Wire compatibility.** Rules stay at v60 and nothing new crosses the
-//! wire. Each attempt is an ordinary join: the hello, and nothing else until
-//! the seat reply (a 0.9.56+ host closes the link of a client that sends it
-//! anything else). The host answers as it answers any join: a 0.9.59 host
-//! gives the held seat back to the same key, and a 0.9.55 to 0.9.58 host,
-//! which lets a dropped rider go at once, seats it as a new rider (see
-//! [`Client::host_holds_seats`]). Either way the guest stays in the match,
-//! and an older guest, which never redials, is unchanged. The client numbers
-//! its inputs from 1 again on the new link, as a new join does, so it starts
-//! a fresh view of the match at the seat reply and keeps drawing the old one
-//! until the new link's first frame.
+//! **Join protocol.** Each attempt sends the same versioned hello used for
+//! an ordinary join and waits for its seat reply. The host gives a held seat
+//! back to the same key. If the seat expired and the host admits the guest,
+//! the host assigns a new rider. The client starts input numbers at 1 again
+//! on the new link and draws the old view until the fresh view is ready.
+//! Combat history can carry over when the seat and round both match.
 //!
 //! **Tokens.** A LAN room's admission token changes between matches. A
 //! client that dialled an address listens to the LAN beacon while it
@@ -88,8 +83,8 @@ pub(super) struct Reconnect {
     pub(super) connected: bool,
     /// The attempt under way ended.
     pub(super) failed: bool,
-    /// From the seat reply on the new link until its first frame: the
-    /// match as the new link tells it. The old view is drawn meanwhile.
+    /// From the new seat reply until the first frame and score history.
+    /// The old view is drawn meanwhile.
     pub(super) fresh: Option<ClientView>,
     /// The seat reply came while the room was in its lobby.
     pub(super) lobby: bool,
@@ -266,11 +261,12 @@ impl Client {
         let Some(back) = &mut self.back else {
             return;
         };
-        let done = back.lobby || back.fresh.as_ref().is_some_and(|v| v.latest.is_some());
-        if done && let Some(mut fresh) = back.fresh.take() {
-            if !back.lobby {
-                preserve_kill_history(&self.view, &mut fresh);
-            }
+        let done = back.lobby
+            || back
+                .fresh
+                .as_mut()
+                .is_some_and(|v| v.resume_kill_history(&self.view) != HistoryRecovery::Pending);
+        if done && let Some(fresh) = back.fresh.take() {
             self.view = fresh;
             self.advanced = 0;
             self.retry_ticks = 0;
@@ -281,11 +277,48 @@ impl Client {
     }
 }
 
+/// A seat number can survive a rematch. Restore per-round progress only
+/// after the combat log establishes that this is still the same round.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HistoryRecovery {
+    Pending,
+    Unconfirmed,
+    Restored,
+}
+
+impl ClientView {
+    /// Reconcile a held seat once after automatic reconnect or explicit Rejoin.
+    /// On Pending, keep the old log and try again after the next poll.
+    pub fn resume_kill_history(&mut self, previous: &Self) -> HistoryRecovery {
+        let Some(frame) = &self.latest else {
+            return HistoryRecovery::Pending;
+        };
+        if previous.kills.records().is_empty()
+            || previous
+                .latest
+                .as_ref()
+                .is_none_or(|old| old.id != frame.id)
+        {
+            return HistoryRecovery::Unconfirmed;
+        }
+        // A lossy frame can beat the reliable feed. The host sends the
+        // catch-up window (if any) before its first standings page.
+        if self.scores.is_empty() {
+            return HistoryRecovery::Pending;
+        }
+        if preserve_kill_history(previous, self) {
+            HistoryRecovery::Restored
+        } else {
+            HistoryRecovery::Unconfirmed
+        }
+    }
+}
+
 /// A held seat keeps its combat history. A seat number can also survive a
 /// rematch, so require evidence from the old round before merging its log.
-fn preserve_kill_history(previous: &ClientView, fresh: &mut ClientView) {
+fn preserve_kill_history(previous: &ClientView, fresh: &mut ClientView) -> bool {
     let (Some(old), Some(new)) = (&previous.latest, &fresh.latest) else {
-        return;
+        return false;
     };
     if old.id != new.id
         || old.arena.map != new.arena.map
@@ -293,14 +326,14 @@ fn preserve_kill_history(previous: &ClientView, fresh: &mut ClientView) {
         || new.tick < old.tick
         || matches!((previous.started, fresh.started), (Some(a), Some(b)) if a != b)
     {
-        return;
+        return false;
     }
     let previous_records = previous.kills.records();
     let mut overlap = false;
     for record in fresh.kills.records() {
         if let Ok(index) = previous_records.binary_search_by_key(&record.seq, |r| r.seq) {
             if previous_records[index] != *record {
-                return;
+                return false;
             }
             overlap = true;
         }
@@ -316,7 +349,9 @@ fn preserve_kill_history(previous: &ClientView, fresh: &mut ClientView) {
         .is_none_or(|(first, last)| first.seq > last.seq && first.tick >= last.tick);
     if overlap || (same_award && window_advanced) {
         fresh.kills.merge(previous_records.iter().copied());
+        return true;
     }
+    false
 }
 
 /// A room heard on the beacon is the one dialled: the same address, or the
@@ -373,6 +408,70 @@ mod tests {
         c.finish_reconnect();
         assert!(c.reconnecting().is_none(), "back once the room has spoken");
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn reconnect_snapshot_before_catch_up_keeps_both_scoring_knock_offs() -> Result<()> {
+        let dir = std::env::temp_dir().join(format!("peck-split-feed-{}", std::process::id()));
+        let mut c = Client::dial(&dir, "127.0.0.1:9".parse()?, &"0".repeat(64)).with_reconnect();
+        let id = 1001u64;
+        c.id = Some(id);
+        c.pin = Some([0; 32]);
+        c.view = combat_view(30, 0..5);
+        assert!(c.start_reconnect("fixture link loss".into()));
+
+        // A new award while the link was down. Only record 4 can prove
+        // continuity, and the lossy snapshot arrives before the reliable feed.
+        let mut frame = combat_view(400, 4..20).latest.unwrap();
+        frame.last_frag.tick = 350;
+        let mut wire = vec![0];
+        wire.extend(encode(&frame));
+        let mut early = [
+            ClientEvent::Reliable(encode(&(VERSION, id)).into()),
+            ClientEvent::Lossy(wire.into()),
+        ]
+        .into_iter();
+        c.poll_link(|_| early.next(), |_| Ok(()))?;
+        assert_eq!(c.live_view().unwrap().latest.as_ref().unwrap().tick, 400);
+        c.finish_reconnect();
+
+        let mut feed = combat_view(400, 4..20).kills.records().to_vec();
+        let last = feed.last_mut().unwrap();
+        last.killer = id;
+        last.tick = frame.last_frag.tick;
+        let page = Standings {
+            version: VERSION,
+            first: true,
+            started: 1,
+            outcome: None,
+            scores: vec![ScoreEntry {
+                id,
+                frags: 3100,
+                team: 0,
+                rider: 0,
+            }],
+        };
+        let mut late = [
+            ClientEvent::Reliable(KillFeed::new(feed).to_bytes().into()),
+            ClientEvent::Reliable(encode(&page).into()),
+        ]
+        .into_iter();
+        c.poll_link(|_| late.next(), |_| Ok(()))?;
+        c.finish_reconnect();
+        assert!(c.reconnecting().is_none());
+        let mine: Vec<_> = c
+            .view
+            .kills
+            .records()
+            .iter()
+            .filter(|r| r.is_frag() && r.killer == id)
+            .map(|r| r.seq)
+            .collect();
+        assert_eq!(mine, [0, 19]);
+        assert_eq!(c.view.kills.records().len(), 20);
+        drop(c);
+        let _ = std::fs::remove_dir_all(dir);
+        Ok(())
     }
 
     #[test]

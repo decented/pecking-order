@@ -302,25 +302,50 @@ pub(super) fn resolve(map: ArenaId, seats: &mut BTreeMap<u64, Seat>, objects: &m
     }
 }
 
-pub(super) fn predict(world: &ArenaView, rider: &mut Rider, others: &[Remote], breakaway: bool) {
+pub(super) struct Rebound {
+    pub index: usize,
+    pub start: Vec3,
+    pub velocity: Vec3,
+    pub height: f32,
+}
+
+pub(super) fn predict(
+    world: &ArenaView,
+    rider: &mut Rider,
+    others: &[Remote],
+    breakaway: bool,
+) -> Option<Rebound> {
     let map = world.map;
     let mut a = Body::rider(rider);
-    for other in others.iter().filter(|r| r.hp > 0) {
-        let b = Body::remote(other);
+    let mut rebound = None;
+    for (index, other) in others.iter().enumerate().filter(|(_, r)| r.hp > 0) {
+        let mut b = Body::remote(other);
         if let Some((normal, overlap)) = a.contact(b)
             && !a.separated_by_wall(map, b)
         {
-            // The authority exchanges relative momentum. A moving leader
-            // should only absorb the speed at which we are catching up.
-            let away = if breakaway {
-                other
-                    .travel()
-                    .map_or(0., |(dir, speed)| dir.dot(normal).max(0.) * speed)
-            } else {
-                0.
-            };
-            a.velocity -= normal * (a.velocity.dot(normal) - away).max(0.) * 0.5;
+            // The authority exchanges relative momentum. A rival running
+            // into us adds to the impact and leaves it on a new path; one
+            // running ahead only absorbs the speed at which we catch up.
+            let travel = other.travel().filter(|_| breakaway);
+            let along = travel.map_or(0., |(dir, speed)| dir.dot(normal) * speed);
+            let oncoming = along < 0. && other.mounted;
+            let away = if oncoming { along } else { along.max(0.) };
+            let impulse = (a.velocity.dot(normal) - away).max(0.) * 0.5;
+            a.velocity -= normal * impulse;
             a.push(map, -normal, overlap * 0.5, false);
+            if oncoming
+                && impulse > 0.
+                && rebound.is_none()
+                && let Some((dir, speed)) = travel
+            {
+                b.push(map, normal, overlap * 0.5, false);
+                rebound = Some(Rebound {
+                    index,
+                    start: b.pos,
+                    velocity: dir * speed + normal * impulse,
+                    height: b.height,
+                });
+            }
         }
     }
     for o in world.objects.iter().filter(|o| o.kind.is_bird()) {
@@ -335,4 +360,75 @@ pub(super) fn predict(world: &ArenaView, rider: &mut Rider, others: &[Remote], b
     }
     rider.pos = a.pos;
     rider.vel = a.velocity;
+    rebound
+}
+
+#[cfg(test)]
+mod coupled_contact_tests {
+    use super::*;
+
+    fn template() -> (ArenaView, Rider) {
+        let world = ArenaView {
+            map: ArenaId::Coop,
+            ..Default::default()
+        };
+        let mut rider = Rider::spawn_for(world.map, 1, 0);
+        rider.pos = Vec3::new(-0.65, 0.001, -32.);
+        rider.vel = Vec3::X * 31.;
+        rider.grounded = true;
+        (world, rider)
+    }
+
+    #[test]
+    fn a_clear_head_on_contact_exchanges_both_riders_momentum() {
+        let (world, mut a) = template();
+        let mut b = a;
+        b.pos.x = 0.65;
+        b.vel = Vec3::NEG_X * 6.;
+        let contact = predict(&world, &mut a, &[Remote::from_rider(2, b, 100)], true).unwrap();
+        assert!((a.vel.x - 12.5).abs() < 0.02);
+        assert!(a.vel.distance(contact.velocity) < 0.02);
+        assert!((contact.start.x - a.pos.x) > 1.70);
+    }
+
+    #[test]
+    fn a_falling_rider_takes_the_full_impact_of_an_oncoming_rival() {
+        let (world, mut a) = template();
+        a.pos.y = 0.6;
+        a.grounded = false;
+        let mut b = a;
+        b.pos = Vec3::new(0.65, 0.001, -32.);
+        b.vel = Vec3::NEG_X * 6.;
+        b.grounded = true;
+        assert!(predict(&world, &mut a, &[Remote::from_rider(2, b, 100)], true).is_some());
+        assert!((a.vel.x - 12.5).abs() < 0.02, "{}", a.vel);
+    }
+
+    #[test]
+    fn an_unseen_or_receding_rival_does_not_start_a_shared_rebound() {
+        let (world, mut a) = template();
+        let before = a;
+        assert!(predict(&world, &mut a, &[], true).is_none());
+        assert_eq!(before, a);
+
+        let mut leader = a;
+        leader.pos.x = 0.65;
+        leader.vel = Vec3::X * 6.;
+        assert!(predict(&world, &mut a, &[Remote::from_rider(2, leader, 100)], true).is_none());
+        assert!((a.vel.x - 18.5).abs() < 0.02, "{}", a.vel);
+    }
+
+    #[test]
+    fn a_wall_still_blocks_a_coupled_prediction() {
+        let (world, mut a) = template();
+        a.pos = Vec3::new(-20.42, 0.02, -59.5);
+        let mut b = a;
+        b.pos.x = -18.78;
+        b.vel = Vec3::NEG_X * 6.;
+        let before = a;
+        assert!(Body::rider(&a).contact(Body::rider(&b)).is_some());
+        assert!(Body::rider(&a).separated_by_wall(world.map, Body::rider(&b)));
+        assert!(predict(&world, &mut a, &[Remote::from_rider(2, b, 100)], true).is_none());
+        assert_eq!(a, before);
+    }
 }

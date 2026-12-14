@@ -2,6 +2,8 @@ pub mod coop_return;
 mod maps;
 pub use maps::*;
 mod appearance;
+pub mod arenas;
+pub mod movers;
 pub use appearance::*;
 pub mod arsenal;
 pub use arsenal::*;

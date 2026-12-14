@@ -254,6 +254,11 @@ impl Guest {
         }
     }
 
+    /// Match P1 on the starting grid. Keep holds and discard completed taps.
+    pub fn settle_grid(&mut self) {
+        self.controls.settle();
+    }
+
     /// Clear input when the pad disconnects or the controls sheet takes it.
     pub fn release_pad(&mut self) {
         self.pad_ready = false;
@@ -289,7 +294,8 @@ impl Guest {
         let neutral_tick = std::mem::take(&mut self.neutral_tick);
         let accepts_input = riding && (self.pad.is_none() || self.pad_ready);
         let riding = accepts_input && !neutral_tick;
-        if riding && self.look != Vec2::ZERO {
+        let charging = c.latest.as_ref().is_some_and(|s| s.charging());
+        if riding && self.look != Vec2::ZERO && !charging {
             let targets = if mine.aim_assist {
                 let scores: Vec<_> = c.scores.values().copied().collect();
                 c.latest
@@ -435,6 +441,25 @@ mod tests {
     }
 
     #[test]
+    fn guest_grid_drops_completed_taps_but_keeps_holds_at_green() {
+        let mine = controls::PadControls::default();
+        let mut guest = Guest::join(&std::env::temp_dir(), None, &Door::Local(2), 0, 2).unwrap();
+        let Link::Local { view, .. } = &mut guest.link else {
+            unreachable!()
+        };
+        view.latest = Exhibition::new().frame();
+        for action in [4, controls::USE_ACTION, controls::CYCLE_WEAPON] {
+            guest.controls.set(action, true);
+            guest.controls.set(action, false);
+        }
+        guest.controls.set(controls::PRIMARY_FIRE, true);
+        guest.drive = Vec2::Y;
+        guest.settle_grid();
+        let first = tick_input(&mut guest, &mine);
+        assert_eq!((first.forward, first.buttons), (127, FIRE));
+    }
+
+    #[test]
     fn guest_side_look_preserves_the_analog_drive_in_each_seat() {
         let dir = std::env::temp_dir().join(format!("peck-guest-arena-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
@@ -497,6 +522,7 @@ mod tests {
             guest.read_pad(
                 &gamepad::Other {
                     id,
+                    sample: Default::default(),
                     drive,
                     look,
                     buttons: vec![],
@@ -554,6 +580,7 @@ mod tests {
             };
             let mut pad = gamepad::Other {
                 id,
+                sample: Default::default(),
                 drive: Vec2::new(0.5, 1.),
                 look: Vec2::new(0.5, 0.),
                 buttons: vec![(Button::RightTrigger2, true)],

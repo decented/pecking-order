@@ -159,6 +159,99 @@ fn rock_rubble() -> Vec<f32> {
         .collect();
     normalised(samples, 0.85)
 }
+/// Timber taking a load: a slow stick-slip groan.
+fn timber_creak() -> Clip {
+    const RATE: u32 = 24000;
+    let len = (RATE as f32 * 0.7) as usize;
+    let mut noise = 0x2468_ace1_u32;
+    let (mut phase, mut grit) = (0_f32, 0_f32);
+    let samples = (0..len)
+        .map(|i| {
+            let t = i as f32 / RATE as f32;
+            noise ^= noise << 13;
+            noise ^= noise >> 17;
+            noise ^= noise << 5;
+            let hiss = (noise as f32 / u32::MAX as f32 - 0.5) * 2.;
+            // The pitch climbs as the grain slips, in fits and starts.
+            let slip = 0.5 + 0.5 * (t * 31.).sin();
+            phase += (150. + 190. * t + 40. * slip) / RATE as f32;
+            let saw = 2. * (phase - phase.floor()) - 1.;
+            grit += (hiss - grit) * 0.3;
+            let swell = (t * std::f32::consts::PI / 0.7).sin().powi(2);
+            (saw * 0.6 + grit * 0.5) * slip * swell
+        })
+        .collect();
+    SamplesBuffer::new(1, RATE, oneshot(normalised(samples, 0.7), RATE))
+}
+
+/// Steel shutting on steel: a clang that rings off.
+fn steel_clang() -> Clip {
+    const RATE: u32 = 24000;
+    let len = (RATE as f32 * 0.8) as usize;
+    let samples = (0..len)
+        .map(|i| {
+            let t = i as f32 / RATE as f32;
+            let ring: f32 = [
+                (310., 1.0, 5.),
+                (742., 0.7, 7.),
+                (1130., 0.5, 9.),
+                (1985., 0.35, 13.),
+            ]
+            .into_iter()
+            .map(|(hz, level, fade): (f32, f32, f32)| {
+                (t * hz * std::f32::consts::TAU).sin() * level * (-t * fade).exp()
+            })
+            .sum();
+            let thud = (t * 70. * std::f32::consts::TAU).sin() * (-t * 22.).exp();
+            ring * 0.5 + thud
+        })
+        .collect();
+    SamplesBuffer::new(1, RATE, oneshot(normalised(samples, 0.8), RATE))
+}
+
+/// What an arena's moving obstacles did in the ticks after `from` up to
+/// `to` that is worth hearing: each with where it happened. A boulder
+/// setting off, a log through the bottom of its swing, the gate slamming
+/// shut, and a sail sweeping past `ear`.
+fn mover_cues(
+    map: ArenaId,
+    from: u32,
+    to: u32,
+    ear: Vec3,
+) -> Vec<(peck_session::movers::MoverKind, Vec3)> {
+    use peck_session::movers::MoverKind;
+    let mut cues = Vec::new();
+    // A long gap is a seek or a stall: say nothing of what was missed.
+    if to <= from || to - from > 8 {
+        return cues;
+    }
+    for mover in map.movers() {
+        for tick in from + 1..=to {
+            let (before, now, after) = (
+                mover.pose(tick.saturating_sub(1), 0.),
+                mover.pose(tick, 0.),
+                mover.pose(tick + 1, 0.),
+            );
+            let (was, is, next) = (before.vel.length(), now.vel.length(), after.vel.length());
+            let heard = match mover.kind {
+                MoverKind::Boulder => was < 0.05 && is >= 0.05,
+                MoverKind::Gate => was >= 0.05 && is < 0.05,
+                MoverKind::Log => is > 1. && is >= was && is > next,
+                MoverKind::Sail => {
+                    let gap = |p: Vec3| (p - ear).with_y(0.).length();
+                    gap(now.pos) < 26.
+                        && gap(now.pos) <= gap(before.pos)
+                        && gap(now.pos) < gap(after.pos)
+                }
+            };
+            if heard {
+                cues.push((mover.kind, now.pos));
+            }
+        }
+    }
+    cues
+}
+
 fn rock_smash() -> Clip {
     SamplesBuffer::new(1, 24000, oneshot(rock_rubble(), 24000))
 }
@@ -213,7 +306,8 @@ fn lance_call() -> Vec<f32> {
             phase += note * bend / RATE as f32;
             let a = phase * std::f32::consts::TAU;
             // A brassy tone: odd and even partials, brighter as it swells.
-            let tone = a.sin() + 0.5 * (2. * a).sin() + 0.33 * (3. * a).sin() + 0.2 * (4. * a).sin();
+            let tone =
+                a.sin() + 0.5 * (2. * a).sin() + 0.33 * (3. * a).sin() + 0.2 * (4. * a).sin();
             let attack = ((t - start) / 0.012).min(1.);
             let release = ((length - t) / 0.08).clamp(0., 1.);
             tone * attack * release * if t < 0.09 { 0.7 } else { 1. }
@@ -742,8 +836,12 @@ fn stereo_source(
     volume: f32,
     pitch: f32,
 ) -> impl Source<Item = f32> {
-    let source = effect
-        .speed(pitch)
+    // Speed changes the source sample rate. Above Nyquist the low-pass
+    // filter can diverge, even on a muted hit. Keep the same headroom as
+    // the 11 kHz cutoff on an unpitched 24 kHz clip.
+    let pitched = effect.speed(pitch);
+    let cutoff = cutoff.min(pitched.sample_rate() * 11 / 24);
+    let source = pitched
         .low_pass(cutoff)
         .amplify(volume.clamp(0., 1.) * 0.65);
     rodio::source::ChannelVolume::new(source, levels.to_vec())
@@ -1150,8 +1248,18 @@ fn redline_whine(s: &Snapshot) -> (f32, f32) {
 fn venue_index(map: ArenaId) -> usize {
     match map {
         ArenaId::Coop | ArenaId::CoopXl => ArenaId::Coop as usize,
-        ArenaId::Thornwatch | ArenaId::Gallery => ArenaId::Thornwatch as usize,
-        ArenaId::RedGorge | ArenaId::GorgeRun | ArenaId::Narrows => ArenaId::RedGorge as usize,
+        // Clover Downs borrows the savannah's open-country bank for now.
+        // Polder Mill is open country too.
+        ArenaId::Thornwatch | ArenaId::Gallery | ArenaId::Clover | ArenaId::Polder => {
+            ArenaId::Thornwatch as usize
+        }
+        // Mirage Serpent, Quarry Run and Cinder Cone borrow the canyon's dry rock bank.
+        ArenaId::RedGorge
+        | ArenaId::GorgeRun
+        | ArenaId::Narrows
+        | ArenaId::Serpent
+        | ArenaId::Quarry
+        | ArenaId::Cinder => ArenaId::RedGorge as usize,
     }
 }
 fn nearest_stand(map: ArenaId, from: Vec3) -> Option<Vec3> {
@@ -1235,10 +1343,14 @@ pub struct Captions {
     listener: Option<u64>,
     observed: u32,
     prior: Vec<Caption>,
+    /// Rivals already captioned for the beak they have down.
+    lancers: Vec<u64>,
 }
 
 impl Captions {
-    pub fn update(&mut self, snapshot: Option<&Snapshot>, view: Viewpoint) {
+    /// `kills` are the match's records: an obstacle that throws a rider
+    /// within earshot is captioned from them.
+    pub fn update(&mut self, snapshot: Option<&Snapshot>, view: Viewpoint, kills: &[KillRecord]) {
         let Some(s) = snapshot else {
             self.listener = None;
             self.prior.clear();
@@ -1249,6 +1361,7 @@ impl Captions {
             self.listener = Some(s.id);
             self.observed = s.tick;
             self.prior.clear();
+            self.lancers.clear();
             return;
         }
         if s.tick == self.observed {
@@ -1268,10 +1381,44 @@ impl Captions {
                 0.055,
             )
         });
+        let observed = self.observed;
+        let struck = kills
+            .iter()
+            .rev()
+            .take_while(move |r| r.tick > observed)
+            .filter(|r| r.victim != s.id)
+            .filter_map(|r| {
+                use peck_session::movers::MoverKind;
+                let label = match r.obstacle_kind()? {
+                    MoverKind::Boulder => "Boulder strike",
+                    MoverKind::Log => "Log strike",
+                    MoverKind::Gate => "Gate strike",
+                    MoverKind::Sail => "Sail strike",
+                };
+                let victim = s.others.iter().find(|o| o.id == r.victim)?;
+                Some((label, victim.position() + Vec3::Y, 0.03))
+            });
         self.observed = s.tick;
         self.prior
             .retain(|cue| s.tick.saturating_sub(cue.tick) < 90);
-        for (label, source, falloff) in shots.chain(blasts) {
+        // The lance call, written out: once as each beak comes down at you.
+        let down: Vec<_> = crate::rider_cues::joust_threats(s)
+            .into_iter()
+            .filter(|t| t.down)
+            .collect();
+        for t in down.iter().filter(|t| !self.lancers.contains(&t.id)) {
+            self.prior.insert(
+                0,
+                Caption {
+                    label: "Joust coming",
+                    source: t.at,
+                    tick: s.tick,
+                },
+            );
+            self.prior.truncate(3);
+        }
+        self.lancers = down.iter().map(|t| t.id).collect();
+        for (label, source, falloff) in shots.chain(blasts).chain(struck) {
             let (levels, _) = arena_stereo(s.arena.map, view, source, falloff);
             if levels[0].max(levels[1]) < 0.16 {
                 continue;
@@ -1517,6 +1664,16 @@ pub enum AudioMode {
     LanMatch,
 }
 
+/// The listener and the events observed on the same rendered frame.
+pub struct AudioFrame<'a> {
+    pub snapshot: Option<&'a Snapshot>,
+    pub mode: AudioMode,
+    pub collected: crate::pickups::Collection,
+    pub strides: &'a crate::gait::Strides,
+    pub view: Viewpoint,
+    pub feed: CrowdFeed<'a>,
+}
+
 /// The whole mix after its soft clip, shared so that a new device stream
 /// carries on where the last one stopped: the music bed, the ambience and
 /// every sink keep their place and their volume across a device change.
@@ -1529,6 +1686,7 @@ const PULL_CHUNK: usize = 512;
 /// The device stream's view of the shared mix: it takes a chunk at a time.
 struct Pull {
     mix: SharedMix,
+    mono: bool,
     chunk: Vec<f32>,
     at: usize,
 }
@@ -1539,8 +1697,15 @@ impl Iterator for Pull {
             let mut mix = self.mix.lock().unwrap_or_else(|p| p.into_inner());
             self.chunk.clear();
             // An empty mix is silence, never the end: the stream outlives it.
-            self.chunk
-                .extend((0..PULL_CHUNK).map(|_| mix.next().unwrap_or(0.)));
+            let mut sample = || mix.next().unwrap_or(0.);
+            if self.mono {
+                // Rodio 0.20 drops surplus channels. Fold each post-limiter
+                // pair here so a mono device gets both sides at unity centre.
+                self.chunk
+                    .extend((0..PULL_CHUNK / 2).map(|_| (sample() + sample()) * 0.5));
+            } else {
+                self.chunk.extend((0..PULL_CHUNK).map(|_| sample()));
+            }
             self.at = 0;
         }
         self.at += 1;
@@ -1552,7 +1717,7 @@ impl Source for Pull {
         None
     }
     fn channels(&self) -> u16 {
-        2
+        if self.mono { 1 } else { 2 }
     }
     fn sample_rate(&self) -> u32 {
         MUSIC_RATE
@@ -1609,6 +1774,22 @@ impl Output {
     }
 }
 
+/// Shared by the device callback and the offline capture.
+fn output_feed(
+    mix: &SharedMix,
+    channels: u16,
+    rate: u32,
+) -> rodio::dynamic_mixer::DynamicMixer<f32> {
+    let (feed_in, feed) = rodio::dynamic_mixer::mixer::<f32>(channels, rate);
+    feed_in.add(Pull {
+        mix: mix.clone(),
+        mono: channels == 1,
+        chunk: Vec::with_capacity(PULL_CHUNK),
+        at: 0,
+    });
+    feed
+}
+
 /// A device stream in the device's own format, fed from `mix` through a
 /// rodio mixer that converts the rate and channels.
 fn build_stream(
@@ -1639,13 +1820,7 @@ fn build_stream(
             None,
         )
     }
-    let (feed_in, feed) =
-        rodio::dynamic_mixer::mixer::<f32>(config.channels(), config.sample_rate().0);
-    feed_in.add(Pull {
-        mix: mix.clone(),
-        chunk: Vec::with_capacity(PULL_CHUNK),
-        at: 0,
-    });
+    let feed = output_feed(mix, config.channels(), config.sample_rate().0);
     let stream_config = config.config();
     let failed = failed.clone();
     match config.sample_format() {
@@ -1693,6 +1868,9 @@ pub struct Sound {
     notice: Clip,
     /// A rockfall broken (see `rock_smash`).
     smash: Clip,
+    /// A swinging log or a sail (see `timber_creak`) and the quarry's gate.
+    creak: Clip,
+    clang: Clip,
     /// Over a kill at a gallop, and at the redline (see `speed_snap`).
     speed_kill: [Clip; 2],
     /// A lowered beak coming at you (see `lance_call`), and whose was heard.
@@ -1886,6 +2064,8 @@ impl Sound {
             target: target_ding(),
             notice: notice_chime(),
             smash: rock_smash(),
+            creak: timber_creak(),
+            clang: steel_clang(),
             speed_kill: [false, true]
                 .map(|redline| SamplesBuffer::new(1, 24000, oneshot(speed_snap(redline), 24000))),
             lance: SamplesBuffer::new(1, 24000, oneshot(lance_call(), 24000)),
@@ -2078,18 +2258,20 @@ impl Sound {
         });
     }
 
-    pub fn update(
-        &mut self,
-        s: Option<&Snapshot>,
-        cfg: &Settings,
-        mode: AudioMode,
-        collected: crate::pickups::Collection,
-        strides: &crate::gait::Strides,
-        view: Viewpoint,
-        feed: CrowdFeed,
-    ) {
+    pub fn update(&mut self, cfg: &Settings, frame: AudioFrame<'_>) {
+        self.update_at(cfg, frame, self.clock.elapsed().as_secs_f32());
+    }
+
+    fn update_at(&mut self, cfg: &Settings, frame: AudioFrame<'_>, now: f32) {
+        let AudioFrame {
+            snapshot: s,
+            mode,
+            collected,
+            strides,
+            view,
+            feed,
+        } = frame;
         let active = mode != AudioMode::Menu;
-        let now = self.clock.elapsed().as_secs_f32();
         let frame = s;
         let effects = cfg.effects_volume();
         let race_calls = cfg.race_calls_volume();
@@ -2176,14 +2358,19 @@ impl Sound {
         // A lowered beak coming at you: the lance call, once per rider's run.
         let threat = crate::rider_cues::joust_threats(s)
             .into_iter()
-            .find(|t| t.down)
-            .map(|t| t.id);
-        if let Some(id) = threat
-            && self.lance_heard != Some(id)
+            .find(|t| t.down);
+        if let Some(t) = &threat
+            && self.lance_heard != Some(t.id)
         {
-            let _ = self.bus.play_raw(self.lance.clone().amplify(effects * 0.55));
+            // Pan the warning with the camera, keeping its gain independent
+            // of distance and cover even at the edge of warning range.
+            let (levels, _) = stereo((t.at - view.position).with_y(0.), view.yaw, 0.);
+            let _ = self.bus.play_raw(rodio::source::ChannelVolume::new(
+                self.lance.clone().amplify(effects * 0.55),
+                levels.to_vec(),
+            ));
         }
-        self.lance_heard = threat;
+        self.lance_heard = threat.map(|t| t.id);
         if let Some((_, _, new)) = collected.weapon {
             let _ = self.bus.play_raw(
                 self.rack
@@ -2389,6 +2576,17 @@ impl Sound {
             self.hp = s.own.hp;
             self.previous_zap = s.arena.timers[4];
         }
+        // The arena's own machinery, heard from where it is.
+        for (kind, at) in mover_cues(s.arena.map, self.observed, s.tick, view.position) {
+            use peck_session::movers::MoverKind;
+            let (levels, cutoff) = arena_stereo(s.arena.map, view, at, 0.035);
+            match kind {
+                MoverKind::Boulder => self.in_world(&self.smash, levels, cutoff, effects, 0.55),
+                MoverKind::Log => self.in_world(&self.creak, levels, cutoff, effects * 0.8, 0.8),
+                MoverKind::Gate => self.in_world(&self.clang, levels, cutoff, effects, 1.),
+                MoverKind::Sail => self.in_world(&self.creak, levels, cutoff, effects * 0.9, 0.5),
+            }
+        }
         let near_miss = s.tick != self.observed
             && s.own.hurt_tick <= self.observed
             && new_blasts(&s.arena.objects, s.tick, self.observed)
@@ -2488,7 +2686,14 @@ impl Sound {
             self.in_world(&self.impact, levels, cutoff, effects, 1.);
         }
         if mode != AudioMode::LanMatch && s.own.shot > self.observed {
-            self.fire(s.own.kit.last_weapon, s.own.laser_power(), effects);
+            // The arcing Zap crackles many times a second, so quieter.
+            let crackle = s.own.kit.last_weapon == Weapon::Zap
+                && peck_session::Balance::at(s.version).zap_arcs();
+            self.fire(
+                s.own.kit.last_weapon,
+                s.own.laser_power(),
+                effects * if crackle { 0.35 } else { 1. },
+            );
         }
         for r in nearby_shots(s, view, self.observed) {
             let (levels, cutoff) = arena_stereo(
@@ -2628,6 +2833,7 @@ mod tests {
         controller.add(SamplesBuffer::new(2, MUSIC_RATE, vec![0.25; 8]));
         let mut pull = Pull {
             mix,
+            mono: false,
             chunk: Vec::new(),
             at: 0,
         };
@@ -2659,6 +2865,40 @@ mod tests {
             && a.clone().count() == b.clone().count()
     }
 
+    /// Over one round of each, a boulder is heard setting off twice, the
+    /// gate shutting once, a log at the bottom of each swing, and a sail
+    /// only by a listener it passes.
+    #[test]
+    fn the_obstacles_are_heard_when_they_do_something() {
+        use peck_session::movers::MoverKind;
+        let count = |map: ArenaId, ear: Vec3, kind: MoverKind, ticks: u32| {
+            (0..ticks)
+                .flat_map(|t| mover_cues(map, t, t + 1, ear))
+                .filter(|(k, _)| *k == kind)
+                .count()
+        };
+        let far = Vec3::new(0., 0., 70.);
+        assert_eq!(count(ArenaId::Quarry, far, MoverKind::Boulder, 600), 4);
+        assert_eq!(count(ArenaId::Quarry, far, MoverKind::Gate, 540), 2);
+        assert_eq!(count(ArenaId::Quarry, far, MoverKind::Log, 360), 4);
+        // Four sails pass a rider on the island's rim in one turn of the mill.
+        let rim = Vec3::new(26., 3., 0.);
+        assert_eq!(count(ArenaId::Polder, rim, MoverKind::Sail, 720), 4);
+        assert_eq!(
+            count(
+                ArenaId::Polder,
+                Vec3::new(93., 3., 0.),
+                MoverKind::Sail,
+                720
+            ),
+            0
+        );
+        // A seek says nothing of what it skipped, and an arena without obstacles is silent.
+        assert!(mover_cues(ArenaId::Quarry, 0, 600, far).is_empty());
+        assert!(mover_cues(ArenaId::Clover, 5, 6, far).is_empty());
+        assert!(!same(&timber_creak(), &steel_clang()));
+    }
+
     /// The hit confirm, the kill confirm and the start signal are three clips,
     /// not one bell at three pitches: the round-11 finding.
     #[test]
@@ -2667,7 +2907,11 @@ mod tests {
         let kill = clip!("elimination");
         let hit = target_ding();
         let contact = clip!("contact");
-        for (name, clip) in [("target hit", &hit), ("combat hit", &contact), ("kill", &kill)] {
+        for (name, clip) in [
+            ("target hit", &hit),
+            ("combat hit", &contact),
+            ("kill", &kill),
+        ] {
             assert!(!same(clip, &bell), "{name} is the start bell");
         }
         assert!(!same(&hit, &kill) && !same(&contact, &kill));
@@ -2741,6 +2985,292 @@ mod tests {
         assert_eq!(n.age(t), 0.);
     }
 
+    fn write_wav(dir: &std::path::Path, name: &str, clip: Clip) {
+        let rate = clip.sample_rate();
+        let channels = clip.channels();
+        let data: Vec<u8> = clip
+            .flat_map(|s| ((s.clamp(-1., 1.) * 32767.) as i16).to_le_bytes())
+            .collect();
+        let mut out = Vec::new();
+        out.extend_from_slice(b"RIFF");
+        out.extend_from_slice(&(36 + data.len() as u32).to_le_bytes());
+        out.extend_from_slice(b"WAVEfmt ");
+        out.extend_from_slice(&16u32.to_le_bytes());
+        out.extend_from_slice(&1u16.to_le_bytes());
+        out.extend_from_slice(&channels.to_le_bytes());
+        out.extend_from_slice(&rate.to_le_bytes());
+        out.extend_from_slice(&(rate * 2 * u32::from(channels)).to_le_bytes());
+        out.extend_from_slice(&(2 * channels).to_le_bytes());
+        out.extend_from_slice(&16u16.to_le_bytes());
+        out.extend_from_slice(b"data");
+        out.extend_from_slice(&(data.len() as u32).to_le_bytes());
+        out.extend_from_slice(&data);
+        std::fs::write(dir.join(format!("{name}.wav")), out).unwrap();
+    }
+
+    #[test]
+    fn slowed_joust_contacts_stay_finite_even_when_muted() {
+        for (clip, pitch) in [(clip!("saddle-impact"), 0.68), (clip!("buck"), 0.82)] {
+            for gain in [0., 1.] {
+                let mut peak = 0_f32;
+                for x in stereo_source(clip.clone(), [1.; 2], 11000, gain, pitch) {
+                    assert!(x.is_finite());
+                    peak = peak.max(x.abs());
+                }
+                assert!(peak <= gain && (peak > 0.) == (gain > 0.));
+            }
+        }
+    }
+
+    /// A live warning in isolation. Turning the camera swaps the loud side.
+    /// Mono must keep the quieter side too, even across pull boundaries.
+    #[test]
+    fn joust_warning_tracks_the_view_and_survives_mono() {
+        let mut s = match_frame();
+        s.twists = peck_session::Twists::STANDARD;
+        s.own.vel = Vec3::ZERO;
+        let mut rider = peck_session::Remote::from_rider(1002, s.own, s.tick);
+        rider.xyz = peck_session::pack(s.own.pos + Vec3::X * 12.);
+        rider.speed = 15 * 7;
+        rider.yaw = -16384;
+        rider.heading = rider.yaw;
+        rider.motion = rider.motion.with_couch();
+        s.others = vec![rider];
+        let warning = |yaw, channels| {
+            let mut sound = Sound::detached().unwrap();
+            let cfg = Settings {
+                music: 0.,
+                ambience: 0.,
+                ..Settings::default()
+            };
+            let view = Viewpoint {
+                position: s.own.eye(),
+                yaw,
+            };
+            sound.update_at(
+                &cfg,
+                AudioFrame {
+                    snapshot: Some(&s),
+                    mode: AudioMode::Match,
+                    collected: Default::default(),
+                    strides: &Default::default(),
+                    view,
+                    feed: feed(&[], None, &[]),
+                },
+                0.,
+            );
+            output_feed(&sound.mix, channels, MUSIC_RATE)
+                .take(2048 * channels as usize)
+                .collect::<Vec<_>>()
+        };
+        let right = warning(0, 2);
+        let left = warning(i16::MIN, 2);
+        let mono = warning(0, 1);
+        let mut energy = [0., 0.];
+        for ((r, l), m) in right
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .zip(left.as_chunks::<2>().0.iter())
+            .zip(mono)
+        {
+            for ch in 0..2 {
+                energy[ch] += r[ch] * r[ch];
+                assert!((r[ch] - l[1 - ch]).abs() < 1e-6);
+            }
+            assert!((m - (r[0] + r[1]) * 0.5).abs() < 1e-6);
+        }
+        assert!(energy[1] > 10. * energy[0] && energy[0] > 0.);
+    }
+
+    // Sequence times in ticks. Each update is followed by exactly one tick of PCM.
+    const FRAMES: usize = (MUSIC_RATE / HZ) as usize;
+    const WARNING: u32 = 217;
+    const CONTACT: u32 = 259;
+    const REMOUNT: u32 = 319;
+
+    /// Scripted snapshots drive the live mixer. Every pass starts with the
+    /// same event clocks, variant draws, music, voice and venue decoders.
+    fn ride_mix(cfg: &Settings, channels: u16) -> Vec<f32> {
+        use peck_session::{Game, Remote, Rules, Twists, kill_flags};
+        let mut sound = Sound::detached().unwrap();
+        sound.variants.state.set(37);
+        sound.crowd = Crowd::new(17);
+        let mut output = output_feed(&sound.mix, channels, MUSIC_RATE);
+        let game = Game::new(
+            Rules {
+                bots: 1,
+                twists: Twists::STANDARD,
+                ..Default::default()
+            },
+            42,
+        );
+        let mut s = game.snapshot(1001).unwrap();
+        s.arena.objects.clear();
+        s.own.pos = Vec3::new(24., 0.16, -60.);
+        s.own.grounded = true;
+        s.own.kit.selected = 1;
+        s.own.kit.slots[0] = peck_session::Slot {
+            weapon: Weapon::Egg,
+            ammo: 2,
+        };
+        let mut pickups = crate::pickups::Track::default();
+        let mut strides = crate::gait::Strides::default();
+        let mut kills = Vec::new();
+        let mut pcm = Vec::new();
+        sound.call(0, cfg.race_calls_volume());
+        for t in 0..6 * HZ {
+            let now = t as f32 / HZ as f32;
+            s.tick = 1000 + t;
+            // Launch, bank, ride the wake through redline, release a charged egg.
+            let turn = ((t as f32 - 45.) / 45.).clamp(0., 1.) * std::f32::consts::FRAC_PI_2;
+            s.own.yaw = (turn * 10430.378).round() as i16;
+            let speed = match t {
+                0..90 => 8. + t as f32 * 0.25,
+                90..150 => 34.,
+                150..184 => (184 - t) as f32,
+                REMOUNT.. => 12.,
+                _ => 0.,
+            };
+            s.own.vel = Vec3::new(turn.sin(), 0., turn.cos()) * speed;
+            s.drafting = (75..121).contains(&t);
+            if (75..135).contains(&t) {
+                s.own.kit.charge = ((t - 74) * u32::from(peck_session::EGG_FULL) / 60) as u8;
+            } else if t == 135 {
+                s.own.kit.charge = 0;
+                s.own.kit.last_weapon = Weapon::Egg;
+                s.own.shot = s.tick;
+                s.own.kit.slots[0].ammo -= 1;
+            }
+            // Facing +X, a rider approaching from -Z is on the right.
+            s.others.clear();
+            if (WARNING..CONTACT).contains(&t) {
+                let mut r = Remote::from_rider(1002, s.own, s.tick);
+                r.xyz =
+                    peck_session::pack(s.own.pos - Vec3::Z * (4. + (CONTACT - t) as f32 * 0.25));
+                r.speed = 15 * 7;
+                r.yaw = 0;
+                r.heading = 0;
+                r.last_shot = 0;
+                r.motion = r.motion.with_couch();
+                s.others.push(r);
+            }
+            if t == CONTACT {
+                kills.push(record(
+                    1,
+                    s.tick,
+                    1002,
+                    s.id,
+                    kill_flags::JOUST | kill_flags::UNSEAT,
+                ));
+            }
+            s.own.kit.foot_ticks = if (CONTACT..REMOUNT).contains(&t) {
+                (REMOUNT - t) as u16
+            } else {
+                0
+            };
+            strides.advance(s.id, now, speed, 0.65);
+            let view = Viewpoint {
+                position: s.own.eye(),
+                yaw: s.own.yaw,
+            };
+            sound.update_at(
+                cfg,
+                AudioFrame {
+                    snapshot: Some(&s),
+                    mode: AudioMode::Match,
+                    collected: pickups.observe(Some((&s).into())),
+                    strides: &strides,
+                    view,
+                    feed: feed(&kills, Some(1000), &[]),
+                },
+                now,
+            );
+            if t == 110 {
+                assert!(sound.draft_level > 0.8);
+                assert_eq!(sound.whine.volume() > 0., cfg.effects_volume() > 0.);
+                assert_eq!(sound.venues[0].volume() > 0., crowd_ambience(cfg) > 0.);
+                assert_eq!(sound.levels().stems[0] > 0., cfg.music_volume() > 0.);
+            }
+            if t == WARNING {
+                assert!(sound.variants.last[Weapon::Egg as usize].get().is_some());
+                assert!(sound.draft_level < 0.01 && sound.whine.volume() == 0.);
+            }
+            if t == CONTACT {
+                assert_eq!(sound.crowd_voices.len(), 1);
+            }
+            pcm.extend(output.by_ref().take(FRAMES * usize::from(channels)));
+        }
+        assert_eq!(pcm.len(), 6 * MUSIC_RATE as usize * usize::from(channels));
+        assert!(pcm.iter().all(|x| x.is_finite() && x.abs() <= SOFT_CEILING));
+        pcm
+    }
+
+    #[test]
+    #[ignore = "offline six-second mix, optionally writes WAVs to PECK_CAPTURE_DIR"]
+    fn capture_ride_mix() {
+        let cfg = Settings::default();
+        let stereo = ride_mix(&cfg, 2);
+        let mono = ride_mix(&cfg, 1);
+        let muted = Settings {
+            master_volume: 0.,
+            ..cfg.clone()
+        };
+        assert!(ride_mix(&muted, 2).iter().all(|&x| x == 0.));
+        // Mute only Effects in a matched render. In the three windows below
+        // the other effects have decayed. Measure the first crossing of 0.2%
+        // full scale relative to the event, allowing one simulation tick.
+        let quiet = ride_mix(&Settings { volume: 0., ..cfg }, 2);
+        let delta: Vec<_> = stereo.iter().zip(quiet).map(|(a, b)| a - b).collect();
+        let window = |tick: u32, ticks: usize| {
+            let start = tick as usize * FRAMES * 2;
+            &delta[start..start + ticks * FRAMES * 2]
+        };
+        let rms = |ch: usize| {
+            let x = window(WARNING, 20);
+            (x.as_chunks::<2>()
+                .0
+                .iter()
+                .map(|p| p[ch].powi(2))
+                .sum::<f32>()
+                / (x.len() / 2) as f32)
+                .sqrt()
+        };
+        let (left, right) = (rms(0), rms(1));
+        let error = stereo
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .zip(&mono)
+            .map(|(s, m)| ((s[0] + s[1]) * 0.5 - m).abs())
+            .fold(0., f32::max);
+        println!("warning RMS L={left:.6} R={right:.6}, max mono error {error:.8}");
+        for tick in [WARNING, CONTACT, REMOUNT] {
+            let onset = window(tick - 1, 3)
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .position(|s| s[0].abs().max(s[1].abs()) > 0.002)
+                .unwrap_or_else(|| panic!("no effect onset around tick {tick}"));
+            println!("tick {tick} onset {} frames", onset as i32 - FRAMES as i32);
+            assert!(
+                (FRAMES..2 * FRAMES).contains(&onset),
+                "tick {tick}: {onset}"
+            );
+        }
+        assert!(
+            right > 2. * left && left > 0.,
+            "warning RMS {left} / {right}"
+        );
+        assert!(error < 1e-6, "mono difference {error}");
+        if let Some(dir) = std::env::var_os("PECK_CAPTURE_DIR") {
+            let dir = std::path::Path::new(&dir);
+            std::fs::create_dir_all(dir).unwrap();
+            write_wav(dir, "ride-stereo", Clip::new(2, MUSIC_RATE, stereo));
+            write_wav(dir, "ride-mono", Clip::new(1, MUSIC_RATE, mono));
+        }
+    }
+
     /// The new clips and the bell as 16-bit WAV files, to look at their
     /// spectrograms (nobody here can listen).
     #[test]
@@ -2751,28 +3281,7 @@ mod tests {
         };
         let dir = std::path::PathBuf::from(dir);
         std::fs::create_dir_all(&dir).unwrap();
-        let wav = |name: &str, clip: Clip| {
-            let rate = clip.sample_rate();
-            let channels = clip.channels();
-            let data: Vec<u8> = clip
-                .flat_map(|s| ((s.clamp(-1., 1.) * 32767.) as i16).to_le_bytes())
-                .collect();
-            let mut out = Vec::new();
-            out.extend_from_slice(b"RIFF");
-            out.extend_from_slice(&(36 + data.len() as u32).to_le_bytes());
-            out.extend_from_slice(b"WAVEfmt ");
-            out.extend_from_slice(&16u32.to_le_bytes());
-            out.extend_from_slice(&1u16.to_le_bytes());
-            out.extend_from_slice(&channels.to_le_bytes());
-            out.extend_from_slice(&rate.to_le_bytes());
-            out.extend_from_slice(&(rate * 2 * u32::from(channels)).to_le_bytes());
-            out.extend_from_slice(&(2 * channels).to_le_bytes());
-            out.extend_from_slice(&16u16.to_le_bytes());
-            out.extend_from_slice(b"data");
-            out.extend_from_slice(&(data.len() as u32).to_le_bytes());
-            out.extend_from_slice(&data);
-            std::fs::write(dir.join(format!("{name}.wav")), out).unwrap();
-        };
+        let wav = |name, clip| write_wav(&dir, name, clip);
         wav("bell", clip!("bell"));
         wav("target-hit", target_ding());
         wav("rock-smash", rock_smash());
@@ -2780,7 +3289,10 @@ mod tests {
         wav("kill", clip!("elimination"));
         wav("contact", clip!("contact"));
         for (redline, name) in [(false, "kill-gallop-layer"), (true, "kill-redline-layer")] {
-            wav(name, SamplesBuffer::new(1, 24000, oneshot(speed_snap(redline), 24000)));
+            wav(
+                name,
+                SamplesBuffer::new(1, 24000, oneshot(speed_snap(redline), 24000)),
+            );
         }
         // The interface cues and the stingers, each held to the one-shot checks.
         for (name, samples) in sound_cues::tests::all_cues() {
@@ -2831,7 +3343,12 @@ mod tests {
         let redline = speed_snap(true);
         assert!(redline.len() > gallop.len());
         // Never clips.
-        for s in gallop.iter().chain(&redline).chain(&target_ping()).chain(&rock_rubble()) {
+        for s in gallop
+            .iter()
+            .chain(&redline)
+            .chain(&target_ping())
+            .chain(&rock_rubble())
+        {
             assert!(s.abs() <= 1., "{s}");
         }
     }
@@ -2852,7 +3369,7 @@ mod tests {
         };
         let mut captions = Captions::default();
         frame.tick = 100;
-        captions.update(Some(&frame), view);
+        captions.update(Some(&frame), view, &[]);
         assert!(captions.active().is_empty());
         frame.tick += 1;
         for rival in &mut frame.others {
@@ -2866,16 +3383,16 @@ mod tests {
                 rival.last_shot = frame.tick;
             }
         }
-        captions.update(Some(&frame), view);
+        captions.update(Some(&frame), view, &[]);
         assert_eq!(captions.active().len(), 1);
         assert_eq!(captions.active()[0].label, "Laser eyes");
-        captions.update(Some(&frame), view);
+        captions.update(Some(&frame), view, &[]);
         assert_eq!(captions.active().len(), 1);
         frame.tick += 90;
-        captions.update(Some(&frame), view);
+        captions.update(Some(&frame), view, &[]);
         assert!(captions.active().is_empty());
         frame.tick -= 90;
-        captions.update(Some(&frame), view);
+        captions.update(Some(&frame), view, &[]);
         assert!(captions.active().is_empty());
     }
 

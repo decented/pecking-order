@@ -1127,7 +1127,7 @@ mod tests {
         let (frame, scores) = live();
         let own = frame.id;
         let character = usize::from(scores.iter().find(|s| s.id == own).unwrap().rider);
-        let tagged = |name: &str| format!("{name} · {}", crate::garage::COUNCIL[character].name);
+        let tagged = str::to_owned;
         // The Settings page edits it.
         let mut settings = shot(Page::Settings, AccountView::default());
         settings.settings.rider_name = "Wren Tally".into();
@@ -1174,7 +1174,7 @@ mod tests {
         signed.scores = &scores;
         signed.settings.rider_name = "Wren Tally".into();
         page_texts(&context(), &mut signed, None);
-        assert!(!race_name(&scores, own, character).contains("Wren"));
+        assert_eq!(race_name(&scores, own, character), "Alex Rider");
         // The LAN lobby's roster shows it on the player's own row.
         let lobby = peck_session::LobbyStatus {
             arena: Default::default(),
@@ -1201,7 +1201,7 @@ mod tests {
         TEST_LOBBY_RIDER.with(|r| r.set(Some(2)));
         let texts = page_texts(&context(), &mut waiting, None);
         TEST_LOBBY_RIDER.with(|r| r.set(None));
-        let mine = format!("Wren Tally · {}, you", crate::garage::COUNCIL[3].name);
+        let mine = "Wren Tally, you".to_owned();
         assert!(
             texts.iter().any(|t| *t == mine),
             "{mine} missing: {texts:?}"

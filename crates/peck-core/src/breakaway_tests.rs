@@ -6,8 +6,12 @@ const TWISTS: u16 = Twists::NOBODY_DIES | Twists::BREAKAWAY;
 const FIELD: Vec3 = Vec3::new(0., 0.001, 0.);
 
 fn game() -> Game {
+    game_with_twists(Twists(TWISTS))
+}
+
+fn game_with_twists(twists: Twists) -> Game {
     let rules = Rules {
-        twists: Twists(TWISTS),
+        twists,
         ..Rules::default()
     };
     let mut game = Game::new(rules, 19);
@@ -307,6 +311,29 @@ fn breakaway_leaves_weapon_pad_timers_alone_from_inventory_rules() {
             };
             assert_eq!(game.field.pads[i], expected, "schema {schema}, pad {i}");
         }
+    }
+}
+
+#[test]
+fn gadget_reach_advice_matches_a_real_press_at_the_range_boundary() {
+    for (gadget, distance, expected) in [
+        (Gadget::Lasso, 29.9, true),
+        (Gadget::Lasso, 30., false),
+        (Gadget::HotEgg, 8.9, true),
+        (Gadget::HotEgg, 9., false),
+    ] {
+        let mut g = game();
+        give(&mut g, 1, gadget);
+        place(&mut g, 2, FIELD + Vec3::Z * distance, Vec3::ZERO);
+        let frame = g.snapshot(1).unwrap();
+        assert_eq!(
+            frame.gadget_in_range(Vec3::Z),
+            expected,
+            "{gadget:?} at {distance}"
+        );
+        press_use(&mut g, 1);
+        let uses = g.seats[&1].gear.unwrap().uses;
+        assert_eq!(uses < gadget.uses(), expected, "{gadget:?} at {distance}");
     }
 }
 
@@ -812,8 +839,16 @@ fn nothing_fires_below_a_trot() {
         };
         let mut slow = r;
         slow.recharge = 0;
-        let shot =
-            super::weapons::trigger(1, &mut slow, input, 60, 0, None, VERSION, LaserTier::Cold);
+        let shot = super::weapons::trigger(
+            1,
+            &mut slow,
+            input,
+            60,
+            0,
+            None,
+            crate::matchplay::WEAPONS_VERSION - 1,
+            LaserTier::Cold,
+        );
         assert!(shot.is_none(), "{buttons:#x} fired at a walk");
         // A rival alongside is no excuse for a peck either.
         let shot = super::weapons::trigger(
@@ -823,7 +858,7 @@ fn nothing_fires_below_a_trot() {
             61,
             0,
             Some(r.pos),
-            VERSION,
+            crate::matchplay::WEAPONS_VERSION - 1,
             LaserTier::Cold,
         );
         assert!(shot.is_none());
@@ -1076,7 +1111,7 @@ fn full_ammo_does_not_waste_a_crate_and_later_refills_without_switching() {
     place(&mut g, 1, pos, Vec3::ZERO);
     let kit = &mut g.seats.get_mut(&1).unwrap().r.kit;
     kit.collect(Slot { weapon, ammo }, false);
-    kit.choose(1, false);
+    kit.choose(1, false, false);
     run(&mut g, CRATE_FALL_TICKS);
     assert!(g.field.objects.iter().any(|v| v.id == o.id));
     g.seats.get_mut(&1).unwrap().r.kit.slots[0].ammo -= 1;
@@ -1097,13 +1132,16 @@ fn riding_over_a_gadget_replaces_or_refills_without_pressing_use() {
         place(&mut g, 1, at, Vec3::ZERO);
         run(&mut g, CRATE_FALL_TICKS);
         assert_eq!(g.gadget(1), incoming);
-        assert_eq!(g.field.objects.iter().any(|o| o.id == id), full);
-        if full {
-            g.seats.get_mut(&1).unwrap().gear.as_mut().unwrap().uses -= 1;
-            run(&mut g, 1);
-            assert!(!g.field.objects.iter().any(|o| o.id == id));
-        }
-        assert_eq!(g.seats[&1].gear.unwrap().uses, incoming.uses());
+        // Taken either way: a gadget already held takes its second load.
+        assert!(!g.field.objects.iter().any(|o| o.id == id));
+        // A second of the same stacks on top of what is left (v68).
+        let held = g.seats[&1].gear.unwrap().uses;
+        let stacked = if full {
+            incoming.uses() * 2
+        } else {
+            incoming.uses()
+        };
+        assert_eq!(held, stacked);
     }
 }
 
@@ -1124,4 +1162,335 @@ fn the_mount_button_cannot_spend_a_gadget_on_the_remount_tick() {
     assert_eq!(g.rider(1).unwrap().kit.foot_ticks, 0);
     assert_eq!(g.gadget(1), Gadget::Rod);
     assert_eq!(g.emp_record().0, 0);
+}
+
+fn before_stationary_emp() -> Game {
+    before_stationary_emp_with(Twists(TWISTS))
+}
+
+fn before_stationary_emp_with(twists: Twists) -> Game {
+    let mut g = game_with_twists(twists);
+    for (id, x) in [(1, 0.), (2, 4.), (3, -4.)] {
+        place(&mut g, id, FIELD + Vec3::X * x, Vec3::ZERO);
+    }
+    run(&mut g, 3 * HZ + EMP_WARNING_TICKS - 2);
+    assert_eq!(g.snapshot(2).unwrap().breakaway.unwrap().emp, 2);
+    g
+}
+
+#[test]
+fn a_confirmed_stationary_emp_predicts_only_the_throw_on_its_world_tick() {
+    let mut g = before_stationary_emp();
+    let s = g.snapshot(2).unwrap();
+    let mut motion = RiderPredictor::default();
+    motion.observe_rivals(&s, None);
+    let mut r = s.own;
+    for n in 1..=2 {
+        let i = Input {
+            seq: 12 + n,
+            ..Default::default()
+        };
+        motion.step(&mut r, i, false, s.tick + n, &s.arena);
+        run(&mut g, 1);
+        assert_eq!(r.kit.foot_ticks != 0, n == 2);
+        assert_eq!(r.kit.foot_ticks != 0, thrown(&g, 2));
+    }
+    let actual = g.rider(2).unwrap();
+    assert!(
+        actual.vel.distance(r.vel) < 0.05,
+        "{:?} vs {:?}",
+        r.vel,
+        actual.vel
+    );
+    assert!(actual.pos.distance(r.pos) < 0.05);
+    assert_eq!(r.hp, s.own.hp);
+    assert_eq!(r.score, s.own.score);
+    assert_eq!(r.kit.slots, s.own.kit.slots);
+    assert!(!r.grounded);
+}
+
+#[test]
+fn stationary_emp_confirmation_is_per_rider_and_never_applies_to_rods() {
+    let mut g = before_stationary_emp();
+    let has_forecast = |g: &Game, id| {
+        let view = g.snapshot(id).unwrap();
+        breakaway::StationaryEmp::read(&view).is_some()
+    };
+    assert!(has_forecast(&g, 2));
+    g.seats.get_mut(&2).unwrap().r.kit.foot_ticks = 1;
+    assert!(!has_forecast(&g, 2));
+    assert!(has_forecast(&g, 3));
+    let r = &mut g.seats.get_mut(&2).unwrap().r;
+    r.kit.foot_ticks = 0;
+    r.spawn_tick = g.tick_no;
+    assert!(!has_forecast(&g, 2));
+    assert!(has_forecast(&g, 3));
+    let mut rod = game();
+    place(&mut rod, 2, FIELD + Vec3::X * 4., Vec3::ZERO);
+    give(&mut rod, 1, Gadget::Rod);
+    press_use(&mut rod, 1);
+    assert!(rod.snapshot(2).unwrap().breakaway.unwrap().emp > 0);
+    assert!(!has_forecast(&rod, 2));
+    assert!(!has_forecast(&rod, 1));
+}
+
+#[test]
+fn a_foot_siren_shoves_once_without_restarting_recovery_or_adding_saddle_height() {
+    let mut g = before_stationary_emp_with(Twists::STANDARD);
+    let rider = &mut g.seats.get_mut(&2).unwrap().r;
+    rider.kit.foot_ticks = 40;
+    rider.grounded = true;
+    let s = g.snapshot(2).unwrap();
+    let emp = breakaway::StationaryEmp::read(&s).unwrap();
+    let mut rider = s.own;
+    assert!(emp.forecast(&mut rider));
+    run(&mut g, 2);
+    let actual = g.rider(2).unwrap();
+    assert_eq!(rider.kit.foot_ticks, 40);
+    assert_eq!(rider.kit.mounting, s.own.kit.mounting);
+    assert_eq!(rider.pos, actual.pos);
+    assert!(!rider.grounded && !actual.grounded);
+    assert!(rider.vel.distance(actual.vel) < 0.05);
+    // The server may remount the rider before a delayed forecast is due.
+    rider.kit.foot_ticks = 0;
+    assert!(!emp.forecast(&mut rider));
+}
+
+#[test]
+fn the_emp_estimate_uses_pre_throw_height_and_waits_on_uncertain_exits() {
+    let g = before_stationary_emp();
+    let mut s = g.snapshot(2).unwrap();
+    let mut rider = s.own;
+    rider.pos.y = 7.82;
+    let emp = breakaway::StationaryEmp::read(&s).unwrap();
+    assert!(emp.forecast(&mut rider));
+    assert!(rider.pos.y > 8.);
+    rider = s.own;
+    rider.pos.y = 7.97;
+    assert!(!emp.forecast(&mut rider));
+    rider.pos = FIELD + Vec3::X * 17.5;
+    let warning = s
+        .arena
+        .objects
+        .iter_mut()
+        .find(|o| o.kind == ObjectKind::EmpWarning)
+        .unwrap();
+    warning.life_left = 6;
+    s.breakaway.as_mut().unwrap().emp = 6;
+    // At 8 m/s an unobserved outward shove can carry the rider beyond
+    // the ring in six ticks, even though a two-tick warning stays in range.
+    assert!(
+        !breakaway::StationaryEmp::read(&s)
+            .unwrap()
+            .forecast(&mut rider)
+    );
+    assert!(emp.forecast(&mut rider));
+    rider = s.own;
+    rider.pos = FIELD + Vec3::X * 17.49;
+    s.breakaway.as_mut().unwrap().emp = 3;
+    s.arena
+        .objects
+        .iter_mut()
+        .find(|o| o.kind == ObjectKind::EmpWarning)
+        .unwrap()
+        .life_left = 3;
+    assert!(
+        !breakaway::StationaryEmp::read(&s)
+            .unwrap()
+            .forecast(&mut rider)
+    );
+}
+
+#[test]
+fn an_emp_warning_does_not_override_an_escape_or_immunity() {
+    let mut g = before_stationary_emp();
+    let s = g.snapshot(2).unwrap();
+    let emp = breakaway::StationaryEmp::read(&s).unwrap();
+    for pos in [Vec3::ZERO, Vec3::X * 18.1, Vec3::Y * 8.2 + Vec3::X] {
+        let mut r = s.own;
+        r.pos = pos;
+        let before = r;
+        assert!(!emp.forecast(&mut r));
+        assert_eq!(r, before);
+    }
+    let mut r = s.own;
+    assert!(emp.forecast(&mut r));
+    let before = r;
+    assert!(!emp.forecast(&mut r));
+    assert_eq!(r, before);
+    run(&mut g, 2);
+    // A second natural siren after the 20 second calm is still inside
+    // the 30 second immunity period, even after mounting again.
+    for (id, x) in [(1, 0.), (2, 4.), (3, -4.)] {
+        let rider = &mut g.seats.get_mut(&id).unwrap().r;
+        rider.kit.foot_ticks = 0;
+        rider.pos = FIELD + Vec3::X * x;
+        rider.vel = Vec3::ZERO;
+        rider.grounded = true;
+    }
+    run(&mut g, 20 * HZ + 1);
+    let spared = g.snapshot(2).unwrap();
+    assert!(
+        spared
+            .arena
+            .objects
+            .iter()
+            .any(|o| o.kind == ObjectKind::EmpWarning)
+    );
+    assert!(breakaway::StationaryEmp::read(&spared).is_none());
+    run(&mut g, EMP_WARNING_TICKS);
+    assert!(!thrown(&g, 2));
+}
+
+#[test]
+fn stale_or_legacy_warning_clears_the_pending_emp_on_reconciliation() {
+    let g = before_stationary_emp();
+    let s = g.snapshot(2).unwrap();
+    for case in 0..5 {
+        let mut motion = RiderPredictor::default();
+        motion.observe_rivals(&s, None);
+        let mut stale = s.clone();
+        let object = stale
+            .arena
+            .objects
+            .iter_mut()
+            .find(|o| o.kind == ObjectKind::EmpWarning)
+            .unwrap();
+        match case {
+            0 => object.yaw = 0,
+            1 => stale.breakaway.as_mut().unwrap().emp = 0,
+            2 => object.life_left += 1,
+            3 => stale.arena.objects.clear(),
+            _ => stale.version = REACTION_VERSION,
+        }
+        motion.observe_rivals(&stale, Some(&s));
+        let mut r = stale.own;
+        motion.step(&mut r, Input::default(), false, s.tick + 2, &stale.arena);
+        assert_eq!(r.kit.foot_ticks, 0, "case {case}");
+    }
+}
+
+#[test]
+fn a_rider_knocked_off_loses_every_weapon_and_gadget() {
+    for (version, kept) in [
+        (crate::matchplay::WEAPONS_VERSION - 1, true),
+        (VERSION, false),
+    ] {
+        let mut game = game();
+        game.schema = version;
+        give(&mut game, 1, Gadget::Lasso);
+        let r = &mut game.seats.get_mut(&1).unwrap().r;
+        r.kit.slots[0] = crate::Slot {
+            weapon: Weapon::Egg,
+            ammo: 3,
+        };
+        r.kit.selected = 1;
+        let source = r.pos + Vec3::X * 2.;
+        game.damage(2, 1, i16::MAX / 2, true, Weapon::Peck, source, true);
+        assert!(thrown(&game, 1));
+        let seat = &game.seats[&1];
+        assert_eq!(seat.r.kit.slots[0].ammo > 0, kept, "rules {version}");
+        assert_eq!(
+            seat.gear.unwrap().gadget == Gadget::Lasso,
+            kept,
+            "rules {version}"
+        );
+    }
+}
+
+#[test]
+fn the_slingshot_stands_in_for_a_laser_too_slow_to_fire() {
+    use crate::matchplay::breakaway::LaserTier;
+    let fire = Input {
+        buttons: FIRE,
+        ..Input::default()
+    };
+    let shot = |schema, selected, tier| {
+        let mut r = Rider::spawn(1, 0);
+        r.kit.selected = selected;
+        weapons::trigger(1, &mut r, fire, 1000, 0, None, schema, tier).map(|s| s.weapon)
+    };
+    let now = crate::matchplay::WEAPONS_VERSION;
+    assert_eq!(shot(now, 0, LaserTier::Cold), Some(Weapon::Sling));
+    assert_eq!(shot(now - 1, 0, LaserTier::Cold), None);
+    assert_eq!(shot(now, 0, LaserTier::Pulse), Some(Weapon::Laser));
+    // Picked by hand it fires at speed too.
+    let slot = crate::Loadout::SLING_SLOT;
+    assert_eq!(shot(now, slot, LaserTier::Beam), Some(Weapon::Sling));
+    let mut kit = Rider::spawn(1, 0).kit;
+    kit.choose(0, true, true);
+    assert_eq!(kit.selected, slot, "one step from the laser");
+    kit.choose(0, true, true);
+    assert_eq!(kit.selected, 0);
+    kit.choose(0, true, false);
+    assert_eq!(kit.selected, 0, "older rules have no slingshot to pick");
+}
+
+#[test]
+fn the_zap_arcs_to_whoever_is_aimed_at_and_bites_the_same_at_any_speed() {
+    let mut game = game();
+    let setup = |game: &mut Game| {
+        for (id, at) in [(1, Vec3::ZERO), (2, Vec3::Z * 9.), (3, Vec3::X * 6.)] {
+            place(game, id, FIELD + at, Vec3::ZERO);
+            game.seats.get_mut(&id).unwrap().r.hp = 100;
+        }
+        let r = &mut game.seats.get_mut(&1).unwrap().r;
+        r.kit.slots[0] = crate::Slot {
+            weapon: Weapon::Zap,
+            ammo: 40,
+        };
+        r.kit.selected = 1;
+        r.kit.charge = 0;
+    };
+    let arc = |game: &mut Game, aim: Vec3, ticks: u32| {
+        for _ in 0..ticks {
+            game.tick_no += 1;
+            let eye = game.rider(1).unwrap().eye();
+            game.zap_arc(1, eye, aim);
+        }
+        [2, 3].map(|id| 100 - game.rider(id).unwrap().hp)
+    };
+    setup(&mut game);
+    // Aimed at the further rival, the arc takes them.
+    let [far, near] = arc(&mut game, Vec3::Z, 30);
+    assert!(far > 0 && near == 0, "{far} {near}");
+    assert_eq!(far % crate::matchplay::ZAP_BITE, 0);
+    assert_eq!(game.rider(1).unwrap().kit.slots[0].ammo, 35, "five bites");
+    // Aimed at nobody, it takes the nearest.
+    setup(&mut game);
+    let [far, near] = arc(&mut game, Vec3::NEG_Z, 30);
+    assert!(near > 0 && far == 0, "{far} {near}");
+    // Faster, it reaches further and hardly pauses.
+    let fast = crate::matchplay::zap_reach(24.);
+    assert!(fast > crate::matchplay::zap_reach(0.) + 10.);
+    let live = |speed| {
+        (0..60)
+            .filter(|&t| crate::matchplay::zap_live(speed, t))
+            .count()
+    };
+    assert!(live(0.) < 20 && live(12.) > live(0.) && live(24.) == 60);
+}
+
+#[test]
+fn a_bot_holds_the_zap_on_a_rival_in_reach_and_lets_go_beyond_it() {
+    let mut game = game();
+    place(&mut game, 1, FIELD, Vec3::ZERO);
+    let seat = game.seats.get_mut(&1).unwrap();
+    seat.bot = true;
+    seat.r.kit.slots[0] = crate::Slot {
+        weapon: Weapon::Zap,
+        ammo: 40,
+    };
+    seat.r.kit.selected = 1;
+    place(&mut game, 2, FIELD + Vec3::Z * 8., Vec3::ZERO);
+    let rival = game.seats.get_mut(&2).unwrap();
+    rival.r.hp = 100;
+    for _ in 0..240 {
+        let time = fray_session::authority::Time::at_tick(game.tick_no as u64 + 1, HZ).unwrap();
+        game.tick(time).unwrap();
+        place(&mut game, 1, FIELD, Vec3::ZERO);
+        place(&mut game, 2, FIELD + Vec3::Z * 8., Vec3::ZERO);
+    }
+    let hurt = game.rider(2).unwrap().hp < 100;
+    assert!(hurt, "the bot never put the arc on them");
 }

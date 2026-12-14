@@ -57,7 +57,8 @@ pub(super) fn replay_library(
         .chain(
             peck_session::ArenaId::ALL
                 .into_iter()
-                .map(|map| (Some(map), map.title())),
+                // Nine arenas share the row: each by one word.
+                .map(|map| (Some(map), arena::short_name(map))),
         )
         .collect();
     p.ui.scope_builder(

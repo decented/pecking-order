@@ -55,6 +55,7 @@ const STICK_REST: f32 = 0.3;
 /// A guest's open sheet: the cursor and a button being bound.
 #[derive(Clone, Debug, Default)]
 pub struct GuestSheet {
+    pub sample: Option<crate::gamepad::StickSample>,
     row: usize,
     /// The action whose button the sheet is waiting for.
     listening: Option<usize>,
@@ -63,6 +64,8 @@ pub struct GuestSheet {
     stick: (i8, i8),
     /// An already deflected stick belongs to the previous screen or pad.
     waiting_for_rest: bool,
+    /// A newly assigned movement stick may already be deflected.
+    last_swapped: Option<bool>,
     /// Bring the cursor's row into view on the next paint.
     follow: bool,
 }
@@ -86,6 +89,9 @@ impl GuestSheet {
     }
 
     pub fn wait_for_neutral(&mut self) {
+        // A pending remap belongs to the pad that started it.
+        self.listening = None;
+        self.sample = None;
         self.waiting_for_rest = true;
         self.stick = (0, 0);
     }
@@ -106,6 +112,15 @@ impl GuestSheet {
         p1: &PadControls,
     ) -> bool {
         let mut open = true;
+        let swapped = mine.sticks.swapped;
+        if self
+            .last_swapped
+            .replace(swapped)
+            .is_some_and(|old| old != swapped)
+        {
+            self.waiting_for_rest = true;
+            self.stick = (0, 0);
+        }
         // Buttons, including Back, still work while the stick returns to rest.
         let stick = if self.waiting_for_rest {
             self.waiting_for_rest = stick.abs().max_element() >= STICK_REST;
@@ -431,22 +446,36 @@ fn sheet_body(
                                 continue;
                             }
                             let before = focus_in_pass(ui);
-                            let response = ui.scope(|ui| {
-                                if row == Row::SameAsP1 {
-                                    return ui
-                                        .horizontal(|ui| {
-                                            let mut done = false;
-                                            let same =
-                                                widgets::button(ui, scale, "Same as P1", true);
-                                            let same_rect = ui.min_rect();
-                                            done |= widgets::button(ui, scale, "Done", true);
-                                            (same, done, same_rect)
-                                        })
-                                        .inner;
-                                }
-                                paint_row(ui, scale, row, sheet, mine);
-                                (false, false, Rect::NOTHING)
-                            });
+                            let response =
+                                ui.scope(|ui| {
+                                    if row == Row::SameAsP1 {
+                                        return ui
+                                            .horizontal(|ui| {
+                                                let mut done = false;
+                                                let same =
+                                                    widgets::button(ui, scale, "Same as P1", true);
+                                                let same_rect = ui.min_rect();
+                                                done |= widgets::button(ui, scale, "Done", true);
+                                                (same, done, same_rect)
+                                            })
+                                            .inner;
+                                    }
+                                    paint_row(ui, scale, row, sheet, mine);
+                                    if let Row::Slider(
+                                        axis @ (Axis::MoveDeadzone | Axis::AimDeadzone),
+                                    ) = row
+                                        && let Some(sample) = sheet.sample
+                                    {
+                                        stick_meter::guest(
+                                            ui,
+                                            scale,
+                                            mine.sticks,
+                                            sample,
+                                            axis == Axis::AimDeadzone,
+                                        );
+                                    }
+                                    (false, false, Rect::NOTHING)
+                                });
                             let (same, done, same_rect) = response.inner;
                             let focused = focus_in_pass(ui)
                                 .filter(|id| Some(*id) != before)
@@ -742,6 +771,36 @@ pub(super) mod tests {
     }
 
     #[test]
+    fn a_replacement_pad_cannot_complete_the_previous_pads_binding() {
+        let mut sheet = GuestSheet::open();
+        let mut mine = PadControls::default();
+        sheet.row = rows()
+            .iter()
+            .position(|r| *r == Row::Bind(controls::PRIMARY_FIRE))
+            .unwrap();
+        assert!(press(&mut sheet, Button::South, &mut mine));
+        assert_eq!(sheet.listening, Some(controls::PRIMARY_FIRE));
+        sheet.wait_for_neutral();
+        assert!(!press(&mut sheet, Button::East, &mut mine));
+        assert_eq!(mine, PadControls::default());
+    }
+
+    #[test]
+    fn a_swap_waits_for_the_new_movement_stick_to_rest() {
+        let mut sheet = GuestSheet::open();
+        let mut mine = PadControls::default();
+        sheet.row = rows().iter().position(|r| *r == Row::Swap).unwrap();
+        assert!(press(&mut sheet, Button::South, &mut mine));
+        assert!(mine.sticks.swapped);
+        for x in [0.95, 0.5, -1., 0.] {
+            assert!(sheet.pad(&[], glam::vec2(x, 0.), &mut mine, &PadControls::default()));
+            assert!(mine.sticks.swapped);
+        }
+        assert!(sheet.pad(&[], glam::Vec2::X, &mut mine, &PadControls::default()));
+        assert!(!mine.sticks.swapped);
+    }
+
+    #[test]
     fn guest_pad_tunes_each_axis_and_resets_only_its_sticks() {
         let mut sheet = GuestSheet::open();
         let mut mine = PadControls::default();
@@ -851,6 +910,7 @@ pub(super) mod tests {
         let ctx = options::tuning_context();
         let screen = Rect::from_min_size(Pos2::ZERO, vec2(330., 220.));
         let mut sheet = GuestSheet::open();
+        sheet.sample = Some(audit_sample());
         let mut mine = PadControls::default();
         let p1 = PadControls::default();
         for (index, row) in rows().into_iter().enumerate() {
@@ -910,5 +970,22 @@ pub(super) mod tests {
             ..Default::default()
         };
         (sheet, mine)
+    }
+
+    fn audit_sample() -> crate::gamepad::StickSample {
+        crate::gamepad::StickSample {
+            left: glam::vec2(0.12, 0.),
+            right: glam::vec2(-0.6, 0.8),
+        }
+    }
+
+    pub(in crate::ui) fn audit_sticks() -> (GuestSheet, PadControls) {
+        let mut sheet = GuestSheet::open();
+        sheet.row = rows()
+            .iter()
+            .position(|r| *r == Row::Slider(Axis::MoveDeadzone))
+            .unwrap();
+        sheet.sample = Some(audit_sample());
+        (sheet, PadControls::default())
     }
 }

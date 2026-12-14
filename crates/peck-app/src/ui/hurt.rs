@@ -373,7 +373,7 @@ pub(super) fn tally(ctx: &egui::Context, s: &Snapshot, player: usize) -> Tally {
 pub(super) struct Recap {
     /// "DNI · Laser eyes at 31 m/s · 42 m"
     pub how: String,
-    /// "You: 6 m/s (walk: nothing fires)"
+    /// "You: 6 m/s (walk: slingshot only)"
     pub you: String,
     /// "DNI · Laser eyes · 58", most damage first.
     pub sources: Vec<String>,
@@ -487,7 +487,7 @@ pub(super) fn kept_death(ctx: &egui::Context, player: usize) -> Option<LastDeath
 
 /// The recap for a rider who went down at `own_speed` to `killer` (their
 /// name), by the kill `record` if the feed has it, else by `weapon`.
-/// `run_to_fire` is the standard rules', where nothing fires below a trot.
+/// `run_to_fire` is the standard rules', where only the slingshot fires below a trot.
 /// `name` names an attacker in the damage rows.
 pub(super) fn recap(
     killer: &str,
@@ -511,7 +511,7 @@ pub(super) fn recap(
     let band = SpeedBand::of(own_speed);
     let walking = band == SpeedBand::Walk;
     let note = if walking && run_to_fire {
-        ": nothing fires"
+        ": slingshot only"
     } else {
         ""
     };
@@ -526,7 +526,7 @@ pub(super) fn recap(
         .collect();
     let killer_speed = record.map_or(0., KillRecord::killer_speed);
     let tip = if run_to_fire && walking {
-        "Gallop to fire: you were below a trot."
+        "Reach a trot for your laser."
     } else if killer_speed >= SpeedBand::REDLINE {
         "Slipstream behind a rider to reach the redline."
     } else if killer_speed >= own_speed + 8. {
@@ -580,8 +580,8 @@ mod recap_tests {
             |_| "DNI".into(),
         );
         assert_eq!(recap.how, "DNI  ·  Laser eyes at 31 m/s  ·  42 m");
-        assert_eq!(recap.you, "You: 6 m/s (walk: nothing fires)");
-        assert_eq!(recap.tip, "Gallop to fire: you were below a trot.");
+        assert_eq!(recap.you, "You: 6 m/s (walk: slingshot only)");
+        assert_eq!(recap.tip, "Reach a trot for your laser.");
         assert_eq!(recap.sources, ["DNI  ·  Laser eyes  ·  100"]);
         // At a gallop, the redliner's lesson is the slipstream.
         let fast = super::recap("DNI", Some(&record), Weapon::Laser, 22., true, &[], |_| {

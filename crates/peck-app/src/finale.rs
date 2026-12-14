@@ -673,8 +673,8 @@ const SWING_REACH: f32 = 0.25;
 /// The podium camera's distance as it eases in, and settled.
 const ORBIT_FAR: f32 = 17.;
 const ORBIT_NEAR: f32 = 12.5;
-/// The living menu backdrop's orbit, as a share of the podium's.
-const LOUNGE_ZOOM: f32 = 0.8;
+/// Check the approach inside the settled orbit as well.
+const INNER_PROBE: f32 = ORBIT_NEAR * 0.8;
 
 /// Where the podium camera looks: over the middle of the riders' feet,
 /// as [`scene`]'s podium camera finds it.
@@ -693,13 +693,12 @@ fn podium_eye(focus: Vec3, angle: f32, radius: f32) -> Vec3 {
 }
 
 /// Eyes along the podium camera's path: both ends and the middle of its
-/// swing, from its far start and where it settles, and the menu
-/// backdrop's nearer orbit.
+/// swing, from its far start, where it settles and just inside.
 fn podium_eyes(azimuth: f32, focus: Vec3) -> Vec<Vec3> {
     let mut eyes = Vec::new();
     for swing in [-SWING_REACH, 0., SWING_REACH] {
         let angle = azimuth + SWING_CENTRE + swing;
-        for radius in [ORBIT_NEAR, ORBIT_FAR, ORBIT_NEAR * LOUNGE_ZOOM] {
+        for radius in [ORBIT_NEAR, ORBIT_FAR, INNER_PROBE] {
             eyes.push(podium_eye(focus, angle, radius));
         }
     }
@@ -904,7 +903,7 @@ pub struct Finale {
     reduced: bool,
     changed: bool,
     queued_skip: bool,
-    sites: [Option<Site>; ArenaId::CoopXl as usize + 1],
+    sites: [Option<Site>; ArenaId::COUNT],
     lounge: Option<Snapshot>,
 }
 
@@ -1199,42 +1198,33 @@ impl Finale {
             }
         }
     }
-    /// The living menu backdrop: a few riders idling on the Coop while the camera drifts.
+    /// Home has a fixed spot on the straight, so it can skip the podium site search.
     pub fn lounge(&mut self, livery: u64, clock: f32, reduced: bool) -> Option<Shot> {
         if self.lounge.is_none() {
             let mut demo = peck_session::Exhibition::new();
             demo.step().ok()?;
-            self.lounge = demo.frame();
+            self.lounge = Some(scene::stage_home(demo.frame()?));
         }
-        let map = self.lounge.as_ref()?.arena.map;
-        let site = self.site(map);
-        let base = self.lounge.as_ref()?;
-        let mut stands = vec![Stand {
-            id: 1,
-            livery,
-            score: 0,
-        }];
-        stands.extend(
-            base.others
-                .iter()
-                .filter(|r| r.livery != livery)
-                .take(2)
-                .enumerate()
-                .map(|(i, r)| Stand {
-                    id: 2 + i as u64,
-                    livery: r.livery,
-                    score: 0,
-                }),
-        );
-        Some(orbit(
-            staged(base, site, &stands),
-            site,
-            base.tick,
-            clock,
-            reduced,
-            1.,
-            LOUNGE_ZOOM,
-        ))
+        // Cache the grounded pose. A new garage choice only changes its livery.
+        let mut frame = self.lounge.clone()?;
+        frame.own.livery = livery;
+        frame.others.first_mut()?.livery = livery;
+        if !reduced {
+            frame.tick += (clock * 60.) as u32;
+        }
+        Some(Shot {
+            camera: Camera::Home,
+            clock: frame.tick as f32 / 60.,
+            frame,
+            shift: 1.,
+        })
+    }
+
+    /// Hold the same instant and viewpoint while comparing graphics settings.
+    pub fn quality_preview(&mut self, livery: u64) -> Option<Shot> {
+        let mut shot = self.lounge(livery, 0., true)?;
+        shot.camera = Camera::Quality;
+        Some(shot)
     }
 }
 
@@ -1272,6 +1262,24 @@ pub(crate) fn orbit(
 mod tests {
     use super::*;
     use peck_session::{Exhibition, kill_flags};
+
+    #[test]
+    fn quality_comparison_holds_the_pose_when_the_rider_changes() {
+        let mut finale = Finale::default();
+        let first = finale.quality_preview(1).unwrap();
+        let moving = finale.lounge(2, 15., false).unwrap();
+        let second = finale.quality_preview(3).unwrap();
+        assert!(moving.clock > first.clock);
+        assert_eq!(first.clock, second.clock);
+        assert_eq!(first.frame.own.pos, second.frame.own.pos);
+        assert_eq!(first.frame.own.livery, 1);
+        assert_eq!(second.frame.own.livery, 3);
+        assert_eq!(second.frame.others[0].livery, 3);
+        assert!(matches!(
+            (first.camera, second.camera),
+            (Camera::Quality, Camera::Quality)
+        ));
+    }
 
     fn row(id: u64, frags: i16, team: Option<Team>) -> ScoreEntry {
         ScoreEntry {

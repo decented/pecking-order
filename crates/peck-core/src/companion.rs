@@ -36,12 +36,8 @@ pub(super) fn eject(field: &mut Field, id: u64, r: &mut Rider, bird_id: &mut u32
         field.objects.push(bird);
     }
     r.hp = 1;
-    r.kit.foot_ticks = 1;
-    r.kit.mounting = 0;
     r.kit.charge = 0;
-    r.slide = 0;
-    r.crouched = false;
-    r.grounded = false;
+    leave_saddle(r);
     r.vel = if fling {
         let flat = r.vel.with_y(0.);
         let speed = flat.length();
@@ -50,6 +46,16 @@ pub(super) fn eject(field: &mut Field, id: u64, r: &mut Rider, bird_id: &mut u32
     } else {
         r.vel.with_y(0.) * 0.40 + side * 4. + Vec3::Y * 6.5
     };
+}
+
+/// The movement part of an unseat. Damage, inventory, the bird and scores
+/// remain authoritative even when the client can anticipate a throw.
+pub(super) fn leave_saddle(r: &mut Rider) {
+    r.kit.foot_ticks = 1;
+    r.kit.mounting = 0;
+    r.slide = 0;
+    r.crouched = false;
+    r.grounded = false;
     r.pos.y += 0.30;
 }
 
@@ -140,7 +146,9 @@ pub(super) fn advance(map: ArenaId, bird: &mut MovingObject, owner: Option<Rider
             let clear = |to: Vec3| map.trace(start, to - from, RADIUS, HEIGHT).is_none();
             let direct = clear(r.pos);
             let nearby = from.distance_squared(r.pos) < 14. * 14.;
-            let stepped = (r.pos.y - from.y).abs() > 0.35;
+            // A data arena is banks and dikes: a rider in plain sight may be
+            // across a dip, so from afar the bird keeps to its route.
+            let stepped = (r.pos.y - from.y).abs() > 0.35 || !nearby && map.spec().is_some();
             let destination = if bird.launch != Vec3::ZERO
                 && from.distance_squared(bird.launch) > 0.02
                 && clear(bird.launch)

@@ -20,7 +20,7 @@ pub struct State {
     pub look: Vec2,
     pub buttons: Vec<(Button, bool)>,
     pub changed_device: bool,
-    pub connected: bool,
+    pub sample: Option<StickSample>,
     /// Guest pads that disconnected during this poll, even if already back.
     pub disconnected_guests: Vec<GamepadId>,
     /// Every other connected pad, guest or not, so a free pad can ask to join.
@@ -30,6 +30,7 @@ pub struct State {
 /// A pad that is not the main player's.
 pub struct Other {
     pub id: GamepadId,
+    pub sample: StickSample,
     pub drive: Vec2,
     pub look: Vec2,
     pub buttons: Vec<(Button, bool)>,
@@ -72,6 +73,24 @@ pub(crate) fn bounded(value: f32, min: f32, max: f32, fallback: f32) -> f32 {
     }
 }
 
+/// Live values reported by the controller, before the game's deadzones.
+/// Never store this in a profile or use another seat's sample for tuning.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct StickSample {
+    pub left: Vec2,
+    pub right: Vec2,
+}
+
+impl State {
+    pub fn active_input(&self) -> bool {
+        // Moving the reticle very slowly still works. Drift smaller than one
+        // half movement unit shouldn't take over keyboard prompts.
+        self.drive != Vec2::ZERO
+            || self.look.abs().max_element() >= 0.5 / 127.
+            || self.buttons.iter().any(|(_, pressed)| *pressed)
+    }
+}
+
 impl Sticks {
     pub fn names(self) -> (&'static str, &'static str) {
         if self.swapped {
@@ -87,12 +106,20 @@ impl Sticks {
         } else {
             (left, right)
         };
+        let drive = stick(
+            drive,
+            bounded(self.steering_deadzone, 0., 0.5, 0.18),
+            bounded(self.move_response, 1., 2.5, 1.),
+        );
+        // An analog move is quantized to a pair of signed bytes in ride_input.
+        // A deflection that sends (0, 0) should behave like a centred stick.
+        let drive = if drive.abs().max_element() < 0.5 / 127. {
+            Vec2::ZERO
+        } else {
+            drive
+        };
         (
-            stick(
-                drive,
-                bounded(self.steering_deadzone, 0., 0.5, 0.18),
-                bounded(self.move_response, 1., 2.5, 1.),
-            ),
+            drive,
             stick(
                 look,
                 bounded(self.aim_deadzone, 0., 0.5, 0.16),
@@ -199,18 +226,18 @@ impl Pad {
         self.rumble.retain(|(g, _)| Some(*g) != active);
     }
 
-    fn sticks_of(&self, id: GamepadId, sticks: Sticks) -> (Vec2, Vec2) {
+    fn sample(&self, id: GamepadId) -> StickSample {
         let gamepad = self.gilrs.gamepad(id);
-        sticks.apply(
-            vec2(
+        StickSample {
+            left: vec2(
                 gamepad.value(Axis::LeftStickX),
                 gamepad.value(Axis::LeftStickY),
             ),
-            vec2(
+            right: vec2(
                 gamepad.value(Axis::RightStickX),
                 gamepad.value(Axis::RightStickY),
             ),
-        )
+        }
     }
 
     pub fn poll(&mut self, sticks: Sticks, guest_sticks: impl Fn(GamepadId) -> Sticks) -> State {
@@ -254,14 +281,19 @@ impl Pad {
                 );
             }
         }
-        if let Some(id) = self.active {
-            state.connected = self.gilrs.gamepad(id).is_connected();
-            (state.drive, state.look) = self.sticks_of(id, sticks);
+        if let Some(id) = self.active
+            && self.gilrs.gamepad(id).is_connected()
+        {
+            let sample = self.sample(id);
+            (state.drive, state.look) = sticks.apply(sample.left, sample.right);
+            state.sample = Some(sample);
         }
         for id in ids.into_iter().filter(|&id| Some(id) != self.active) {
-            let (drive, look) = self.sticks_of(id, guest_sticks(id));
+            let sample = self.sample(id);
+            let (drive, look) = guest_sticks(id).apply(sample.left, sample.right);
             state.others.push(Other {
                 id,
+                sample,
                 drive,
                 look,
                 buttons: other_buttons
@@ -560,6 +592,25 @@ mod tests {
         let input = crate::controls::ride_input(1 << action, Vec2::ZERO, false, Default::default());
         assert_eq!(input.equipment_slot(), 4);
         assert_eq!(restored.button(PRIMARY_FIRE), None);
+    }
+
+    #[test]
+    fn sub_unit_drift_cannot_switch_prompts_or_set_analog_run() {
+        let sticks = Sticks::default();
+        let (drive, look) = sticks.apply(Vec2::X * 0.181, Vec2::Y * 0.17);
+        assert_eq!(drive, Vec2::ZERO);
+        assert!(look.y > 0., "keep the fine aim movement");
+        let mut state = State {
+            drive,
+            look,
+            ..Default::default()
+        };
+        assert!(!state.active_input());
+        state.drive = sticks.apply(Vec2::X * 0.184, Vec2::ZERO).0;
+        assert!(state.active_input());
+        state.drive = Vec2::ZERO;
+        state.buttons.push((Button::South, true));
+        assert!(state.active_input());
     }
 
     #[test]

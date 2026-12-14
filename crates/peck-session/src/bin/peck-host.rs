@@ -9,7 +9,7 @@ use std::{
 
 const HELP: &str = "Pecking Order dedicated LAN host
 
-peck-host [--arena coop|red-gorge|thornwatch|coop-xl] [--seats 1–128]
+peck-host [--arena coop|red-gorge|thornwatch|coop-xl|clover|serpent|quarry|polder] [--seats 1–128]
           [--private] [--until-empty] [--measure]
 peck-host replay MATCH.peck
 

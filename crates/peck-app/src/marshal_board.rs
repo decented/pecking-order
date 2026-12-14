@@ -36,6 +36,11 @@ fn draw(
         }
         ArenaId::RedGorge => ([0, 3, 7, 8, 4, 2], [0.55, 0.21, 0.105], [0.86, 0.65, 0.34]),
         ArenaId::Thornwatch => ([2, 3, 4, 7, 6, 0], [0.21, 0.29, 0.17], [0.83, 0.69, 0.32]),
+        ArenaId::Clover => ([0, 2, 1, 3, 7, 8], [0.15, 0.34, 0.20], [0.93, 0.90, 0.80]),
+        ArenaId::Serpent => ([0, 5, 1, 6, 2, 3], [0.55, 0.22, 0.14], [0.96, 0.90, 0.78]),
+        ArenaId::Quarry => ([5, 6, 2, 3, 0, 1], [0.20, 0.24, 0.29], [0.93, 0.74, 0.12]),
+        ArenaId::Polder => ([5, 7, 6, 8, 0, 2], [0.16, 0.27, 0.42], [0.95, 0.56, 0.16]),
+        ArenaId::Cinder => ([0, 1, 5, 6, 7, 8], [0.16, 0.14, 0.15], [1.0, 0.52, 0.18]),
         // The Gallery's own boards name its sections instead.
         ArenaId::Gallery | ArenaId::GorgeRun | ArenaId::Narrows => return,
     };
@@ -281,7 +286,8 @@ impl Boards {
     pub fn draw(&self, pass: &mut wgpu::RenderPass<'_>) {
         if let Some((mesh, count)) = &self.mesh {
             pass.set_vertex_buffer(0, mesh.slice(..));
-            pass.draw(0..*count, 0..1);
+            // Instance 1: the boards are signage, never calmed with the backdrop.
+            pass.draw(0..*count, 1..2);
         }
     }
 }

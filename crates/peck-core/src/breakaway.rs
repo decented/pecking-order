@@ -85,6 +85,74 @@ const EMP_BREW_TICKS: u16 = 3 * HZ as u16;
 pub const EMP_WARNING_TICKS: u32 = 2 * HZ;
 /// The blast's reach.
 pub const EMP_BLAST_RADIUS: f32 = 18.;
+const EMP_HEIGHT: f32 = 8.;
+// EmpWarning is rotationally symmetric. Older senders set yaw to zero, so
+// clients can require positive confirmation without changing packet length.
+const EMP_FORECAST_VERSION: u8 = 67;
+const STATIONARY_EMP: i16 = 1;
+
+fn emp_velocity(direction: Vec3, distance: f32) -> Vec3 {
+    let strength = (1. - distance / EMP_BLAST_RADIUS).clamp(0.15, 1.);
+    direction * (12. + 22. * strength) + Vec3::Y * (7. + 7. * strength)
+}
+
+/// A confirmed stationary siren affects movement only, on the same world
+/// tick as the authoritative throw. A missing or legacy warning is inert.
+#[derive(Clone, Copy)]
+pub(super) struct StationaryEmp {
+    pub impact: u32,
+    centre: Vec3,
+    mounted: bool,
+    clearance: f32,
+}
+
+impl StationaryEmp {
+    pub(super) fn read(s: &Snapshot) -> Option<Self> {
+        let left = u32::from(s.breakaway?.emp);
+        if s.version < EMP_FORECAST_VERSION || !(1..=EMP_WARNING_TICKS).contains(&left) {
+            return None;
+        }
+        let warning = s.arena.objects.iter().find(|o| {
+            o.kind == ObjectKind::EmpWarning
+                && o.yaw == STATIONARY_EMP
+                && u32::from(o.life_left) == left
+        })?;
+        Some(Self {
+            impact: s.tick.checked_add(left)?,
+            centre: unpack(warning.xyz),
+            mounted: s.own.kit.foot_ticks == 0,
+            // Leave room for an unseen outward shove of up to half a
+            // gallop since the last confirmed state. A newer snapshot
+            // narrows the margin as the throw approaches.
+            clearance: (0.5 * GALLOP_SPEED * DT * left as f32).max(0.25),
+        })
+    }
+
+    pub(super) fn forecast(self, r: &mut Rider) -> bool {
+        if r.hp <= 0 || r.dead != 0 || (r.kit.foot_ticks == 0) != self.mounted {
+            return false;
+        }
+        let offset = r.pos - self.centre;
+        let flat = offset.with_y(0.);
+        let d = flat.length();
+        // The direction is unstable at the origin. Vertical clearance is
+        // measured before ejection lifts the rider, independently of speed.
+        if !(0.25..EMP_BLAST_RADIUS - self.clearance).contains(&d)
+            || offset.y.abs() >= EMP_HEIGHT - 0.125
+        {
+            return false;
+        }
+        if self.mounted {
+            companion::leave_saddle(r);
+        }
+        // A jockey already on foot can be pushed too. Preserve their
+        // position, time on foot and remount progress exactly as the host does.
+        r.grounded = false;
+        r.vel = emp_velocity(flat.normalize(), d);
+        true
+    }
+}
+
 /// No natural EMP within this long of the last.
 const EMP_CALM_TICKS: u32 = 20 * HZ;
 /// A rider caught by an EMP is spared the next for this long.
@@ -111,7 +179,7 @@ const MAX_CRATES: usize = 4;
 const LASSO_RANGE: f32 = 30.;
 const LASSO_CONE: f32 = 0.985;
 /// A lasso thrown at this speed plucks the rider off; slower, it tugs.
-const LASSO_PLUCK_SPEED: f32 = 16.;
+pub const LASSO_PLUCK_SPEED: f32 = 16.;
 /// The grappling hook reaches this far and holds this long.
 const HOOK_RANGE: f32 = 36.;
 const HOOK_TICKS: u32 = 150;
@@ -123,6 +191,61 @@ const EGG_FUSE: u32 = 5 * HZ;
 const EGG_LIFE: u32 = 24 * HZ;
 /// A rider who just passed the egg can't take it straight back.
 const EGG_BACK_OFF: u32 = 90;
+
+// Both the simulation and the HUD use the same geometry. A snapshot can
+// only estimate a hit, since the rival may move before the next input arrives.
+fn lasso_score(map: ArenaId, eye: Vec3, aim: Vec3, target_eye: Vec3) -> Option<f32> {
+    let to = target_eye - Vec3::Y * 0.4 - eye;
+    let distance = to.length();
+    let cos = aim.dot(to / distance.max(0.01));
+    (distance < LASSO_RANGE && cos > LASSO_CONE && !map.occluded(eye, target_eye)).then_some(cos)
+}
+
+fn hook_anchor(map: ArenaId, r: &Rider, aim: Vec3) -> Option<(Vec3, f32)> {
+    let eye = r.eye();
+    let (t, _) = map.trace(eye, aim * HOOK_RANGE, 0., 0.)?;
+    let anchor = eye + aim * (HOOK_RANGE * t);
+    let length = (anchor - r.pos).with_y(0.).length();
+    if length < 4. {
+        return None;
+    }
+    Some((anchor, length))
+}
+
+impl Snapshot {
+    /// Is there a visible opportunity for the held gadget along this unit aim?
+    /// For a rod, this only reports a nearby rival. It can be used anywhere.
+    /// Availability, active effects and bindings are handled by the caller.
+    pub fn gadget_in_range(&self, aim: Vec3) -> bool {
+        let Some(b) = self.breakaway else {
+            return false;
+        };
+        let gadget = b.gadget();
+        match gadget {
+            Gadget::None => return false,
+            Gadget::Hook => return hook_anchor(self.arena.map, &self.own, aim).is_some(),
+            _ => {}
+        }
+        self.others.iter().any(|r| {
+            if r.id == self.id || r.hp == 0 || r.motion.shielded() || self.allies.contains(&r.id) {
+                return false;
+            }
+            let at = r.position();
+            match gadget {
+                Gadget::Lasso => {
+                    let eye = at + Vec3::Y * r.motion.eye_height(r.mounted);
+                    r.mounted && lasso_score(self.arena.map, self.own.eye(), aim, eye).is_some()
+                }
+                Gadget::Rod => {
+                    let d = at - self.own.pos;
+                    d.y.abs() < EMP_HEIGHT && d.with_y(0.).length() < EMP_BLAST_RADIUS
+                }
+                Gadget::HotEgg => r.mounted && at.distance(self.own.pos) < EGG_THROW,
+                _ => false,
+            }
+        })
+    }
+}
 
 /// What an airdropped crate holds.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -157,10 +280,10 @@ impl Gadget {
     pub fn hint(self) -> &'static str {
         match self {
             Self::None => "",
-            Self::Lasso => "aim at a rider and pass at a gallop to pluck them off",
-            Self::Rod => "call the EMP on yourself, then ride into the crowd",
-            Self::Hook => "hold to swing round a corner at full speed",
-            Self::HotEgg => "plant it on a rider beside you",
+            Self::Lasso => "Aim at a rider · gallop to pluck",
+            Self::Rod => "Ride into the pack · blast in 2 s",
+            Self::Hook => "Aim at a wall · hold to swing",
+            Self::HotEgg => "Get within 9 m · nearest rider",
         }
     }
     /// How near a rival must be for this gadget to be worth using, metres,
@@ -243,7 +366,7 @@ pub(crate) struct Gear {
     beam_until: u32,
     /// The last EMP that caught this rider.
     last_emp: u32,
-    hook: Option<Hook>,
+    pub(super) hook: Option<Hook>,
 }
 impl Gear {
     /// This tick's laser tier, holding the beam for a moment after a gallop.
@@ -618,13 +741,7 @@ impl Game {
         let target = self
             .live_rivals(id)
             .filter_map(|(other, o)| {
-                let to = o.eye() - Vec3::Y * 0.4 - eye;
-                let distance = to.length();
-                let cos = aim.dot(to / distance.max(0.01));
-                (distance < LASSO_RANGE
-                    && cos > LASSO_CONE
-                    && !self.rules.map.occluded(eye, o.eye()))
-                .then_some((other, o, cos))
+                lasso_score(self.rules.map, eye, aim, o.eye()).map(|cos| (other, o, cos))
             })
             .max_by(|a, b| a.2.total_cmp(&b.2));
         let Some((other, o, _)) = target else {
@@ -650,13 +767,7 @@ impl Game {
     }
 
     fn fire_hook(&mut self, id: u64, r: &Rider, aim: Vec3) -> Option<Hook> {
-        let eye = r.eye();
-        let (t, _) = self.rules.map.trace(eye, aim * HOOK_RANGE, 0., 0.)?;
-        let anchor = eye + aim * (HOOK_RANGE * t);
-        let length = (anchor - r.pos).with_y(0.).length();
-        if length < 4. {
-            return None;
-        }
+        let (anchor, length) = hook_anchor(self.rules.map, r, aim)?;
         let tick = self.tick_no;
         let mut line = weapons::object(ObjectKind::Hook, id, anchor, Vec3::ZERO, tick + 2);
         line.vel = Vec3::from(towards(anchor, r.pos).map(f32::from));
@@ -893,6 +1004,36 @@ impl Game {
         }
     }
 
+    fn emp_eligible(&self, id: u64, seat: &Seat, emp: &Emp) -> bool {
+        Some(id) != emp.rod
+            && seat.r.hp > 0
+            && seat.r.dead == 0
+            && !self.shielded(&seat.r)
+            && !emp.rod.is_some_and(|rod| self.allies(rod, id))
+            && seat.gear.is_none_or(|gear| {
+                gear.last_emp == 0 || self.tick_no.saturating_sub(gear.last_emp) >= EMP_SPARED_TICKS
+            })
+    }
+
+    pub(super) fn confirm_stationary_emp(&self, id: u64, seat: &Seat, arena: &mut ArenaView) {
+        let Some(emp) = self.breakaway.as_ref().and_then(|state| state.emp.as_ref()) else {
+            return;
+        };
+        if self.schema < EMP_FORECAST_VERSION
+            || emp.rod.is_some()
+            || !self.emp_eligible(id, seat, emp)
+        {
+            return;
+        }
+        if let Some(warning) = arena
+            .objects
+            .iter_mut()
+            .find(|o| o.kind == ObjectKind::EmpWarning && o.id == emp.object)
+        {
+            warning.yaw = STATIONARY_EMP;
+        }
+    }
+
     fn blast(&mut self, emp: &Emp) {
         let tick = self.tick_no;
         let centre = emp.centre;
@@ -906,33 +1047,25 @@ impl Game {
             Vec3::ZERO,
             tick + 40,
         ));
-        let caught: Vec<(u64, f32, Vec3)> = self
+        let caught: Vec<(u64, Vec3)> = self
             .seats
             .iter()
-            .filter(|(id, s)| {
-                Some(**id) != emp.rod
-                    && s.r.hp > 0
-                    && s.r.dead == 0
-                    && !self.shielded(&s.r)
-                    && !emp.rod.is_some_and(|rod| self.allies(rod, **id))
-                    && s.gear
-                        .is_none_or(|g| g.last_emp == 0 || tick >= g.last_emp + EMP_SPARED_TICKS)
-            })
+            .filter(|(id, s)| self.emp_eligible(**id, s, emp))
             .filter_map(|(&id, s)| {
                 let offset = (s.r.pos - centre).with_y(0.);
                 let d = offset.length();
-                (d < EMP_BLAST_RADIUS && (s.r.pos.y - centre.y).abs() < 8.).then(|| {
+                (d < EMP_BLAST_RADIUS && (s.r.pos.y - centre.y).abs() < EMP_HEIGHT).then(|| {
                     let out = offset.try_normalize().unwrap_or_else(|| {
                         let a = (mix(self.seed, id, u64::from(tick)) % 6283) as f32 / 1000.;
                         Vec3::new(libm::sinf(a), 0., libm::cosf(a))
                     });
-                    (id, (1. - d / EMP_BLAST_RADIUS).clamp(0.15, 1.), out)
+                    (id, emp_velocity(out, d))
                 })
             })
             .collect();
         let state = self.breakaway.get_or_insert_default();
         state.blasts += 1;
-        for &(id, strength, out) in &caught {
+        for &(id, velocity) in &caught {
             let mounted = self.seats[&id].r.kit.foot_ticks == 0;
             if mounted {
                 match emp.rod {
@@ -956,7 +1089,7 @@ impl Game {
             let r = &mut seat.r;
             // Flung outward holding the reins: rider and bird fly together,
             // further the nearer the middle.
-            r.vel = out * (12. + 22. * strength) + Vec3::Y * (7. + 7. * strength);
+            r.vel = velocity;
             r.grounded = false;
             r.kit.slots = Default::default();
             r.kit.selected = 0;
@@ -990,7 +1123,7 @@ impl Game {
         for bird in self.field.objects.iter_mut().filter(|o| {
             o.kind == ObjectKind::Bird
                 && o.pos.with_y(0.).distance(centre.with_y(0.)) < EMP_BLAST_RADIUS
-                && !caught.iter().any(|(id, _, _)| *id == o.owner)
+                && !caught.iter().any(|(id, _)| *id == o.owner)
         }) {
             let out = (bird.pos - centre).with_y(0.).normalize_or_zero();
             bird.vel = out * 20. + Vec3::Y * 8.;
@@ -998,16 +1131,29 @@ impl Game {
         self.standings_changed = true;
     }
 
-    /// Ground the crates can land on: pads, grid and the XL racing lines.
+    /// Ground the crates can land on: pads, grid and the Coop racing lines.
     fn drop_sites(&self) -> Vec<Vec3> {
         let map = self.rules.map;
         let mut sites: Vec<Vec3> = map.pads().iter().map(|(_, p)| *p).collect();
         sites.extend((0..16).map(|life| Rider::grid_start(map, 0, life).pos));
-        if map == ArenaId::CoopXl {
+        if let Some(spec) = map.spec() {
+            sites.extend(spec.crates);
+        }
+        // Human-only rooms can default to Club. Check the recorded field
+        // directly since bot_level also classifies MIXED_HEAVY as Club.
+        let club_bank = self.schema >= COOP_BANK_VERSION
+            && self.rules.bots > 0
+            && map == ArenaId::Coop
+            && self.crate_weapons()
+            && self.rules.mode == Mode::FreeForAll
+            && self.rules.twists == Twists::STANDARD
+            && matches!(self.rules.difficulty, 1 | 2);
+        if map == ArenaId::CoopXl || club_bank {
+            let scale = if club_bank { 0.8 } else { 1. };
             // Along the banking, between the crash screens on each straight.
             for x in [-70., 70.] {
                 for z in [-32., 32.] {
-                    let top = Vec3::new(x, 6., z);
+                    let top = Vec3::new(x * scale, 6., z * scale);
                     let down = Vec3::NEG_Y * 7.;
                     if let Some((t, _)) = map.trace(top, down, 0., 0.) {
                         sites.push(top + down * t);
@@ -1095,14 +1241,22 @@ impl Game {
                     && (g.gadget == Gadget::None || self.schema >= CRATE_WEAPONS_VERSION)
                 {
                     let incoming = c.cargo.gadget();
-                    if g.gadget == incoming && g.uses >= incoming.uses() {
+                    // From v68 a second of the same stacks, up to three loads.
+                    let stacks = self.schema >= crate::matchplay::WEAPONS_VERSION;
+                    let full = incoming.uses() * if stacks { 3 } else { 1 };
+                    if g.gadget == incoming && g.uses >= full {
                         return false;
                     }
                     if g.gadget != incoming {
                         detached = g.hook.take().map(|h| h.object);
+                        g.uses = 0;
                     }
                     g.gadget = incoming;
-                    g.uses = g.gadget.uses();
+                    g.uses = if stacks {
+                        (g.uses + incoming.uses()).min(full)
+                    } else {
+                        incoming.uses()
+                    };
                     return true;
                 }
                 false
@@ -1394,6 +1548,49 @@ impl Game {
 #[cfg(test)]
 mod xl_tests {
     use super::*;
+
+    #[test]
+    fn coop_bank_routes_require_a_standard_club_or_pro_bot_field() {
+        let rules = Rules {
+            bots: 1,
+            twists: Twists::STANDARD,
+            ..Rules::default()
+        };
+        let sites = |r, version| Game::new_for_schema(r, 19, version).drop_sites();
+        let baseline = sites(rules, REACTION_VERSION);
+        assert_eq!(baseline.len(), 25);
+        assert_eq!(
+            sites(Rules { bots: 0, ..rules }, COOP_BANK_VERSION),
+            baseline
+        );
+        let mut other = rules;
+        for difficulty in [0, MIXED_FIELD, MIXED_HEAVY] {
+            other.difficulty = difficulty;
+            assert_eq!(sites(other, COOP_BANK_VERSION), baseline);
+        }
+        other = rules;
+        other.mode = Mode::Teams;
+        assert_eq!(sites(other, COOP_BANK_VERSION), baseline);
+        other = rules;
+        other.twists = Twists::STANDARD.with(Twists::JOUST, false);
+        assert_eq!(sites(other, COOP_BANK_VERSION), baseline);
+        other = rules;
+        for difficulty in [1, 2] {
+            other.difficulty = difficulty;
+            let bank = sites(other, COOP_BANK_VERSION);
+            assert_eq!(bank.len(), 29);
+            for p in &bank[25..] {
+                let start = *p + Vec3::Y * 0.15;
+                assert!(rules.map.trace(start, Vec3::NEG_Y * 0.3, 0., 0.).is_some());
+                assert!(
+                    rules
+                        .map
+                        .trace(start, Vec3::Y * CRATE_DROP_HEIGHT, RADIUS, HEIGHT)
+                        .is_none()
+                );
+            }
+        }
+    }
 
     #[test]
     fn coop_xl_has_four_clear_bank_drops() {

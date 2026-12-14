@@ -1,21 +1,27 @@
 # Pecking Order
 
-This README covers **Pecking Order 0.9.62 (rules 66)**. Choose an arena in **Arena skirmish** or **Host a match**. Click an arena or use Up and Down to preview it. Press Enter from the arena list or use the launch button. The three original arenas measure 136 × 218 m.
+This README covers **Pecking Order 0.9.63 (rules 68)**. Choose an arena in **Arena skirmish** or **Host a match**. Click an arena or use Up and Down to preview it. Press Enter from the arena list or use the launch button. The three original arenas measure 136 × 218 m.
 
 - **The Coop** is a converted bird-racing stadium with a banked oval, two pit sheds and linked high viaducts.
 - **The Coop XL** widens and lengthens the stadium to 170 × 273 m. Follow the chevrons up ramps to the pit roofs, or stay on the banking to pass four extra airdrop sites. Track-return springs launch you from the service lane back onto the oval. Select XL for a skirmish or hosted match, including split-screen, or start an automatic-difficulty Ride there with `pecking-order --ride-xl`. Dedicated hosts can use `--arena coop-xl`. The Cups still ride their original layouts.
 - **Red Gorge** runs through a dry wash beneath sandstone arches, with spires and fins on its skyline.
 - **Thornwatch** has acacia groves, drive-through hangars and elevated routes to a relay tower.
+- **Clover Downs** has four banked loops round an open crossing in a meadow.
+- **Mirage Serpent** winds a wide ribbon of banked bends across a salt flat at sunset.
+- **Quarry Run** is a terraced granite pit with rolling boulders, swinging logs and a gate that shuts a shortcut.
+- **Polder Mill** runs a dike circuit round tulip fields, with causeways to a windmill whose sails sweep their mouths.
+
+On those last four, ride along a banking to build speed beyond a gallop and carry it onto the flat.
 
 ## Download and play
 
-Check **[Releases](https://github.com/decented/pecking-order/releases/latest)** for the published downloads. The 0.9.62 packages use these filenames.
+Check **[Releases](https://github.com/decented/pecking-order/releases/latest)** for the published downloads. The 0.9.63 packages use these filenames.
 
 | System | Download | How to install |
 |---|---|---|
-| Linux (Debian, Ubuntu or Mint, 64-bit) | `pecking-order_0.9.62_amd64.deb` | Open it in your software installer, or run `sudo apt install ./pecking-order_0.9.62_amd64.deb`. Then open **Pecking Order** from Games in the menu. |
-| Windows 10 and 11 (64-bit) | `Pecking-Order-0.9.62-Windows-x64-Setup.exe` | Run setup under your own account. It adds **Pecking Order** to the Start menu and can add a desktop shortcut. |
-| Windows, no install | `Pecking-Order-0.9.62-Windows-x64.zip` | Unzip it and run the `.exe`. |
+| Linux (Debian, Ubuntu or Mint, 64-bit) | `pecking-order_0.9.63_amd64.deb` | Open it in your software installer, or run `sudo apt install ./pecking-order_0.9.63_amd64.deb`. Then open **Pecking Order** from Games in the menu. |
+| Windows 10 and 11 (64-bit) | `Pecking-Order-0.9.63-Windows-x64-Setup.exe` | Run setup under your own account. It adds **Pecking Order** to the Start menu and can add a desktop shortcut. |
+| Windows, no install | `Pecking-Order-0.9.63-Windows-x64.zip` | Unzip it and run the `.exe`. |
 
 **Windows upgrades.** Never run the 0.9.61 or earlier uninstaller, including through Settings → Apps. It can delete unrelated files in the install folder. Upgrade an official 0.9.61 installation in place under the same account. For 0.9.60 or earlier, use the portable ZIP in a separate folder. Read the [Windows upgrade guidance](docs/windows-upgrade.md) before changing an older install.
 
@@ -29,11 +35,11 @@ echo "deb [arch=amd64 signed-by=/usr/share/keyrings/pecking-order.gpg] https://d
 sudo apt update && sudo apt install pecking-order
 ```
 
-The Windows packages are unsigned. Check the SHA-256 digest against `SHA256SUMS-0.9.62.txt` from the same release. Windows saves settings and recordings under `%LOCALAPPDATA%\pecking-order`.
+The Windows packages are unsigned. Check the SHA-256 digest against `SHA256SUMS-0.9.63.txt` from the same release. Windows saves settings and recordings under `%LOCALAPPDATA%\pecking-order`.
 
 **Update check.** To see when a newer release is available, turn on **Check for new versions** in **Settings → Game options → Gameplay**. It is off by default. With the check on, the game sends one HTTPS request per session to `api.github.com` for this repository's latest release with a generic `pecking-order/<version>` User-Agent. A newer build shows as a quiet chip on Home that opens the release page (or, on an apt install, says to run your software updates). Public rooms show their build.
 
-`pecking-order --version` prints the build and its rules version (in this build, `pecking-order 0.9.62 (rules 66)`), and `pecking-order --help` lists every launch option, the `PECK_DATA_DIR` and `PECK_RELAYS` environment variables and where the data folder is.
+`pecking-order --version` prints the build and its rules version (in this build, `pecking-order 0.9.63 (rules 68)`), and `pecking-order --help` lists every launch option, the `PECK_DATA_DIR` and `PECK_RELAYS` environment variables and where the data folder is.
 
 On Apple Silicon Macs, build from source using the steps below. Earlier builds were smoke-tested on macOS 14.6.1.
 
@@ -127,9 +133,9 @@ Open **Settings → Game options → Controller** to tune player 1’s pad. In s
 
 Use **Settings → Controls** to change bindings. Select a binding to remap it, use **Clear binding** or Delete to clear it, and use **Cancel** or Esc to leave a remap. Use the D-pad, confirm and back buttons in menus. The HUD follows the controls you last used. Menus, Field guide instructions, garage slots, LAN lobby status and results are exposed to desktop screen readers.
 
-Open **Graphics and audio** for the recommended graphics preset, frame cap, arena brightness, render scale, shadows, texture and scenery detail, Ink outlines and edge smoothing. The Audio tab has a master volume and separate sliders for music, effects, ambience and race calls. Use **Reconnect audio output** after changing your sound device.
+Open **Settings → Game options** and its **Graphics** tab for the recommended graphics preset, frame cap, arena brightness, render scale, shadows, texture and scenery detail, Ink outlines and edge smoothing. The Audio tab has a master volume and separate sliders for music, effects, ambience and race calls. Use **Reconnect audio output** after changing your sound device.
 
-In **Graphics and audio**, choose **Ultra** for extra surface detail, softer sunlight, reflected light, longer full-detail rider range, atmospheric depth and crowd variation. Individual controls under Fine detail let you keep only the features you like. Use **Undo preset** to restore the previous quality or **Use recommended** for the adapter default. Reduced flashes overrides glow. Ultra remains opt-in.
+On the **Graphics** tab, choose **Ultra** for extra surface detail, softer sunlight, reflected light, longer full-detail rider range, atmospheric depth and crowd variation. Individual controls under Fine detail let you keep only the features you like. Use **Undo preset** to restore the previous quality or **Use recommended** for the adapter default. Reduced flashes overrides glow. Ultra remains opt-in.
 
 ### Cups, skirmishes and courses
 
@@ -275,6 +281,10 @@ For the intervening development builds, see the [rules 62 Arena FPS playtest](do
 
 **Recording and multiplayer history.** The packaged 0.8.0 host reads version 7 recordings. Release 0.9.35 uses version 27 for recordings and LAN sessions. Its viewer also plays recordings from versions 8 through 26. Release 0.9.36 uses version 34 and can replay versions 8 through 34. Release 0.9.37 uses version 35 and can replay versions 8 through 35. Release 0.9.38 uses version 40 and can replay versions 8 through 40. Release 0.9.39 uses version 43 and can replay versions 8 through 40 and 43. Release 0.9.40 also uses version 43, so its recordings and LAN sessions match 0.9.39. Release 0.9.41 uses version 51 and can replay versions 8 through 40 and 43 through 51. Matches between machines needed 0.9.41 on both. Release 0.9.42 keeps version 51, and played with 0.9.41. Adding split-screen players needed 0.9.42 on that machine. Release 0.9.43 uses version 52, for the Breakaway switch, and can replay versions 8 through 40 and 43 through 52. Matches between machines needed 0.9.43 on all of them. Release 0.9.44 uses version 53, in which a Breakaway bird coasts only from a trot and eases off, and can replay versions 8 through 40 and 43 through 53. Matches between machines needed 0.9.44 on all of them. Release 0.9.45 keeps version 53, and played with 0.9.44. Its Breakaway view followed the bird. Release 0.9.46 also keeps version 53. Release 0.9.47 uses version 54, in which a Breakaway rider below a trot cannot fire, and can replay versions 8 through 40 and 43 through 54. Matches between machines needed 0.9.47 on all of them. Release 0.9.48 uses version 55, in which Breakaway eggs charge with speed, and can replay versions 8 through 40 and 43 through 55. Matches between machines needed 0.9.48 on all of them. Release 0.9.49 uses version 56, which changes only the practice courses, and can replay versions 8 through 40 and 43 through 56, except course runs recorded by 0.9.48. Matches between machines needed 0.9.49 on all of them. Release 0.9.50 keeps version 56, so it plays with 0.9.49. Release 0.9.51 also kept version 56. Internet rooms by code needed 0.9.51 on both machines. Release 0.9.52 keeps version 56 and adds optional My Signet sign-in, so it plays with 0.9.51. Release 0.9.53 also keeps version 56 and adds the Relays page. Release 0.9.54 also keeps version 56, with new ostriches, gorge characters and rockfalls. Release 0.9.55 uses version 60: speed kills is the standard rules (Breakaway with kills, the slipstream and the joust), walls glance riders off, the Coop lip and springs keep riders in the arena, and it can replay versions 8 through 40 and 43 through 60. Matches between machines needed 0.9.55 on all of them. Release 0.9.56 keeps version 60, so it plays with 0.9.55, and adds the Played with list. Release 0.9.57 also keeps version 60 and played with 0.9.55 and 0.9.56. It added friends both ways, every signed-in rider for guests, Keep passes in LAN rooms and passes back. The 0.9.56 build could still play in those rooms and skipped the new friend and return pass messages. Release 0.9.58 also keeps version 60 and adds a QR code for Sign in with My Signet and signing in with a pasted bunker:// link. Release 0.9.59 also keeps version 60 and played with 0.9.55 to 0.9.58. It added couch play without a room, held seats that a dropped rider dials back into, level rewards and Huge text. Release 0.9.60 also kept version 60. A clean exit on Windows cleared the crash notice. Release 0.9.61 also keeps version 60 and asks three tested relays by default (relay.primal.net, relay.nostrcheck.me, relay.ditto.pub). It could meet 0.9.55 to 0.9.60 players on relay.primal.net. Version 44 and later recordings carry the experimental switches they were played with. Development builds between 0.9.38 and 0.9.39 wrote versions 41 and 42 under the version 40 header, so those recordings may stop verifying near their finish. Replay version 6 recordings with the 0.6 or 0.7 package. Earlier recordings replay with the host from their original package.
 
+### Local roadmap preview
+
+The [rules 67 playtest notes](docs/preview-r67.md) cover the local packages, new benchmark options, match balance and network evidence. The [illustrated art review](docs/visual-r67.md) compares the same scene at Ultra low and Ultra. Release 0.9.63 ships these changes and more under rules 68.
+
 ## Build and verify
 
 See the [release roadmap](ROADMAP.md) and the [0.9.61 game and code review](docs/review-0.9.61.md) for release criteria and earlier measured results.
@@ -284,6 +294,7 @@ The three Rust crates separate deterministic game rules, the Fray authority and 
 | Command | Result |
 | --- | --- |
 | `cargo test --locked --workspace` | Movement, lag compensation, combat, replay, capacity and fixed-tick tests |
+| `tools/lint-baseline.py` | Fails on formatting differences or Clippy warnings beyond the recorded baseline. `--update` records a new one |
 | `PROBE=speed cargo run --locked --release -p peck-session --example design` | Standard weapon balance, mounted speed, knock-offs and match pace |
 | `PROBE=ramp cargo run --locked --release -p peck-session --example design` | All seven Ride difficulty steps. Use `PROBE=ramp-wide` for twelve more seeds across all four arenas. See the [rules 66 results](docs/controls-r66.md). |
 | `cargo run --locked --release -p peck-session --example tournament` | Complete 4- and 8-rider tournaments with kills, shots and pickups by weapon |

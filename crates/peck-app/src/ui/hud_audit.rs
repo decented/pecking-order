@@ -364,8 +364,7 @@ fn world_labels_never_paint_over_a_hud_card() {
 #[test]
 fn the_field_guide_names_every_breakaway_pickup() {
     let find = |term: &str| {
-        HUD_GLOSSARY
-            .iter()
+        guide::terms()
             .find(|(t, _)| *t == term)
             .map(|(_, d)| *d)
             .unwrap_or_else(|| panic!("no Field guide entry {term}"))
@@ -470,10 +469,25 @@ fn a_held_gadgets_prompt_leaves_the_sight() {
             return;
         }
         held += 1;
-        shown += usize::from(drawn.texts.iter().any(|t| t == gadget.hint()));
+        // The short instruction changes when a target comes into reach.
+        // Count the centre title, including those opportunities.
+        shown += usize::from(drawn.texts.iter().any(|t| {
+            t.split_once("  ·  ").is_some_and(|(_, title)| {
+                [
+                    "HOOK 36 m",
+                    "SWINGING",
+                    "LASSO 30 m",
+                    "LIGHTNING ROD",
+                    "HOT EGG",
+                ]
+                .iter()
+                .any(|label| title.starts_with(label))
+            })
+        }));
     });
     eprintln!("gadget held {held} of {frames} frames, prompt shown {shown}");
     assert!(held > 0, "the first seat picked up a gadget");
+    assert!(shown > 0, "the first seat saw a gadget instruction");
     assert!(
         shown * 5 <= frames,
         "prompt on {shown} of {frames} frames (held {held})"
@@ -519,8 +533,7 @@ fn a_newcomers_first_match_stays_inside_the_hud_budget() {
 /// budget, in words the Field guide explains, and gone again once let go.
 #[test]
 fn the_cruise_tag_stays_inside_the_hud_budget() {
-    let glossary = HUD_GLOSSARY
-        .iter()
+    let glossary = guide::terms()
         .map(|(term, detail)| format!("{term} {detail}"))
         .collect::<String>();
     assert!(glossary.contains("CRUISE"));
@@ -594,6 +607,94 @@ pub(super) fn crate_frame(bearing: f32) -> (Snapshot, Settings) {
         ..Settings::default()
     };
     (frame, settings)
+}
+
+pub(super) fn gadget_frame(gadget: peck_session::Gadget) -> Snapshot {
+    let (mut s, _) = crate_frame(135.);
+    let b = s.breakaway.as_mut().unwrap();
+    b.gadget = gadget.code();
+    b.uses = gadget.uses();
+    s.own.pos = glam::Vec3::ZERO;
+    s.own.vel = glam::Vec3::ZERO;
+    s.own.crouched = false;
+    s.own.yaw = 0;
+    s.own.pitch = 0;
+    s.own.kit.foot_ticks = 0;
+    s.own.hp = 100;
+    s.own.dead = 0;
+    s.allies.clear();
+    s.arena.objects.retain(|o| o.id == 9_001);
+    let mut rider = s.own;
+    rider.pos = glam::Vec3::Z * 12.;
+    s.others = vec![peck_session::Remote::from_rider(2, rider, s.tick)];
+    s
+}
+
+/// Stable opportunities for sight, timing and binding checks. Run from
+/// the same build as the gameplay playback, with the normal HUD renderer.
+#[test]
+#[ignore = "requires a GPU and PECK_CAPTURE_DIR"]
+fn capture_gadget_opportunities() -> Result<(), Box<dyn std::error::Error>> {
+    use peck_session::Gadget;
+    let dir = std::path::PathBuf::from(std::env::var("PECK_CAPTURE_DIR")?);
+    std::fs::create_dir_all(&dir)?;
+    for (name, gadget) in [
+        ("slow", Gadget::Lasso),
+        ("tug", Gadget::Lasso),
+        ("pluck", Gadget::Lasso),
+        ("anchor", Gadget::Hook),
+        ("swing", Gadget::Hook),
+        ("egg", Gadget::HotEgg),
+        ("rod", Gadget::Rod),
+    ] {
+        let mut s = gadget_frame(gadget);
+        s.arena.objects.clear();
+        s.own.vel = glam::Vec3::Z * if name == "tug" { 12. } else { 22. };
+        match gadget {
+            Gadget::Lasso if name == "pluck" => s.own.vel = glam::Vec3::X * 22.,
+            Gadget::HotEgg => s.others[0].xyz = peck_session::pack(glam::Vec3::X * 6.),
+            Gadget::Hook => {
+                s.own.pos.y = 10.;
+                s.own.pitch = -16384;
+                if name == "swing" {
+                    let b = s.breakaway.as_mut().unwrap();
+                    b.hook = Some((peck_session::pack(glam::Vec3::Z * 10.), 1000));
+                    b.uses = 0;
+                }
+            }
+            _ => (),
+        }
+        s.own.kit.slots = [Weapon::Egg, Weapon::Seed, Weapon::Zap]
+            .map(|weapon| peck_session::Slot { weapon, ammo: 12 });
+        s.own.kit.selected = 3;
+        if name == "slow" {
+            s.own.vel = glam::Vec3::Z * 4.;
+            s.own.prev = peck_session::FIRE;
+            s.breakaway.as_mut().unwrap().beam = false;
+        }
+        for (device, w, h) in [("mouse", 1280, 720), ("pad", 660, 440), ("guest", 330, 220)] {
+            let mut settings = Settings {
+                matches: 20,
+                controller_active: device != "mouse",
+                ..Settings::default()
+            };
+            settings.accessibility.reduce_motion = device != "mouse";
+            settings.accessibility.large_hud = device != "mouse";
+            let path = format!("gadget-{name}-{device}.png");
+            let scores = guest_frame(12.).1;
+            let mut shot = hud_shot(&dir, &path, Page::Play, Some(&s), &settings);
+            shot.1 = w;
+            shot.2 = h;
+            shot.3.scores = &scores;
+            TEST_GUEST_VIEW.with(|c| c.set(device == "guest"));
+            TEST_CAMERA.with(|c| c.set(Some(camera(&s, w as f32 / h as f32))));
+            let result = capture_menus(&mut [shot]);
+            TEST_CAMERA.with(|c| c.set(None));
+            TEST_GUEST_VIEW.with(|c| c.set(false));
+            result?;
+        }
+    }
+    Ok(())
 }
 
 #[test]
@@ -851,7 +952,8 @@ fn the_empty_wheel_points_to_the_pickups_in_the_match_rules() {
 /// (a triangle in the gadget's colour) never lies over its name.
 #[test]
 fn an_off_screen_crates_arrow_leaves_its_name_readable() {
-    let colour = super::breakaway_hud::gadget_colour(peck_session::Gadget::Rod);
+    let [r, g, b] = crate::scene::MYSTERY_CRATE;
+    let colour = Color32::from_rgb((r * 255.) as u8, (g * 255.) as u8, (b * 255.) as u8);
     for bearing in [45., 135., 225., 315.] {
         let (frame, settings) = crate_frame(bearing);
         let drawn = draw_with(&frame, &[], &[], &settings, Default::default());
@@ -864,7 +966,7 @@ fn an_off_screen_crates_arrow_leaves_its_name_readable() {
             arrows: &mut Vec<Rect>,
         ) {
             match shape {
-                egui::Shape::Text(t) if t.galley.text().starts_with("LIGHTNING ROD") => {
+                egui::Shape::Text(t) if t.galley.text().starts_with("MYSTERY CRATE") => {
                     names.push(t.galley.rect.translate(t.pos.to_vec2()));
                 }
                 egui::Shape::Path(p) if p.points.len() == 3 && p.fill == colour => {
@@ -920,8 +1022,7 @@ fn capture_crate_edge_markers() -> Result<(), Box<dyn std::error::Error>> {
 /// guide explains (names of places and riders aside).
 #[test]
 fn the_field_guide_names_every_hud_noun() {
-    let glossary: String = HUD_GLOSSARY
-        .iter()
+    let glossary: String = guide::terms()
         .map(|(term, detail)| format!("{term} {detail} "))
         .collect::<String>()
         .to_uppercase();
@@ -1032,7 +1133,7 @@ fn capture_first_match_hud() -> Result<(), Box<dyn std::error::Error>> {
         TEST_CAMERA.with(|c| c.set(None));
         result?;
     }
-    GUIDE_HUD_TAB.with(|t| t.set(true));
+    guide::CAPTURE_TAB.with(|t| t.set(guide::Tab::Speed));
     let result = capture_menus(&mut [hud_shot(
         &dir,
         "field-guide-hud.png",
@@ -1040,8 +1141,51 @@ fn capture_first_match_hud() -> Result<(), Box<dyn std::error::Error>> {
         None,
         &settings,
     )]);
-    GUIDE_HUD_TAB.with(|t| t.set(false));
+    guide::CAPTURE_TAB.with(|t| t.set(guide::Tab::Ride));
     result
+}
+
+/// The riding HUD half a minute into a bot match on each arena built for
+/// speed, for its map panel: `SLUG-minimap.png`.
+/// `PECK_CAPTURE_DIR=dir cargo test --release -p pecking-order capture_speed_arena_maps -- --ignored`
+#[test]
+#[ignore = "requires a GPU and PECK_CAPTURE_DIR"]
+fn capture_speed_arena_maps() -> Result<(), Box<dyn std::error::Error>> {
+    let dir = std::path::PathBuf::from(std::env::var("PECK_CAPTURE_DIR")?);
+    std::fs::create_dir_all(&dir)?;
+    let settings = Settings::default();
+    for map in ArenaId::ALL {
+        if map.spec().is_none() {
+            continue;
+        }
+        let mut game = Game::new(
+            Rules {
+                map,
+                bots: 8,
+                difficulty: 2,
+                seats: 16,
+                twists: Twists::STANDARD,
+                ..Rules::default()
+            },
+            11,
+        );
+        for tick in 1..=30 * peck_session::HZ {
+            game.tick(Time::at_tick(u64::from(tick), peck_session::HZ).unwrap())
+                .unwrap();
+        }
+        let frame = game.snapshot(1001).ok_or("no frame")?;
+        TEST_CAMERA.with(|c| c.set(Some(camera(&frame, 1280. / 720.))));
+        let result = capture_menus(&mut [hud_shot(
+            &dir,
+            &format!("{}-minimap.png", map.slug()),
+            Page::Play,
+            Some(&frame),
+            &settings,
+        )]);
+        TEST_CAMERA.with(|c| c.set(None));
+        result?;
+    }
+    Ok(())
 }
 
 /// Round 16: the riding HUD twenty seconds in with Run forward latched
@@ -1598,6 +1742,105 @@ fn draw_guest(ctx: &egui::Context, size: (f32, f32), hud: &GuestHud) -> (Vec<Ink
         inked(&clipped.shape, &mut texts);
     }
     (texts, part)
+}
+
+pub(super) fn slow_frame(slot: u8) -> Snapshot {
+    let (mut s, _) = guest_frame(4.);
+    // The "trot to fire" feedback is for riders with nothing that fires slowly;
+    // from v68 that is a carried weapon, never the starter.
+    s.version = peck_session::WEAPONS_VERSION - 1;
+    s.own.kit.slots = [Weapon::Egg, Weapon::Seed, Weapon::Zap]
+        .map(|weapon| peck_session::Slot { weapon, ammo: 12 });
+    s.own.kit.selected = slot;
+    s.own.prev = peck_session::FIRE;
+    s.own.recharge = 0;
+    s.own.overheat = 0;
+    s.own.kit.charge = 0;
+    s.couched = false;
+    s.arena.objects.clear();
+    s
+}
+
+#[test]
+fn a_slow_trigger_explains_all_slots_in_a_solo_or_guest_view() {
+    let settings = Settings {
+        matches: 20,
+        ..Default::default()
+    };
+    let hint = format!("TROT TO FIRE · {:.0} m/s", peck_session::PULSE_SPEED);
+    for slot in 0..4 {
+        let s = slow_frame(slot);
+        for size in [(660., 440.), (1280., 720.)] {
+            let before = AUDIT_SCREEN.with(|screen| screen.replace(size));
+            let drawn = draw_with(&s, &[], &[], &settings, Default::default());
+            AUDIT_SCREEN.with(|screen| screen.set(before));
+            assert!(!drawn.texts.iter().any(|t| t == "READY"), "slot {slot}");
+            let mark = ink_of(&drawn, &hint).expect("trigger feedback");
+            for label in lettered(&drawn) {
+                assert!(
+                    label.text == hint || !mark.intersects(label.ink),
+                    "{slot} at {size:?} meets {}",
+                    label.text
+                );
+            }
+        }
+        let hud = GuestHud {
+            number: 2,
+            frame: Some(s),
+            scores: guest_frame(4.).1,
+            ..Default::default()
+        };
+        for size in [(330., 220.), (540., 324.), (640., 360.)] {
+            let (texts, part) = draw_guest(&audit_context(), size, &hud);
+            assert!(
+                texts.iter().any(|t| t.text == hint),
+                "slot {slot} at {size:?}"
+            );
+            let faults = guest_faults(&texts, part);
+            assert!(faults.is_empty(), "{slot} at {size:?}: {faults:?}");
+        }
+    }
+}
+
+#[test]
+fn looking_sideways_with_a_full_inventory_keeps_the_travel_caption_visible() {
+    let mut s = gadget_frame(peck_session::Gadget::Lasso);
+    s.own.kit.slots = [Weapon::Egg, Weapon::Seed, Weapon::Zap]
+        .map(|weapon| peck_session::Slot { weapon, ammo: 12 });
+    s.own.kit.selected = 3;
+    s.arena.objects.clear();
+    for controller_active in [false, true] {
+        let mut settings = Settings {
+            controller_active,
+            matches: 20,
+            ..Settings::default()
+        };
+        settings.accessibility.large_hud = true;
+        settings.accessibility.reduce_motion = true;
+        for size in [(660., 440.), (800., 600.), (960., 540.), (1280., 720.)] {
+            for travel in [glam::Vec3::X, glam::Vec3::NEG_X, glam::Vec3::NEG_Z] {
+                s.own.vel = travel * 22.;
+                let before = AUDIT_SCREEN.with(|screen| screen.replace(size));
+                let drawn = draw_with(&s, &[], &[], &settings, Default::default());
+                AUDIT_SCREEN.with(|screen| screen.set(before));
+                let caption = ink_of(&drawn, "BIRD").expect("heading shows actual travel");
+                assert!(
+                    drawn
+                        .texts
+                        .iter()
+                        .any(|text| text.contains("LASSO · PLUCK"))
+                );
+                for other in lettered(&drawn) {
+                    assert!(
+                        other.text == "BIRD" || !caption.intersects(other.ink),
+                        "{size:?} pad={controller_active} {travel:?}: {caption:?} meets {} {:?}",
+                        other.text,
+                        other.ink
+                    );
+                }
+            }
+        }
+    }
 }
 
 #[test]
@@ -2283,7 +2526,10 @@ fn the_recap_stays_three_seconds_after_the_respawn() {
                 .data(|d| d.get_temp::<super::hurt::LastDeath>(super::hurt::last_death_id(0)))
                 .expect("the death is kept");
             assert!(last.card_opacity(frame.tick).is_some(), "{tag}: {last:?}");
-            let how = ink_of(&drawn, &last.recap.how)
+            // A long name is cut short to keep the speed and range.
+            let tail = &last.recap.how[last.recap.how.find("  ·  ").unwrap_or(0)..];
+            let shown = drawn.texts.iter().find(|t| t.ends_with(tail));
+            let how = ink_of(&drawn, shown.map_or(&last.recap.how, String::as_str))
                 .unwrap_or_else(|| panic!("{tag}: the how line: {:?}", drawn.texts));
             assert!(
                 drawn.texts.iter().any(|t| t == last.recap.tip),
@@ -2457,8 +2703,13 @@ fn a_couch_guest_keeps_the_recap_after_the_respawn() {
                 .is_none()
         );
         let said: Vec<&str> = texts.iter().map(|t| t.text.as_str()).collect();
+        // A narrow part shortens a long name, never what follows it.
+        let how = &kept.recap.how;
+        let after = how
+            .split_once("  ·  ")
+            .map_or(how.as_str(), |(_, rest)| rest);
         assert!(
-            said.contains(&kept.recap.how.as_str()),
+            said.iter().any(|t| t.ends_with(after)),
             "{size:?}: {said:?}"
         );
         assert!(said.contains(&kept.recap.tip), "{size:?}: {said:?}");

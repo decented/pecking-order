@@ -24,12 +24,22 @@ fn cost(a: Vec3, b: Vec3) -> u32 {
 impl Routes {
     fn new(map: ArenaId) -> Self {
         let mut nodes = Vec::new();
-        let mut columns = vec![Vec::new(); WIDTH * LENGTH];
+        // A data arena's grid covers its own footprint.
+        let (width, length, west, south) = match map.spec() {
+            Some(spec) => (
+                (spec.half.0 * 2. / CELL) as usize,
+                (spec.half.1 * 2. / CELL) as usize,
+                CELL * 0.5 - spec.half.0,
+                CELL * 0.5 - spec.half.1,
+            ),
+            None => (WIDTH, LENGTH, -66., -106.),
+        };
+        let mut columns = vec![Vec::new(); width * length];
         for (index, column) in columns.iter_mut().enumerate() {
             let mut probe = map.scale_xz(Vec3::new(
-                (index % WIDTH) as f32 * CELL - 66.,
+                (index % width) as f32 * CELL + west,
                 26.,
-                (index / WIDTH) as f32 * CELL - 106.,
+                (index / width) as f32 * CELL + south,
             ));
             for _ in 0..5 {
                 let Some((f, n)) = map.trace(probe, Vec3::NEG_Y * 50., RADIUS, HEIGHT) else {
@@ -71,18 +81,18 @@ impl Routes {
                 }
             }
         }
-        for z in 0..LENGTH {
-            for x in 0..WIDTH {
+        for z in 0..length {
+            for x in 0..width {
                 for (dx, dz) in [(1, 0), (-1, 1), (0, 1), (1, 1)] {
                     let (Some(nx), Some(nz)) = (x.checked_add_signed(dx), z.checked_add_signed(dz))
                     else {
                         continue;
                     };
-                    if nx >= WIDTH || nz >= LENGTH {
+                    if nx >= width || nz >= length {
                         continue;
                     }
-                    for &a in &columns[z * WIDTH + x] {
-                        for &b in &columns[nz * WIDTH + nx] {
+                    for &a in &columns[z * width + x] {
+                        for &b in &columns[nz * width + nx] {
                             let (start, end) = (nodes[a].pos, nodes[b].pos);
                             if clear(map, start, end) && clear(map, end, start) {
                                 let length = cost(start, end)
@@ -141,8 +151,8 @@ impl Routes {
     }
 }
 
-// Arena discriminants include the three courses between Thornwatch and XL.
-const SLOTS: usize = ArenaId::CoopXl as usize + 1;
+// One slot per arena discriminant, the three courses included.
+const SLOTS: usize = ArenaId::COUNT;
 static ROUTES: [OnceLock<Routes>; SLOTS] = [const { OnceLock::new() }; SLOTS];
 
 impl ArenaId {

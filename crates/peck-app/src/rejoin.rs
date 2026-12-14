@@ -12,7 +12,7 @@
 //!
 //! The key is kept in memory only, and never written down or logged.
 
-use peck_session::{Identity, SeatChange};
+use peck_session::{ClientView, HistoryRecovery, Identity, SeatChange};
 use std::{
     net::SocketAddr,
     time::{Duration, Instant},
@@ -48,15 +48,48 @@ pub struct LastRoom {
 pub struct Rejoin {
     pub room: LastRoom,
     pub until: Instant,
+    previous: Box<ClientView>,
+    peak: f32,
 }
 impl Rejoin {
     /// Rejoin `room`, whose link dropped at `dropped`.
-    pub fn new(room: LastRoom, dropped: Instant) -> Self {
+    pub fn after_drop(
+        room: LastRoom,
+        dropped: Instant,
+        view: &mut ClientView,
+        peak: f32,
+        pending: Option<Self>,
+    ) -> Self {
+        // A second drop before catch-up must not overwrite the held log with
+        // an incomplete view. The host can issue a fresh admission token.
+        if let Some(mut offer) = pending {
+            offer.room = room;
+            offer.until = dropped + REJOIN_FOR;
+            return offer;
+        }
+        // Keep only round evidence and the log. Never reuse prediction or inputs.
+        let mut previous = Box::<ClientView>::default();
+        previous.latest = view.latest.take();
+        previous.started = view.started;
+        previous.kills = std::mem::take(&mut view.kills);
         Self {
             room,
             until: dropped + REJOIN_FOR,
+            previous,
+            peak,
         }
     }
+
+    /// Never give a new round the previous round's speed challenge.
+    pub fn resume(&self, view: &mut ClientView, peak: &mut f32) -> bool {
+        match view.resume_kill_history(&self.previous) {
+            HistoryRecovery::Pending => return false,
+            HistoryRecovery::Restored => *peak = peak.max(self.peak),
+            HistoryRecovery::Unconfirmed => {}
+        }
+        true
+    }
+
     /// Whole seconds left to rejoin, rounded up; `None` once it has run out.
     pub fn seconds_left(&self, now: Instant) -> Option<u64> {
         let left = self.until.checked_duration_since(now)?;
@@ -120,12 +153,15 @@ mod tests {
     #[test]
     fn rejoin_runs_while_the_seat_is_held_counting_down_in_whole_seconds() {
         let start = Instant::now();
-        let offer = Rejoin::new(
+        let offer = Rejoin::after_drop(
             LastRoom {
                 door: Door::Code("KMTRWX".into()),
                 identity: Some(Identity::ephemeral()),
             },
             start,
+            &mut ClientView::default(),
+            0.,
+            None,
         );
         assert_eq!(offer.seconds_left(start), Some(45));
         assert_eq!(

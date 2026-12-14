@@ -269,6 +269,9 @@ fn interactive(role: Role) -> bool {
 fn draw(page: &mut Fixture, (w, h): (f32, f32)) -> Drawn {
     let ctx = context();
     ctx.set_pixels_per_point(DRAW_PPP.with(std::cell::Cell::get));
+    if let Some((_, tab)) = GUIDE_TABS.iter().find(|(name, _)| *name == page.name) {
+        ctx.data_mut(|data| data.insert_temp(guide::tab_id(), *tab));
+    }
     if let Some(tab) = page.tab {
         ctx.data_mut(|data| data.insert_temp(options::tab_id(), tab));
     }
@@ -312,10 +315,13 @@ fn draw(page: &mut Fixture, (w, h): (f32, f32)) -> Drawn {
     TEST_PAD.with(|pad| pad.set(page.pad));
     TEST_MONITORS.with(|m| *m.borrow_mut() = page.monitors.clone());
     TEST_GUEST_SHEET.with(|s| {
-        *s.borrow_mut() = page
-            .name
-            .starts_with("guest-controls")
-            .then(guest_sheet::tests::audit_sheet)
+        *s.borrow_mut() = if page.name.starts_with("guest-controls-live") {
+            Some(guest_sheet::tests::audit_sticks())
+        } else {
+            page.name
+                .starts_with("guest-controls")
+                .then(guest_sheet::tests::audit_sheet)
+        }
     });
     let blank = ctx.load_texture(
         "blank",
@@ -988,8 +994,13 @@ fn pages() -> Vec<Fixture> {
         out.push(f);
     }
     // Round 20: the replay viewer's chips, Killer's view off and on.
-    for name in ["replay-viewer", "replay-viewer-killer"] {
+    for name in [
+        "replay-viewer",
+        "replay-viewer-killer",
+        "replay-viewer-slim",
+    ] {
         let mut f = fixture(name, Page::Replay, AccountView::default());
+        f.shot.settings.replay_slim = name.ends_with("-slim");
         f.shot.frame = Some(finished);
         f.shot.scores = done_scores;
         f.shot.kills = kills;
@@ -1037,7 +1048,7 @@ fn viewer_for(name: &str) -> Option<fn() -> crate::viewer::Controls> {
         }
     }
     match name {
-        "replay-viewer" => Some(|| controls(false)),
+        "replay-viewer" | "replay-viewer-slim" => Some(|| controls(false)),
         "replay-viewer-killer" => Some(|| controls(true)),
         _ => None,
     }
@@ -1950,6 +1961,11 @@ fn the_guest_controls_sheet_fits_in_every_players_part() {
         Page::Pause,
         AccountView::default(),
     )];
+    sheet.push(fixture(
+        "guest-controls-live",
+        Page::Pause,
+        AccountView::default(),
+    ));
     let faults = audit_at(
         &mut sheet,
         &[
@@ -1958,6 +1974,7 @@ fn the_guest_controls_sheet_fits_in_every_players_part() {
             (640., 360.),
             (540., 324.),
             (330., 220.),
+            (320., 180.),
         ],
     );
     assert!(
@@ -1975,6 +1992,11 @@ fn the_guest_controls_sheet_fits_in_every_players_part() {
         drawn.controls.iter().any(|c| c.label == "Aim assist: On"),
         "{:?}",
         drawn.controls.iter().map(|c| &c.label).collect::<Vec<_>>()
+    );
+    let live = draw(&mut sheet[1], (540., 324.));
+    assert!(
+        live.texts.iter().any(|t| t.text.contains("Input 12%")),
+        "guest movement readout missing"
     );
 }
 
@@ -2349,6 +2371,20 @@ fn capture_guest_controls_sheet() -> Result<(), Box<dyn std::error::Error>> {
     TEST_GUEST_SHEET.with(|s| *s.borrow_mut() = Some(guest_sheet::tests::audit_sheet()));
     let result = capture_menus(&mut shots);
     TEST_GUEST_SHEET.with(|s| *s.borrow_mut() = None);
+    result?;
+    shots.clear();
+    for (w, h, size) in [
+        (640, 360, TextSize::Standard),
+        (540, 324, TextSize::Huge),
+        (320, 180, TextSize::Huge),
+    ] {
+        let mut s = shot(Page::Pause, AccountView::default());
+        s.settings.accessibility.text_size = size;
+        shots.push((dir.join(format!("guest-sticks-{w}x{h}.png")), w, h, s));
+    }
+    TEST_GUEST_SHEET.with(|s| *s.borrow_mut() = Some(guest_sheet::tests::audit_sticks()));
+    let result = capture_menus(&mut shots);
+    TEST_GUEST_SHEET.with(|s| *s.borrow_mut() = None);
     result
 }
 
@@ -2456,7 +2492,10 @@ fn level_rewards_text_keeps_clear_at_every_text_size() {
             for &size in &SIZES {
                 let screen = Rect::from_min_size(Pos2::ZERO, vec2(size.0, size.1));
                 let drawn = draw(page, size);
-                if !page.name.starts_with("garage-rewards") {
+                // A full result card keeps what the match earned and drops the
+                // next reward, which at Huge text it can.
+                let crowded = page.name == "results-unlocked" && text == TextSize::Huge;
+                if !page.name.starts_with("garage-rewards") && !crowded {
                     assert!(
                         drawn.texts.iter().any(|t| t.text.starts_with("Next:")),
                         "{}: no Next line at {size:?} {text:?}",
@@ -2893,22 +2932,24 @@ fn capture_round20_last_death() -> Result<(), Box<dyn std::error::Error>> {
 fn capture_review_menus() -> Result<(), Box<dyn std::error::Error>> {
     let dir = std::path::PathBuf::from(std::env::var("PECK_CAPTURE_DIR")?);
     std::fs::create_dir_all(&dir)?;
-    let mut demo = peck_session::Exhibition::new();
-    let first = (0..153)
-        .find_map(|_| {
-            demo.step().ok()?;
-            demo.frame().filter(crate::scene::opening_title_visible)
-        })
-        .ok_or("opening never reveals the title")?;
+    let demo = crate::scene::Opening::new().map_err(|e| e.to_string())?;
+    let first = demo.frame().ok_or("no opening subject")?;
     let mut intro = fixture("intro", Page::Intro, AccountView::default());
     intro.shot.frame = Some(Box::leak(Box::new(first)));
     let mut shots = vec![(dir.join("intro.png"), 1280, 720, intro.shot)];
+    for preset in GraphicsPreset::ALL {
+        let mut f = fixture("quality", Page::Advanced, AccountView::default());
+        preset.apply(&mut f.shot.settings);
+        let label = preset.label().to_ascii_lowercase().replace(' ', "-");
+        shots.push((dir.join(format!("quality-{label}.png")), 1280, 720, f.shot));
+    }
     for (w, h, size) in [(1280, 720, TextSize::Standard), (660, 440, TextSize::Huge)] {
         for (name, page) in [
             ("home", Page::Home),
             ("quality", Page::Advanced),
             ("game-options-gameplay", Page::Advanced),
             ("game-options-controller", Page::Advanced),
+            ("game-options-controller-live", Page::Advanced),
             ("guide", Page::FieldGuide),
         ] {
             let mut f = fixture(name, page, AccountView::default());
@@ -2916,6 +2957,195 @@ fn capture_review_menus() -> Result<(), Box<dyn std::error::Error>> {
             GraphicsPreset::Ultra.apply(&mut f.shot.settings);
             shots.push((dir.join(format!("{name}-{w}.png")), w, h, f.shot));
         }
+    }
+    capture_menus(&mut shots)
+}
+
+/// The arena cards, eight of them, at Standard text in a full window and
+/// at Huge in the smallest: `arenas-1280.png` and `arenas-660-huge.png`.
+#[test]
+#[ignore = "requires a graphics adapter and PECK_CAPTURE_DIR"]
+fn capture_arena_cards() -> Result<(), Box<dyn std::error::Error>> {
+    let dir = std::path::PathBuf::from(std::env::var("PECK_CAPTURE_DIR")?);
+    std::fs::create_dir_all(&dir)?;
+    let mut shots = Vec::new();
+    for (w, h, size, name) in [
+        (1280, 720, TextSize::Standard, "arenas-1280.png"),
+        (660, 440, TextSize::Huge, "arenas-660-huge.png"),
+    ] {
+        let mut f = fixture("skirmish", Page::SkirmishSelect, AccountView::default());
+        f.shot.settings.accessibility.text_size = size;
+        f.shot.settings.map = peck_session::ArenaId::Polder;
+        shots.push((dir.join(name), w, h, f.shot));
+    }
+    capture_menus(&mut shots)
+}
+
+const GUIDE_TABS: [(&str, guide::Tab); 4] = [
+    ("guide-gear", guide::Tab::Gear),
+    ("guide-speed", guide::Tab::Speed),
+    ("guide-effects", guide::Tab::Effects),
+    ("guide-score", guide::Tab::Survival),
+];
+
+#[test]
+fn field_guide_topics_fit_and_gear_follows_each_input_family() {
+    use crate::controls::{CYCLE_WEAPON, GADGET, USE_ACTION};
+    let mut pages =
+        GUIDE_TABS.map(|(name, _)| fixture(name, Page::FieldGuide, AccountView::default()));
+    let faults = audit_at(&mut pages, &[(1280., 720.), (1024., 768.), (660., 440.)]);
+    assert!(faults.is_empty(), "{}", faults.join("\n"));
+    let page = &mut pages[0];
+    for (pad, remapped, expected) in [
+        (
+            false,
+            false,
+            ["Mouse wheel or X to switch", "Right click to use"],
+        ),
+        (true, false, ["Y to switch", "X to use"]),
+        (false, true, ["Mouse wheel to switch", "G to use"]),
+        (true, true, ["RB to switch", "A to use"]),
+    ] {
+        let settings = &mut page.shot.settings;
+        settings.controller_active = pad;
+        if remapped {
+            let mut keys = crate::controls::KEYS.map(|(_, key)| key);
+            keys[GADGET] = "KeyG";
+            keys[CYCLE_WEAPON] = "";
+            settings.bindings = serde_json::from_value(serde_json::json!(keys)).unwrap();
+            settings
+                .controller_bindings
+                .assign(USE_ACTION, gilrs::Button::South);
+            settings
+                .controller_bindings
+                .assign(CYCLE_WEAPON, gilrs::Button::RightTrigger);
+        }
+        let drawn = draw(page, (660., 440.));
+        let labels: Vec<_> = drawn.texts.iter().map(|t| t.text.as_str()).collect();
+        for label in expected {
+            assert!(labels.contains(&label), "missing {label} in {labels:?}");
+        }
+        for g in peck_session::Gadget::ALL {
+            assert!(labels.contains(&g.name()));
+            let count = if g.uses() == 1 {
+                "1 use".into()
+            } else {
+                format!("{} uses", g.uses())
+            };
+            assert!(labels.contains(&count.as_str()));
+        }
+    }
+    // Switching to Classic with Gear selected must leave a usable guide.
+    page.shot.settings.twists = peck_session::Twists(0);
+    let drawn = draw(page, (1280., 720.));
+    assert!(drawn.texts.iter().any(|t| t.text == "Build speed"));
+    assert!(!drawn.texts.iter().any(|t| t.text == "Crates and gear"));
+}
+
+#[test]
+#[ignore = "software or hardware graphics adapter and PECK_CAPTURE_DIR"]
+fn capture_guide_topics() -> Result<(), Box<dyn std::error::Error>> {
+    let dir = std::path::PathBuf::from(std::env::var("PECK_CAPTURE_DIR")?);
+    std::fs::create_dir_all(&dir)?;
+    for (name, tab) in GUIDE_TABS {
+        let mut shots = Vec::new();
+        for (w, h, size, pad) in [
+            (1280, 720, TextSize::Standard, false),
+            (660, 440, TextSize::Huge, true),
+        ] {
+            let mut f = fixture(name, Page::FieldGuide, AccountView::default());
+            f.shot.settings.accessibility.text_size = size;
+            f.shot.settings.controller_active = pad;
+            shots.push((dir.join(format!("{name}-{w}.png")), w, h, f.shot));
+        }
+        guide::CAPTURE_TAB.with(|t| t.set(tab));
+        let result = capture_menus(&mut shots);
+        guide::CAPTURE_TAB.with(|t| t.set(guide::Tab::Ride));
+        result?;
+    }
+    Ok(())
+}
+
+#[test]
+fn opening_title_stays_in_the_outer_third_even_at_four_by_three() {
+    let mut page = fixture("intro", Page::Intro, AccountView::default());
+    let frame = crate::scene::Opening::new().unwrap().frame().unwrap();
+    page.shot.frame = Some(Box::leak(Box::new(frame)));
+    for size in [(960., 720.), (660., 440.), (1280., 720.), (2560., 1080.)] {
+        for text in TextSize::ALL {
+            page.shot.settings.accessibility.text_size = text;
+            let shot = draw(&mut page, size);
+            let title = shot
+                .texts
+                .iter()
+                .find(|t| t.text == "PECKING ORDER")
+                .unwrap();
+            assert!(
+                title.ink.right() < size.0 * 0.32,
+                "{size:?} {text:?} {:?}",
+                title.ink
+            );
+        }
+    }
+}
+
+/// Sample both sides of the cut with the actual menu and camera, including
+/// the first displayed frame. Both shots use the live riders.
+#[test]
+#[ignore = "software or hardware graphics adapter and PECK_CAPTURE_DIR"]
+fn capture_opening_sequence() -> Result<(), Box<dyn std::error::Error>> {
+    let dir = std::path::PathBuf::from(std::env::var("PECK_CAPTURE_DIR")?);
+    std::fs::create_dir_all(&dir)?;
+    let mut demo = crate::scene::Opening::new().map_err(|e| e.to_string())?;
+    let mut frames = Vec::new();
+    loop {
+        let frame = demo.frame().ok_or("missing opening rider")?;
+        if frame.tick % 24 == 0 || matches!(frame.tick, 1 | 152 | 153 | 311) {
+            frames.push(frame);
+        }
+        if demo.step().map_err(|e| e.to_string())? {
+            break;
+        }
+    }
+    let mut shots = Vec::new();
+    for frame in &frames {
+        let mut shot: MenuCapture<'_> = fixture("intro", Page::Intro, AccountView::default()).shot;
+        shot.frame = Some(frame);
+        GraphicsPreset::Ultra.apply(&mut shot.settings);
+        shots.push((
+            dir.join(format!("opening-{:03}.png", frame.tick)),
+            1280,
+            720,
+            shot,
+        ));
+    }
+    for frame in frames
+        .iter()
+        .filter(|f| matches!(f.tick, 1 | 48 | 96 | 152 | 153 | 240))
+    {
+        for (width, height) in [(960, 720), (660, 440)] {
+            let mut shot = fixture("intro", Page::Intro, AccountView::default()).shot;
+            shot.frame = Some(frame);
+            shot.settings.accessibility.text_size = TextSize::Huge;
+            shots.push((
+                dir.join(format!("opening-{:03}-{width}.png", frame.tick)),
+                width,
+                height,
+                shot,
+            ));
+        }
+    }
+    for frame in frames.iter().filter(|f| matches!(f.tick, 1 | 153)) {
+        let mut shot = fixture("intro", Page::Intro, AccountView::default()).shot;
+        shot.frame = Some(frame);
+        shot.settings.accessibility.reduce_motion = true;
+        shot.settings.accessibility.reduce_flashes = true;
+        shots.push((
+            dir.join(format!("opening-{:03}-reduced.png", frame.tick)),
+            1280,
+            720,
+            shot,
+        ));
     }
     capture_menus(&mut shots)
 }

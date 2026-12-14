@@ -19,6 +19,8 @@ fn rules_profile(named: Option<&str>, legacy_bits: Option<&str>) -> Result<(&'st
     }
 }
 
+/// The last second, when the clients only resend what the host has yet to take.
+const DRAIN_TICKS: u32 = 60;
 #[derive(Default)]
 struct ClientMetrics {
     rider: Option<u64>,
@@ -27,6 +29,10 @@ struct ClientMetrics {
     ages: Vec<u32>,
     worst: f32,
     immediate: f32,
+    /// Corrections after the client stopped sending input, to settle the replay.
+    /// No player does that, so they are reported apart from the limit.
+    drain: f32,
+    last_frame: (u32, u32),
 }
 
 // The age gate uses the same sample index as the original pooled measurement.
@@ -36,7 +42,7 @@ fn p99_age_ms(ages: &mut [u32]) -> Option<f32> {
 }
 
 fn options(args: &[String]) -> Result<(Option<&str>, ArenaId)> {
-    let usage = "usage: soak SEATS LINK SECONDS RECORD-DIRECTORY [--rules standard|classic] [--arena coop|red-gorge|thornwatch|coop-xl]";
+    let usage = "usage: soak SEATS LINK SECONDS RECORD-DIRECTORY [--rules standard|classic] [--arena coop|red-gorge|thornwatch|coop-xl|clover|serpent|quarry|polder]";
     let mut named = None;
     let mut arena = None;
     for pair in args.get(5..).ok_or(usage)?.chunks(2) {
@@ -229,16 +235,38 @@ fn main() -> Result<()> {
                             s.own.ack
                         );
                     }
-                    if error > 4. && m.worst <= 4. {
+                    let draining =
+                        host.runner.game.tick_no.saturating_sub(initial) + DRAIN_TICKS >= duration;
+                    if !draining && error > 4. && m.worst <= 4. {
                         eprintln!(
                             "client {client} first large correction at tick {tick} rider {id} at {:?}, ack {}, error {error:.2} pending={pending} host_tick={host_tick} hp={} foot_ticks={}",
                             s.own.pos, s.own.ack, s.own.hp, s.own.kit.foot_ticks
                         );
+                        let (previous_tick, previous_ack) = m.last_frame;
+                        let predicted = view
+                            .predicted
+                            .as_ref()
+                            .map(|r| (r.pos, r.vel, r.grounded));
+                        let closest = s
+                            .others
+                            .iter()
+                            .filter(|r| r.hp > 0)
+                            .map(|r| (r.position().distance(s.own.pos), r.id))
+                            .min_by(|a, b| a.0.total_cmp(&b.0));
+                        eprintln!(
+                            "correction_context client={client} tick={tick} previous_tick={previous_tick} previous_ack={previous_ack} immediate_m={immediate:.2} authority_velocity={:?} authority_grounded={} predicted_pos_velocity_grounded={predicted:?} nearest_rider_distance_id={closest:?}",
+                            s.own.vel, s.own.grounded,
+                        );
                     }
-                    m.worst = m.worst.max(error);
-                    m.immediate = m.immediate.max(immediate);
+                    if draining {
+                        m.drain = m.drain.max(error);
+                    } else {
+                        m.worst = m.worst.max(error);
+                        m.immediate = m.immediate.max(immediate);
+                    }
                 }
                 m.on_foot = on_foot;
+                m.last_frame = (tick, s.own.ack);
                 m.checked += 1;
                 Ok(())
             }).map_err(|e| format!("client {client}: {e}"))?;
@@ -266,7 +294,7 @@ fn main() -> Result<()> {
                 c.view.predicted.as_ref(),
                 initial > 0 && remaining <= 120,
             );
-            if initial > 0 && remaining <= 60 {
+            if initial > 0 && remaining <= DRAIN_TICKS {
                 if let Some(bytes) = c.view.unacknowledged() {
                     c.handle.send_lossy(bytes.into());
                 }
@@ -378,6 +406,7 @@ fn main() -> Result<()> {
     let frames: u64 = metrics.iter().map(|m| m.checked).sum();
     let worst = metrics.iter().map(|m| m.worst).fold(0f32, f32::max);
     let immediate = metrics.iter().map(|m| m.immediate).fold(0f32, f32::max);
+    let drain = metrics.iter().map(|m| m.drain).fold(0f32, f32::max);
     let size = clients
         .iter()
         .map(|c| c.view.max_payload)
@@ -394,7 +423,7 @@ fn main() -> Result<()> {
         .unwrap_or_default();
     let stats = shaper.stats();
     println!(
-        "seats={seats} profile={} seconds={seconds} checked_snapshots={frames} sampled_ages={} p99_age_ms={p99:.1} max_correction_m={worst:.2} max_immediate_correction_m={immediate:.2} max_snapshot_bytes={size} max_wire_bytes={wire} death_camera_offset_m={death_offset:.2} link={stats:?}",
+        "seats={seats} profile={} seconds={seconds} checked_snapshots={frames} sampled_ages={} p99_age_ms={p99:.1} max_correction_m={worst:.2} max_immediate_correction_m={immediate:.2} max_snapshot_bytes={size} max_wire_bytes={wire} death_camera_offset_m={death_offset:.2} drain_correction_m={drain:.2} link={stats:?}",
         a[2],
         ages.len()
     );

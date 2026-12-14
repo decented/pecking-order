@@ -103,6 +103,11 @@ pub fn cake_spawns(map: ArenaId) -> [Vec3; 3] {
             let (x, y, z, _) = crate::gallery::layout(map).spawn;
             [Vec3::new(x, y, z); 3]
         }
+        ArenaId::Clover
+        | ArenaId::Serpent
+        | ArenaId::Quarry
+        | ArenaId::Polder
+        | ArenaId::Cinder => map.data().cake,
         ArenaId::Gallery => [
             Vec3::new(0., 0., 58.),
             Vec3::new(0., 0., -58.),
