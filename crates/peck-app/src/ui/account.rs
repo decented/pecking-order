@@ -651,6 +651,7 @@ pub(in crate::ui) mod tests {
             next_ride: None,
             replay_available: true,
             lan_role: None,
+            rematch: None,
             account,
             relays: super::RelaysView::default(),
             lobby: None,

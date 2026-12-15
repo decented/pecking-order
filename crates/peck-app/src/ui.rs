@@ -75,6 +75,10 @@ pub mod reconnect;
 pub use public_rooms::{PublicRow, PublicView};
 mod roster;
 pub use roster::{LinkQuality, LossWindow, SeatPings};
+mod rematch;
+pub use rematch::RematchDials;
+#[cfg(test)]
+pub use rematch::step_arena as rematch_step_arena;
 const PICKUP_MARKER_HEIGHT: f32 = 1.65;
 /// How long a leave or restart button waits for its second press.
 const CONFIRM_SECONDS: f64 = 3.;
@@ -334,7 +338,11 @@ pub enum Choice {
     /// Home's update chip: open the release page.
     DownloadUpdate,
     Home,
+    /// Results: start the next match at once (in a hosted room, with every
+    /// rider in it), with the Rematch dials' bots and arena.
     Rematch,
+    /// A host's Results: bring every rider back to the room's lobby.
+    RoomLobby,
 }
 impl Choice {
     /// A practice course: the Gallop Gallery or the Gorge Run.
@@ -2307,6 +2315,8 @@ pub struct Menu<'a> {
     /// An internet room's relays: reached, of those tried.
     pub relays: Option<(usize, usize)>,
     pub lan_role: Option<LanRole>,
+    /// Results offers the Rematch dials for this kind of match.
+    pub rematch: Option<RematchDials>,
     pub lobby: Option<&'a peck_session::LobbyStatus>,
     pub lobby_rider: Option<u64>,
     /// The next match's rules as a 0.9.59+ host names them to its guests.
@@ -4691,8 +4701,7 @@ fn paint_page_body(ui: &mut Ui, m: Menu<'_>) -> Option<Choice> {
                     }
                     let (again, action) = match m.lan_role {
                         Some(LanRole::Guest) => ("Find another room", Choice::Browse),
-                        Some(LanRole::Host) => ("Back to the room", Choice::Rematch),
-                        None => ("Rematch", Choice::Rematch),
+                        Some(LanRole::Host) | None => ("Rematch", Choice::Rematch),
                     };
                     if m.lan_role == Some(LanRole::Guest) {
                         let note = if !m.status.is_empty() {
@@ -4700,7 +4709,7 @@ fn paint_page_body(ui: &mut Ui, m: Menu<'_>) -> Option<Choice> {
                         } else if let Some(saved) = &m.account.social.keep_saved {
                             saved
                         } else {
-                            "Stay here: the host can bring everyone back to the room."
+                            "Waiting for the host… stay here for their rematch."
                         };
                         p.text(40., base + 312. + shift, 15., note, MINT, false);
                     } else if let Some(line) = m.next_ride {
@@ -4714,19 +4723,51 @@ fn paint_page_body(ui: &mut Ui, m: Menu<'_>) -> Option<Choice> {
                     if p.primary_button(40., base + 338. + shift, bw, again) {
                         return Some(action);
                     }
-                    if m.replay_available
-                        && p.button(40., base + 454. + shift, bw, "Watch match replay", false)
-                    {
-                        return Some(Choice::Replay);
+                    // The next match's bots and arena, under Rematch; what
+                    // follows moves down by their row.
+                    if let Some(kind) = m.rematch {
+                        rematch::dials(&mut p, (40., base + 388. + shift, bw), kind, m.settings);
+                        shift += rematch::ROW;
                     }
                     // Only when you died: the replay from 3 s before it.
                     let died = results_death(p.ui.ctx(), m.frame, m.replay_available);
-                    if let Some(tick) = died
-                        && p.button(40., base + 511. + shift, bw, "Watch how you died", false)
-                    {
-                        return Some(Choice::ReplayDeath(tick));
+                    // Under the dials the two replays share a row, so the
+                    // column ends no lower than without them.
+                    let paired = m.rematch.is_some() && m.replay_available && died.is_some();
+                    if paired {
+                        let half = (bw - 9.) / 2.;
+                        let y = base + 454. + shift;
+                        if p.button(40., y, half, "Match replay", false) {
+                            return Some(Choice::Replay);
+                        }
+                        if let Some(tick) = died
+                            && p.button(49. + half, y, half, "How you died", false)
+                        {
+                            return Some(Choice::ReplayDeath(tick));
+                        }
+                    } else {
+                        if m.replay_available
+                            && p.button(40., base + 454. + shift, bw, "Watch match replay", false)
+                        {
+                            return Some(Choice::Replay);
+                        }
+                        if let Some(tick) = died
+                            && p.button(40., base + 511. + shift, bw, "Watch how you died", false)
+                        {
+                            return Some(Choice::ReplayDeath(tick));
+                        }
                     }
-                    if p.button(40., base + 397. + shift, bw, "Main menu", false) {
+                    if m.lan_role == Some(LanRole::Host) {
+                        // The room's lobby, to change more than the dials
+                        // or let new riders in, beside Main menu.
+                        let half = (bw - 9.) / 2.;
+                        if p.button(40., base + 397. + shift, half, "Room lobby", false) {
+                            return Some(Choice::RoomLobby);
+                        }
+                        if p.button(49. + half, base + 397. + shift, half, "Main menu", false) {
+                            return Some(Choice::Home);
+                        }
+                    } else if p.button(40., base + 397. + shift, bw, "Main menu", false) {
                         return Some(Choice::Home);
                     }
                     // Riders you met: under the XP card when it fits there
@@ -4738,8 +4779,8 @@ fn paint_page_body(ui: &mut Ui, m: Menu<'_>) -> Option<Choice> {
                     let right_room = right_floor - right_top;
                     let left_top =
                         base + match (m.replay_available, died.is_some()) {
-                            (true, true) => 568.,
-                            (true, false) => 511.,
+                            (true, true) if !paired => 568.,
+                            (true, _) => 511.,
                             (false, _) => 454.,
                         } + shift;
                     // The status line takes the foot of the left column.
@@ -11008,6 +11049,8 @@ struct MenuCapture<'a> {
     replay_available: bool,
     /// The room role, when there is no lobby to imply it.
     lan_role: Option<LanRole>,
+    /// Results' Rematch dials.
+    rematch: Option<RematchDials>,
 }
 
 /// The camera a test draws the riding HUD through, in place of the
@@ -11567,6 +11610,7 @@ fn paint_page_and_guests(
                     room_code: shot.lobby.map(|(_, code)| code).filter(|c| !c.is_empty()),
                     relays: None,
                     lan_role: shot.lan_role.or(shot.lobby.map(|_| LanRole::Host)),
+                    rematch: shot.rematch,
                     lobby: shot.lobby.map(|(lobby, _)| lobby),
                     lobby_rider: TEST_LOBBY_RIDER.with(std::cell::Cell::get),
                     room_rules: room_rules.as_ref(),
@@ -11666,6 +11710,7 @@ pub(crate) fn capture_couch_hud(
         next_ride: None,
         replay_available: false,
         lan_role: None,
+        rematch: None,
     };
     let camera = TestCamera {
         matrix: host.matrix,
@@ -11751,6 +11796,7 @@ fn capture_results_medal_list() -> Result<(), Box<dyn std::error::Error>> {
                 next_ride: None,
                 replay_available: true,
                 lan_role: None,
+                rematch: None,
                 account: AccountView::default(),
                 relays: RelaysView::default(),
                 lobby: None,
@@ -11810,6 +11856,7 @@ fn capture_team_frag_pages() -> Result<(), Box<dyn std::error::Error>> {
                 next_ride: None,
                 replay_available: true,
                 lan_role: None,
+                rematch: None,
                 account: AccountView::default(),
                 relays: RelaysView::default(),
                 lobby: None,
@@ -11833,6 +11880,7 @@ fn capture_team_frag_pages() -> Result<(), Box<dyn std::error::Error>> {
                 next_ride: None,
                 replay_available: true,
                 lan_role: None,
+                rematch: None,
                 account: AccountView::default(),
                 relays: RelaysView::default(),
                 lobby: None,
@@ -11856,6 +11904,7 @@ fn capture_team_frag_pages() -> Result<(), Box<dyn std::error::Error>> {
                 next_ride: None,
                 replay_available: true,
                 lan_role: None,
+                rematch: None,
                 account: AccountView::default(),
                 relays: RelaysView::default(),
                 lobby: None,
@@ -12029,6 +12078,7 @@ fn capture_progression_pages() -> Result<(), Box<dyn std::error::Error>> {
                 next_ride: None,
                 replay_available: true,
                 lan_role: None,
+                rematch: None,
                 account: AccountView::default(),
                 relays: RelaysView::default(),
                 lobby: None,
@@ -12074,6 +12124,7 @@ fn the_mode_selector_is_a_keyboard_radio_set_in_the_skirmish_house_rules_only() 
         next_ride: None,
         replay_available: true,
         lan_role: None,
+        rematch: None,
         account: AccountView::default(),
         relays: RelaysView::default(),
         lobby: None,
@@ -12371,6 +12422,7 @@ fn capture_front_door() -> Result<(), Box<dyn std::error::Error>> {
                 next_ride: None,
                 replay_available: true,
                 lan_role: None,
+                rematch: None,
                 account: AccountView::default(),
                 relays: RelaysView::default(),
                 lobby: None,
@@ -12409,6 +12461,7 @@ fn capture_front_door() -> Result<(), Box<dyn std::error::Error>> {
             next_ride: None,
             replay_available: true,
             lan_role: None,
+            rematch: None,
             account: AccountView::default(),
             relays: RelaysView::default(),
             lobby: None,
@@ -12449,6 +12502,7 @@ fn capture_front_door() -> Result<(), Box<dyn std::error::Error>> {
             next_ride: None,
             replay_available: true,
             lan_role: None,
+            rematch: None,
             account: AccountView::default(),
             relays: RelaysView::default(),
             lobby: None,

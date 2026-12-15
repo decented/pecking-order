@@ -67,6 +67,9 @@ enum Command {
     Remove(u64, bool),
     /// New rules for the next match (between matches only).
     SetRules(Rules),
+    /// Tests: run the match on past its clock.
+    #[cfg(test)]
+    FinishMatch,
 }
 
 pub struct DesktopHost {
@@ -259,6 +262,14 @@ impl DesktopHost {
         }
     }
 
+    /// Tests: run the match on past its clock, to its result.
+    #[cfg(test)]
+    pub fn finish_match(&self) {
+        if let Some(start) = &self.start {
+            let _ = start.try_send(Command::FinishMatch);
+        }
+    }
+
     /// The window's own client sits in seat `id`: guests see it as the
     /// host's player, under the room's key.
     pub fn set_own_seat(&mut self, id: u64) {
@@ -412,6 +423,8 @@ fn drive(
                     let _ = updates.send(Update::Recording(host.runner.path.clone(), error));
                 }
             }
+            #[cfg(test)]
+            Ok(Command::FinishMatch) => host.runner.game.tick_no += peck_session::MATCH_TICKS,
             Err(mpsc::RecvTimeoutError::Disconnected) => return host.runner.flush(),
             Err(mpsc::RecvTimeoutError::Timeout) => {
                 host.poll()?;

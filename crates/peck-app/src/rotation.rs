@@ -1,6 +1,7 @@
-//! A hosted room's arena rotation: what "Back to the room" moves the room
-//! to after each match. Off keeps the arena; Cycle arenas steps through the
-//! arenas in order. Random picks any other arena.
+//! A hosted room's arena rotation: what Rematch and Room lobby move the
+//! room to after each match, unless the host picks an arena on Results.
+//! Off keeps the arena; Cycle arenas steps through the arenas in order.
+//! Random picks any other arena.
 
 use peck_session::ArenaId;
 
