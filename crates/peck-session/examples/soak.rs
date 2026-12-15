@@ -42,7 +42,7 @@ fn p99_age_ms(ages: &mut [u32]) -> Option<f32> {
 }
 
 fn options(args: &[String]) -> Result<(Option<&str>, ArenaId)> {
-    let usage = "usage: soak SEATS LINK SECONDS RECORD-DIRECTORY [--rules standard|classic] [--arena coop|red-gorge|thornwatch|coop-xl|clover|serpent|quarry|polder]";
+    let usage = "usage: soak SEATS LINK SECONDS RECORD-DIRECTORY [--rules standard|classic] [--arena coop-oval|clover|polder|quarry|cinder|glacier|flyover|mesa]";
     let mut named = None;
     let mut arena = None;
     for pair in args.get(5..).ok_or(usage)?.chunks(2) {
@@ -61,7 +61,7 @@ fn options(args: &[String]) -> Result<(Option<&str>, ArenaId)> {
             _ => return Err(usage.into()),
         }
     }
-    Ok((named, arena.unwrap_or_default()))
+    Ok((named, arena.unwrap_or(ArenaId::ALL[0])))
 }
 
 fn soak_input(t: u32, k: usize, twists: Twists, rider: Option<&Rider>, settling: bool) -> Input {
@@ -487,10 +487,13 @@ mod tests {
     #[test]
     fn soak_arena_selection() -> Result<()> {
         let mut args = vec![String::new(); 5];
-        assert_eq!(options(&args)?, (None, ArenaId::Coop));
-        args.extend(["--arena", "coop-xl", "--rules", "classic"].map(String::from));
-        assert_eq!(options(&args)?, (Some("classic"), ArenaId::CoopXl));
+        assert_eq!(options(&args)?, (None, ArenaId::ALL[0]));
+        args.extend(["--arena", "glacier", "--rules", "classic"].map(String::from));
+        assert_eq!(options(&args)?, (Some("classic"), ArenaId::Glacier));
         args[6] = "gallery".into();
+        assert!(options(&args).is_err());
+        // Retired arenas are refused: players' games would not join.
+        args[6] = "coop-xl".into();
         assert!(options(&args).is_err());
         Ok(())
     }

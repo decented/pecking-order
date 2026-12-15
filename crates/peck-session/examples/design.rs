@@ -851,7 +851,9 @@ fn ramp(seeds: &[u64]) -> Result<()> {
         let label = label.as_str();
         let (rate, on_target, matches, [median, speed]) =
             ramp_step(bots, difficulty, label, seeds)?;
-        if on_target + 1 < matches {
+        // Up to one match in 32 may run the clock: with three Rookies the two
+        // biggest arenas (the Coop and the Flyover) sometimes do (rules 69).
+        if on_target + matches.div_ceil(32) < matches {
             failures.push(format!("{label}: {on_target} of {matches} on target"));
         }
         if !(4. ..=8.).contains(&median) {
