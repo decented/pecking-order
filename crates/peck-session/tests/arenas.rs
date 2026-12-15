@@ -8,19 +8,17 @@ fn coop_xl_is_appended_without_renumbering_other_maps() {
     assert_eq!(
         ArenaId::ALL,
         [
-            Coop, RedGorge, Thornwatch, CoopXl, Clover, Serpent, Quarry, Polder
+            CoopOval, Clover, Polder, Quarry, Cinder, Glacier, Flyover, Mesa
         ]
     );
     assert_eq!("serpent".parse::<ArenaId>(), Ok(Serpent));
     assert_eq!("clover".parse::<ArenaId>(), Ok(Clover));
     let order = [
         Coop, RedGorge, Thornwatch, Gallery, GorgeRun, Narrows, CoopXl, Clover, Serpent, Quarry,
-        Polder, Cinder,
+        Polder, Cinder, CoopOval, Glacier, Flyover, Mesa,
     ];
     assert_eq!(order.len(), ArenaId::COUNT);
-    // Cinder Cone is built but not offered yet, so its name is refused.
-    assert!("cinder".parse::<ArenaId>().is_err());
-    for map in order.into_iter().filter(|&map| map != Cinder) {
+    for map in order {
         assert_eq!(map.slug().parse::<ArenaId>(), Ok(map));
     }
     for (index, map) in order.into_iter().enumerate() {

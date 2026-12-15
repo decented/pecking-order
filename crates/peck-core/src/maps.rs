@@ -30,6 +30,15 @@ pub enum ArenaId {
     Polder,
     /// Cinder Cone: a banked road down the inside of a volcano (v68).
     Cinder,
+    /// The Coop rebuilt for speed (v69): an oval with a wall to ride, round
+    /// a henhouse whose roof is a banking.
+    CoopOval,
+    /// Glacier Pipe: a valley of quarter pipes round an ice river (v69).
+    Glacier,
+    /// Midnight Flyover: a broken bridge and two corkscrews (v69).
+    Flyover,
+    /// Red Mesa: table rocks and thermals to glide from (v69).
+    Mesa,
 }
 impl std::str::FromStr for ArenaId {
     type Err = &'static str;
@@ -47,27 +56,33 @@ impl std::str::FromStr for ArenaId {
             "serpent" => Ok(Self::Serpent),
             "quarry" => Ok(Self::Quarry),
             "polder" => Ok(Self::Polder),
+            "cinder" => Ok(Self::Cinder),
+            "coop-oval" => Ok(Self::CoopOval),
+            "glacier" => Ok(Self::Glacier),
+            "flyover" => Ok(Self::Flyover),
+            "mesa" => Ok(Self::Mesa),
             _ => Err(
-                "Choose coop, coop-xl, red-gorge, thornwatch, clover, serpent, quarry or polder.",
+                "Choose coop, coop-xl, red-gorge, thornwatch, clover, serpent, quarry, polder or cinder.",
             ),
         }
     }
 }
 impl ArenaId {
-    /// The arenas offered in menus, rooms and rotation. Cinder Cone waits
-    /// until it rides as fast as the others.
+    /// The arenas offered in menus, rooms and rotation: from 0.9.64 the
+    /// arenas built for speed. The first four and Mirage Serpent stay for
+    /// their recordings.
     pub const ALL: [Self; 8] = [
-        Self::Coop,
-        Self::RedGorge,
-        Self::Thornwatch,
-        Self::CoopXl,
+        Self::CoopOval,
         Self::Clover,
-        Self::Serpent,
-        Self::Quarry,
         Self::Polder,
+        Self::Quarry,
+        Self::Cinder,
+        Self::Glacier,
+        Self::Flyover,
+        Self::Mesa,
     ];
     /// One more than the last discriminant, for tables indexed by arena.
-    pub const COUNT: usize = Self::Cinder as usize + 1;
+    pub const COUNT: usize = Self::Mesa as usize + 1;
     pub const fn half_width(self) -> f32 {
         match self {
             Self::Clover => return crate::arenas::CLOVER_HALF.0,
@@ -75,6 +90,10 @@ impl ArenaId {
             Self::Quarry => return crate::arenas::QUARRY_HALF.0,
             Self::Polder => return crate::arenas::POLDER_HALF.0,
             Self::Cinder => return crate::arenas::CINDER_HALF.0,
+            Self::CoopOval => return crate::arenas::COOP_OVAL_HALF.0,
+            Self::Glacier => return crate::arenas::GLACIER_HALF.0,
+            Self::Flyover => return crate::arenas::FLYOVER_HALF.0,
+            Self::Mesa => return crate::arenas::MESA_HALF.0,
             _ => {}
         }
         self.scale_xz(Vec3::new(arena::HALF_WIDTH, 0., 0.)).x
@@ -86,6 +105,10 @@ impl ArenaId {
             Self::Quarry => return crate::arenas::QUARRY_HALF.1,
             Self::Polder => return crate::arenas::POLDER_HALF.1,
             Self::Cinder => return crate::arenas::CINDER_HALF.1,
+            Self::CoopOval => return crate::arenas::COOP_OVAL_HALF.1,
+            Self::Glacier => return crate::arenas::GLACIER_HALF.1,
+            Self::Flyover => return crate::arenas::FLYOVER_HALF.1,
+            Self::Mesa => return crate::arenas::MESA_HALF.1,
             _ => {}
         }
         self.scale_xz(Vec3::new(0., 0., arena::HALF_LENGTH)).z
@@ -104,9 +127,15 @@ impl ArenaId {
             Self::Gallery => "gallery",
             Self::GorgeRun => "gorge-run",
             Self::Narrows => "narrows",
-            Self::Clover | Self::Serpent | Self::Quarry | Self::Polder | Self::Cinder => {
-                self.data().slug
-            }
+            Self::Clover
+            | Self::Serpent
+            | Self::Quarry
+            | Self::Polder
+            | Self::Cinder
+            | Self::CoopOval
+            | Self::Glacier
+            | Self::Flyover
+            | Self::Mesa => self.data().slug,
         }
     }
     pub const fn scale_xz(self, pos: Vec3) -> Vec3 {
@@ -130,9 +159,15 @@ impl ArenaId {
             Self::Gallery => "Gallop Gallery",
             Self::GorgeRun => "Gorge Run",
             Self::Narrows => "The Narrows",
-            Self::Clover | Self::Serpent | Self::Quarry | Self::Polder | Self::Cinder => {
-                self.data().title
-            }
+            Self::Clover
+            | Self::Serpent
+            | Self::Quarry
+            | Self::Polder
+            | Self::Cinder
+            | Self::CoopOval
+            | Self::Glacier
+            | Self::Flyover
+            | Self::Mesa => self.data().title,
         }
     }
     pub fn description(self) -> &'static str {
@@ -156,9 +191,15 @@ impl ArenaId {
             Self::Narrows => {
                 "Feds fire back, fuses want a held beam, and a dust storm rides your heels."
             }
-            Self::Clover | Self::Serpent | Self::Quarry | Self::Polder | Self::Cinder => {
-                self.data().description
-            }
+            Self::Clover
+            | Self::Serpent
+            | Self::Quarry
+            | Self::Polder
+            | Self::Cinder
+            | Self::CoopOval
+            | Self::Glacier
+            | Self::Flyover
+            | Self::Mesa => self.data().description,
         }
     }
     pub fn hulls(self) -> &'static [arena::Hull] {
@@ -175,6 +216,10 @@ impl ArenaId {
             Self::Quarry => arena::QUARRY,
             Self::Polder => arena::POLDER,
             Self::Cinder => arena::CINDER,
+            Self::CoopOval => arena::COOP_OVAL,
+            Self::Glacier => arena::GLACIER,
+            Self::Flyover => arena::FLYOVER,
+            Self::Mesa => arena::MESA,
         }
     }
     pub fn pads(self) -> &'static [(Item, Vec3); 9] {
@@ -217,9 +262,15 @@ impl ArenaId {
             Self::Gallery => &crate::gallery::PADS,
             Self::GorgeRun => &crate::gallery::GORGE_PADS,
             Self::Narrows => &crate::gallery::NARROWS_PADS,
-            Self::Clover | Self::Serpent | Self::Quarry | Self::Polder | Self::Cinder => {
-                &self.data().pads
-            }
+            Self::Clover
+            | Self::Serpent
+            | Self::Quarry
+            | Self::Polder
+            | Self::Cinder
+            | Self::CoopOval
+            | Self::Glacier
+            | Self::Flyover
+            | Self::Mesa => &self.data().pads,
         }
     }
     pub fn signs(self) -> &'static [Vec3; 6] {
@@ -256,9 +307,15 @@ impl ArenaId {
             Self::Gallery => &crate::gallery::SIGNS,
             Self::GorgeRun => &crate::gallery::GORGE_SIGNS,
             Self::Narrows => &crate::gallery::NARROWS_SIGNS,
-            Self::Clover | Self::Serpent | Self::Quarry | Self::Polder | Self::Cinder => {
-                &self.data().signs
-            }
+            Self::Clover
+            | Self::Serpent
+            | Self::Quarry
+            | Self::Polder
+            | Self::Cinder
+            | Self::CoopOval
+            | Self::Glacier
+            | Self::Flyover
+            | Self::Mesa => &self.data().signs,
         }
     }
 }

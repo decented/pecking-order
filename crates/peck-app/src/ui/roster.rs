@@ -32,16 +32,50 @@ thread_local! {
 }
 
 /// What this frame shows of the room: set at the start of each paint.
-pub(super) fn set(names: &BTreeMap<u64, String>, pings: &SeatPings) {
+/// `scores` are the riders on the field, so a typed name that matches a
+/// bot's character or another rider's name gets its rider number.
+pub(super) fn set(names: &BTreeMap<u64, String>, pings: &SeatPings, scores: &[ScoreEntry]) {
+    let names = distinct(names, scores);
     FRAME.with(|f| {
         let mut f = f.borrow_mut();
-        if f.names != *names {
-            f.names.clone_from(names);
+        if f.names != names {
+            f.names = names;
         }
         if f.pings != *pings {
             f.pings.clone_from(pings);
         }
     });
+}
+
+/// `names` with " #id" added to any that another rider on the field also
+/// goes by: a second person's name, or a nameless rider's character.
+fn distinct(names: &BTreeMap<u64, String>, scores: &[ScoreEntry]) -> BTreeMap<u64, String> {
+    let key = |name: &str| name.trim().to_lowercase();
+    let mut taken: Vec<(u64, String)> = names
+        .iter()
+        .filter(|(_, n)| !n.trim().is_empty())
+        .map(|(&id, n)| (id, key(n)))
+        .collect();
+    let named: Vec<u64> = taken.iter().map(|(id, _)| *id).collect();
+    for s in scores.iter().filter(|s| !named.contains(&s.id)) {
+        if let Some(c) = crate::garage::COUNCIL.get(usize::from(s.rider)) {
+            taken.push((s.id, key(&c.name)));
+        }
+    }
+    names
+        .iter()
+        .map(|(&id, name)| {
+            let mine = key(name);
+            let clash =
+                !mine.is_empty() && taken.iter().any(|(other, n)| *other != id && *n == mine);
+            let shown = if clash {
+                format!("{} #{id}", name.trim())
+            } else {
+                name.clone()
+            };
+            (id, shown)
+        })
+        .collect()
 }
 
 /// The person's name for rider `id`, when the room's roster knows it. Bots
@@ -365,7 +399,7 @@ mod tests {
         assert!(!results.iter().any(|t| t.contains("Sam Jones · ")));
         // Bots keep their characters' names, in the standings and on Results.
         let names = BTreeMap::from([(2, "Sam Jones".to_owned())]);
-        set(&names, &SeatPings::default());
+        set(&names, &SeatPings::default(), &[]);
         for bot in scores.iter().filter(|e| e.id != 2 && e.id != frame.id) {
             let plain = race_name(&scores, bot.id, usize::from(bot.rider));
             assert!(!plain.contains("Sam") && !plain.contains(" · "));
@@ -374,7 +408,7 @@ mod tests {
                 "{plain} on Results: {results:?}"
             );
         }
-        set(&BTreeMap::new(), &SeatPings::default());
+        set(&BTreeMap::new(), &SeatPings::default(), &[]);
     }
 
     #[test]
@@ -399,13 +433,43 @@ mod tests {
                 rtt_ms: 0,
             },
         ];
-        set(&BTreeMap::new(), &SeatPings::from_seats(&seats));
+        set(&BTreeMap::new(), &SeatPings::from_seats(&seats), &[]);
         assert!(has_pings());
         assert_eq!(ping_cell(1).as_deref(), Some("HOST"));
         assert_eq!(ping_cell(2).as_deref(), Some("48"));
         assert_eq!(ping_cell(3).as_deref(), Some("…"));
         assert_eq!(ping_cell(1001), None, "bots have no seat");
-        set(&BTreeMap::new(), &SeatPings::default());
+        set(&BTreeMap::new(), &SeatPings::default(), &[]);
         assert!(!has_pings());
+    }
+
+    /// A typed name that matches a bot's character or another rider's
+    /// name carries the rider's number; a name nobody shares is untouched.
+    #[test]
+    fn a_shared_name_carries_the_rider_number() {
+        let bot = crate::garage::COUNCIL[0].name.clone();
+        let scores = [1u64, 2, 3, 4].map(|id| ScoreEntry {
+            id,
+            frags: 0,
+            rider: 0,
+            team: 0,
+        });
+        let names = BTreeMap::from([
+            (1, format!(" {} ", bot.to_uppercase())),
+            (2, "Sam".to_owned()),
+            (3, "sam".to_owned()),
+        ]);
+        set(&names, &SeatPings::default(), &scores);
+        assert_eq!(name(1), Some(format!("{} #1", bot.to_uppercase())));
+        assert_eq!(name(2).as_deref(), Some("Sam #2"));
+        assert_eq!(name(3).as_deref(), Some("sam #3"));
+        assert_eq!(name(4), None);
+        set(
+            &BTreeMap::from([(2, "Sam".to_owned())]),
+            &SeatPings::default(),
+            &scores[1..2],
+        );
+        assert_eq!(name(2).as_deref(), Some("Sam"));
+        set(&BTreeMap::new(), &SeatPings::default(), &[]);
     }
 }

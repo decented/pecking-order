@@ -647,7 +647,20 @@ pub(super) fn overlay(
             painter.add(egui::Shape::line(points, Stroke::new(width, colour)));
         };
         arc(1., INK.gamma_multiply(0.45), 3. * scale);
-        if tier == peck_session::LaserTier::Beam {
+        let steady = crate::steady_beam(s)
+            && matches!(
+                tier,
+                peck_session::LaserTier::Pulse | peck_session::LaserTier::Beam
+            );
+        if steady && s.own.overheat == 0 {
+            // From v69 the ring fills with the beam's strength.
+            let strength = peck_session::beam_strength(s.own.speed());
+            arc(
+                0.06 + 0.94 * strength,
+                colour,
+                (1.5 + 2. * strength) * scale,
+            );
+        } else if tier == peck_session::LaserTier::Beam {
             arc(1., colour, 3. * scale);
         } else if left > 0. {
             arc(left, colour, 3. * scale);

@@ -90,6 +90,11 @@ fn endurance(app: &mut GameApp) -> Result<()> {
             Twists(Twists::NOBODY_DIES | Twists::FURTHEST_RUN),
         ),
         (ArenaId::Thornwatch, Mode::Cake, Twists::default()),
+        (ArenaId::Clover, Mode::FreeForAll, Twists::STANDARD),
+        (ArenaId::Serpent, Mode::Teams, Twists::STANDARD),
+        (ArenaId::Quarry, Mode::FreeForAll, Twists::STANDARD),
+        (ArenaId::Polder, Mode::Cake, Twists::STANDARD),
+        (ArenaId::Cinder, Mode::FreeForAll, Twists::STANDARD),
     ];
     let mut total_ticks = 0_u64;
     for round in 0.. {

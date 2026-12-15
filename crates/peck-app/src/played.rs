@@ -60,8 +60,13 @@ pub struct PlayedWith {
 impl PlayedWith {
     /// The list for this persona (hex), or an empty one nobody can save to.
     pub fn open(dir: &Path, owner: Option<&str>) -> PlayedWith {
-        let Some(owner) = owner.filter(|o| o.len() == 64 && o.bytes().all(|b| b.is_ascii_hexdigit())) else {
-            return PlayedWith { path: None, riders: Vec::new() };
+        let Some(owner) =
+            owner.filter(|o| o.len() == 64 && o.bytes().all(|b| b.is_ascii_hexdigit()))
+        else {
+            return PlayedWith {
+                path: None,
+                riders: Vec::new(),
+            };
         };
         let path = dir.join("played-with").join(format!("{owner}.json"));
         let riders = std::fs::read_to_string(&path)
@@ -70,7 +75,10 @@ impl PlayedWith {
             .filter(|f| f.version == FILE_VERSION)
             .map(|f| f.riders)
             .unwrap_or_default();
-        let mut list = PlayedWith { path: Some(path), riders };
+        let mut list = PlayedWith {
+            path: Some(path),
+            riders,
+        };
         list.sort();
         list.riders.truncate(MAX_RIDERS);
         list
@@ -98,7 +106,11 @@ impl PlayedWith {
         let Some(att) = peer.attestation.clone() else {
             return;
         };
-        let name: String = name.chars().filter(|c| !c.is_control()).take(MAX_NAME).collect();
+        let name: String = name
+            .chars()
+            .filter(|c| !c.is_control())
+            .take(MAX_NAME)
+            .collect();
         match self.riders.iter_mut().find(|r| r.persona == persona) {
             Some(r) => {
                 r.runtime = to_hex(&peer.pubkey);
@@ -131,7 +143,11 @@ impl PlayedWith {
             && r.name != name
             && !name.is_empty()
         {
-            r.name = name.chars().filter(|c| !c.is_control()).take(MAX_NAME).collect();
+            r.name = name
+                .chars()
+                .filter(|c| !c.is_control())
+                .take(MAX_NAME)
+                .collect();
             self.save();
         }
     }
@@ -227,7 +243,10 @@ mod tests {
 
         let again = PlayedWith::open(&d, Some(OWNER));
         assert_eq!(again.riders(), l.riders(), "it survives a restart");
-        assert!(PlayedWith::open(&d, Some(OTHER)).riders().is_empty(), "another player's list is separate");
+        assert!(
+            PlayedWith::open(&d, Some(OTHER)).riders().is_empty(),
+            "another player's list is separate"
+        );
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
@@ -248,12 +267,18 @@ mod tests {
             l.record(&format!("p{i:03}"), &peer(1), "", i);
         }
         assert_eq!(l.riders().len(), MAX_RIDERS);
-        assert!(!l.riders().iter().any(|r| r.persona == "p000"), "the oldest goes first");
+        assert!(
+            !l.riders().iter().any(|r| r.persona == "p000"),
+            "the oldest goes first"
+        );
         l.remove("p104");
         assert_eq!(l.riders()[0].persona, "p103");
         l.clear();
         assert!(l.riders().is_empty());
-        assert!(PlayedWith::open(&d, Some(OWNER)).riders().is_empty(), "clear removes the file");
+        assert!(
+            PlayedWith::open(&d, Some(OWNER)).riders().is_empty(),
+            "clear removes the file"
+        );
         let _ = std::fs::remove_dir_all(&d);
     }
 

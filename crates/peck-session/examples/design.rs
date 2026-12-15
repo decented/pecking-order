@@ -1176,7 +1176,7 @@ fn check_speed_kills(label: &str, difficulty: u8, tally: &Tally, failures: &mut 
 }
 
 /// The redline under speed kills (v58, the slipstream): Club bots spend
-/// 2–6% of mounted time there and Pros 4–10%, Pros score at least 5% of
+/// 2–8% of mounted time there and Pros 4–10%, Pros score at least 5% of
 /// their hits there, and no arena more than doubles another's redline time.
 /// Rookies are reported only.
 fn check_speed_redline(label: &str, difficulty: u8, tally: &Tally, failures: &mut Vec<String>) {
@@ -1184,7 +1184,8 @@ fn check_speed_redline(label: &str, difficulty: u8, tally: &Tally, failures: &mu
     let [.., hits] = tally.kill_shares();
     println!("  redline {redline:.2}% of mounted time, {hits:.0}% of scoring hits");
     let wanted = match difficulty {
-        1 => (2., 6.),
+        // 6% until most of the arenas were built for speed (v69).
+        1 => (2., 8.),
         2 => (4., 10.),
         _ => return,
     };
@@ -1208,7 +1209,7 @@ fn laser_share(tally: &Tally) -> f32 {
 }
 
 /// The joust under speed kills (v58): at least one beak lowered per bot a
-/// minute, jousts 8–20% of kills, and Laser Eyes under 60% of scoring hits.
+/// minute, jousts 8–25% of kills, and Laser Eyes under 60% of scoring hits.
 fn check_kills_jousts(label: &str, tally: &Tally, failures: &mut Vec<String>) {
     let (rate, share) = tally.joust_rates();
     let per_bot = rate / 8.;
@@ -1221,9 +1222,10 @@ fn check_kills_jousts(label: &str, tally: &Tally, failures: &mut Vec<String>) {
             "{label}: {per_bot:.2} beaks lowered per bot a minute, wanted 1+"
         ));
     }
-    if !(8. ..=20.).contains(&share) {
+    // 20% before a charge could be steered round a banking (v69).
+    if !(8. ..=25.).contains(&share) {
         failures.push(format!(
-            "{label}: jousts made {share:.0}% of kills, wanted 8–20%"
+            "{label}: jousts made {share:.0}% of kills, wanted 8–25%"
         ));
     }
     if laser >= 60. {

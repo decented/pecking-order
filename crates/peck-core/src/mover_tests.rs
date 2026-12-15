@@ -29,16 +29,26 @@ fn the(map: ArenaId, kind: MoverKind) -> &'static crate::movers::Mover {
 #[test]
 fn only_the_arenas_built_with_obstacles_have_any() {
     for map in ArenaId::ALL {
-        let expected = matches!(map, ArenaId::Quarry | ArenaId::Polder);
+        let expected = matches!(
+            map,
+            ArenaId::Quarry | ArenaId::Polder | ArenaId::Glacier | ArenaId::Flyover
+        );
         assert_eq!(!map.movers().is_empty(), expected, "{map:?}");
     }
     assert_eq!(ArenaId::Quarry.movers().len(), 5);
     assert_eq!(ArenaId::Polder.movers().len(), 4);
+    assert_eq!(ArenaId::Glacier.movers().len(), 1);
+    assert_eq!(ArenaId::Flyover.movers().len(), 1);
 }
 
 #[test]
 fn an_obstacle_is_where_the_tick_says_and_comes_round_again() {
-    for map in [ArenaId::Quarry, ArenaId::Polder] {
+    for map in [
+        ArenaId::Quarry,
+        ArenaId::Polder,
+        ArenaId::Glacier,
+        ArenaId::Flyover,
+    ] {
         for mover in map.movers() {
             let period = mover.period();
             for tick in [0, 17, 233, period - 1] {
@@ -381,4 +391,61 @@ fn a_rider_an_obstacle_throws_is_named_to_everyone() {
     let mut forged = feed.clone();
     forged.records[0].weapon = Weapon::Laser;
     assert!(crate::KillFeed::read(&forged.to_bytes()).is_none());
+}
+
+/// From v69 a guest's own prediction foresees a boulder's throw as the host
+/// decides it, under both ways of being thrown, so the jockey does not jump
+/// when the snapshot arrives.
+#[test]
+fn a_predicted_guest_is_thrown_by_a_boulder_as_the_host_throws_them() {
+    for twists in [
+        Twists::STANDARD,
+        Twists::STANDARD.with(Twists::NOBODY_DIES, true),
+    ] {
+        let map = ArenaId::Quarry;
+        let boulder = the(map, MoverKind::Boulder);
+        let Path::Slide { a, b, .. } = boulder.path else {
+            panic!()
+        };
+        let mut game = solo(map, twists);
+        {
+            let r = &mut game.seats.get_mut(&1).unwrap().r;
+            r.pos = ((a + b) / 2.).with_y(a.y - 1.999);
+            r.vel = Vec3::ZERO;
+        }
+        let current = game.snapshot(1).unwrap();
+        let mut predictor = predicted_blast::RiderPredictor::default();
+        predictor.observe_rivals(&current, None);
+        let mut guest = current.own;
+        let (mut worst, mut after) = (0f32, None);
+        for n in 1..=boulder.period() {
+            let input = Input {
+                slot: ARENA_MOVEMENT,
+                seq: n,
+                ..Default::default()
+            };
+            step(&mut game, input);
+            predictor.step_with_rivals(
+                &mut guest,
+                input,
+                false,
+                current.tick + n,
+                &current.arena,
+                &[],
+                &[],
+            );
+            let host = game.rider(1).unwrap();
+            worst = worst.max(host.pos.distance(guest.pos));
+            if host.hit_by == Weapon::Hazard && after.is_none() {
+                assert!(guest.kit.foot_ticks > 0, "{twists:?}: not foreseen");
+                after = Some(n);
+            }
+            if after.is_some_and(|at| n > at + 30) {
+                break;
+            }
+        }
+        println!("{twists:?}: worst prediction error {worst:.3} m");
+        assert!(after.is_some(), "the boulder never came");
+        assert!(worst < 0.05, "{twists:?}: {worst}");
+    }
 }

@@ -2,7 +2,7 @@
 members = ["crates/peck-core", "crates/peck-session", "crates/peck-app"]
 resolver = "2"
 [workspace.package]
-version = "0.9.63"
+version = "0.9.64"
 edition = "2024"
 [workspace.dependencies]
 fray-net = { git = "https://github.com/forgesworn/fray", rev = "dd6d39044491459ba9323a2f50e1f460af0a2324" }
@@ -10,7 +10,9 @@ fray-session = { git = "https://github.com/forgesworn/fray", rev = "dd6d39044491
 fray-keep = { git = "https://github.com/forgesworn/fray", rev = "dd6d39044491459ba9323a2f50e1f460af0a2324" }
 fray-relays = { git = "https://github.com/forgesworn/fray", rev = "dd6d39044491459ba9323a2f50e1f460af0a2324" }
 fray-netlab = { git = "https://github.com/forgesworn/fray", rev = "dd6d39044491459ba9323a2f50e1f460af0a2324" }
-decented-signet = { git = "https://github.com/forgesworn/signet-play", rev = "7ad1fc80acb1b53e5a22501e94fc48e7bf363ea8" }
+# Held just before 0.9.0, where only friends can send invites. Going further
+# needs an "Add friend" control on the Played with list first.
+decented-signet = { git = "https://github.com/forgesworn/signet-play", rev = "76e3ce3e299e13248166544cd35a111c64a1313a" }
 nostr = { version = "=0.44.8", features = ["nip44"] }
 # Tests only: a real relay on 127.0.0.1 (same nostr 0.44 line).
 nostr-relay-builder = "=0.44.1"

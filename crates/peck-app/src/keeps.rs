@@ -109,18 +109,34 @@ impl Search {
                         .collect()
                 })
                 .unwrap_or_default();
-            self.queue = Some(plan(&rooms, &peck_session::pass_days(unix_now), self.relays));
+            self.queue = Some(plan(
+                &rooms,
+                &peck_session::pass_days(unix_now),
+                self.relays,
+            ));
         }
         self.queue.as_mut()?.pop_front()
     }
 
     /// The client for an attempt, as `identity`.
-    pub fn client(&self, attempt: Attempt, dir: &Path, identity: &peck_session::Identity) -> peck_session::Client {
+    pub fn client(
+        &self,
+        attempt: Attempt,
+        dir: &Path,
+        identity: &peck_session::Identity,
+    ) -> peck_session::Client {
         match attempt {
-            Attempt::Lan(addr, day) => {
-                peck_session::Client::invite_lan_as(dir, addr, self.host_key, &self.secret, day, identity)
+            Attempt::Lan(addr, day) => peck_session::Client::invite_lan_as(
+                dir,
+                addr,
+                self.host_key,
+                &self.secret,
+                day,
+                identity,
+            ),
+            Attempt::Relays => {
+                peck_session::Client::invite_as(dir, self.host_key, &self.secret, identity)
             }
-            Attempt::Relays => peck_session::Client::invite_as(dir, self.host_key, &self.secret, identity),
         }
     }
 
@@ -154,7 +170,10 @@ pub fn link(host_key: &[u8; 32], secret: &[u8; 32]) -> String {
 /// A pass found in a launch link or pasted text. `Debug` never shows the secret.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Pass {
-    Join { host_key: [u8; 32], secret: [u8; 32] },
+    Join {
+        host_key: [u8; 32],
+        secret: [u8; 32],
+    },
     /// Starts like a pass link but is not a whole one.
     Bad,
 }
@@ -162,7 +181,9 @@ pub enum Pass {
 impl std::fmt::Debug for Pass {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Pass::Join { host_key, .. } => write!(f, "Pass(Keep {})", fray_keep::describe(host_key)),
+            Pass::Join { host_key, .. } => {
+                write!(f, "Pass(Keep {})", fray_keep::describe(host_key))
+            }
             Pass::Bad => write!(f, "Pass(bad)"),
         }
     }
@@ -281,13 +302,44 @@ mod tests {
     #[test]
     fn a_pass_link_round_trips_and_is_found_in_a_message() {
         let l = link(&HOST, &SECRET);
-        assert_eq!(l, format!("pecking-order://keep/{}/{}", "ab".repeat(32), "01".repeat(32)));
+        assert_eq!(
+            l,
+            format!(
+                "pecking-order://keep/{}/{}",
+                "ab".repeat(32),
+                "01".repeat(32)
+            )
+        );
         assert!(is_pass_link(&l));
-        assert_eq!(pass_in_text(&l), Some(Pass::Join { host_key: HOST, secret: SECRET }));
+        assert_eq!(
+            pass_in_text(&l),
+            Some(Pass::Join {
+                host_key: HOST,
+                secret: SECRET
+            })
+        );
         let msg = format!("Come to my Keep: {l} see you there");
-        assert_eq!(pass_in_text(&msg), Some(Pass::Join { host_key: HOST, secret: SECRET }));
-        assert_eq!(pass_in_text(&l.to_uppercase().replace("PECKING-ORDER://KEEP/", "pecking-order://keep/")), Some(Pass::Join { host_key: HOST, secret: SECRET }));
-        assert_eq!(pass_in_text("pecking-order://keep/abc/def"), Some(Pass::Bad));
+        assert_eq!(
+            pass_in_text(&msg),
+            Some(Pass::Join {
+                host_key: HOST,
+                secret: SECRET
+            })
+        );
+        assert_eq!(
+            pass_in_text(
+                &l.to_uppercase()
+                    .replace("PECKING-ORDER://KEEP/", "pecking-order://keep/")
+            ),
+            Some(Pass::Join {
+                host_key: HOST,
+                secret: SECRET
+            })
+        );
+        assert_eq!(
+            pass_in_text("pecking-order://keep/abc/def"),
+            Some(Pass::Bad)
+        );
         assert_eq!(pass_in_text(&l[..l.len() - 2]), Some(Pass::Bad));
         assert_eq!(pass_in_text("KMT RWX"), None);
         assert!(!is_pass_link("pecking-order://signin"));
@@ -295,7 +347,10 @@ mod tests {
 
     #[test]
     fn debug_and_describe_never_show_the_secret() {
-        let p = Pass::Join { host_key: HOST, secret: [0xcd; 32] };
+        let p = Pass::Join {
+            host_key: HOST,
+            secret: [0xcd; 32],
+        };
         let shown = format!("{p:?} {}", describe(&HOST));
         assert!(!shown.contains("cdcd"), "{shown}");
         assert!(shown.contains("Keep"));
@@ -305,8 +360,14 @@ mod tests {
     fn keeps_json_is_private_and_round_trips() {
         let d = dir("file");
         assert!(load(&d).is_empty());
-        assert_eq!(record_join(&d, &HOST, &SECRET, Some("Sam's Keep"), 100), Ok(true));
-        assert_eq!(record_join(&d, &HOST, &SECRET, Some("Sam's Keep"), 100), Ok(false));
+        assert_eq!(
+            record_join(&d, &HOST, &SECRET, Some("Sam's Keep"), 100),
+            Ok(true)
+        );
+        assert_eq!(
+            record_join(&d, &HOST, &SECRET, Some("Sam's Keep"), 100),
+            Ok(false)
+        );
         let list = load(&d);
         assert_eq!(list.len(), 1);
         assert_eq!(list[0].keys(), Some((HOST, SECRET)));
@@ -314,7 +375,10 @@ mod tests {
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
-            let mode = std::fs::metadata(d.join(FILE)).unwrap().permissions().mode();
+            let mode = std::fs::metadata(d.join(FILE))
+                .unwrap()
+                .permissions()
+                .mode();
             assert_eq!(mode & 0o777, 0o600, "keeps.json is private");
         }
         // A second Keep comes first once played more recently.
@@ -346,19 +410,39 @@ mod tests {
         let p = plan(&[a, b], &[10, 9], true);
         assert_eq!(
             Vec::from(p),
-            vec![Attempt::Lan(a, 10), Attempt::Lan(a, 9), Attempt::Lan(b, 10), Attempt::Lan(b, 9), Attempt::Relays]
+            vec![
+                Attempt::Lan(a, 10),
+                Attempt::Lan(a, 9),
+                Attempt::Lan(b, 10),
+                Attempt::Lan(b, 9),
+                Attempt::Relays
+            ]
         );
         assert_eq!(Vec::from(plan(&[], &[10], true)), vec![Attempt::Relays]);
-        assert!(plan(&[], &[10], false).is_empty(), "signed out: the LAN only");
-        let many: Vec<SocketAddr> = (0..20).map(|i| SocketAddr::from(([10, 0, 0, i], 4000))).collect();
+        assert!(
+            plan(&[], &[10], false).is_empty(),
+            "signed out: the LAN only"
+        );
+        let many: Vec<SocketAddr> = (0..20)
+            .map(|i| SocketAddr::from(([10, 0, 0, i], 4000)))
+            .collect();
         assert_eq!(plan(&many, &[1], false).len(), LAN_TRIES);
     }
 
     #[test]
     fn failures_before_a_seat_read_alike() {
-        assert_eq!(failure_text("No room answered that code. Check it."), UNREACHABLE);
+        assert_eq!(
+            failure_text("No room answered that code. Check it."),
+            UNREACHABLE
+        );
         assert_eq!(failure_text("The host closed the room."), UNREACHABLE);
-        assert_eq!(failure_text("Room full: no seat is free."), "Room full: no seat is free.");
-        assert_eq!(failure_text("Incompatible Pecking Order build"), "Incompatible Pecking Order build");
+        assert_eq!(
+            failure_text("Room full: no seat is free."),
+            "Room full: no seat is free."
+        );
+        assert_eq!(
+            failure_text("Incompatible Pecking Order build"),
+            "Incompatible Pecking Order build"
+        );
     }
 }

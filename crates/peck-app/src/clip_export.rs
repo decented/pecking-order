@@ -15,7 +15,7 @@ pub fn clip_path(data: &Path) -> PathBuf {
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap_or_default();
-    data.join("clips").join(format!(
+    data.join(crate::saved_media::CLIPS).join(format!(
         "pecking-order-{}-{:09}-{}.gif",
         now.as_secs(),
         now.subsec_nanos(),

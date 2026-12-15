@@ -255,7 +255,11 @@ pub(super) fn account_menu(
                 }
             }
             SignInStage::Preparing => {
-                let line = if a.bunker { "Reaching your signer…" } else { "Finding a relay…" };
+                let line = if a.bunker {
+                    "Reaching your signer…"
+                } else {
+                    "Finding a relay…"
+                };
                 p.text(40., y, 18., line, MINT, false);
                 if p.button(40., y + 40., bw, "Cancel", false) {
                     return Some(Choice::CancelSignIn);
@@ -305,7 +309,14 @@ pub(super) fn account_menu(
                         qr(p, x, base + 146., 290., link);
                         p.ui.painter()
                             .rect_filled(p.rect(x, base + 442., 290., 30.), 3., INK);
-                        p.text(x + 10., base + 448., 14., "Scan with your phone to approve there", PAPER, false);
+                        p.text(
+                            x + 10.,
+                            base + 448.,
+                            14.,
+                            "Scan with your phone to approve there",
+                            PAPER,
+                            false,
+                        );
                     }
                     y += 104.;
                 }
@@ -761,9 +772,17 @@ pub(in crate::ui) mod tests {
             stage: SignInStage::Failed("No answer".into()),
             ..Default::default()
         };
-        assert!(buttons(&mut shot(Page::Account, failed)).iter().any(|l| l == "Sign in"));
+        assert!(
+            buttons(&mut shot(Page::Account, failed))
+                .iter()
+                .any(|l| l == "Sign in")
+        );
         // Signed in: no bunker field.
-        assert!(!texts(&mut shot(Page::Account, view())).iter().any(|t| t == "Bunker link"));
+        assert!(
+            !texts(&mut shot(Page::Account, view()))
+                .iter()
+                .any(|t| t == "Bunker link")
+        );
     }
 
     #[test]
@@ -774,7 +793,10 @@ pub(in crate::ui) mod tests {
             ..Default::default()
         };
         let t = texts(&mut shot(Page::Account, a));
-        assert!(t.iter().any(|l| l == "QR code to scan with My Signet"), "{t:?}");
+        assert!(
+            t.iter().any(|l| l == "QR code to scan with My Signet"),
+            "{t:?}"
+        );
         // A pasted bunker: nothing to open or scan.
         let a = AccountView {
             stage: SignInStage::Approve,
@@ -783,7 +805,11 @@ pub(in crate::ui) mod tests {
         };
         let mut s = shot(Page::Account, a);
         assert!(!buttons(&mut s).iter().any(|l| l == "Open My Signet"));
-        assert!(!texts(&mut s).iter().any(|l| l == "QR code to scan with My Signet"));
+        assert!(
+            !texts(&mut s)
+                .iter()
+                .any(|l| l == "QR code to scan with My Signet")
+        );
         assert!(buttons(&mut s).iter().any(|l| l == "Cancel"));
     }
 
@@ -878,7 +904,11 @@ pub(in crate::ui) mod tests {
                     who: "Guest pass · used by Lee".into(),
                     state: "23 hours left".into(),
                     live: true,
-                    link: Some(format!("pecking-order://keep/{}/{}", "ab".repeat(32), "cd".repeat(32))),
+                    link: Some(format!(
+                        "pecking-order://keep/{}/{}",
+                        "ab".repeat(32),
+                        "cd".repeat(32)
+                    )),
                 },
                 crate::passes::PassRow {
                     id: "11".repeat(16),
@@ -1052,7 +1082,10 @@ pub(in crate::ui) mod tests {
         let mut s = shot(Page::Waiting, AccountView::default());
         s.lobby = Some((&lobby, "KMTRWX"));
         let b = buttons(&mut s);
-        assert!(!b.iter().any(|l| l == "Invite" || l == "Add friend"), "{b:?}");
+        assert!(
+            !b.iter().any(|l| l == "Invite" || l == "Add friend"),
+            "{b:?}"
+        );
         assert!(b.iter().any(|l| l == "Copy a guest pass"), "{b:?}");
     }
 
@@ -1230,7 +1263,10 @@ pub(in crate::ui) mod tests {
         };
         let t = texts(&mut shot(Page::Friends, a.clone()));
         assert!(t.iter().any(|l| l == "Friends both ways"), "{t:?}");
-        assert!(t.iter().any(|l| l == "Waiting for them to add you"), "{t:?}");
+        assert!(
+            t.iter().any(|l| l == "Waiting for them to add you"),
+            "{t:?}"
+        );
         let b = buttons(&mut shot(Page::Friends, a));
         for want in [
             "Invite Sam Jones",
@@ -1247,13 +1283,7 @@ pub(in crate::ui) mod tests {
         // Not hosting an internet room: no Invite.
         let mut social = social();
         social.room_code = None;
-        let b = buttons(&mut shot(
-            Page::Friends,
-            AccountView {
-                social,
-                ..view()
-            },
-        ));
+        let b = buttons(&mut shot(Page::Friends, AccountView { social, ..view() }));
         assert!(!b.iter().any(|l| l.starts_with("Invite")), "{b:?}");
         // Signed out: sign in first.
         let b = buttons(&mut shot(Page::Friends, AccountView::default()));
@@ -1267,10 +1297,22 @@ pub(in crate::ui) mod tests {
             ..view()
         };
         let b = buttons(&mut shot(Page::PlayedWith, a.clone()));
-        for want in ["Add friend Lee", "Add back Kit", "Add back Rae", "Remove Lee", "Remove Sam Jones", "Clear the list", "Friends", "Back"] {
+        for want in [
+            "Add friend Lee",
+            "Add back Kit",
+            "Add back Rae",
+            "Remove Lee",
+            "Remove Sam Jones",
+            "Clear the list",
+            "Friends",
+            "Back",
+        ] {
             assert!(b.iter().any(|l| l == want), "{want} missing from {b:?}");
         }
-        assert!(!b.iter().any(|l| l == "Add friend Sam Jones"), "a friend shows Friend: {b:?}");
+        assert!(
+            !b.iter().any(|l| l == "Add friend Sam Jones"),
+            "a friend shows Friend: {b:?}"
+        );
         // Reached from Friends, the results and the lobby.
         for page in [Page::Friends, Page::Results] {
             let b = buttons(&mut shot(page, a.clone()));
@@ -1283,7 +1325,13 @@ pub(in crate::ui) mod tests {
         // Nobody signed in at the results: still one tap to the list.
         let mut quiet = social();
         quiet.met.clear();
-        let b = buttons(&mut shot(Page::Results, AccountView { social: quiet, ..view() }));
+        let b = buttons(&mut shot(
+            Page::Results,
+            AccountView {
+                social: quiet,
+                ..view()
+            },
+        ));
         assert!(b.iter().any(|l| l == "Played with"), "{b:?}");
         // Signed out: sign in first.
         let b = buttons(&mut shot(Page::PlayedWith, AccountView::default()));
@@ -1306,10 +1354,19 @@ pub(in crate::ui) mod tests {
             assert!(b.iter().any(|l| l == want), "{want} missing from {b:?}");
         }
         let b = buttons(&mut shot(Page::Passes, a));
-        for want in ["New guest pass", "Copy Guest pass · used by Lee", "Cancel Guest pass · used by Lee", "Clear old passes"] {
+        for want in [
+            "New guest pass",
+            "Copy Guest pass · used by Lee",
+            "Cancel Guest pass · used by Lee",
+            "Clear old passes",
+        ] {
             assert!(b.iter().any(|l| l == want), "{want} missing from {b:?}");
         }
-        assert!(!b.iter().any(|l| l.contains("For Dee") && l.starts_with("Copy")), "a cancelled pass has no link");
+        assert!(
+            !b.iter()
+                .any(|l| l.contains("For Dee") && l.starts_with("Copy")),
+            "a cancelled pass has no link"
+        );
         // Signed out, My Keeps works the same: passes need no sign-in.
         let b = buttons(&mut shot(Page::Keeps, AccountView::default()));
         assert!(b.iter().any(|l| l == "Passes to my Keep"), "{b:?}");

@@ -18,8 +18,9 @@ mod breakaway;
 pub use breakaway::{
     ARMED_VERSION, BEAM_DAMAGE, BEAM_REFIRE, BEAM_SPEED, BLINK_DAMAGE, BREAKAWAY_VERSION,
     BreakawayView, CHARGED_VERSION, CRATE_DROP_HEIGHT, CRATE_FALL_TICKS, EGG_FULL, EGG_FULL_SPEED,
-    EMP_BLAST_RADIUS, EMP_WARNING_TICKS, Gadget, LASSO_PLUCK_SPEED, LaserTier, PULSE_SPEED,
-    charged_blast, egg_charge_target, object_charge, swing,
+    EMP_BLAST_RADIUS, EMP_WARNING_TICKS, FULL_BEAM_SPEED, Gadget, LASSO_PLUCK_SPEED, LaserTier,
+    PULSE_SPEED, beam_strength, burn_end_second, burn_ticks, charged_blast, egg_charge_target,
+    object_charge, swing,
 };
 #[path = "gallery.rs"]
 pub mod gallery;
@@ -67,7 +68,11 @@ pub use cake::{
 pub use weapons::{PECK_DAMAGE, shot_damage};
 /// Current wire protocol and deterministic match rules. New recordings
 /// carry this value. Old recordings use the rules in their own header.
-pub const VERSION: u8 = 68;
+pub const VERSION: u8 = 69;
+/// Rules v69: Laser Eyes are one steady beam from a trot, its strength rising
+/// with speed to [`FULL_BEAM_SPEED`], and a charging rider turns sharply into
+/// a banking.
+pub const BEAM_VERSION: u8 = 69;
 /// Rules v68, the weapons redesign: a rider knocked off their bird loses every
 /// weapon and gadget, the slingshot can always be picked and stands in for a
 /// laser too slow to fire, and a gadget already held stacks its uses.
@@ -451,8 +456,27 @@ pub const TRAINER: u8 = 4;
 pub const MIXED_HEAVY: u8 = 5;
 /// A bot's intent as Breakaway riding: steering by the bird, and a hop only
 /// over what's ahead, since a gallop builds on the ground.
-fn bot_ride(map: ArenaId, r: &Rider, input: Input) -> Input {
+fn bot_ride(map: ArenaId, r: &Rider, input: Input, schema: u8) -> Input {
     let mut input = bot_breakaway_input(r, input);
+    // On ice or oil a bot holds its line (v69): steering within 20 degrees
+    // of it, no side input, so it never comes off crossed up.
+    let line = r.vel.with_y(0.);
+    if r.kit.foot_ticks == 0
+        && line.length() > 8.
+        && crate::Surface::under(map, r.pos, schema) == crate::Surface::Slick
+    {
+        let along = libm::atan2f(line.x, line.z);
+        let want = f32::from(input.yaw) / 10430.378;
+        let mut off = (want - along) % std::f32::consts::TAU;
+        if off > std::f32::consts::PI {
+            off -= std::f32::consts::TAU;
+        } else if off < -std::f32::consts::PI {
+            off += std::f32::consts::TAU;
+        }
+        let held = along + off.clamp(-0.35, 0.35);
+        input.yaw = (held * 10430.378) as i32 as i16;
+        input.side = 0;
+    }
     if r.kit.foot_ticks == 0 && input.buttons & JUMP != 0 {
         let ahead = r.vel.with_y(0.).normalize_or_zero() * (2. + r.speed() * 0.25);
         let blocked = map
@@ -1588,7 +1612,7 @@ impl Game {
         let s = self.seats.get(&id)?;
         let (mut input, mind) = self.think(id, s);
         if self.breakaway_on() {
-            input = bot_ride(self.rules.map, &s.r, input);
+            input = bot_ride(self.rules.map, &s.r, input, self.schema);
         }
         let s = self.seats.get_mut(&id)?;
         s.mind = mind;
@@ -2047,13 +2071,14 @@ impl Game {
         let mut dropped = std::collections::BTreeSet::new();
         for (id, (mut input, mind)) in brains {
             let map = self.rules.map;
+            let schema = self.schema;
             let s = self.seats.get_mut(&id).unwrap();
             if s.holding_fire {
                 input.buttons &= !(FIRE | crate::MELEE);
             }
             if breakaway {
                 let easing = trainer_eases && input.forward <= 0;
-                input = bot_ride(map, &s.r, input);
+                input = bot_ride(map, &s.r, input, schema);
                 if easing {
                     input.forward = 0;
                 }
@@ -2193,6 +2218,8 @@ impl Game {
                 i.slot |= crate::CHARGING_MOVEMENT;
             }
             let previous = s.r;
+            // The ground under the feet before the move, for a spill (v69).
+            let was = crate::surface::kind_under(self.rules.map, s.r.pos, self.schema);
             // A Use press sampled on foot belongs to remounting, even when
             // the saddle is regained before gadgets are processed this tick.
             if self.schema >= CRATE_WEAPONS_VERSION
@@ -2230,9 +2257,11 @@ impl Game {
             };
             if self.schema >= COUCHED_TURN_VERSION && s.joust.is_some_and(|j| j.down) {
                 couched_carve(
+                    self.rules.map,
                     &mut s.r,
                     previous.vel,
                     i.slot & crate::CHARGING_MOVEMENT != 0,
+                    self.schema,
                 );
             }
             // The arena's moving obstacles, where they are this tick (v68).
@@ -2240,6 +2269,15 @@ impl Game {
                 && let Some(bump) = crate::movers::collide(self.rules.map, tick, &mut s.r)
             {
                 bumps.push((id, bump));
+            } else if !self.rules.practice
+                && let Some(spill) =
+                    crate::surface::spill(self.rules.map, was, &s.r, i, self.schema)
+            {
+                bumps.push((id, spill));
+            }
+            // Lifts throw riders up, and hold gliders up in their plumes (v69).
+            if !self.rules.practice {
+                crate::lifts::apply(self.rules.map, tick, &mut s.r, i, self.schema);
             }
             if previous.livery != s.r.livery
                 && crate::Appearance::unpack(previous.livery).rider
@@ -2788,6 +2826,9 @@ mod arena_control_tests;
 #[cfg(test)]
 #[path = "arena_golden_tests.rs"]
 mod arena_golden_tests;
+#[cfg(test)]
+#[path = "arena_v69_tests.rs"]
+mod arena_v69_tests;
 #[cfg(test)]
 #[path = "breakaway_tests.rs"]
 mod breakaway_tests;

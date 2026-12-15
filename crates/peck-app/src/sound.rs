@@ -237,12 +237,14 @@ fn mover_cues(
                 MoverKind::Boulder => was < 0.05 && is >= 0.05,
                 MoverKind::Gate => was >= 0.05 && is < 0.05,
                 MoverKind::Log => is > 1. && is >= was && is > next,
-                MoverKind::Sail => {
+                MoverKind::Sail | MoverKind::WreckingBall => {
                     let gap = |p: Vec3| (p - ear).with_y(0.).length();
                     gap(now.pos) < 26.
                         && gap(now.pos) <= gap(before.pos)
                         && gap(now.pos) < gap(after.pos)
                 }
+                MoverKind::Snowball => was < 0.05 && is >= 0.05,
+                MoverKind::Ice | MoverKind::Oil => false,
             };
             if heard {
                 cues.push((mover.kind, now.pos));
@@ -1250,16 +1252,21 @@ fn venue_index(map: ArenaId) -> usize {
         ArenaId::Coop | ArenaId::CoopXl => ArenaId::Coop as usize,
         // Clover Downs borrows the savannah's open-country bank for now.
         // Polder Mill is open country too.
-        ArenaId::Thornwatch | ArenaId::Gallery | ArenaId::Clover | ArenaId::Polder => {
-            ArenaId::Thornwatch as usize
-        }
+        ArenaId::CoopOval => ArenaId::Coop as usize,
+        ArenaId::Thornwatch
+        | ArenaId::Gallery
+        | ArenaId::Clover
+        | ArenaId::Polder
+        | ArenaId::Glacier
+        | ArenaId::Flyover => ArenaId::Thornwatch as usize,
         // Mirage Serpent, Quarry Run and Cinder Cone borrow the canyon's dry rock bank.
         ArenaId::RedGorge
         | ArenaId::GorgeRun
         | ArenaId::Narrows
         | ArenaId::Serpent
         | ArenaId::Quarry
-        | ArenaId::Cinder => ArenaId::RedGorge as usize,
+        | ArenaId::Cinder
+        | ArenaId::Mesa => ArenaId::RedGorge as usize,
     }
 }
 fn nearest_stand(map: ArenaId, from: Vec3) -> Option<Vec3> {
@@ -1394,6 +1401,10 @@ impl Captions {
                     MoverKind::Log => "Log strike",
                     MoverKind::Gate => "Gate strike",
                     MoverKind::Sail => "Sail strike",
+                    MoverKind::Snowball => "Snowball strike",
+                    MoverKind::WreckingBall => "Wrecking ball strike",
+                    MoverKind::Ice => "Spun out on ice",
+                    MoverKind::Oil => "Spun out on oil",
                 };
                 let victim = s.others.iter().find(|o| o.id == r.victim)?;
                 Some((label, victim.position() + Vec3::Y, 0.03))
@@ -1906,6 +1917,11 @@ pub struct Sound {
     draft_seen: f32,
     /// The redline whine (v47): your own bird's, or the nearest rival's.
     whine: Sink,
+    /// Your own steady Laser Eyes (v69): a hum that swells with speed.
+    beam: Sink,
+    beam_level: f32,
+    /// When the beam last bit, in seconds on this clock.
+    beam_bit: std::cell::Cell<f32>,
     slide: Sink,
     observed: u32,
     foot: u16,
@@ -1963,6 +1979,7 @@ impl Sound {
                 &self.wind,
                 &self.draft,
                 &self.whine,
+                &self.beam,
                 &self.slide,
             ]
             .into_iter()
@@ -2004,6 +2021,15 @@ impl Sound {
                 .mix(rodio::source::SineWave::new(1318.5).amplify(0.35))
                 .amplify(0.6),
         );
+        let beam = bus.sink();
+        beam.set_volume(0.);
+        beam.append(
+            rodio::source::SineWave::new(196.)
+                .mix(rodio::source::SineWave::new(293.).amplify(0.6))
+                .mix(rodio::source::SineWave::new(591.).amplify(0.28))
+                .mix(rodio::source::SineWave::new(1187.).amplify(0.12))
+                .amplify(0.4),
+        );
         let slide = bus.sink();
         slide.pause();
         slide.set_volume(0.);
@@ -2026,6 +2052,9 @@ impl Sound {
             draft_level: 0.,
             draft_seen: 0.,
             whine,
+            beam,
+            beam_level: 0.,
+            beam_bit: std::cell::Cell::new(f32::MIN),
             slide,
             fire: [
                 fire_set!("laser"),
@@ -2197,6 +2226,19 @@ impl Sound {
     pub fn fire(&self, weapon: Weapon, laser_power: f32, volume: f32) {
         self.effect(self.fire_clip(weapon), volume, 1. + laser_power * 0.17);
     }
+    /// One bite of the steady beam at `speed`. Only the first of a burst has
+    /// an attack; the hum carries the rest.
+    pub fn beam_bite(&self, speed: f32, volume: f32) {
+        let now = self.clock.elapsed().as_secs_f32();
+        if now - self.beam_bit.replace(now) > 0.25 {
+            let strength = peck_session::beam_strength(speed);
+            self.effect(
+                self.fire_clip(Weapon::Laser),
+                volume * (0.15 + 0.85 * strength),
+                1.17,
+            );
+        }
+    }
     pub fn suspend(&mut self) {
         for stem in 0..4 {
             self.set_stem(stem, 0.);
@@ -2204,6 +2246,8 @@ impl Sound {
         self.moments.forget();
         self.wind.set_volume(0.);
         self.whine.set_volume(0.);
+        self.beam_level = 0.;
+        self.beam.set_volume(0.);
         if let Some(venue) = self.active_venue.take() {
             self.venues[venue].pause();
         }
@@ -2301,6 +2345,20 @@ impl Sound {
         self.draft_level += (goal - self.draft_level) * (1. - (-dt * 5.).exp());
         self.draft.set_speed(1.45 + 0.25 * self.draft_level);
         self.draft.set_volume(effects * 0.5 * self.draft_level);
+        let burning = s.filter(|s| {
+            active
+                && crate::steady_beam(s)
+                && s.own.kit.last_weapon == Weapon::Laser
+                && s.own.shot > 0
+                && s.tick.saturating_sub(s.own.shot) <= 8
+        });
+        let strength = burning.map_or(0., |s| peck_session::beam_strength(s.own.speed()));
+        let goal = burning.map_or(0., |_| 0.06 + 0.34 * strength);
+        self.beam_level += (goal - self.beam_level) * (1. - (-dt * 18.).exp());
+        if burning.is_some() {
+            self.beam.set_speed(0.85 + 0.4 * strength);
+        }
+        self.beam.set_volume(effects * self.beam_level);
         // The redline whine rises with speed past the redline: your own, or
         // a rival's close by.
         let (whine, pitch) = s.filter(|_| active).map_or((0., 0.), redline_whine);
@@ -2585,6 +2643,13 @@ impl Sound {
                 MoverKind::Log => self.in_world(&self.creak, levels, cutoff, effects * 0.8, 0.8),
                 MoverKind::Gate => self.in_world(&self.clang, levels, cutoff, effects, 1.),
                 MoverKind::Sail => self.in_world(&self.creak, levels, cutoff, effects * 0.9, 0.5),
+                MoverKind::Snowball => {
+                    self.in_world(&self.smash, levels, cutoff, effects * 0.7, 0.4)
+                }
+                MoverKind::WreckingBall => {
+                    self.in_world(&self.creak, levels, cutoff, effects, 0.35)
+                }
+                MoverKind::Ice | MoverKind::Oil => {}
             }
         }
         let near_miss = s.tick != self.observed
@@ -2689,11 +2754,15 @@ impl Sound {
             // The arcing Zap crackles many times a second, so quieter.
             let crackle = s.own.kit.last_weapon == Weapon::Zap
                 && peck_session::Balance::at(s.version).zap_arcs();
-            self.fire(
-                s.own.kit.last_weapon,
-                s.own.laser_power(),
-                effects * if crackle { 0.35 } else { 1. },
-            );
+            if s.own.kit.last_weapon == Weapon::Laser && crate::steady_beam(s) {
+                self.beam_bite(s.own.speed(), effects);
+            } else {
+                self.fire(
+                    s.own.kit.last_weapon,
+                    s.own.laser_power(),
+                    effects * if crackle { 0.35 } else { 1. },
+                );
+            }
         }
         for r in nearby_shots(s, view, self.observed) {
             let (levels, cutoff) = arena_stereo(
@@ -2706,7 +2775,13 @@ impl Sound {
                 self.fire_clip(r.weapon),
                 levels,
                 cutoff,
-                effects,
+                // A rival's faint beam is faint to the ear too.
+                effects
+                    * if r.weapon == Weapon::Laser && crate::steady_beam(s) {
+                        0.12 + 0.6 * peck_session::beam_strength(f32::from(r.speed) / 7.)
+                    } else {
+                        1.
+                    },
                 0.94 + (r.id % 5) as f32 * 0.035,
             );
         }

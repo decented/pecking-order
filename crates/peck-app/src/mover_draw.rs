@@ -187,6 +187,48 @@ fn boulder(v: &mut Vec<Vertex>, at: Vec3, radius: f32, axle: Vec3, turned: f32, 
     }
 }
 
+const SNOW: Paint = [0.93, 0.96, 1.0];
+const STEEL: Paint = [0.16, 0.17, 0.19];
+
+/// Glacier Pipe's snowball: packed snow, lumpier than a boulder, with a
+/// ring of orange marker tape to show the roll.
+fn snowball(v: &mut Vec<Vertex>, at: Vec3, radius: f32, axle: Vec3, turned: f32, seed: u32) {
+    let spin = Quat::from_axis_angle(axle, turned);
+    let lump = |p: Vec3| {
+        let key = (p.x * 31. + p.y * 57. + p.z * 91.).to_bits();
+        p * (0.92 + 0.1 * hash(key ^ seed))
+    };
+    for (i, corners) in ball().iter().enumerate() {
+        let middle = (corners[0] + corners[1] + corners[2]) / 3.;
+        let colour = if middle.dot(Vec3::new(0.3, 0.2, 0.93)).abs() < 0.1 {
+            HAZARD
+        } else {
+            SNOW.map(|c| c * (0.86 + 0.14 * hash(i as u32 * 7 + seed)))
+        };
+        let p = corners.map(|c| at + spin * (lump(c) * radius));
+        face(v, p, at, colour);
+    }
+}
+
+/// The Flyover's wrecking ball: dark steel on a chain from the crane hook.
+fn wrecking_ball(v: &mut Vec<Vertex>, at: Vec3, radius: f32, pivot: Vec3) {
+    for (i, corners) in ball().iter().enumerate() {
+        let shine = 0.85 + 0.35 * hash(i as u32 * 13);
+        let p = corners.map(|c| at + c * radius);
+        face(v, p, at, STEEL.map(|c| c * shine));
+    }
+    // The chain: a link every 0.6 m from the hook to the ball's top.
+    let top = at + (pivot - at).normalize_or_zero() * radius;
+    let links = ((pivot - top).length() / 0.6).ceil() as u32;
+    for k in 0..links {
+        let centre = top.lerp(pivot, (k as f32 + 0.5) / links as f32);
+        for corners in ball().iter() {
+            let p = corners.map(|c| centre + c * 0.16);
+            face(v, p, centre, STEEL);
+        }
+    }
+}
+
 /// Grit thrown up behind a boulder as it rolls.
 fn grit(v: &mut Vec<Vertex>, pose: &Pose, radius: f32, tick: u32, dust: Paint) {
     let speed = pose.vel.with_y(0.).length();
@@ -444,6 +486,35 @@ pub(super) fn draw(
                 };
                 sail(v, &pose, half, arm);
             }
+            (MoverKind::Snowball, Shape::Sphere { radius }) => {
+                let (axle, way) = rolled(mover, &pose);
+                snowball(v, pose.pos, radius, axle, way / radius, index as u32 * 97);
+                grit(v, &pose, radius, tick, SNOW);
+                dust_trail(v, mover, radius, tick, SNOW);
+                super::ground_shadow(
+                    shadows,
+                    Some(map),
+                    graphics(pose.pos),
+                    0.,
+                    radius * 1.5,
+                    cast,
+                );
+            }
+            (MoverKind::WreckingBall, Shape::Sphere { radius }) => {
+                let pivot = match mover.path {
+                    Path::Swing { pivot, .. } => pivot,
+                    _ => pose.pos + Vec3::Y * 10.,
+                };
+                wrecking_ball(v, pose.pos, radius, pivot);
+                super::ground_shadow(
+                    shadows,
+                    Some(map),
+                    graphics(pose.pos),
+                    0.,
+                    radius * 1.3,
+                    cast,
+                );
+            }
             _ => {}
         }
     }
@@ -651,6 +722,79 @@ pub(super) fn markings(v: &mut Vec<Vertex>, map: ArenaId) {
                 }
             }
             _ => {}
+        }
+    }
+}
+
+/// The lifts (v69): each pad a grate in a ring that glows while it is on
+/// and pulses while it warms up, a column rising off it while it throws,
+/// and motes drifting up through the plume a glider can ride.
+pub(super) fn lifts(map: ArenaId, tick: u32, v: &mut Vec<Vertex>) {
+    use peck_session::lifts::LiftKind;
+    let mix = |a: Paint, b: Paint, t: f32| [0, 1, 2].map(|k| a[k] + (b[k] - a[k]) * t);
+    let seconds = tick as f32 / 60.;
+    for (index, lift) in map.lifts().iter().enumerate() {
+        let on = lift.active(tick);
+        let pulse = if lift.warming(tick) {
+            0.5 + 0.5 * (seconds * 18.).sin()
+        } else {
+            0.
+        };
+        let (hot, cold): (Paint, Paint) = match lift.kind {
+            LiftKind::Blower | LiftKind::Fan => ([1.05, 1.05, 1.0], [0.30, 0.33, 0.36]),
+            LiftKind::Geyser => ([1.3, 0.62, 0.22], [0.26, 0.20, 0.19]),
+            LiftKind::Thermal => ([1.2, 0.8, 0.38], [0.52, 0.34, 0.22]),
+        };
+        let glow = if on { 1. } else { pulse * 0.7 };
+        let rim = mix(cold, hot, glow);
+        let foot = lift.at + Vec3::Y * 0.06;
+        // The ring and the grate across it.
+        for k in 0..20 {
+            let (a, b) = (k as f32 * TAU / 20., (k + 1) as f32 * TAU / 20.);
+            beam(
+                v,
+                graphics(foot + along(a) * lift.radius),
+                graphics(foot + along(b) * lift.radius),
+                0.16,
+                rim,
+            );
+        }
+        for k in -2..=2 {
+            let off = k as f32 * lift.radius * 0.33;
+            let half = (lift.radius * lift.radius - off * off).max(0.).sqrt();
+            beam(
+                v,
+                graphics(foot + Vec3::new(off, 0., -half)),
+                graphics(foot + Vec3::new(off, 0., half)),
+                0.07,
+                IRON,
+            );
+        }
+        // While it throws: a column of air, steam or heat over the pad.
+        if on {
+            let top = lift.height().min(lift.plume.1);
+            for k in 0..14 {
+                let t = (seconds * 0.9 + k as f32 / 14.) % 1.;
+                let turn = k as f32 * 2.4 + index as f32;
+                let out = lift.radius * 0.6 * ((k * 7 % 5) as f32 / 5.);
+                let pos = foot + along(turn) * out + Vec3::Y * (t * top);
+                let pale = mix(hot, [1., 1., 1.], 0.55);
+                super::stadium::canopy(v, graphics(pos), 0.45 + t * 1.3, k as f32, pale);
+            }
+        }
+        // Motes rising through the plume: where a held jump glides.
+        for k in 0..12 {
+            let t = (seconds * 0.12 + k as f32 / 12.) % 1.;
+            let turn = k as f32 * 2.17 + index as f32 * 0.7;
+            let out = lift.plume.0 * (0.15 + 0.7 * ((k * 5 % 7) as f32 / 7.));
+            let pos = foot + along(turn) * out + Vec3::Y * (3. + t * (lift.plume.1 - 3.));
+            beam(
+                v,
+                graphics(pos),
+                graphics(pos + Vec3::Y * 0.6),
+                0.05,
+                mix(hot, [1., 1., 1.], 0.7),
+            );
         }
     }
 }

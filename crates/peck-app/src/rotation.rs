@@ -62,14 +62,14 @@ mod tests {
             visited,
             [
                 ArenaId::Coop,
-                ArenaId::RedGorge,
-                ArenaId::Thornwatch,
-                ArenaId::CoopXl,
+                ArenaId::CoopOval,
                 ArenaId::Clover,
-                ArenaId::Serpent,
-                ArenaId::Quarry,
                 ArenaId::Polder,
-                ArenaId::Coop
+                ArenaId::Quarry,
+                ArenaId::Cinder,
+                ArenaId::Glacier,
+                ArenaId::Flyover,
+                ArenaId::Mesa,
             ]
         );
     }
@@ -94,7 +94,7 @@ mod tests {
         for map in ArenaId::ALL {
             assert_eq!(Rotation::Off.next(map, 9), map);
         }
-        assert_eq!(Rotation::Cycle.next(ArenaId::Gallery, 1), ArenaId::Coop);
+        assert_eq!(Rotation::Cycle.next(ArenaId::Gallery, 1), ArenaId::ALL[0]);
         assert_eq!(Rotation::Off.next(ArenaId::Gallery, 1), ArenaId::Gallery);
     }
 }

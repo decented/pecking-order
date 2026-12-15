@@ -100,7 +100,13 @@ fn arena_prediction_matches_authority_from_first_step_across_all_maps() {
                     worst = worst
                         .max(r.pos.distance(truth.pos) + r.vel.distance(truth.vel) / HZ as f32);
                 }
-                slow = if truth.speed() < 2. { slow + 1 } else { 0 };
+                // Crawling up a quarter pipe's wall is slow, not wedged.
+                let climbing = truth.vel.y > 0.25;
+                slow = if truth.speed() < 2. && !climbing {
+                    slow + 1
+                } else {
+                    0
+                };
                 longest_stall = longest_stall.max(slow);
                 if truth.speed() >= 10. {
                     fast += 1;

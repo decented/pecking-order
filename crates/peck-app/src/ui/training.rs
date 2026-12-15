@@ -1,7 +1,9 @@
 //! Drawing for Basic training: the offer before a first heat, the objective
 //! panel while it runs, the "step cleared" note and the completion card.
 use super::*;
-use crate::basic_training::{CLEARED_TICKS, Hint, LASER_SPEED, Objective, Phase, STEER_DISTANCE, Step};
+use crate::basic_training::{
+    CLEARED_TICKS, Hint, LASER_SPEED, Objective, Phase, STEER_DISTANCE, Step,
+};
 
 /// What the interface needs to know about Basic training this frame.
 #[derive(Clone, Copy, Default)]
@@ -443,7 +445,12 @@ mod tests {
         ] {
             for step in Step::ALL {
                 for phase in [Phase::Main, Phase::Fire(Weapon::Egg)] {
-                    for hint in [None, Some(Hint::Stalled), Some(Hint::Weak(30)), Some(Hint::Lane)] {
+                    for hint in [
+                        None,
+                        Some(Hint::Stalled),
+                        Some(Hint::Weak(30)),
+                        Some(Hint::Lane),
+                    ] {
                         for selected in [false, true] {
                             let mut o = objective(step, phase, hint);
                             o.equip = Some(crate::basic_training::Equip {
@@ -488,7 +495,10 @@ mod tests {
     #[test]
     fn in_the_service_lane_the_card_points_to_spring_to_arena() {
         for step in Step::ALL {
-            let words = lines(&Settings::default(), &objective(step, Phase::Main, Some(Hint::Lane)));
+            let words = lines(
+                &Settings::default(),
+                &objective(step, Phase::Main, Some(Hint::Lane)),
+            );
             assert!(words.body.contains("SPRING TO ARENA"), "{}", words.body);
             assert!(words.hint.is_none());
         }
@@ -777,7 +787,12 @@ mod tests {
                     large.accessibility.large_hud = true;
                     large
                 },
-                active(Step::Egg, Phase::Fire(Weapon::Egg), Some(Hint::Weak(30)), None),
+                active(
+                    Step::Egg,
+                    Phase::Fire(Weapon::Egg),
+                    Some(Hint::Weak(30)),
+                    None,
+                ),
             ),
             shot(
                 "training-step-gamepad.png",

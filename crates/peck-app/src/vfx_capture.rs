@@ -622,11 +622,18 @@ fn own_laser_bloom_spares_the_sight() -> Result<()> {
             f64::from(washed) / f64::from(n),
         )
     };
-    for (band, speed) in [("gallop", 22.), ("redline", 30.)] {
+    for (band, speed) in [
+        ("trot", 10.5),
+        ("canter", 16.),
+        ("gallop", 22.),
+        ("redline", 30.),
+    ] {
         for (tier, settings) in [("Low", &low), ("High", &high)] {
             let mut calm = arena();
             calm.others.clear();
             calm.own.vel = Vec3::Z * speed;
+            // The standard rules: one steady beam, its strength by speed.
+            calm.twists = peck_session::Twists::STANDARD;
             let (still, _, _) = rig.after(&calm, settings)?;
             let mut own = calm.clone();
             own.own.shot = own.tick;
@@ -651,8 +658,11 @@ fn own_laser_bloom_spares_the_sight() -> Result<()> {
                 share * 100.,
                 full_share * 100.
             );
-            assert!(bloomed, "{band} {tier}: the own beam blooms");
-            assert!(mean < full_mean, "{band} {tier}: toned down for the firer");
+            assert!(bloomed || speed < 20., "{band} {tier}: the own beam blooms");
+            assert!(
+                mean < full_mean || speed < 20.,
+                "{band} {tier}: toned down for the firer"
+            );
             assert!(
                 mean <= OWN_BEAM_SIGHT_LIFT && share <= 0.35,
                 "{band} {tier}: the bloom washes the sight: {mean:.1}/255, {:.0}%",

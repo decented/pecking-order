@@ -116,7 +116,11 @@ pub(super) fn zap_trip(map: ArenaId, pos: Vec3) -> f32 {
         | ArenaId::Serpent
         | ArenaId::Quarry
         | ArenaId::Polder
-        | ArenaId::Cinder => (pad, pad),
+        | ArenaId::Cinder
+        | ArenaId::CoopOval
+        | ArenaId::Glacier
+        | ArenaId::Flyover
+        | ArenaId::Mesa => (pad, pad),
     };
     if pos.y > lip.y - 1. {
         return pos.distance(pad);

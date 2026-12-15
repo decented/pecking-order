@@ -42,21 +42,22 @@ impl ReplayKind {
     }
 }
 
+/// How long ago a file was saved, for a list.
+pub fn age(modified: SystemTime, now: SystemTime) -> String {
+    if modified == UNIX_EPOCH {
+        return String::new();
+    }
+    match now.duration_since(modified).unwrap_or_default().as_secs() {
+        0..=59 => "Just now".into(),
+        seconds @ 60..=3599 => format!("{} min ago", seconds / 60),
+        seconds @ 3600..=86399 => format!("{} h ago", seconds / 3600),
+        seconds => format!("{} d ago", seconds / 86400),
+    }
+}
+
 impl SavedReplay {
     pub fn age(&self, now: SystemTime) -> String {
-        if self.modified == UNIX_EPOCH {
-            return String::new();
-        }
-        match now
-            .duration_since(self.modified)
-            .unwrap_or_default()
-            .as_secs()
-        {
-            0..=59 => "Just now".into(),
-            seconds @ 60..=3599 => format!("{} min ago", seconds / 60),
-            seconds @ 3600..=86399 => format!("{} h ago", seconds / 3600),
-            seconds => format!("{} d ago", seconds / 86400),
-        }
+        age(self.modified, now)
     }
     pub fn starred(&self) -> bool {
         self.meta.as_ref().is_some_and(|m| m.starred)

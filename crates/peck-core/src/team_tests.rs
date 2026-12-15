@@ -141,8 +141,9 @@ fn a_teammate_cannot_hurt_unseat_or_frag() {
 #[test]
 fn bot_team_matches_finish_without_friendly_fire() {
     let mut shots = 0;
-    // One seed an arena.
-    const SEEDS: [u64; ArenaId::ALL.len()] = [19, 142, 318, 419, 523, 617, 733, 811];
+    // One seed an arena, in the order they are offered.
+    const SEEDS: [u64; 10] = [523, 617, 733, 811, 907, 1013, 1109, 1201, 1307, 1409];
+    const { assert!(ArenaId::ALL.len() <= SEEDS.len()) };
     for (map, seed) in ArenaId::ALL.into_iter().zip(SEEDS) {
         for difficulty in [1u8, 2] {
             let mut g = Game::new(teams(map, 8, difficulty), seed + u64::from(difficulty));

@@ -1762,6 +1762,13 @@ impl Game {
                     seat.r.spawn_tick = tick;
                 }
                 TargetState::Up { since, seat: slot } => {
+                    // From v69 a trot's faint beam is steady too: only a
+                    // gallop's lights a fuse, as before.
+                    let faint = self.schema >= crate::BEAM_VERSION
+                        && self
+                            .seats
+                            .get(&course.hit_by[index])
+                            .is_some_and(|s| s.r.speed() < BEAM_SPEED);
                     let Some(seat) = pool
                         .get(usize::from(slot))
                         .and_then(|id| self.seats.get_mut(id))
@@ -1775,7 +1782,7 @@ impl Game {
                         // A fuse burns only under hits close together: a
                         // held beam, not pulses.
                         if seat.r.hp < FUSE_HP {
-                            let held = course.gaps[index] <= FUSE_GAP;
+                            let held = course.gaps[index] <= FUSE_GAP && !faint;
                             course.burns[index] = if held { course.burns[index] + 1 } else { 1 };
                             course.gaps[index] = 0;
                             seat.r.hp = FUSE_HP;

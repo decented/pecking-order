@@ -332,6 +332,14 @@ fn draw(page: &mut Fixture, (w, h): (f32, f32)) -> Drawn {
     if page.library {
         TEST_REPLAYS.with(|r| *r.borrow_mut() = super::replay_library::tests::library());
     }
+    if page.name.starts_with("clips") {
+        let open = page.name.ends_with("-open").then_some(0);
+        let mut gallery = crate::saved_media::tests::made_up(&ctx, open);
+        if page.name.ends_with("-empty") {
+            gallery.items.clear();
+        }
+        TEST_MEDIA.with(|g| *g.borrow_mut() = gallery);
+    }
     paint_page(&ctx, screen, &mut page.shot, &blank);
     widgets::PAINTED_LABELS.with(|labels| labels.borrow_mut().clear());
     let out = paint_page(&ctx, screen, &mut page.shot, &blank);
@@ -345,6 +353,7 @@ fn draw(page: &mut Fixture, (w, h): (f32, f32)) -> Drawn {
     TEST_MONITORS.with(|m| m.borrow_mut().clear());
     TEST_GUEST_SHEET.with(|s| *s.borrow_mut() = None);
     TEST_REPLAYS.with(|r| *r.borrow_mut() = Default::default());
+    TEST_MEDIA.with(|g| *g.borrow_mut() = Default::default());
     let mut texts = Vec::new();
     let mut solid = Vec::new();
     let mut art = Vec::new();
@@ -651,6 +660,9 @@ fn pages() -> Vec<Fixture> {
                 AccountView::default(),
             )
         },
+        fixture("clips", Page::ReplayLibrary, AccountView::default()),
+        fixture("clips-empty", Page::ReplayLibrary, AccountView::default()),
+        fixture("clips-open", Page::ReplayLibrary, AccountView::default()),
         fixture("cup", Page::Cup, AccountView::default()),
         fixture("settings", Page::Settings, AccountView::default()),
         fixture("settings-signed-in", Page::Settings, view()),

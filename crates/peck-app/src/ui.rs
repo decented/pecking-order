@@ -11,6 +11,7 @@ const MINT: Color32 = Color32::from_rgb(110, 237, 206);
 /// riders as diamonds, so the sides never differ by colour alone.
 const COPPER: Color32 = Color32::from_rgb(232, 133, 74);
 const LOW_HEALTH: i16 = 30;
+mod bird_compass;
 mod breakaway_hud;
 mod cake_hud;
 mod gallery_hud;
@@ -148,6 +149,8 @@ pub enum Choice {
     DeleteRecording(usize),
     /// Remove the recordings that don't open (confirmed).
     RemoveUnreadable,
+    /// Replays' Clips and photos tab.
+    Media(crate::saved_media::Act),
     OpenRecording,
     ReplayToggle,
     ReplayNext,
@@ -528,6 +531,10 @@ pub struct Accessibility {
     pub hide_damage_numbers: bool,
     /// The map leaves out rivals far away or out of sight.
     pub hide_far_riders: bool,
+    /// No arrows round the sight to the birds while on foot.
+    pub hide_bird_compass: bool,
+    /// No name beside the speed for the ground underfoot (mud, ice...).
+    pub hide_ground_name: bool,
     /// A bit per entry in [`KEYS`] for the actions set to toggle, not hold
     /// (only [`crate::controls::TOGGLEABLE`] count).
     pub toggles: u32,
@@ -693,6 +700,8 @@ pub struct Settings {
     #[serde(default, skip_serializing_if = "frame_cap_unset")]
     pub cap: u16,
     pub speed_fov: bool,
+    /// Laser burns on walls and obstacles. Off saves the drawing.
+    pub burn_marks: bool,
     pub master_volume: f32,
     pub music: f32,
     pub ambience: f32,
@@ -804,7 +813,7 @@ impl Default for Settings {
             invert_y: false,
             pad_invert_y: false,
             output: 0,
-            map: Default::default(),
+            map: peck_session::ArenaId::ALL[0],
             livery: 0,
             inspection_angle: 0.,
             inspection: Inspection::Full,
@@ -823,6 +832,7 @@ impl Default for Settings {
             target: 60,
             cap: 0,
             speed_fov: true,
+            burn_marks: true,
             master_volume: 1.,
             music: 0.32,
             ambience: 0.45,
@@ -1015,6 +1025,11 @@ impl Settings {
             }
         }
         self.controls_version = self.controls_version.max(CONTROLS_VERSION);
+        // An arena no longer offered (the first four, from 0.9.64) gives way
+        // to the first that is.
+        if !peck_session::ArenaId::ALL.contains(&self.map) {
+            self.map = peck_session::ArenaId::ALL[0];
+        }
         // A rider who already has matches behind them is not met with the offer.
         if self.matches > 0 {
             self.training.offered = true;
@@ -2320,6 +2335,8 @@ pub struct Menu<'a> {
     pub focus_pause: bool,
     pub replay_from_library: bool,
     pub saved_replays: &'a [crate::viewer::SavedReplay],
+    /// The Clips and photos tab.
+    pub media: &'a mut crate::saved_media::Gallery,
     pub replay_scan: bool,
     /// Recordings in the library's folder that don't open.
     pub replay_unreadable: Option<&'a crate::replay_files::Unreadable>,
@@ -2713,7 +2730,7 @@ fn paint_menu(ui: &mut Ui, m: Menu<'_>) -> Option<Choice> {
         reduce_motion: m.settings.accessibility.reduce_motion,
         system: m.system,
     };
-    roster::set(&own_names(&m), m.seat_pings);
+    roster::set(&own_names(&m), m.seat_pings, m.scores);
     // The riding HUD reports its panels afresh each frame it draws.
     HudLoad::reset(ui.ctx());
     pad_keyboard::begin(ui.ctx(), m.settings.controller_active);
@@ -5426,6 +5443,16 @@ fn accessibility_menu(
             "Hide distant riders on the map",
             "The map then shows only rivals in sight within 60 metres. Otherwise it shows everyone.",
         ),
+        (
+            &mut options.hide_bird_compass,
+            "Hide the bird compass",
+            "Turns off the arrows round the sight that point to your bird when you are thrown, and to loose birds under Any saddle.",
+        ),
+        (
+            &mut options.hide_ground_name,
+            "Hide the ground name",
+            "Turns off the word beside your speed for the ground under you when it is not firm: mud, ice, gravel and the like.",
+        ),
     ];
     // 73 a row; a larger menu text size takes what it needs, and the list
     // scrolls above the Back button when it no longer fits.
@@ -7749,7 +7776,7 @@ fn course_uv(arena: peck_session::ArenaId, x: f32, z: f32) -> Pos2 {
 }
 
 /// The baked map plans, in the order `circuit_map` picks them.
-pub const PLANS: usize = 8;
+pub const PLANS: usize = 12;
 
 const FULL_COURSE_MAP: Rect = Rect {
     min: Pos2::ZERO,
@@ -7854,6 +7881,10 @@ fn circuit_map(
         peck_session::ArenaId::Quarry => 5,
         peck_session::ArenaId::Polder => 6,
         peck_session::ArenaId::Cinder => 7,
+        peck_session::ArenaId::CoopOval => 8,
+        peck_session::ArenaId::Glacier => 9,
+        peck_session::ArenaId::Flyover => 10,
+        peck_session::ArenaId::Mesa => 11,
         map => peck_session::ArenaId::ORIGINAL
             .iter()
             .position(|&arena| arena == map)
@@ -8401,6 +8432,10 @@ fn obstacle_words(r: &KillRecord) -> &'static str {
         Some(MoverKind::Log) => "was swatted by a log",
         Some(MoverKind::Gate) => "was shut out by the gate",
         Some(MoverKind::Sail) => "was swept off by a sail",
+        Some(MoverKind::Snowball) => "was flattened by a snowball",
+        Some(MoverKind::WreckingBall) => "was clocked by the wrecking ball",
+        Some(MoverKind::Ice) => "spun out on the ice",
+        Some(MoverKind::Oil) => "spun out on the oil",
         None => "was struck by the arena",
     }
 }
@@ -10998,6 +11033,12 @@ thread_local! {
         Vec<crate::viewer::SavedReplay>,
         Option<crate::replay_files::Unreadable>,
     )> = const { std::cell::RefCell::new((Vec::new(), None)) };
+    /// The Clips and photos tab, for a test.
+    pub(crate) static TEST_MEDIA: std::cell::RefCell<crate::saved_media::Gallery> =
+        std::cell::RefCell::new(Default::default());
+    /// Sample files for a capture of that tab, and which of them is open.
+    pub(crate) static TEST_MEDIA_FROM: std::cell::RefCell<Option<(std::path::PathBuf, Option<usize>)>> =
+        const { std::cell::RefCell::new(None) };
     /// The pickup notice ("Egg Launcher  +1 ammo"), for a test of the riding HUD.
     static TEST_PICKUP: std::cell::Cell<Option<&'static str>> = const { std::cell::Cell::new(None) };
     static TEST_EMPTY_WHEEL: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
@@ -11089,6 +11130,10 @@ fn capture_menus(
     for (path, width, height, shot) in shots.iter_mut() {
         let (width, height) = (*width, *height);
         let screen = Rect::from_min_size(Pos2::ZERO, vec2(width as f32, height as f32));
+        if let Some((data, view)) = TEST_MEDIA_FROM.with(|m| m.borrow().clone()) {
+            let gallery = crate::saved_media::tests::filled(&ctx, &data, view);
+            TEST_MEDIA.with(|g| *g.borrow_mut() = gallery);
+        }
         if path.to_string_lossy().contains("house-rules") {
             // Captured with the house rules panel open.
             ctx.data_mut(|data| data.insert_temp(egui::Id::new(("house rules open", false)), true));
@@ -11447,6 +11492,7 @@ fn paint_page_and_guests(
     let (removable, held, room_news, rejoin) = TEST_HOSTING.with(|r| r.borrow().clone());
     let room_rules = TEST_ROOM_RULES.with(std::cell::Cell::get);
     let replays = TEST_REPLAYS.with(|r| r.take());
+    let mut media = TEST_MEDIA.with(|g| g.take());
     let update = TEST_UPDATE.with(|u| u.borrow().clone());
     let mut choice = None;
     let output = ctx.run_ui(
@@ -11542,6 +11588,7 @@ fn paint_page_and_guests(
                     focus_pause: false,
                     replay_from_library: false,
                     saved_replays: &replays.0,
+                    media: &mut media,
                     replay_scan: false,
                     replay_unreadable: replays.1.as_ref(),
                     replay_available: shot.replay_available,
@@ -11582,6 +11629,7 @@ fn paint_page_and_guests(
     );
     TEST_ADDRESS.with(|a| *a.borrow_mut() = address);
     TEST_REPLAYS.with(|r| *r.borrow_mut() = replays);
+    TEST_MEDIA.with(|g| *g.borrow_mut() = media);
     TEST_CHOICE.with(|c| c.set(choice));
     output
 }

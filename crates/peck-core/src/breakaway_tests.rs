@@ -1494,3 +1494,103 @@ fn a_bot_holds_the_zap_on_a_rival_in_reach_and_lets_go_beyond_it() {
     let hurt = game.rider(2).unwrap().hp < 100;
     assert!(hurt, "the bot never put the arc on them");
 }
+
+/// v69: one steady beam from a trot, a faint pointer there and today's full
+/// burn at the redline, rising all the way without a break between bites.
+#[test]
+fn the_beam_is_steady_and_grows_with_speed() {
+    let at = |speed: f32, schema: u8| {
+        let mut r = Rider::spawn(1, 0);
+        r.kit.foot_ticks = 0;
+        r.vel = Vec3::Z * speed;
+        shot_damage(schema, &r, Weapon::Laser, LaserTier::at(speed), true).unwrap()
+    };
+    assert_eq!(at(10., VERSION), (1, BEAM_REFIRE));
+    assert_eq!(at(30., VERSION), at(24., VERSION - 1));
+    let mut last = 0;
+    for speed in 10..=34 {
+        let (bite, refire) = at(speed as f32, VERSION);
+        assert_eq!(refire, BEAM_REFIRE, "{speed} m/s: no pulse");
+        assert!(
+            (last..=last + 1).contains(&bite),
+            "{speed} m/s: {last} to {bite}"
+        );
+        last = bite;
+    }
+    // Held at a trot it never runs dry, and it bites as the gauge says.
+    let mut r = Rider::spawn(1, 0);
+    r.kit.foot_ticks = 0;
+    r.vel = Vec3::Z * 12.;
+    let fire = Input {
+        buttons: FIRE,
+        ..Default::default()
+    };
+    let bites = (100..400)
+        .filter(|&t| {
+            super::weapons::trigger(1, &mut r, fire, t, t, None, VERSION, LaserTier::Pulse)
+                .is_some()
+        })
+        .count();
+    assert_eq!((bites, r.overheat), (50, 0));
+}
+
+/// v69: a burn lasts as long as the beam was strong. A pointer leaves none,
+/// a stronger beam one that fades in time, a full beam one for the match.
+#[test]
+fn a_laser_burn_lasts_as_long_as_the_beam_was_strong() {
+    assert_eq!(burn_ticks(0.), None);
+    assert_eq!(burn_ticks(breakaway::BURN_MIN_STRENGTH - 0.01), None);
+    assert_eq!(burn_ticks(1.), Some(u32::MAX));
+    let mut last = 0;
+    for step in 15..95 {
+        let ticks = burn_ticks(step as f32 / 100.).unwrap();
+        assert!(ticks >= last && ticks < 61 * HZ, "{step}: {ticks}");
+        last = ticks;
+    }
+    assert_eq!(burn_end_second(u32::MAX), 0);
+    assert_eq!(burn_end_second(HZ * 10 + 1), 11);
+
+    let burns = |speed: f32, schema: u8| {
+        let mut game = game();
+        game.schema = schema;
+        game.history.push_back((game.tick_no, Vec::new()));
+        game.seats.get_mut(&1).unwrap().r.vel = Vec3::Z * speed;
+        let eye = game.rider(1).unwrap().eye();
+        for n in 0..3 {
+            game.shoot(super::weapons::Shot {
+                id: 1,
+                eye,
+                // Up the field to the wall, clear of riders 2 and 3.
+                dir: Vec3::new(0.05 * n as f32, 0., 1.).normalize(),
+                velocity: Vec3::Z * speed,
+                weapon: Weapon::Laser,
+                damage: 1,
+                view: game.tick_no,
+                charge: 0,
+            });
+        }
+        game.field
+            .objects
+            .iter()
+            .filter(|o| o.kind == ObjectKind::Scorch)
+            .map(|o| (o.expires, o.view(game.tick_no, schema).yaw))
+            .collect::<Vec<_>>()
+    };
+    // A pointer at a trot leaves nothing; before v69 every shot burned for good.
+    assert!(burns(10., VERSION).is_empty());
+    assert!(burns(10., VERSION - 1).iter().all(|&(e, _)| e == u32::MAX));
+    assert_eq!(burns(10., VERSION - 1).len(), 3);
+    // Halfway, a burn that ends, its last second on the wire.
+    let half = burns(20., VERSION);
+    assert_eq!(half.len(), 3);
+    for (expires, yaw) in half {
+        assert!(expires > 1000 + 2 * HZ && expires < 1000 + 60 * HZ);
+        assert_eq!(yaw, burn_end_second(expires));
+    }
+    // At the redline, for the match.
+    assert!(
+        burns(30., VERSION)
+            .iter()
+            .all(|&(e, yaw)| e == u32::MAX && yaw == 0)
+    );
+}

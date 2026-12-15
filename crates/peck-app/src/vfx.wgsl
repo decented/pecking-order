@@ -5,6 +5,7 @@
 // normal.y selects the primitive:
 //   -1 soft ground shadow disc   0 energy ribbon   1 round flash
 //    2 scorch decal              3 laser beam      4 laser afterglow
+//    2.6 to 3: a laser beam whose core runs from its own colour to white
 struct In {
     @location(1) normal: vec3f,
     @location(2) color: vec3f,
@@ -61,8 +62,9 @@ fn noise(p: vec2f) -> f32 {
         if !afterglow {
             let core = 1. - smoothstep(.05, .17, d);
             let white = vec3f(1., .97, .90) * select(1., peak(i.color) * 1.6, peak(i.color) > 1.);
-            light = mix(light, white, core);
-            cover = max(cover, core * .85);
+            let heat = clamp((mode - 2.6) / .4, 0., 1.);
+            light = mix(light, mix(i.color, white, heat), core);
+            cover = max(cover, core * mix(.55, .85, heat));
         }
         return vec4f(light * i.normal.x, min(cover * i.normal.x, 1.));
     }

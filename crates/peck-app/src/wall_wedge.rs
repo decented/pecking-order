@@ -173,7 +173,7 @@ const STEEP: f32 = 0.68;
 #[cfg(test)]
 mod tests {
     use super::*;
-    use peck_session::{move_on, ArenaId, Game, Rider, Rules};
+    use peck_session::{ArenaId, Game, Rider, Rules, move_on};
 
     /// Hold forward, with a random wander of the steering, from every spawn on
     /// all arenas and the Gorge Run drop-in. Whenever the rider is pinned
@@ -240,7 +240,11 @@ mod tests {
                             slow_for = 0;
                         }
                         if slow_for >= STALL_CUE_AFTER {
-                            assert!(cue, "{map:?} spawn {id} wander {wander}: stalled a second at {:?} with no cue", rider.pos);
+                            assert!(
+                                cue,
+                                "{map:?} spawn {id} wander {wander}: stalled a second at {:?} with no cue",
+                                rider.pos
+                            );
                         }
                         if stuck_for >= 60 {
                             assert!(cue, "{map:?} spawn {id}: wedged a second with no cue");

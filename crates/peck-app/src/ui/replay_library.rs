@@ -1,4 +1,5 @@
 use super::*;
+use crate::saved_media::{Act, Gallery, Item, Kind, Thumb};
 
 /// The library's rows: the part to press to watch, then Keep and Delete.
 const ROW_W: f32 = 610.;
@@ -18,6 +19,12 @@ pub(super) fn replay_library(
     p.ui.painter()
         .rect_filled(p.rect(0., 0., 687., height), 0., PAPER);
     p.text(26., base + 32., 52., "REPLAYS", INK, true);
+    if let Some(choice) = tabs(p, base, m.media.open) {
+        return Some(choice);
+    }
+    if m.media.open {
+        return clips_and_photos(p, base, m.media, m.status);
+    }
     let (_, entered) = widgets::text_field(
         p,
         [264., base + 60., 252., 31.],
@@ -62,7 +69,7 @@ pub(super) fn replay_library(
         )
         .collect();
     p.ui.scope_builder(
-        egui::UiBuilder::new().max_rect(p.rect(28., base + 120., 628., 30.)),
+        egui::UiBuilder::new().max_rect(p.rect(28., base + 156., 628., 30.)),
         |ui| {
             widgets::choices(
                 ui,
@@ -76,7 +83,7 @@ pub(super) fn replay_library(
         },
     );
     p.ui.scope_builder(
-        egui::UiBuilder::new().max_rect(p.rect(28., base + 156., 628., 30.)),
+        egui::UiBuilder::new().max_rect(p.rect(28., base + 190., 628., 30.)),
         |ui| {
             widgets::choices(
                 ui,
@@ -92,7 +99,7 @@ pub(super) fn replay_library(
     p.ui.data_mut(|data| data.insert_temp(filter_id, (mode, arena)));
     let unreadable = m.replay_unreadable.filter(|u| !u.paths.is_empty());
     let list_bottom = if unreadable.is_some() { 534. } else { 575. };
-    let bounds = p.rect(28., base + 196., 628., list_bottom - 196.);
+    let bounds = p.rect(28., base + 228., 628., list_bottom - 228.);
     let mut choice = None;
     let visible_entries: Vec<_> = m
         .saved_replays
@@ -105,7 +112,7 @@ pub(super) fn replay_library(
     if visible_entries.is_empty() {
         p.text(
             28.,
-            base + 198.,
+            base + 230.,
             19.,
             if m.replay_scan {
                 "Loading recordings…"
@@ -161,20 +168,7 @@ pub(super) fn replay_library(
             choice = Some(Choice::RemoveUnreadable);
         }
     }
-    if !m.status.is_empty() {
-        let bounds = p.rect(302., base + 587., 354., 46.);
-        let message = fit_layout(
-            p.ui.painter(),
-            m.status.to_owned(),
-            fonts::proportional(15. * p.scale),
-            INK,
-            bounds.width(),
-        );
-        p.ui.painter()
-            .with_clip_rect(bounds)
-            .galley(bounds.min, message, INK);
-        p.announce(bounds, egui::Id::new("replay library error"), m.status);
-    }
+    footer_status(p, base, m.status);
     if chip(p, [28., base + 587., 126., 34.], "Main menu", false) {
         return Some(Choice::Home);
     }
@@ -182,6 +176,335 @@ pub(super) fn replay_library(
         return Some(Choice::ReplayLibrary);
     }
     choice
+}
+
+/// How the last thing went, beside the page's foot buttons.
+fn footer_status(p: &Panel<'_>, base: f32, status: &str) {
+    if status.is_empty() {
+        return;
+    }
+    let bounds = p.rect(302., base + 587., 354., 46.);
+    let message = fit_layout(
+        p.ui.painter(),
+        status.to_owned(),
+        fonts::proportional(15. * p.scale),
+        INK,
+        bounds.width(),
+    );
+    p.ui.painter()
+        .with_clip_rect(bounds)
+        .galley(bounds.min, message, INK);
+    p.announce(bounds, egui::Id::new("replay library error"), status);
+}
+
+/// Recordings, or Clips and photos.
+fn tabs(p: &mut Panel<'_>, base: f32, open: bool) -> Option<Choice> {
+    let (scale, mut shown) = (p.scale, open);
+    let changed =
+        p.ui.scope_builder(
+            egui::UiBuilder::new()
+                .id_salt("replay tabs")
+                .max_rect(p.rect(28., base + 120., 628., 30.)),
+            |ui| {
+                widgets::choices(
+                    ui,
+                    scale,
+                    None,
+                    &mut shown,
+                    &[(false, "Recordings"), (true, "Clips and photos")],
+                    |text| format!("Show {text}"),
+                    &widgets::ON_PAPER,
+                )
+            },
+        )
+        .inner;
+    changed.then_some(Choice::Media(Act::Tab(shown)))
+}
+
+/// One tile: a picture over its caption, three to a row.
+const TILE_W: f32 = 198.;
+const TILE_GAP: f32 = 8.;
+const TILE_PICTURE: f32 = TILE_W * 9. / 16.;
+const TILE_CAPTION: f32 = 48.;
+const TILES: usize = 3;
+
+/// A line at the menu text size that gives back its growth, then its end,
+/// to stay within `room` pixels.
+fn grown(
+    painter: &egui::Painter,
+    text: &str,
+    (size, family): (f32, FontFamily),
+    color: Color32,
+    room: f32,
+) -> (std::sync::Arc<egui::Galley>, FontId) {
+    let mut factor = fonts::factor();
+    loop {
+        let font = FontId::new(size * factor, family.clone());
+        let galley = painter.layout_no_wrap(text.to_owned(), font.clone(), color);
+        if galley.size().x <= room {
+            return (galley, font);
+        }
+        if factor <= 1. {
+            return (fitted(painter, text, &font, color, room), font);
+        }
+        factor = (factor - 0.03).max(1.);
+    }
+}
+
+/// The saved photos and clips, newest first, or the open one.
+fn clips_and_photos(
+    p: &mut Panel<'_>,
+    base: f32,
+    media: &mut Gallery,
+    status: &str,
+) -> Option<Choice> {
+    media.tend(p.ui.ctx());
+    if media.view.is_none() {
+        p.ui.data_mut(|data| data.remove::<egui::Id>(opened()));
+    }
+    let intro = "Photos and clips you saved from replays. Choose one to save a copy, find its file or delete it.";
+    let bounds = p.rect(264., base + 60., 392., 56.);
+    let words = fit_layout(
+        p.ui.painter(),
+        intro.to_owned(),
+        fonts::proportional(15. * p.scale),
+        INK,
+        bounds.width(),
+    );
+    p.ui.painter().galley(bounds.min, words, INK);
+    p.accessible_label(bounds, egui::Id::new("clips and photos intro"), intro);
+    let mut choice = if media.view.is_some() {
+        open_one(p, base, media)
+    } else if media.items.is_empty() {
+        let words = if media.scanning() {
+            "Loading clips and photos…"
+        } else {
+            "No photos or clips yet. Watch a recording and pause on a good moment. Photo mode (P) saves a picture. Save clip (C) saves the few seconds around it as a looping clip."
+        };
+        let bounds = p.rect(28., base + 170., 600., 120.);
+        let galley = fit_layout(
+            p.ui.painter(),
+            words.to_owned(),
+            fonts::proportional(19. * p.scale),
+            INK,
+            bounds.width(),
+        );
+        p.ui.painter().galley(bounds.min, galley, INK);
+        p.accessible_label(bounds, egui::Id::new("no clips or photos"), words);
+        None
+    } else {
+        tiles(p, base, media)
+    };
+    footer_status(p, base, status);
+    if chip(p, [28., base + 587., 126., 34.], "Main menu", false) {
+        choice = Some(Choice::Home);
+    }
+    if media.view.is_some() {
+        if chip(p, [162., base + 587., 128., 34.], "Back to all", false) {
+            choice = Some(Choice::Media(Act::Close));
+        }
+    } else if !media.scanning() && chip(p, [162., base + 587., 128., 34.], "Refresh list", false) {
+        choice = Some(Choice::Media(Act::Refresh));
+    }
+    choice
+}
+
+/// What names a tile, for focus and the screen reader.
+fn tile_id(item: &Item) -> egui::Id {
+    egui::Id::new(("saved media", &item.path))
+}
+
+/// Where the open item's id is kept, to tell the frame it opens.
+fn opened() -> egui::Id {
+    egui::Id::new("saved media open")
+}
+
+fn tiles(p: &mut Panel<'_>, base: f32, media: &mut Gallery) -> Option<Choice> {
+    let scale = p.scale;
+    let grow = (p.line_grow(18., true), p.line_grow(14., false));
+    let tile_h = TILE_PICTURE + TILE_CAPTION + grow.0 + grow.1;
+    let bounds = p.rect(28., base + 160., 628., 415.);
+    let refocus = media.refocus.take();
+    if let Some(item) = refocus.and_then(|path| media.items.iter().find(|i| i.path == path)) {
+        p.ui.memory_mut(|m| m.request_focus(tile_id(item)));
+    }
+    if let Some(first) = media.items.first() {
+        mark_primary(p.ui.ctx(), tile_id(first));
+    }
+    let now = std::time::SystemTime::now();
+    let mut body = p.ui.new_child(egui::UiBuilder::new().max_rect(bounds));
+    body.spacing_mut().item_spacing.y = TILE_GAP * scale;
+    let rows = media.items.len().div_ceil(TILES);
+    egui::ScrollArea::vertical()
+        .id_salt("saved-media")
+        .max_height(bounds.height())
+        .show_rows(&mut body, tile_h * scale, rows, |ui, visible| {
+            let mut choice = None;
+            media.trim_thumbs(visible.start * TILES..visible.end * TILES);
+            for row in visible {
+                let (space, _) =
+                    ui.allocate_exact_size(vec2(ROW_W, tile_h) * scale, egui::Sense::hover());
+                for column in 0..TILES {
+                    let index = row * TILES + column;
+                    if index >= media.items.len() {
+                        break;
+                    }
+                    let at = space.min + vec2(column as f32 * (TILE_W + TILE_GAP), 0.) * scale;
+                    let rect = Rect::from_min_size(at, vec2(TILE_W, tile_h) * scale);
+                    if tile(ui, (rect, scale, grow.0), now, media, index) {
+                        choice = Some(Choice::Media(Act::View(index)));
+                    }
+                }
+            }
+            choice
+        })
+        .inner
+}
+
+/// One photo or clip to press. Returns whether it was.
+fn tile(
+    ui: &mut Ui,
+    (rect, scale, grow): (Rect, f32, f32),
+    now: std::time::SystemTime,
+    media: &mut Gallery,
+    index: usize,
+) -> bool {
+    let item = media.items[index].clone();
+    let response = ui.interact(rect, tile_id(&item), egui::Sense::click());
+    note_hover(&response);
+    let selected = lit(&response);
+    // Keys bring the next row into view; the mouse moves nothing.
+    if response.gained_focus() && ui.input(|i| i.pointer.delta() == egui::Vec2::ZERO) {
+        ui.scroll_to_rect(rect.expand2(vec2(0., rect.height() * 0.4)), None);
+    }
+    let (fill, ink, accent) = if selected {
+        (INK, PAPER, MINT)
+    } else {
+        (Color32::from_rgb(226, 213, 188), INK, INK)
+    };
+    let painter = ui.painter();
+    painter.rect_filled(rect, 2., fill);
+    let picture = Rect::from_min_size(rect.min, vec2(TILE_W, TILE_PICTURE) * scale);
+    let thumb = media.thumb(index);
+    if let Some(Thumb::Ready(texture)) = thumb {
+        show_picture(painter, picture, texture);
+    } else {
+        painter.rect_filled(picture, 2., widgets::SLATE);
+        let words = match thumb {
+            Some(Thumb::Broken) => "Doesn’t open",
+            _ => "Loading…",
+        };
+        let face = (15. * scale, FontFamily::Proportional);
+        let (galley, _) = grown(painter, words, face, PAPER, picture.width());
+        painter.galley(picture.center() - galley.size() * 0.5, galley, PAPER);
+    }
+    // Two lines, centred under the picture by their glyph boxes.
+    let left = rect.left() + 9. * scale;
+    let room = rect.width() - 18. * scale;
+    let age = crate::viewer::age(item.modified, now);
+    let small = || (14. * scale, FontFamily::Proportional);
+    let (age_galley, _) = grown(painter, &age, small(), accent, room * 0.6);
+    let face = (18. * scale, FontFamily::Name("Display".into()));
+    let title_room = room - age_galley.size().x - 8. * scale;
+    let (title, title_font) = grown(painter, item.kind.label(), face, ink, title_room);
+    let detail = format!("{}  ·  {}", item.date(), item.size());
+    let (line, line_font) = grown(painter, &detail, small(), ink, room);
+    let second = (24. + grow) * scale;
+    let top = widgets::glyph_box(painter, &title_font).min;
+    let foot = second + widgets::glyph_box(painter, &line_font).max;
+    let middle = (picture.bottom() + rect.bottom()) * 0.5;
+    let y = middle - (top + foot) * 0.5;
+    let age_x = rect.right() - 9. * scale - age_galley.size().x;
+    // The age stands on the title's line.
+    let age_y = y + (title.size().y - age_galley.size().y) * 0.5;
+    painter.galley(pos2(left, y), title, ink);
+    painter.galley(pos2(age_x, age_y), age_galley, accent);
+    painter.galley(pos2(left, y + second), line, ink);
+    accessible_button(
+        &response,
+        &format!(
+            "{}, {age}, {}, {}",
+            item.kind.label(),
+            item.date(),
+            item.size()
+        ),
+    );
+    response.clicked()
+}
+
+/// `texture` whole inside `room`, on a dark ground.
+fn show_picture(painter: &egui::Painter, room: Rect, texture: &egui::TextureHandle) {
+    painter.rect_filled(room, 2., INK);
+    let size = texture.size_vec2();
+    let fit = (room.width() / size.x).min(room.height() / size.y);
+    painter.image(
+        texture.id(),
+        Rect::from_center_size(room.center(), size * fit),
+        Rect::from_min_max(pos2(0., 0.), pos2(1., 1.)),
+        Color32::WHITE,
+    );
+}
+
+const SAVE_AS: &str = "Save as…";
+
+/// The open photo or clip, large, over what can be done with it.
+fn open_one(p: &mut Panel<'_>, base: f32, media: &Gallery) -> Option<Choice> {
+    let view = media.view.as_ref()?;
+    let item = &view.item;
+    let key = tile_id(item);
+    // As it opens, the keys and the pad start from Save as.
+    let before = p.ui.data_mut(|data| {
+        let before = data.get_temp::<egui::Id>(opened());
+        data.insert_temp(opened(), key);
+        before
+    });
+    if before != Some(key) {
+        p.ui.memory_mut(|m| m.request_focus(egui::Id::new(SAVE_AS)));
+    }
+    let caption_y = 529. - p.line_h(16., false);
+    let picture = p.rect(28., base + 160., 628., caption_y - 6. - 160.);
+    let painter = p.ui.painter();
+    if let Some(texture) = &view.texture {
+        show_picture(painter, picture, texture);
+    } else {
+        painter.rect_filled(picture, 2., widgets::SLATE);
+        let words = if view.broken {
+            "This file doesn’t open. It may be damaged."
+        } else {
+            "Loading…"
+        };
+        let face = (19. * p.scale, FontFamily::Proportional);
+        let (galley, _) = grown(painter, words, face, PAPER, picture.width() * 0.9);
+        painter.galley(picture.center() - galley.size() * 0.5, galley, PAPER);
+    }
+    let kind = item.kind.label();
+    let age = crate::viewer::age(item.modified, std::time::SystemTime::now());
+    let caption = format!("{kind}  ·  {}  ·  {age}  ·  {}", item.date(), item.size());
+    p.fit_text(28., base + caption_y, 16., (&caption, ""), INK, false, 628.);
+    p.accessible_label(picture, egui::Id::new("saved media picture"), &caption);
+    let y = base + 535.;
+    let mut choice = None;
+    if p.button(28., y, 148., SAVE_AS, true) {
+        choice = Some(Act::SaveAs);
+    }
+    if p.button(186., y, 192., "Show in folder", false) {
+        choice = Some(Act::ShowFolder);
+    }
+    if item.kind == Kind::Clip {
+        let label = if view.playing { "Pause" } else { "Play" };
+        let id = egui::Id::new("play saved clip");
+        if p.button_with_id(id, 388., y, 124., label, false).clicked() {
+            choice = Some(Act::Play);
+        }
+    }
+    if before != Some(key) {
+        // One armed for another file asks again.
+        p.ui.data_mut(|data| data.remove::<f64>(egui::Id::new(("confirm", "Delete"))));
+    }
+    if p.confirm_button(522., y, 134., "Delete", "Sure?") {
+        choice = Some(Act::Delete);
+    }
+    choice.map(Choice::Media)
 }
 
 /// "1:59", "<1 s", "1:02:03".
@@ -505,6 +828,156 @@ pub(crate) mod tests {
             ),
             "the second press deletes the first row"
         );
+    }
+
+    /// One frame of Clips and photos at `size`, through the desktop's arrow
+    /// handling. Returns the texts painted and the choice made.
+    fn frame(
+        ctx: &egui::Context,
+        size: (f32, f32),
+        mut events: Vec<egui::Event>,
+    ) -> (Vec<String>, Option<Choice>) {
+        TEST_CHOICE.with(|c| c.set(None));
+        arrow_focus(ctx, &mut events);
+        let texts = draw(ctx, size, events);
+        (texts, TEST_CHOICE.with(std::cell::Cell::get))
+    }
+
+    fn act_of(choice: Option<Choice>) -> Option<Act> {
+        match choice {
+            Some(Choice::Media(act)) => Some(act),
+            _ => None,
+        }
+    }
+
+    fn press(key: egui::Key) -> Vec<egui::Event> {
+        [true, false]
+            .map(|pressed| egui::Event::Key {
+                key,
+                physical_key: Some(key),
+                pressed,
+                repeat: false,
+                modifiers: egui::Modifiers::NONE,
+            })
+            .to_vec()
+    }
+
+    const SMALL: (f32, f32) = (660., 440.);
+
+    #[test]
+    fn an_empty_gallery_says_how_to_fill_it() {
+        let ctx = fonted();
+        TEST_MEDIA.with(|g| g.borrow_mut().open = true);
+        let texts = frame(&ctx, SMALL, vec![]).0.join("\n");
+        TEST_MEDIA.with(|g| g.take());
+        assert!(texts.contains("No photos or clips yet"), "{texts}");
+        assert!(texts.contains("Save clip (C)"), "{texts}");
+    }
+
+    /// The whole of it from the keys alone: into the list, down past the
+    /// rows on screen, open one, and delete it with two presses.
+    #[test]
+    fn the_keys_reach_every_tile_and_delete_takes_two_presses() {
+        let ctx = fonted();
+        let gallery = crate::saved_media::tests::made_up(&ctx, None);
+        let ids: Vec<_> = gallery.items.iter().map(tile_id).collect();
+        TEST_MEDIA.with(|g| *g.borrow_mut() = gallery);
+        let focused = || ctx.memory(|m| m.focused());
+        frame(&ctx, SMALL, vec![]);
+        frame(&ctx, SMALL, vec![]);
+        // The first Right starts from the newest.
+        frame(&ctx, SMALL, press(egui::Key::ArrowRight));
+        frame(&ctx, SMALL, vec![]);
+        assert_eq!(focused(), Some(ids[1]));
+        frame(&ctx, SMALL, press(egui::Key::ArrowLeft));
+        for want in [ids[3], ids[6]] {
+            // The scroll that follows focus takes a few frames.
+            for _ in 0..40 {
+                frame(&ctx, SMALL, vec![]);
+            }
+            frame(&ctx, SMALL, press(egui::Key::ArrowDown));
+            frame(&ctx, SMALL, vec![]);
+            assert_eq!(focused(), Some(want));
+        }
+        let (_, choice) = frame(&ctx, SMALL, press(egui::Key::Enter));
+        assert_eq!(act_of(choice), Some(Act::View(6)));
+        let open = crate::saved_media::tests::made_up(&ctx, Some(6));
+        TEST_MEDIA.with(|g| *g.borrow_mut() = open);
+        frame(&ctx, SMALL, vec![]);
+        assert_eq!(focused(), Some(egui::Id::new(SAVE_AS)));
+        let (_, choice) = frame(&ctx, SMALL, press(egui::Key::Enter));
+        assert_eq!(act_of(choice), Some(Act::SaveAs));
+        let delete = egui::Id::new(("confirm", "Delete"));
+        ctx.memory_mut(|m| m.request_focus(delete));
+        let (_, choice) = frame(&ctx, SMALL, press(egui::Key::Enter));
+        assert_eq!(act_of(choice), None, "the first press only asks");
+        let (texts, _) = frame(&ctx, SMALL, vec![]);
+        assert!(texts.iter().any(|t| t == "Sure?"), "{texts:?}");
+        let (_, choice) = frame(&ctx, SMALL, press(egui::Key::Enter));
+        assert_eq!(act_of(choice), Some(Act::Delete));
+        // Another file's Delete is never armed by the last one's.
+        frame(&ctx, SMALL, press(egui::Key::Enter));
+        let other = crate::saved_media::tests::made_up(&ctx, Some(2));
+        TEST_MEDIA.with(|g| *g.borrow_mut() = other);
+        frame(&ctx, SMALL, vec![]);
+        let (texts, _) = frame(&ctx, SMALL, vec![]);
+        assert!(!texts.iter().any(|t| t == "Sure?"), "{texts:?}");
+        TEST_MEDIA.with(|g| g.take());
+    }
+
+    #[test]
+    fn the_tabs_switch_between_recordings_and_clips() {
+        let ctx = fonted();
+        let size = (1280., 720.);
+        frame(&ctx, size, vec![]);
+        // The second chip of the tab row, by its accessible name.
+        let mut found = None;
+        for _ in 0..20 {
+            let (_, choice) = frame(&ctx, size, press(egui::Key::Tab));
+            assert!(choice.is_none());
+            let (_, choice) = frame(&ctx, size, press(egui::Key::Enter));
+            if act_of(choice).is_some() {
+                found = act_of(choice);
+                break;
+            }
+        }
+        assert_eq!(found, Some(Act::Tab(true)));
+    }
+
+    /// Clips and photos with sample files, its empty page and an open clip
+    /// and photo, at 1280×720 and 660×440, and the list with Huge text.
+    /// `PECK_CAPTURE_DIR=dir cargo test --release -p pecking-order capture_clips_and_photos -- --ignored`
+    #[test]
+    #[ignore = "requires a GPU and PECK_CAPTURE_DIR"]
+    fn capture_clips_and_photos() -> Result<(), Box<dyn std::error::Error>> {
+        let dir = std::path::PathBuf::from(std::env::var("PECK_CAPTURE_DIR")?);
+        let data = dir.join("sample-data");
+        // From an earlier capture.
+        let _ = std::fs::remove_dir_all(&data);
+        std::fs::create_dir_all(&data)?;
+        crate::saved_media::tests::samples(&data);
+        let nothing = dir.join("no-data");
+        for (name, w, h, data, view, huge) in [
+            ("clips-list", 1280, 720, &data, None, false),
+            ("clips-list-660", 660, 440, &data, None, false),
+            ("clips-list-660-huge", 660, 440, &data, None, true),
+            ("clips-empty", 1280, 720, &nothing, None, false),
+            ("clips-open-clip", 1280, 720, &data, Some(0), false),
+            ("clips-open-photo-660-huge", 660, 440, &data, Some(1), true),
+        ] {
+            TEST_MEDIA_FROM.with(|m| *m.borrow_mut() = Some((data.clone(), view)));
+            let mut shot =
+                crate::ui::account::tests::shot(Page::ReplayLibrary, AccountView::default());
+            if huge {
+                shot.settings.accessibility.text_size = TextSize::Huge;
+            }
+            let file = dir.join(format!("{name}.png"));
+            let result = capture_menus(&mut [(file, w, h, shot)]);
+            TEST_MEDIA_FROM.with(|m| m.take());
+            TEST_MEDIA.with(|g| g.take());
+            result?;
+        }
+        Ok(())
     }
 
     /// The library with recordings, kept and not, and unreadable files:

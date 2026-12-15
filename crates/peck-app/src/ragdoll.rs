@@ -736,6 +736,9 @@ mod tests {
                         ArenaId::Quarry => Vec3::new(0., 0.001, 50.),
                         ArenaId::Polder => Vec3::new(60., 0.001, 30.),
                         ArenaId::Cinder => Vec3::new(24., 0.001, -6.),
+                        ArenaId::CoopOval | ArenaId::Glacier | ArenaId::Flyover | ArenaId::Mesa => {
+                            map.spec().unwrap().starts[0].at + Vec3::Y * 0.001
+                        }
                         ArenaId::Gallery | ArenaId::GorgeRun | ArenaId::Narrows => unreachable!(),
                     };
                     let t = simulate(

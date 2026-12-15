@@ -89,7 +89,9 @@ pub fn pass_days(unix_now: u64) -> Vec<u64> {
 /// The pass's LAN admission token for UTC `day`, as hex (what a LAN dial
 /// proves in its hello). Never logged.
 fn pass_token(secret: &[u8; 32], day: u64) -> Option<String> {
-    let admit = fray_net::room::derive_invite(&app_tag(), secret, day).ok()?.admit;
+    let admit = fray_net::room::derive_invite(&app_tag(), secret, day)
+        .ok()?
+        .admit;
     Some(admit.iter().map(|b| format!("{b:02x}")).collect())
 }
 
@@ -318,7 +320,10 @@ mod tests {
     }
 
     /// A LAN room that holds passes, with a gate that lets in only `allowed`.
-    fn lan_keep(d: &Path, allowed: [u8; 32]) -> (Host, std::sync::Arc<std::sync::Mutex<Vec<[u8; 32]>>>) {
+    fn lan_keep(
+        d: &Path,
+        allowed: [u8; 32],
+    ) -> (Host, std::sync::Arc<std::sync::Mutex<Vec<[u8; 32]>>>) {
         let rules = Rules::default();
         let runner = Runner::new_optional(d, rules, 7).unwrap();
         let identity = net::Identity::ephemeral();
@@ -339,7 +344,11 @@ mod tests {
     }
 
     fn lan_addr(host: &Host) -> SocketAddr {
-        (std::net::Ipv4Addr::LOCALHOST, host.handle.local_addr().unwrap().port()).into()
+        (
+            std::net::Ipv4Addr::LOCALHOST,
+            host.handle.local_addr().unwrap().port(),
+        )
+            .into()
     }
 
     #[test]
@@ -364,7 +373,11 @@ mod tests {
         });
         let rider = client.id.unwrap();
         assert_eq!(host.admitted_by(rider), Some(id), "the pass let them in");
-        assert_eq!(asked.lock().unwrap().as_slice(), &[guest.pubkey().to_bytes()], "the gate decided");
+        assert_eq!(
+            asked.lock().unwrap().as_slice(),
+            &[guest.pubkey().to_bytes()],
+            "the gate decided"
+        );
 
         // Someone the gate refuses never gets a seat.
         let stranger = net::Identity::ephemeral();
@@ -382,7 +395,14 @@ mod tests {
         assert_eq!(host.riders(), 1);
 
         // A pass the room doesn't hold is refused by Fray before the gate.
-        let mut unknown = Client::invite_lan_as(&d, addr, host_key, &generate_invite_secret(), utc_day(), &guest);
+        let mut unknown = Client::invite_lan_as(
+            &d,
+            addr,
+            host_key,
+            &generate_invite_secret(),
+            utc_day(),
+            &guest,
+        );
         let mut failed = false;
         wait("an unknown pass is refused", || {
             host.poll().unwrap();
@@ -404,7 +424,8 @@ mod tests {
             host.poll().unwrap();
             std::thread::sleep(Duration::from_millis(2));
         }
-        let mut client = Client::invite_lan_as(&d, lan_addr(&host), [9; 32], &secret, utc_day(), &guest);
+        let mut client =
+            Client::invite_lan_as(&d, lan_addr(&host), [9; 32], &secret, utc_day(), &guest);
         let mut failed = None;
         wait("the wrong Keep is left", || {
             host.poll().unwrap();
@@ -455,15 +476,23 @@ mod tests {
     #[test]
     fn a_0_9_56_client_ignores_a_return_pass() {
         let message = keep_pass_message(&[0xab; 32], &[0xcd; 32]);
-        assert!(decode::<(u8, u64)>(&message, 32).is_none(), "not a seat reply");
+        assert!(
+            decode::<(u8, u64)>(&message, 32).is_none(),
+            "not a seat reply"
+        );
         assert!(!message.starts_with(FINAL_FRAME) && !message.starts_with(GRID_STATUS));
         assert!(KillFeed::read(&message).is_none(), "not a kill feed");
-        assert!(decode::<Standings>(&message, 1024).is_none(), "not standings");
+        assert!(
+            decode::<Standings>(&message, 1024).is_none(),
+            "not standings"
+        );
         // And through the old client's catch-all, mid-match and after it.
         let mut view = ClientView::default();
         view.expect_rider(3);
         view.standings(&message);
-        assert!(view.finished.is_none() && view.scores.is_empty() && view.kills.records().is_empty());
+        assert!(
+            view.finished.is_none() && view.scores.is_empty() && view.kills.records().is_empty()
+        );
         // Every secret and key: the version byte is always 'P', never VERSION.
         assert_ne!(message[0], VERSION);
         assert_eq!(read_keep_pass(&message), Some(([0xab; 32], [0xcd; 32])));

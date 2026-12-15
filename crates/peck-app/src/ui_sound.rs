@@ -1,6 +1,6 @@
 //! Which interface cue each menu action and widget plays, and the throttle
 //! that keeps hover ticks and slider detents from chattering.
-use crate::{sound_cues::UiCue, ui::Choice};
+use crate::{saved_media::Act, sound_cues::UiCue, ui::Choice};
 use egui::{WidgetType, output::OutputEvent};
 
 /// The cue for a menu choice. Only choices that start a match ring the
@@ -24,6 +24,12 @@ pub fn choice_cue(choice: Choice) -> Option<UiCue> {
         | ReplayPhoto | RideCamera | CourseLevel | CourseTwist | CoursePair | SetCourseLevel(_)
         | SetCourseTwist(_) | PickCourse(_) | RelayTab(_) | RelayMove(..) | GiveReturnPasses(_)
         | InvitePicker | ListPublicly(_) | DailyBoard(_) | KeepRecording(_) => UiCue::Toggle,
+        // The Clips and photos tab.
+        Media(act) => match act {
+            Act::Close | Act::Delete => UiCue::Back,
+            Act::Tab(_) | Act::Play => UiCue::Toggle,
+            Act::Refresh | Act::View(_) | Act::SaveAs | Act::ShowFolder => UiCue::Confirm,
+        },
         // Stepping through a replay.
         ReplayNext | ReplayRewind | ReplaySeek(_) | ReplayFight(_) => UiCue::Slider,
         ReplayFrame(_) | ReplayScrub { .. } | ReconnectAudio => return None,

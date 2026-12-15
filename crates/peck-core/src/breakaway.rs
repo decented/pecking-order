@@ -71,6 +71,43 @@ pub const PULSE_SPEED: f32 = 10.;
 pub const BLINK_DAMAGE: i16 = 14;
 pub const BEAM_DAMAGE: i16 = 9;
 pub const BEAM_REFIRE: u8 = 6;
+/// From rules v69 the beam reaches its full strength at this speed.
+pub const FULL_BEAM_SPEED: f32 = SpeedBand::REDLINE;
+/// How strong Laser Eyes burn at `speed` (v69): 0 at a trot, a thin pointer,
+/// and 1 at [`FULL_BEAM_SPEED`].
+pub fn beam_strength(speed: f32) -> f32 {
+    ((speed - PULSE_SPEED) / (FULL_BEAM_SPEED - PULSE_SPEED)).clamp(0., 1.)
+}
+/// Below this strength (v69) a laser is a pointer and leaves no burn.
+pub const BURN_MIN_STRENGTH: f32 = 0.15;
+/// From this strength (v69) a burn stays on the wall all match.
+pub const BURN_FOREVER_STRENGTH: f32 = 0.95;
+/// How long a laser burn of `strength` stays on the wall (v69): `None` for a
+/// pointer that leaves none, `Some(u32::MAX)` for one that stays all match,
+/// else the ticks, from 2 s for a faint mark to a minute near full.
+pub fn burn_ticks(strength: f32) -> Option<u32> {
+    if strength < BURN_MIN_STRENGTH {
+        None
+    } else if strength >= BURN_FOREVER_STRENGTH {
+        Some(u32::MAX)
+    } else {
+        let t = (strength - BURN_MIN_STRENGTH) / (BURN_FOREVER_STRENGTH - BURN_MIN_STRENGTH);
+        Some(libm::roundf((2. + 58. * t * t) * HZ as f32) as u32)
+    }
+}
+/// The second a burn ending at `expires` is gone, as a scorch carries it in
+/// its heading (v69): 0, as before, for one that stays all match.
+pub fn burn_end_second(expires: u32) -> i16 {
+    if expires == u32::MAX {
+        0
+    } else {
+        expires.div_ceil(HZ).clamp(1, i16::MAX as u32) as i16
+    }
+}
+/// One bite of the v69 beam at `speed`, before the starter laser's cut.
+pub(super) fn beam_bite(speed: f32) -> i16 {
+    libm::roundf(1. + f32::from(BEAM_DAMAGE - 1) * beam_strength(speed)) as i16
+}
 /// The beam holds this long after the bird drops below a gallop.
 const BEAM_HOLD: u32 = 45;
 /// Riders within this distance of one another make a crowd.

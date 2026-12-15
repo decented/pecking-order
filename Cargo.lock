@@ -1266,7 +1266,7 @@ dependencies = [
 [[package]]
 name = "decented-signet"
 version = "0.8.19"
-source = "git+https://github.com/forgesworn/signet-play?rev=7ad1fc80acb1b53e5a22501e94fc48e7bf363ea8#7ad1fc80acb1b53e5a22501e94fc48e7bf363ea8"
+source = "git+https://github.com/forgesworn/signet-play?rev=76e3ce3e299e13248166544cd35a111c64a1313a#76e3ce3e299e13248166544cd35a111c64a1313a"
 dependencies = [
  "aes-gcm",
  "base64 0.22.1",
@@ -3064,6 +3064,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d49e936b501e5c5bf01fda3a9452ff86dc3ea98ad5f283e1455153142d97518c"
 dependencies = [
  "bitflags 2.13.2",
+ "block2 0.6.2",
  "objc2 0.6.5",
  "objc2-core-graphics",
  "objc2-foundation 0.3.2",
@@ -3474,7 +3475,7 @@ dependencies = [
 
 [[package]]
 name = "peck-core"
-version = "0.9.63"
+version = "0.9.64"
 dependencies = [
  "bincode",
  "fray-session",
@@ -3486,7 +3487,7 @@ dependencies = [
 
 [[package]]
 name = "peck-session"
-version = "0.9.63"
+version = "0.9.64"
 dependencies = [
  "bincode",
  "ctrlc",
@@ -3504,7 +3505,7 @@ dependencies = [
 
 [[package]]
 name = "pecking-order"
-version = "0.9.63"
+version = "0.9.64"
 dependencies = [
  "attohttpc",
  "base64 0.22.1",
@@ -3531,6 +3532,7 @@ dependencies = [
  "pollster",
  "qrcode",
  "resvg",
+ "rfd",
  "rodio",
  "rustls",
  "serde",
@@ -3541,6 +3543,7 @@ dependencies = [
  "wgpu",
  "windows-sys 0.61.2",
  "winit",
+ "zbus",
 ]
 
 [[package]]
@@ -4128,6 +4131,33 @@ dependencies = [
  "svgtypes",
  "tiny-skia",
  "usvg",
+]
+
+[[package]]
+name = "rfd"
+version = "0.17.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "20dafead71c16a34e1ff357ddefc8afc11e7d51d6d2b9fbd07eaa48e3e540220"
+dependencies = [
+ "block2 0.6.2",
+ "dispatch2",
+ "js-sys",
+ "libc",
+ "log",
+ "objc2 0.6.5",
+ "objc2-app-kit 0.3.2",
+ "objc2-core-foundation",
+ "objc2-foundation 0.3.2",
+ "percent-encoding",
+ "pollster",
+ "raw-window-handle",
+ "wasm-bindgen",
+ "wasm-bindgen-futures",
+ "wayland-backend",
+ "wayland-client",
+ "wayland-protocols",
+ "web-sys",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]

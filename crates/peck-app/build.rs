@@ -10,6 +10,10 @@ fn main() {
         "arenas/quarry",
         "arenas/polder",
         "arenas/cinder",
+        "arenas/coop-oval",
+        "arenas/glacier",
+        "arenas/flyover",
+        "arenas/mesa",
     ] {
         course_plan(name);
     }
@@ -115,9 +119,21 @@ fn course_plan(name: &str) {
     for hull in hulls {
         let fill = match hull["kind"].as_str().unwrap() {
             "floor" | "canyon_floor" | "savanna_floor" | "rail" | "net" | "turf" | "salt"
-            | "slate" | "polder" | "cinder" => {
+            | "slate" | "polder" | "cinder" | "dirt" | "snow" | "tarmac" | "sand" => {
                 continue;
             }
+            // Surfaces a rider must read on the map (v69).
+            "ice" => "#a8d4ee",
+            "oil" => "#2a2a30",
+            "mud" => "#6b5a45",
+            "gravel" | "scree" => "#9a9a96",
+            "puddle" | "wet_slate" => "#6f8796",
+            "ash" | "sawdust" | "powder" => "#c9c2b4",
+            "salt_pan" => "#e9e4d6",
+            "boards_line" | "snow_line" | "tarmac_line" | "mesa_line" => "#a9c49a",
+            "boards" | "snow_deck" | "concrete" | "mesa_top" => "#8fa58c",
+            "boards_bank" | "boards_wall" | "snow_bank" | "snow_wall" | "tarmac_bank" => "#779781",
+            "tin_roof" | "mesa_rock" | "straw" => "#b6a988",
             "turf_line" | "salt_line" | "dike_line" | "slate_top" | "cinder_line" => "#a9c49a",
             "cinder_road" => "#8fa58c",
             "cinder_bank" => "#779781",

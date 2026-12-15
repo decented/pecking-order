@@ -9,7 +9,7 @@ use std::{
 
 const HELP: &str = "Pecking Order dedicated LAN host
 
-peck-host [--arena coop|red-gorge|thornwatch|coop-xl|clover|serpent|quarry|polder] [--seats 1–128]
+peck-host [--arena coop-oval|clover|polder|quarry|cinder|glacier|flyover|mesa] [--seats 1–128]
           [--private] [--until-empty] [--measure]
 peck-host replay MATCH.peck
 
@@ -35,7 +35,7 @@ fn main() -> Result<()> {
         return Ok(());
     }
     let mut seats = 16;
-    let mut map = ArenaId::Coop;
+    let mut map = ArenaId::ALL[0];
     let mut beacon = true;
     let mut measure = false;
     let mut until_empty = false;
@@ -47,6 +47,14 @@ fn main() -> Result<()> {
             "--measure" => measure = true,
             "--until-empty" => until_empty = true,
             _ => return Err(format!("Unknown argument {arg}. Run peck-host --help.").into()),
+        }
+        // Players' games only join rooms on the arenas in the list.
+        if !ArenaId::ALL.contains(&map) {
+            return Err(format!(
+                "{} is retired; run peck-host --help for the arenas.",
+                map.slug()
+            )
+            .into());
         }
     }
     if !(1..=128).contains(&seats) {

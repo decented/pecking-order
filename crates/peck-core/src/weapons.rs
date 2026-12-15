@@ -169,8 +169,12 @@ pub fn shot_damage(
         _ if tier == LaserTier::Cold && !(stand_in && weapon == Weapon::Sling) => return None,
         weapon => weapon,
     };
+    let steady = schema >= crate::matchplay::BEAM_VERSION;
     let (damage, refire) = match weapon {
         Weapon::Laser => match tier {
+            LaserTier::Pulse | LaserTier::Beam if steady => {
+                (breakaway::beam_bite(r.speed()), BEAM_REFIRE)
+            }
             LaserTier::Classic | LaserTier::Pulse => (r.laser_damage(), weapon.refire_ticks()),
             LaserTier::Blink => (BLINK_DAMAGE, weapon.refire_ticks()),
             LaserTier::Beam => (BEAM_DAMAGE, BEAM_REFIRE),
@@ -269,6 +273,9 @@ pub(super) fn trigger(
     if r.recharge > 0 {
         return None;
     }
+    // From v69 every laser in the saddle is one steady beam.
+    let steady = schema >= crate::matchplay::BEAM_VERSION
+        && matches!(tier, LaserTier::Pulse | LaserTier::Beam);
     let damage = match weapon {
         Weapon::Zap => {
             let needed = Balance::at(schema).charge_ticks(r.laser_power());
@@ -289,6 +296,7 @@ pub(super) fn trigger(
             }
             r.kit.last_laser = tick;
             let (heat, damage) = match tier {
+                _ if steady => (0., breakaway::beam_bite(r.speed())),
                 LaserTier::Classic | LaserTier::Pulse => (20., r.laser_damage()),
                 LaserTier::Blink | LaserTier::Cold => (34., BLINK_DAMAGE),
                 LaserTier::Beam => (0., BEAM_DAMAGE),
@@ -316,7 +324,7 @@ pub(super) fn trigger(
             r.kit.selected = 0;
         }
     }
-    r.recharge = if weapon == Weapon::Laser && tier == LaserTier::Beam {
+    r.recharge = if weapon == Weapon::Laser && (steady || tier == LaserTier::Beam) {
         BEAM_REFIRE
     } else {
         weapon.refire_ticks()
@@ -749,28 +757,56 @@ impl Game {
                 false,
             );
         } else if hit.wall && matches!(weapon, Weapon::Laser | Weapon::Zap) {
-            if self
-                .field
-                .objects
-                .iter()
-                .filter(|o| o.kind == ObjectKind::Scorch)
-                .count()
-                >= 32
-                && let Some(i) = self
-                    .field
+            // From v69 a burn lasts as long as the beam was strong: a pointer
+            // leaves none, a full beam one that stays all match.
+            let graded = self.schema >= crate::matchplay::BEAM_VERSION;
+            let strength = match self.rider(id) {
+                Some(r) if graded && weapon == Weapon::Laser && r.kit.foot_ticks == 0 => {
+                    breakaway::beam_strength(r.speed())
+                }
+                _ => 1.,
+            };
+            let Some(life) = (if graded {
+                breakaway::burn_ticks(strength)
+            } else {
+                Some(u32::MAX)
+            }) else {
+                return;
+            };
+            let expires = if life == u32::MAX {
+                u32::MAX
+            } else {
+                self.tick_no + life
+            };
+            let scorches = || {
+                self.field
                     .objects
                     .iter()
-                    .position(|o| o.kind == ObjectKind::Scorch)
-            {
-                self.field.objects.remove(i);
+                    .enumerate()
+                    .filter(|(_, o)| o.kind == ObjectKind::Scorch)
+            };
+            if scorches().count() >= 32 {
+                // Make room: from v69 the burn nearest its end, else the oldest.
+                let gone = if graded {
+                    scorches().min_by_key(|(_, o)| o.expires).map(|(i, _)| i)
+                } else {
+                    scorches().next().map(|(i, _)| i)
+                };
+                if let Some(i) = gone {
+                    self.field.objects.remove(i);
+                }
             }
-            self.field.add(object(
+            let mut mark = object(
                 ObjectKind::Scorch,
                 id,
                 end - dir * 0.04,
                 Vec3::ZERO,
-                u32::MAX,
-            ));
+                expires,
+            );
+            if graded {
+                mark.yaw = breakaway::burn_end_second(expires);
+            }
+            self.field.add(mark);
         }
     }
     /// The loose ostrich `bird` belongs to a teammate of `shooter`.

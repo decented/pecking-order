@@ -162,6 +162,8 @@ fn main() {
                             "log" => "Log",
                             "gate" => "Gate",
                             "sail" => "Sail",
+                            "snowball" => "Snowball",
+                            "wrecking_ball" => "WreckingBall",
                             other => panic!("unknown mover kind {other}"),
                         };
                         let s = &m["shape"];
@@ -217,11 +219,79 @@ fn main() {
                     .join(",")
             })
             .unwrap_or_default();
+        // Lifts (v69): pads that throw a rider up, and the plume they glide in.
+        let lifts = spec["lifts"]
+            .as_array()
+            .map(|list| {
+                list.iter()
+                    .map(|l| {
+                        let kind = match l["kind"].as_str().unwrap() {
+                            "blower" => "Blower",
+                            "geyser" => "Geyser",
+                            "thermal" => "Thermal",
+                            "fan" => "Fan",
+                            other => panic!("unknown lift kind {other}"),
+                        };
+                        let to = l["to"]
+                            .as_array()
+                            .map(|t| t.iter().map(v3).collect::<Vec<_>>().join(","))
+                            .unwrap_or_default();
+                        format!(
+                            "Lift{{kind:LiftKind::{kind},at:{},radius:{},launch:{},plume:({},{}),period:{},on:{},phase:{},to:&[{to}]}}",
+                            v3(&l["at"]),
+                            num(&l["radius"]),
+                            num(&l["launch"]),
+                            num(&l["plume"][0]),
+                            num(&l["plume"][1]),
+                            l["cycle"][0],
+                            l["cycle"][1],
+                            l["cycle"][2],
+                        )
+                    })
+                    .collect::<Vec<_>>()
+                    .join(",")
+            })
+            .unwrap_or_default();
+        // Surface zones (v69): flat polygons whose ground drives differently.
+        // They change no hull, so an older recording of the arena still plays.
+        let patches = spec["surfaces"]
+            .as_array()
+            .map(|list| {
+                list.iter()
+                    .map(|z| {
+                        let surface = match z["kind"].as_str().unwrap() {
+                            "boards" | "tin" => "Boards",
+                            "salt_pan" | "clay_pan" => "Hardpan",
+                            "gravel" | "scree" => "Gravel",
+                            "sand" | "ash" | "powder" | "sawdust" => "Soft",
+                            "mud" => "Mud",
+                            "puddle" | "wet_slate" => "Wet",
+                            "ice" | "oil" => "Slick",
+                            other => panic!("unknown surface kind {other}"),
+                        };
+                        let corners = z["poly"]
+                            .as_array()
+                            .unwrap()
+                            .iter()
+                            .map(|p| format!("({:?},{:?})", p[0].as_f64().unwrap() as f32, p[1].as_f64().unwrap() as f32))
+                            .collect::<Vec<_>>()
+                            .join(",");
+                        format!(
+                            "Patch{{kind:{},surface:Surface::{surface},corners:&[{corners}],low:{},high:{}}}",
+                            z["kind"],
+                            num(&z["y"][0]),
+                            num(&z["y"][1]),
+                        )
+                    })
+                    .collect::<Vec<_>>()
+                    .join(",")
+            })
+            .unwrap_or_default();
         specs += &format!(
             "pub const {symbol}_HALF: (f32, f32) = ({:?}, {:?});\n\
              pub static {symbol}: ArenaSpec = ArenaSpec{{slug:{},title:{},brief:{},description:{},\
              half:{symbol}_HALF,pads:crate::maps::layout([{}]),\
-             signs:[{}],starts:[{starts}],cake:[{}],crates:&[{}],rounds:&[{rounds}],ramps:&[{ramps}],lanes:&[{lanes}],roads:&[{roads}],movers:&[{movers}]}};\n",
+             signs:[{}],starts:[{starts}],cake:[{}],crates:&[{}],rounds:&[{rounds}],ramps:&[{ramps}],lanes:&[{lanes}],roads:&[{roads}],movers:&[{movers}],lifts:&[{lifts}],patches:&[{patches}]}};\n",
             spec["half"][0].as_f64().unwrap() as f32,
             spec["half"][1].as_f64().unwrap() as f32,
             spec["slug"],

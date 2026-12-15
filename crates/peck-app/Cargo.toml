@@ -36,10 +36,16 @@ serde_json = "1"
 # The opt-in "Check for new versions": one HTTPS GET of the public releases API.
 attohttpc = { version = "0.30", default-features = false, features = ["tls-rustls-webpki-roots-ring"] }
 egui = "0.34"
+# Save as: the desktop portal's file window on Linux (no GTK), Windows' own.
+rfd = { version = "0.17", default-features = false, features = ["xdg-portal", "wayland"] }
 egui-wgpu = { version = "0.34", default-features = false }
 egui-winit = { version = "0.34", default-features = false, features = ["x11", "wayland", "clipboard", "accesskit"] }
 [target.'cfg(windows)'.dependencies]
-windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_UI_WindowsAndMessaging"] }
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_System_Com", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging"] }
+[target.'cfg(target_os = "linux")'.dependencies]
+# Asks whether the desktop has a file window to open, and for the file
+# manager to show a file. Already in the build under AccessKit.
+zbus = { version = "5", default-features = false, features = ["async-io", "blocking-api"] }
 [dev-dependencies]
 # A link that can be cut, for the room's own window stalling.
 fray-netlab.workspace = true

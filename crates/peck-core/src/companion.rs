@@ -36,6 +36,19 @@ pub(super) fn eject(field: &mut Field, id: u64, r: &mut Rider, bird_id: &mut u32
         field.objects.push(bird);
     }
     r.hp = 1;
+    throw_off(r, fling);
+}
+
+/// How an unseat throws the jockey: out of the saddle and off to the side
+/// they were hit from, or flung on along their way under Nobody dies. The
+/// authority and a client foreseeing an obstacle's throw both run it.
+pub(super) fn throw_off(r: &mut Rider, fling: bool) {
+    let forward = Input {
+        yaw: r.yaw,
+        ..Default::default()
+    }
+    .direction();
+    let side = Vec3::new(forward.z, 0., -forward.x) * f32::from(r.hurt_side);
     r.kit.charge = 0;
     leave_saddle(r);
     r.vel = if fling {

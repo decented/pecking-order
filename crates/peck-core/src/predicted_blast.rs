@@ -189,6 +189,28 @@ impl ContactForecast {
     }
 }
 
+/// A mounted rider an obstacle strikes hard enough is thrown, as the host
+/// will decide a few ticks before its snapshot says so. Only the jockey's
+/// movement is foreseen: the damage and the loose bird stay the host's.
+fn foresee_throw(r: &mut Rider, bump: crate::movers::Bump, tick: u32, fling: bool) {
+    if bump.blow < crate::movers::UNSEAT_BLOW
+        || r.hp <= 0
+        || r.dead != 0
+        || r.kit.foot_ticks != 0
+        || crate::matchplay::shield_left(r, tick, VERSION) > 0
+    {
+        return;
+    }
+    let angle = f32::from(r.yaw) / 10430.378;
+    let right = Vec3::new(libm::cosf(angle), 0., -libm::sinf(angle));
+    r.hurt_side = if (bump.at - r.pos).dot(right) >= 0. {
+        -1
+    } else {
+        1
+    };
+    companion::throw_off(r, fling);
+}
+
 #[derive(Default)]
 pub struct RiderPredictor {
     blasts: Vec<LocalBlast>,
@@ -213,6 +235,10 @@ pub struct RiderPredictor {
     /// The match plays the v68 weapons, and we hold a gadget there.
     weapons: bool,
     laden: bool,
+    /// From v69 an obstacle's throw is foreseen as the host decides it, and
+    /// how: flung on under Nobody dies, or off to the side.
+    throws: bool,
+    fling: bool,
 }
 
 impl RiderPredictor {
@@ -225,6 +251,8 @@ impl RiderPredictor {
         self.emp = breakaway::StationaryEmp::read(current).filter(|_| self.breakaway);
         self.seen = current.tick;
         self.weapons = current.version >= crate::matchplay::WEAPONS_VERSION;
+        self.throws = current.version >= crate::matchplay::BEAM_VERSION;
+        self.fling = current.twists.nobody_dies();
         self.laden = current
             .breakaway
             .is_some_and(|b| b.gadget() != breakaway::Gadget::None);
@@ -361,6 +389,7 @@ impl RiderPredictor {
         let edge = i.buttons & !r.prev;
         let prior = r.prev;
         let before = r.vel;
+        let was = crate::surface::kind_under(world.map, r.pos, VERSION);
         let charging = self.charging && self.couched;
         i.slot &= !crate::CHARGING_MOVEMENT;
         if charging {
@@ -396,11 +425,28 @@ impl RiderPredictor {
             move_on(world.map, r, i, practice);
         }
         if self.couched && r.kit.foot_ticks == 0 {
-            crate::movement::couched_carve(r, before, charging);
+            crate::movement::couched_carve(world.map, r, before, charging, VERSION);
         }
         // The same obstacles, in the same places, as the authority has them.
-        if self.weapons {
-            crate::movers::collide(world.map, tick, r);
+        // The authority throws after the tick's lifts, so this does too.
+        let throw = if self.weapons
+            && let Some(bump) = crate::movers::collide(world.map, tick, r)
+        {
+            Some(bump)
+        } else if !practice {
+            // A spill off ice or oil, as the authority will judge it.
+            crate::surface::spill(world.map, was, r, i, VERSION)
+        } else {
+            None
+        };
+        if !practice {
+            crate::lifts::apply(world.map, tick, r, i, VERSION);
+        }
+        if let Some(bump) = throw
+            && self.throws
+            && !practice
+        {
+            foresee_throw(r, bump, tick, self.fling);
         }
         if let Some((anchor, length)) = self.hook.filter(|_| r.kit.foot_ticks == 0) {
             swing(r, anchor, length);

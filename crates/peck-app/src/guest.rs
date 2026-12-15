@@ -348,6 +348,13 @@ impl Guest {
             &mut self.pitch,
             input,
         );
+        let map = c.latest.as_ref().map(|s| s.arena.map);
+        let input = match (own, map) {
+            (Some(own), Some(map)) if charging => {
+                crate::steering::charge(map, &own, &mut self.yaw, input)
+            }
+            _ => input,
+        };
         self.held_forward = riding && input.forward > 0;
         match &mut self.link {
             Link::Joined(client) => client.step(input),

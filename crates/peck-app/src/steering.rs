@@ -1,6 +1,6 @@
 //! Arena FPS movement is camera-relative. Look around lets the bird coast.
 //! Only a press of Recentre aligns the view with the bird's line.
-use peck_session::{ARENA_MOVEMENT, Input, Rider};
+use peck_session::{ARENA_MOVEMENT, ArenaId, DT, Input, Rider, VERSION, charge_turn};
 use std::f32::consts::{PI, TAU};
 
 /// Look around (held) and Recentre view, in [`crate::controls::KEYS`].
@@ -55,6 +55,28 @@ impl Steering {
         i.pitch = (*pitch * 20860.75) as i16;
         i
     }
+}
+
+/// The most the view may lead the bird round a charged corner, in radians.
+const CHARGE_LEAD: f32 = 0.25;
+
+/// Left and right with the head down (v69): the mouse is locked, so the keys
+/// or stick swing the bird and the view together, as fast as the ground
+/// allows. A banking allows a sharp turn into its corner, the flat does not.
+pub fn charge(map: ArenaId, r: &Rider, yaw: &mut f32, mut i: Input) -> Input {
+    if i.side == 0 || i.forward < 0 {
+        return i;
+    }
+    let side = f32::from(i.side) / 127.;
+    let rate = charge_turn(map, r, side.signum(), VERSION);
+    let lead = heading(r).map_or(0., |line| wrap(*yaw - line) * side.signum());
+    if lead < CHARGE_LEAD {
+        *yaw = (*yaw + side * rate * DT).rem_euclid(TAU);
+    }
+    i.yaw = (*yaw * 10430.378) as i32 as i16;
+    i.forward = 127;
+    i.side = 0;
+    i
 }
 
 #[cfg(test)]
@@ -182,5 +204,48 @@ mod tests {
             (yaw - PI / 2.).abs() < 1e-5,
             "holding Recentre must not track the line"
         );
+    }
+
+    /// With the mouse locked, the keys swing a charging rider sharply into a
+    /// banking's corner. On the flat the same keys only bend the line.
+    #[test]
+    fn keys_carry_a_charge_round_a_banking() {
+        let swing = |at: glam::Vec3, side: i8| {
+            let map = ArenaId::Clover;
+            let mut r = frame(28.);
+            let (t, _) = map
+                .trace(
+                    at.with_y(20.),
+                    glam::Vec3::NEG_Y * 30.,
+                    peck_session::RADIUS,
+                    2.1,
+                )
+                .unwrap();
+            r.pos = at.with_y(20. - 30. * t + 0.02);
+            let (mut yaw, mut turned) = (0., 0.);
+            for _ in 0..30 {
+                let keys = Input {
+                    forward: 127,
+                    side,
+                    slot: ARENA_MOVEMENT | peck_session::CHARGING_MOVEMENT,
+                    ..Default::default()
+                };
+                let before = r.vel;
+                let i = charge(map, &r, &mut yaw, keys);
+                peck_session::move_breakaway_among(map, &mut r, i, false, &[]);
+                peck_session::couched_carve(map, &mut r, before, true, VERSION);
+                turned += wrap(r.vel.x.atan2(r.vel.z) - before.x.atan2(before.z));
+            }
+            (
+                turned.abs(),
+                r.speed(),
+                wrap(yaw - r.vel.x.atan2(r.vel.z)).abs(),
+            )
+        };
+        let (bank, speed, lead) = swing(glam::Vec3::new(72. + 43., 0., -6.), -127);
+        let (flat, ..) = swing(glam::Vec3::new(-8., 0., -20.), -127);
+        println!("bank {bank:.2} flat {flat:.2} speed {speed:.1} lead {lead:.2}");
+        assert!(bank > flat * 1.8, "{bank} {flat}");
+        assert!(speed > 24. && lead < 0.5, "{speed} {lead}");
     }
 }

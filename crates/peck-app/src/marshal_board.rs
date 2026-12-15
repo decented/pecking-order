@@ -41,6 +41,10 @@ fn draw(
         ArenaId::Quarry => ([5, 6, 2, 3, 0, 1], [0.20, 0.24, 0.29], [0.93, 0.74, 0.12]),
         ArenaId::Polder => ([5, 7, 6, 8, 0, 2], [0.16, 0.27, 0.42], [0.95, 0.56, 0.16]),
         ArenaId::Cinder => ([0, 1, 5, 6, 7, 8], [0.16, 0.14, 0.15], [1.0, 0.52, 0.18]),
+        ArenaId::CoopOval => ([1, 2, 3, 4, 5, 6], [0.10, 0.36, 0.35], [0.88, 0.45, 0.17]),
+        ArenaId::Glacier => ([1, 2, 3, 4, 5, 6], [0.12, 0.28, 0.48], [0.96, 0.55, 0.20]),
+        ArenaId::Flyover => ([1, 2, 3, 4, 5, 6], [0.10, 0.10, 0.12], [0.98, 0.76, 0.16]),
+        ArenaId::Mesa => ([1, 2, 3, 4, 5, 6], [0.48, 0.20, 0.12], [0.20, 0.70, 0.72]),
         // The Gallery's own boards name its sections instead.
         ArenaId::Gallery | ArenaId::GorgeRun | ArenaId::Narrows => return,
     };
