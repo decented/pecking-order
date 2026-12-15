@@ -40,6 +40,7 @@ pub fn choice_cue(choice: Choice) -> Option<UiCue> {
         | ServiceRecord
         | SelectSkirmish
         | SelectHost
+        | RoomLobby
         | Replay
         | ReplayDeath(_)
         | ReplayLibrary
@@ -346,6 +347,7 @@ mod tests {
             DownloadUpdate,
             Home,
             Rematch,
+            RoomLobby,
         ]
     }
 

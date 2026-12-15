@@ -1603,6 +1603,7 @@ mod tests {
                 next_ride: None,
                 replay_available: false,
                 lan_role: None,
+                rematch: None,
             };
             let press = |key| {
                 [true, false]
