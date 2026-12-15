@@ -93,14 +93,17 @@ fn mounted_yaw(s: &Snapshot, rider: &peck_session::Remote) -> i16 {
 }
 
 fn chase_rider(s: &Snapshot, aim: Option<Input>) -> Option<peck_session::Remote> {
+    own_rider(s, aim).filter(|rider| mounted_arena_pose(s, rider))
+}
+
+/// The frame's own rider as rivals see them, unless the frame already lists
+/// them among the others.
+fn own_rider(s: &Snapshot, aim: Option<Input>) -> Option<peck_session::Remote> {
     if s.others.iter().any(|r| r.id == s.id) {
         return None;
     }
     // Split and network chase views can receive the subject in `own` alone.
     let mut rider = peck_session::Remote::from_rider(s.id, s.own, s.tick);
-    if !mounted_arena_pose(s, &rider) {
-        return None;
-    }
     if let Some(aim) = aim {
         rider.yaw = aim.yaw;
         rider.pitch = aim.pitch;
@@ -1821,6 +1824,27 @@ fn ride_chase(s: &Snapshot, aim: Input, wide: bool) -> (Vec3, Vec3) {
         .map_or(1., |(t, _)| (t - 0.045).max(0.));
     (graphics(eye + offset * fraction), graphics(eye + dir * 9.))
 }
+/// How far (m) a camera must stay from the rider's eye to keep the lens out
+/// of the rider model.
+fn body_clearance(on_foot: bool) -> f32 {
+    if on_foot { 0.90 } else { 1.12 }
+}
+
+/// The extra distance (m) a camera must clear to change how the own rider is
+/// drawn, so a camera hovering at the edge doesn't flicker between the two.
+const OWN_BODY_SWITCH: f32 = 0.2;
+
+/// Whether a first-person camera `away` metres from the rider's eye has left
+/// it, so the own rider is drawn whole, head included, as rivals see them,
+/// rather than as the first-person rig (bird from the saddle, sleeves and
+/// gloves) that only reads right from the eye. Below `clear` the rig follows
+/// the camera; it takes [`OWN_BODY_SWITCH`] more to switch to the whole
+/// rider, and dropping back under `clear` to switch back.
+pub(crate) fn own_rider_whole(away: f32, clear: f32, was_whole: bool) -> bool {
+    let margin = if was_whole { 0. } else { OWN_BODY_SWITCH };
+    away >= clear + margin
+}
+
 #[derive(Default)]
 struct ChaseArm {
     previous: Option<(f32, f32, u32, bool)>,
@@ -1852,7 +1876,7 @@ impl ChaseArm {
         let pivot = graphics(s.own.eye());
         let offset = allowed - pivot;
         let distance = self.extend(offset.length(), clock, s.own.spawn_tick, wide);
-        let minimum = if s.own.kit.foot_ticks > 0 { 0.90 } else { 1.12 };
+        let minimum = body_clearance(s.own.kit.foot_ticks > 0);
         // Keep the lens out of the rider model. Require more clearance to
         // return to chase so a skim along a wall doesn't flicker between views.
         let reopen = if self.first_person { 0.35 } else { 0. };
@@ -2007,6 +2031,7 @@ pub struct ViewState {
     matrix: Mat4,
     viewpoint: Viewpoint,
     first_person: bool,
+    own_whole: bool,
     mount_blend: MountBlend,
     travel_line: saddle_pose::TravelLine,
 }
@@ -2086,6 +2111,9 @@ pub struct Scene {
     pub matrix: Mat4,
     pub viewpoint: Viewpoint,
     pub first_person: bool,
+    /// A first-person camera has left the eye (a wall lean) far enough that
+    /// the own rider is drawn whole.
+    own_whole: bool,
     mount_blend: MountBlend,
     travel_line: saddle_pose::TravelLine,
     /// Menu framing from `ui::backdrop_pan`: Results shift or Home's negative card fraction.
@@ -2429,6 +2457,7 @@ impl Scene {
             matrix: Mat4::IDENTITY,
             viewpoint: Viewpoint::default(),
             first_person: false,
+            own_whole: false,
             mount_blend: Default::default(),
             travel_line: Default::default(),
             view_shift: 0.,
@@ -2447,6 +2476,7 @@ impl Scene {
         swap(&mut self.matrix, &mut v.matrix);
         swap(&mut self.viewpoint, &mut v.viewpoint);
         swap(&mut self.first_person, &mut v.first_person);
+        swap(&mut self.own_whole, &mut v.own_whole);
         swap(&mut self.mount_blend, &mut v.mount_blend);
         swap(&mut self.travel_line, &mut v.travel_line);
     }
@@ -2465,6 +2495,7 @@ impl Scene {
         self.fallen_shot = None;
         self.opening_rider = None;
         self.chase_arm = Default::default();
+        self.own_whole = false;
     }
     pub fn prepare(
         &mut self,
@@ -2529,7 +2560,42 @@ impl Scene {
             | Camera::Vantage { .. }
             | Camera::Preview(_) => (None, true),
         };
-        self.first_person = !cinematic;
+        // Nose to a wall, the first-person eye leans back and up off it, so
+        // the view shows the wall and its top rather than a slab of texture.
+        // On foot the eye steps back a little, without rising.
+        let wall_lean = f
+            .filter(|s| !cinematic && s.own.hp > 0 && s.own.dead == 0)
+            .map_or(Vec3::ZERO, |s| {
+                let yaw = aim.map_or(s.own.yaw, |aim| aim.yaw);
+                let (back, lift) = if s.own.kit.foot_ticks == 0 {
+                    crate::wall_wedge::clearance(s.arena.map, s.own.eye(), yaw)
+                } else {
+                    (
+                        crate::wall_wedge::foot_clearance(s.arena.map, s.own.eye(), yaw),
+                        0.,
+                    )
+                };
+                let ahead = graphics(
+                    Input {
+                        yaw,
+                        ..Default::default()
+                    }
+                    .direction(),
+                );
+                Vec3::Y * lift - ahead * back
+            });
+        // A lean that takes the lens out of the rider shows the rider whole.
+        self.own_whole = f.is_some_and(|s| {
+            !cinematic
+                && own_rider_whole(
+                    wall_lean.length(),
+                    body_clearance(s.own.kit.foot_ticks > 0),
+                    self.own_whole,
+                )
+        });
+        let own_whole = self.own_whole;
+        let first_person = !cinematic && !own_whole;
+        self.first_person = first_person;
         let arena_pose = !still_opening
             && !matches!(
                 camera,
@@ -2541,6 +2607,8 @@ impl Scene {
                 Camera::RideChase(..) | Camera::Chase | Camera::Vantage { .. } | Camera::Trackside
             ) {
             f.and_then(|s| chase_rider(s, aim))
+        } else if own_whole {
+            f.and_then(|s| own_rider(s, aim))
         } else {
             None
         };
@@ -2587,7 +2655,7 @@ impl Scene {
         self.paddock = f.is_none() && !preview;
         self.show_boards = f.is_some();
         let (eye, focus, fov) = if let Some(s) = f {
-            let visible_riders = || riders().filter(|r| cinematic || r.id != s.id);
+            let visible_riders = || riders().filter(|r| !first_person || r.id != s.id);
             self.wings.retain(|_, wings| wings.visible(s.tick));
             let jockey_grip = if jockey_view {
                 let stride = self.strides.jockey(s.id, clock, s.own.speed());
@@ -2602,7 +2670,9 @@ impl Scene {
                 graphics(s.own.eye()),
                 clock,
             );
-            // Keep the mounted rig at the saddle through camera-only offsets.
+            // The first-person rig follows the wall lean, so the camera never
+            // sees it from outside, and holds at the saddle through the shakes.
+            eye += wall_lean;
             let saddle_eye = eye;
             self.reactions
                 .retain(|_, r| r.seen <= s.tick && s.tick - r.seen < 120);
@@ -2619,27 +2689,6 @@ impl Scene {
                 pitch: s.own.pitch,
                 ..Default::default()
             });
-            // Nose to a wall, the saddle eye leans back and up off it, so the
-            // view shows the wall and its top rather than a slab of texture.
-            // On foot the eye steps back a little, without rising.
-            if !cinematic && s.own.hp > 0 && s.own.dead == 0 {
-                let (back, lift) = if s.own.kit.foot_ticks == 0 {
-                    crate::wall_wedge::clearance(s.arena.map, s.own.eye(), aim.yaw)
-                } else {
-                    (
-                        crate::wall_wedge::foot_clearance(s.arena.map, s.own.eye(), aim.yaw),
-                        0.,
-                    )
-                };
-                let ahead = graphics(
-                    Input {
-                        yaw: aim.yaw,
-                        ..Default::default()
-                    }
-                    .direction(),
-                );
-                eye += Vec3::Y * lift - ahead * back;
-            }
             if s.own.hurt_tick > 0 && !cinematic {
                 let age = s.tick.saturating_sub(s.own.hurt_tick) as f32 / 19.;
                 let recoil = (1. - age).clamp(0., 1.).powi(2) * shake;
@@ -3197,7 +3246,7 @@ impl Scene {
                     .held_on(eye, forward)
             });
             let held = shown_weapon(s.in_hand(), s.own.kit.last_weapon, s.own.shot, s.tick);
-            let mounted = !cinematic && s.own.hp > 0 && s.own.kit.foot_ticks == 0;
+            let mounted = !own_whole && !cinematic && s.own.hp > 0 && s.own.kit.foot_ticks == 0;
             let saddle = if mounted && s.twists.breakaway() {
                 let yaw = self.travel_line.heading(s.id, s.own.vel, s.own.yaw);
                 Some(saddle_pose::SaddlePose::new(saddle_eye, yaw, aim))
@@ -3363,7 +3412,7 @@ impl Scene {
                     );
                 }
             }
-            if !cinematic && s.own.hp > 0 {
+            if first_person && s.own.hp > 0 {
                 let kick = if !reduce_motion
                     && let Some((_, age)) =
                         shot_pose.filter(|&(weapon, age)| weapon == held && age < 13.)
@@ -4063,7 +4112,7 @@ impl Scene {
                 units_per_pixel: 2. * (fov.to_radians() * 0.5).tan() / h.max(1) as f32,
                 clock,
                 cap: if reduce_flashes { 1. } else { f32::INFINITY },
-                first_person: !cinematic,
+                first_person,
                 reduce_motion,
             };
             cake_mesh::draw(s, &view, &mut dyns, &mut shadows, &mut cake_light);
@@ -4542,6 +4591,40 @@ mod opening_tests {
             }
         }
         assert!(clipped > 0);
+    }
+
+    #[test]
+    fn the_own_rider_is_drawn_whole_once_the_camera_clears_the_eye() {
+        for on_foot in [false, true] {
+            let clear = body_clearance(on_foot);
+            // At the eye and through a small lean the rig follows the camera.
+            assert!(!own_rider_whole(0., clear, false));
+            assert!(!own_rider_whole(clear, clear, false));
+            // Clear of the rider model, the rider is drawn whole, head and all.
+            assert!(own_rider_whole(clear + OWN_BODY_SWITCH, clear, false));
+            // Hovering at the edge holds the current view: no flicker.
+            let edge = clear + OWN_BODY_SWITCH * 0.5;
+            assert!(own_rider_whole(edge, clear, true));
+            assert!(!own_rider_whole(edge, clear, false));
+            // Back near the eye, the first-person rig returns.
+            assert!(!own_rider_whole(clear - 0.01, clear, true));
+            // A lean that sweeps out and back switches once each way.
+            let mut whole = false;
+            let mut switches = 0;
+            for step in (0..=40).chain((0..40).rev()) {
+                let away = step as f32 * 0.04 + (step as f32 * 7.).sin() * 0.03;
+                let next = own_rider_whole(away, clear, whole);
+                switches += usize::from(next != whole);
+                whole = next;
+            }
+            assert_eq!(switches, 2);
+        }
+        // The saddle's full wall lean takes the lens out of the rider.
+        assert!(own_rider_whole(
+            Vec3::new(0., 0.3, 1.5).length(),
+            body_clearance(false),
+            false
+        ));
     }
 
     #[test]
