@@ -2506,22 +2506,31 @@ impl GameApp {
                     self.set_page(Page::Settings);
                 }
             }
-            Choice::Rematch if let Some(Link::Lan { host: Some(_), .. }) = &self.link => {
-                // The same room, the same riders: everyone returns to the
-                // lobby, on the next arena if the room rotates.
+            Choice::Rematch | Choice::RoomLobby
+                if let Some(Link::Lan { host: Some(_), .. }) = &self.link =>
+            {
+                // The same room, the same riders. Rematch starts the next
+                // match at once and every rider in the room is carried into
+                // it; Room lobby brings everyone back to the lobby first.
                 let seed = std::time::SystemTime::now()
                     .duration_since(std::time::UNIX_EPOCH)
                     .map_or(135, |t| t.as_secs());
-                let rules = self.rotate_room(seed);
+                let rules = self.next_room_rules(seed);
                 if let Some(Link::Lan {
                     host: Some(host), ..
                 }) = &mut self.link
                 {
-                    // Taken on the results, before the rematch deals the match.
+                    // Taken on the results, before the rematch deals the
+                    // match; the room runs these in order.
                     host.set_rules(rules);
                     host.rematch(seed);
+                    if opt == Choice::Rematch {
+                        host.start_grid();
+                    }
                 }
             }
+            // Only a host's Results offers it.
+            Choice::RoomLobby => {}
             Choice::Rematch => {
                 if let Some(runner) = self.link.as_mut().and_then(Link::recorder) {
                     runner.flush()?;
@@ -2550,13 +2559,31 @@ impl GameApp {
             ..Default::default()
         }
     }
-    /// Move the hosted room's arena on for its next match, by its rotation,
-    /// and return the rules that match uses.
-    fn rotate_room(&mut self, seed: u64) -> Rules {
-        if self.settings.rotate_room(seed) {
-            self.save();
+    /// The rules a hosted room's next match uses, from Results: the Rematch
+    /// dials' bots and arena. Left on the arena just played, the arena moves
+    /// on by the room's rotation.
+    fn next_room_rules(&mut self, seed: u64) -> Rules {
+        let played = self
+            .view()
+            .and_then(|v| v.latest.as_ref())
+            .map(|s| s.arena.map);
+        if played.is_none_or(|map| map == self.settings.map) {
+            self.settings.rotate_room(seed);
         }
+        // The dials' choices stay for the next room too.
+        self.save();
         self.room_rules()
+    }
+    /// The Rematch dials Results offers: a hosted room's, or a skirmish's
+    /// (not a Ride from Home, whose field the ramp sets).
+    fn rematch_dials(&self) -> Option<ui::RematchDials> {
+        match &self.link {
+            Some(Link::Lan { host: Some(_), .. }) => Some(ui::RematchDials::Room),
+            Some(Link::Local(_)) if self.mode == Choice::Bots && !self.standard_ride => {
+                Some(ui::RematchDials::Skirmish)
+            }
+            _ => None,
+        }
     }
     /// In a hosted room's lobby, before the countdown: the room plays what
     /// the host's chips now say.
@@ -5359,6 +5386,7 @@ impl GameApp {
         };
         let couch_live = self.couch_live();
         let shown_names = self.shown_names();
+        let rematch = self.rematch_dials();
         let Some(d) = &mut self.display else { return };
         // The Graphics tab's Monitor row: asked for only while it can show.
         let monitors = if self.page == Page::Advanced {
@@ -5834,6 +5862,7 @@ impl GameApp {
                         Some(Link::Lan { host: None, .. }) => Some(ui::LanRole::Guest),
                         _ => None,
                     },
+                    rematch,
                     lobby,
                     lobby_rider,
                     room_rules,
@@ -7410,6 +7439,166 @@ mod split_page_tests {
         }
         drop(app);
         let _ = std::fs::remove_dir_all(&dir);
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod rematch_tests {
+    use super::*;
+    use peck_session::{ArenaId, Client};
+    use std::time::Duration;
+
+    fn until(what: &str, mut check: impl FnMut() -> Result<bool>) -> Result<()> {
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while !check()? {
+            if Instant::now() >= deadline {
+                return Err(format!("never reached: {what}").into());
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        Ok(())
+    }
+
+    fn room(app: &mut GameApp) -> &mut DesktopHost {
+        match &mut app.link {
+            Some(Link::Lan {
+                host: Some(host), ..
+            }) => host,
+            _ => panic!("not hosting"),
+        }
+    }
+
+    /// Results' Rematch in a hosted room: one press starts the next match
+    /// in the same room, on the dials' arena with the dials' bots, and both
+    /// guests keep their seats and are carried into it.
+    #[test]
+    fn a_host_rematch_keeps_the_guests_and_takes_the_dials() -> Result<()> {
+        let dir = crate::couch_tests::scratch().join("rematch-room");
+        let _ = std::fs::remove_dir_all(&dir);
+        let start = Rules {
+            map: ArenaId::ALL[0],
+            ..Rules::default()
+        };
+        let mut app = GameApp::new();
+        app.settings = ui::Settings::default();
+        app.settings.map = start.map;
+        app.settings.lan_bots = 0;
+        app.link = Some(Link::Lan {
+            host: Some(Box::new(DesktopHost::open(&dir, start, 42, false)?)),
+            client: None,
+        });
+        assert_eq!(app.rematch_dials(), Some(ui::RematchDials::Room));
+        until("the room opens", || {
+            room(&mut app).poll()?;
+            Ok(room(&mut app).address.is_some())
+        })?;
+        let address = room(&mut app).address.as_ref().unwrap();
+        let (socket, token) = (address.socket, address.token.clone());
+        let mut riders: [Client; 2] = std::array::from_fn(|_| Client::dial(&dir, socket, &token));
+        let poll = |riders: &mut [Client; 2], app: &mut GameApp| -> Result<()> {
+            room(app).poll()?;
+            for rider in riders.iter_mut() {
+                rider.poll()?;
+            }
+            Ok(())
+        };
+        until("both guests seated", || {
+            poll(&mut riders, &mut app)?;
+            Ok(riders
+                .iter()
+                .all(|r| r.id.is_some() && r.lobby.as_ref().is_some_and(|l| l.riders.len() == 2)))
+        })?;
+        let seats = riders.each_ref().map(|r| r.id);
+        room(&mut app).start_grid();
+        until("the first match", || {
+            poll(&mut riders, &mut app)?;
+            Ok(riders.iter().all(|r| {
+                r.view
+                    .latest
+                    .as_ref()
+                    .is_some_and(|s| s.arena.map == start.map)
+            }))
+        })?;
+        room(&mut app).finish_match();
+        until("the results", || {
+            poll(&mut riders, &mut app)?;
+            Ok(riders.iter().all(|r| r.view.finished.is_some()))
+        })?;
+        // The dials: two bots, and the last arena.
+        let kind = ui::RematchDials::Room;
+        for _ in 0..2 {
+            app.settings.lan_bots = kind.step_bots(app.settings.lan_bots, true);
+        }
+        app.settings.map = ui::rematch_step_arena(app.settings.map, false);
+        let next = *ArenaId::ALL.last().unwrap();
+        assert_eq!((app.settings.lan_bots, app.settings.map), (2, next));
+        app.choose(Choice::Rematch)?;
+        // Straight into the countdown: no lobby wait for a host's start.
+        until("the rematch's countdown, with the dials' bots", || {
+            poll(&mut riders, &mut app)?;
+            Ok(riders.iter().all(|r| {
+                r.lobby.as_ref().is_some_and(|l| {
+                    (l.arena, l.bots, l.riders.len()) == (next, 2, 2) && l.countdown.is_some()
+                })
+            }))
+        })?;
+        until("the rematch, with every guest in it", || {
+            poll(&mut riders, &mut app)?;
+            Ok(room(&mut app).rules.bots == 2
+                && riders.iter().all(|r| {
+                    r.view.finished.is_none()
+                        && r.view
+                            .latest
+                            .as_ref()
+                            .is_some_and(|s| s.arena.map == next && s.own.hp > 0)
+                }))
+        })?;
+        assert_eq!(room(&mut app).rules.map, next);
+        assert_eq!(riders.each_ref().map(|r| r.id), seats, "the same seats");
+        assert!(riders.iter().all(|r| r.closed.is_none()));
+        drop(riders);
+        drop(app);
+        let _ = std::fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    /// A skirmish's Rematch plays the dials' bots and arena; a Ride from
+    /// Home, whose field the ramp sets, has no dials.
+    #[test]
+    fn a_skirmish_rematch_takes_the_dials() -> Result<()> {
+        let _ = crate::couch_tests::scratch();
+        let mut app = GameApp::new();
+        app.settings = ui::Settings::default();
+        app.settings.training.offered = true;
+        app.training_offer = None;
+        app.settings.map = ArenaId::ALL[0];
+        app.settings.bots = 3;
+        app.choose(Choice::SelectSkirmish)?;
+        app.choose(Choice::Bots)?;
+        let kind = app.rematch_dials().expect("a skirmish has dials");
+        assert_eq!(kind, ui::RematchDials::Skirmish);
+        app.settings.bots = kind.step_bots(app.settings.bots, true);
+        app.settings.map = ui::rematch_step_arena(app.settings.map, true);
+        app.choose(Choice::Rematch)?;
+        let Some(Link::Local(local)) = &app.link else {
+            panic!("no local match");
+        };
+        let rules = local.runner.game.rules();
+        assert_eq!((rules.bots, rules.map), (4, ArenaId::ALL[1]));
+        assert_eq!(app.rematch_dials(), Some(ui::RematchDials::Skirmish));
+        // Down to the fewest bots a skirmish takes, and no further.
+        for _ in 0..20 {
+            app.settings.bots = kind.step_bots(app.settings.bots, false);
+        }
+        app.choose(Choice::Rematch)?;
+        let Some(Link::Local(local)) = &app.link else {
+            panic!("no local match");
+        };
+        assert_eq!(local.runner.game.rules().bots, 1);
+        app.set_page(Page::Home);
+        app.choose(Choice::Ride)?;
+        assert_eq!(app.rematch_dials(), None);
         Ok(())
     }
 }

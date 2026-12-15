@@ -165,7 +165,38 @@ This plan proposes a premium desktop release on Linux and Windows. Apple Silicon
 - [ ] **P5 · Bird compass** (15 December, at your request) — on foot, a large mint arrow round the sight points to your bird, labelled YOUR BIRD with the distance; up is straight ahead. Under Any saddle the three nearest loose birds within 90 m get smaller orange arrows named for owner and breed ("Jedai's Cinder Runner"), or the breed alone when two riders share the colours. Hide it under Accessibility. Judge: is it easy to read in a tumble, and does it crowd the sight?
 - [ ] **P6 · Laser burns by strength** (15 December, at your request, rules 69) — a pointer below 15% strength leaves no mark; from there a mark lasts from 2 s up to a minute, rising with strength, and from 95% (about 29 m/s) it stays all match. Still at most 32 on the field, the one nearest its end making room. Every player sees the same marks; **Laser burn marks** under Graphics (on by default) turns the drawing off on your machine.
 - [ ] **P7 · Eight arenas built for speed** (15 December, at your request, rules 69) — the list is now the Coop rebuilt for speed (steeper bankings to 42°, a wall to ride, the roof run with a 20 m gap, blowers), Clover, Polder, Quarry, Cinder, and three new arenas: Glacier Pipe (half-pipe valley, quarter pipes to 12.7 m at 30 m/s, an ice river, a rolling snowball), The Flyover (a 22 m bridge gap cleared from 24 m/s with a flap, corkscrews, a wrecking ball, oil) and Red Mesa (thermals and gliding between four mesas and a needle). Old Coop, Coop XL, Red Gorge, Thornwatch and Serpent leave the list; their recordings replay. Ground now rides differently by patch, laid over the old arenas without moving a wall so old recordings verify: mud, powder, gravel, wet slate, puddles, ice and oil, each with its own grip, top speed and fade, and a spill off the bird for a hard turn on ice or oil at speed. Bots on all eight average 18.4 to 19.7 m/s (the old Coop XL 18.3). The ground name shows beside the speed (Accessibility to hide). Lifts (blowers, thermals, the geyser) throw you up; hold jump to glide. What to judge: whether ice and oil are wicked or just annoying, whether the Flyover gap is jumpable often enough, and whether the Mesa reads at a glance.
-- [ ] **Rules 70 · Smaller targets on the big arenas** (found by CI after 0.9.64 shipped) — on the newcomer Ride ramp, three Rookies plus the newcomer ran the ten-minute clock in 3 of 96 matches (gate was 1); median 7.1 min on the Coop and 7.3 on the Flyover against 3.5 to 5.1 elsewhere. The gate now allows 1 in 32. Fix with a target scaled by arena size, which changes the rules, so it waits for the next rules version.
+- [ ] **P8 · Brawling and rematches** (15 December, at your request, rules 70):
+  - **Bag of Seed** replaces the Seed Shotgun. The bird blasts seed from its beak: 4 blasts a beakful, then the jockey pours in more; 3 beakfuls a bag. Full strength up to 8 m, nothing past 16 m. A hit staggers the target, with 1 s of immunity afterwards.
+  - **Bots** fire only ahead of where they run, after a reaction delay, and turn round to shoot behind.
+  - **Rematch** button with bot and arena dials.
+  - **Whole own rider** when a wall lean pulls the view off the eye.
+  - **What to judge:**
+    - Bots now kill far less, measured on the Coop: Rookie fields 48 kills to 20, Club 178 to 70, Pro 135 to 115. Is Club now too soft?
+    - Does the seed blast feel funny and strong up close?
+    - Does the whole body at a wall get in the way of the view?
+- [ ] **W10 · Golden Goose and a dangerous Zap** (15 December, at your request; next after 0.9.65, rules 71):
+  - **Golden Goose** (the rare super weapon):
+    - A big golden egg parachutes in once a match, announced to everyone. You grab it by riding over it.
+    - Firing makes your ostrich lay a stream of golden eggs: about 4 a second for 3 s, 12 eggs. Each egg rolls, cracks, and a golden chick tumbles out.
+    - The chicks scurry about your trail for about 10 s. Each swings mini laser eyes on any rival within about 10 m. They never zap you.
+    - Any hit pops a chick in feathers.
+    - When their time is up, they scatter and run off out of the arena.
+  - **Zap Cannon** (the best weapon, and dangerous):
+    - The zap chains from the target to every mounted rider in reach. With no one in reach, it arcs back into you.
+    - Heat builds while firing: blue, then orange, then white-hot, with sparks, smoke and a rising whine. At full heat it explodes and knocks you off.
+    - Each burst wears it: you can hold the trigger for 8 s, then 6, then 4, then 2. Short taps barely count.
+    - Its look gets more knackered with wear: dents, soot, tape, loose wires, and finally a smoking wreck.
+    - At 2 s left, a quick double press of cycle weapon throws it away. If you keep it instead, it gets one last 2 s burst, then dies in your hands without exploding.
+- [x] **W9 · Weapon mix** (two independent reviews, 15 December) — decided: a Golden Goose that lays hatching eggs, and a Zap that chains and wears out (W10).
+  - Both reviews call the mix good, the Zap Cannon the weakest (too like the laser), and want one rare super weapon.
+  - **Super weapon, two candidates:**
+    - **Mother Goose:** a golden nesting crate twice a match. Six huge geese follow the carrier's racing line for 5 s and trample riders at speed. They flatten the carrier too if they double back.
+    - **Golden Goose:** once a match. One giant, slow, telegraphed egg with a big blast. The carrier glows and honks.
+  - **Other ideas:**
+    - A stretchy Zap tether that snaps when the target escapes, or cut the Zap.
+    - A "David & Goliath" call for a slingshot kill.
+    - A trap dropped on the racing line, so the leader can be slowed.
+- [ ] **Rules 71 · Smaller targets on the big arenas** (found by CI after 0.9.64 shipped) — on the newcomer Ride ramp, three Rookies plus the newcomer ran the ten-minute clock in 3 of 96 matches (gate was 1); median 7.1 min on the Coop and 7.3 on the Flyover against 3.5 to 5.1 elsewhere. The gate now allows 1 in 32. Fix with a target scaled by arena size, which changes the rules, so it waits for the next rules version.
 
 With the weaker low-speed laser the bots' matches still last 6 to 7 minutes at the median, all 27 in each set ending on the target. Two probe limits moved with the change: Club bots may spend up to 8% of riding time at the redline (6.9% measured, was 6%), and jousts may make up to 25% of kills (22% for Pros, was 20%). Rules 68 recordings replay as before (pinned checksums). Checked on the 0.9.64 packages: all core, session and app tests (also without the council characters, as CI builds), lint, the Windows cross-check, both balance probes, nine short four-seat rooms at 50 ms on Clover, Cinder and the Coop (corrections within 1.4 m), the packaged game opened on six arenas, and a two-hour endurance run that now covers all nine arenas: 5,662 matches, no failure, memory 24 to 47 MB with no growth.
 

@@ -52,6 +52,19 @@ pub(super) fn fire_line(
     } else {
         DIRECT_RANGE
     };
+    fire_line_within((map, tick), signs, eye, dir, range, bodies, birds)
+}
+
+/// [`fire_line`] with a reach of `range` metres.
+pub(super) fn fire_line_within(
+    (map, tick): (ArenaId, u32),
+    signs: &[u8; 6],
+    eye: Vec3,
+    dir: Vec3,
+    range: f32,
+    bodies: impl Iterator<Item = HitBody>,
+    birds: impl Iterator<Item = (u32, Vec3)>,
+) -> LineHit {
     let wall = map.trace(eye, dir * range, 0., 0.);
     let mut distance = wall.map_or(range, |(t, _)| t * range);
     // A boulder, a gate or a sail in the way is cover (v68).
@@ -261,7 +274,10 @@ pub(super) fn trigger(
     if slinging && tier == LaserTier::Cold && weapon == Weapon::Laser {
         weapon = Weapon::Sling;
     }
-    if tier == LaserTier::Cold && !(slinging && weapon == Weapon::Sling) {
+    // From v70 the Bag of Seed is the weapon for when there is no room to
+    // run: the bird blasts at any pace.
+    let brawl = weapon == Weapon::Seed && Balance::at(schema).seed_brawl();
+    if tier == LaserTier::Cold && !(slinging && weapon == Weapon::Sling) && !brawl {
         // Breakaway, below a trot: run to fire.
         if !charged_egg {
             r.kit.charge = 0;
@@ -310,15 +326,18 @@ pub(super) fn trigger(
         Weapon::Peck => peck_damage(schema),
         Weapon::Sling => 15,
         Weapon::Egg => 80,
+        Weapon::Seed if brawl => SEED_PELLET_DAMAGE,
         Weapon::Seed => 9,
         Weapon::Lasso | Weapon::Hook | Weapon::HotEgg | Weapon::Rod | Weapon::Hazard => {
             return None;
         }
     };
     r.kit.charge = 0;
+    let mut left = 0;
     if weapon.uses_ammo() {
         let slot = &mut r.kit.slots[(r.kit.selected - 1) as usize];
         slot.ammo = slot.ammo.saturating_sub(1);
+        left = slot.ammo;
         if slot.ammo == 0 {
             *slot = Slot::default();
             r.kit.selected = 0;
@@ -326,6 +345,11 @@ pub(super) fn trigger(
     }
     r.recharge = if weapon == Weapon::Laser && (steady || tier == LaserTier::Beam) {
         BEAM_REFIRE
+    } else if brawl && left > 0 && left.is_multiple_of(SEED_MOUTHFUL) {
+        // The beak is empty (v70): head back while the next mouthful goes in.
+        SEED_RELOAD_TICKS
+    } else if brawl {
+        SEED_BLAST_TICKS
     } else {
         weapon.refire_ticks()
     };
@@ -453,11 +477,13 @@ impl Game {
                 crate_laser_damage(self.schema, damage)
             }
             // The Zap bites the same at any pace (v68): speed buys contact.
+            // Nor does the Bag of Seed (v70): it rewards slow and close.
             Some(k)
                 if self.speed_hits_on()
                     && weapon != Weapon::Laser
                     && !(weapon == Weapon::Zap
-                        && self.schema >= crate::matchplay::WEAPONS_VERSION) =>
+                        && self.schema >= crate::matchplay::WEAPONS_VERSION)
+                    && !(weapon == Weapon::Seed && Balance::at(self.schema).seed_brawl()) =>
             {
                 libm::roundf(f32::from(damage) * hit_scale(k.speed())) as i16
             }
@@ -677,6 +703,10 @@ impl Game {
             self.zap_arc(id, eye, dir);
             return;
         }
+        if weapon == Weapon::Seed && Balance::at(self.schema).seed_brawl() {
+            self.seed_blast(id, eye, dir, velocity, view);
+            return;
+        }
         if let Some(speed) = weapon.projectile_speed() {
             let count = if weapon == Weapon::Egg { 1 } else { 10 };
             let tangent = dir.any_orthonormal_vector();
@@ -809,6 +839,103 @@ impl Game {
             self.field.add(mark);
         }
     }
+    /// One blast from a Bag of Seed (v70): every pellet is hit-tested at
+    /// once along its line, against the riders as the shooter saw them.
+    /// Pellets on one rider land as one hit, and enough of them stagger.
+    fn seed_blast(&mut self, id: u64, eye: Vec3, dir: Vec3, velocity: Vec3, view: u32) {
+        let speed = self.rider(id).map_or(0., |r| r.speed());
+        let (seen, bodies) = self
+            .history
+            .iter()
+            .rev()
+            .find(|(t, _)| *t <= view)
+            .unwrap_or(&self.history[0]);
+        let seen = *seen;
+        let bodies: Vec<HitBody> = bodies
+            .iter()
+            .filter(|b| b.id != id && !self.shielded_id(b.id))
+            .cloned()
+            .collect();
+        let birds: Vec<_> = self.bird_targets().collect();
+        // (rider, damage, pellets, push) in the order first struck.
+        let mut struck: Vec<(u64, i16, usize, Vec3)> = Vec::new();
+        let mut scared: Vec<(u32, Vec3)> = Vec::new();
+        for line in seed_pellets(dir, speed, self.tick_no) {
+            let hit = fire_line_within(
+                (self.rules.map, seen),
+                &self.field.sign_damage,
+                eye,
+                line,
+                SEED_RANGE,
+                bodies.iter().cloned(),
+                birds.iter().copied(),
+            );
+            let distance = hit.end.distance(eye);
+            let damage = seed_pellet_damage(distance);
+            if let Some(index) = hit.sign {
+                self.field.sign_damage[index] =
+                    self.field.sign_damage[index].saturating_add(damage as u8);
+            }
+            match hit.target {
+                Some(AimTarget::Rider(target)) => {
+                    let push = line.with_y(0.).normalize_or_zero();
+                    match struck.iter_mut().find(|(t, ..)| *t == target) {
+                        Some(entry) => {
+                            entry.1 += damage;
+                            entry.2 += 1;
+                            entry.3 += push;
+                        }
+                        None => struck.push((target, damage, 1, push)),
+                    }
+                }
+                Some(AimTarget::LooseBird(bird)) if !scared.iter().any(|(b, _)| *b == bird) => {
+                    scared.push((bird, line));
+                }
+                _ => {}
+            }
+            // The grain the clients draw flies to where its pellet ended and
+            // no further. It is only a picture: the pellet has already hit.
+            let grain = velocity + line * 70.;
+            let along = grain.dot(line).max(10.);
+            let flight = libm::ceilf(distance / (along * DT)).max(1.) as u32;
+            let mut o = object(ObjectKind::Seed, id, eye, grain, self.tick_no + flight);
+            o.launch = velocity;
+            self.field.add(o);
+        }
+        if let Some(r) = self.seats.get_mut(&id).map(|s| &mut s.r) {
+            r.beam = eye + dir * 2.;
+            // The blast nudges the bird back a little.
+            r.vel -= dir.with_y(0.).normalize_or_zero() * SEED_RECOIL;
+        }
+        for (bird, line) in scared {
+            if !self.teammates_bird(id, bird) {
+                self.scare(bird, line);
+            }
+        }
+        for (target, damage, pellets, push) in struck {
+            if damage <= 0 || self.allies(id, target) {
+                continue;
+            }
+            self.damage(id, target, damage, false, Weapon::Seed, eye, false);
+            // Stopping power: the rider hit hard is held and pushed back,
+            // then cannot be staggered again for a second, so a mouthful
+            // never locks anyone up.
+            let tick = self.tick_no;
+            if pellets >= SEED_STAGGER_PELLETS
+                && let Some(seat) = self.seats.get_mut(&target)
+                && seat.r.hp > 0
+                && seat.r.dead == 0
+                && seat.stagger_free.is_none_or(|free| tick >= free)
+            {
+                let r = &mut seat.r;
+                r.recharge = r.recharge.max(SEED_STAGGER_TICKS);
+                r.vel += push.normalize_or_zero() * SEED_KNOCK * pellets as f32;
+                if let Some(free) = &mut seat.stagger_free {
+                    *free = tick + u32::from(SEED_STAGGER_TICKS + SEED_STAGGER_IMMUNE_TICKS);
+                }
+            }
+        }
+    }
     /// The loose ostrich `bird` belongs to a teammate of `shooter`.
     fn teammates_bird(&self, shooter: u64, bird: u32) -> bool {
         self.field
@@ -909,6 +1036,14 @@ impl Game {
         let mut retained = Vec::new();
         for mut o in std::mem::take(&mut self.field.objects) {
             match o.kind {
+                // From v70 flying grain is only the picture of pellets
+                // that have already hit (`seed_blast`).
+                ObjectKind::Seed if Balance::at(self.schema).seed_brawl() => {
+                    o.pos += o.vel * DT;
+                    if tick >= o.expires {
+                        continue;
+                    }
+                }
                 ObjectKind::Egg | ObjectKind::Seed => {
                     let egg = o.kind == ObjectKind::Egg;
                     if egg {

@@ -69,7 +69,7 @@ const CHAPTERS: &[Chapter] = &[
         entries: &[
             (
                 "WEAPON CRATES",
-                "Ride over a landed crate for the EGG LAUNCHER, SEED SHOTGUN or ZAP CANNON in slots 2–4. Use the mouse wheel or your Cycle weapon button. Classic and practice use weapon pads. FULL EGG means BIG BLAST. SHOT shows launch speed. CHARGE the ZAP. CHARGING shows progress and READY means you can fire.",
+                "Ride over a landed crate for the EGG LAUNCHER, BAG OF SEED or ZAP CANNON in slots 2–4. Use the mouse wheel or your Cycle weapon button. Classic and practice use weapon pads. FULL EGG means BIG BLAST. SHOT shows launch speed. With the BAG OF SEED in hand, your bird blasts beakfuls of seed instead of the laser: a mighty spray up close, a sad sprinkle by 16 m, and tighter the slower you ride. BEAK shows blasts left in the mouthful, BAG the mouthfuls to come; at REFILL the bird tips its head back while you pour in more. CHARGE the ZAP. CHARGING shows progress and READY means you can fire.",
             ),
             (
                 "GADGET CRATES",

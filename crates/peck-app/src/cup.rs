@@ -584,6 +584,18 @@ mod tests {
                 let direction = if let Some(r) = target {
                     contacts += 1;
                     r.position() + Vec3::Y * 1.1 - s.own.eye()
+                } else if let Some(at) = s
+                    .spotted
+                    .iter()
+                    .map(|spot| unpack([spot.xz[0], 0, spot.xz[1]]))
+                    .min_by(|a, b| {
+                        a.distance_squared(s.own.pos)
+                            .total_cmp(&b.distance_squared(s.own.pos))
+                    })
+                {
+                    // Ride toward the nearest rival out of sight, as a player
+                    // reading the map would, rather than circling into a wall.
+                    (at - s.own.pos).with_y(0.)
                 } else {
                     let angle = tick as f32 * 0.0008;
                     (Vec3::new(angle.cos() * 19., 0., angle.sin() * 43.) - s.own.pos).with_y(0.)

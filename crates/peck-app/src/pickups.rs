@@ -355,7 +355,7 @@ mod tests {
         assert!(other.actionable);
         frame.arena.objects[0].yaw = 0;
         let ready = nearby_prompt(&frame, Some("F")).unwrap();
-        assert_eq!(ready.name, "Dropped Seed Shotgun");
+        assert_eq!(ready.name, "Dropped Bag of Seed");
         assert_eq!(ready.instruction, "Move over to equip");
         assert!(ready.actionable);
     }
@@ -384,7 +384,7 @@ mod tests {
             yaw: 0,
         });
         let dropped = nearby_prompt(&frame, Some("K")).unwrap();
-        assert_eq!(dropped.name, "Dropped Seed Shotgun");
+        assert_eq!(dropped.name, "Dropped Bag of Seed");
         assert_eq!(dropped.instruction, "Move over to equip");
         assert_eq!(dropped.at, unpack(frame.arena.objects[0].xyz));
         assert!(dropped.actionable);

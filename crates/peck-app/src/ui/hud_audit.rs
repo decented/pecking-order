@@ -145,6 +145,7 @@ fn draw_page_ctx(
         next_ride: None,
         replay_available: true,
         lan_role: None,
+        rematch: None,
         account,
         relays: RelaysView::default(),
         lobby: None,
@@ -1090,6 +1091,7 @@ fn hud_shot<'a>(
             next_ride: None,
             replay_available: true,
             lan_role: None,
+            rematch: None,
             account: AccountView::default(),
             relays: RelaysView::default(),
             lobby: None,
@@ -1465,13 +1467,15 @@ fn capture_notify_in_play() -> Result<(), Box<dyn std::error::Error>> {
 /// The first death in the audit's standard match: who went down and when,
 /// with the rules to replay the match up to it from the same seed.
 fn first_death() -> (Rules, u64, u32) {
-    first_death_by(|_| true)
+    let (bots, difficulty) = Settings::default().ride_field();
+    first_death_by((bots, difficulty), |_| true)
 }
 
 /// [`first_death`] by the first frag that `how` picks.
-fn first_death_by(how: impl Fn(&KillRecord) -> bool) -> (Rules, u64, u32) {
-    let settings = Settings::default();
-    let (bots, difficulty) = settings.ride_field();
+fn first_death_by(
+    (bots, difficulty): (u8, u8),
+    how: impl Fn(&KillRecord) -> bool,
+) -> (Rules, u64, u32) {
     let rules = Rules {
         map: ArenaId::Coop,
         bots: bots + 1,
@@ -1509,7 +1513,10 @@ fn death_frames_with(
     size: (f32, f32),
     settings: &Settings,
 ) -> (Drawn, egui::Context, Snapshot, DeathField) {
-    let (rules, victim, death) = first_death();
+    // A shot, as the recap's tips expect: from rules v70 bots fire only
+    // ahead, and the default field's first death is a joust.
+    let (bots, difficulty) = Settings::default().ride_field();
+    let (rules, victim, death) = first_death_by((bots, difficulty), |r| r.weapon != Weapon::Peck);
     let mut game = Game::new(rules, 11);
     let mut log = peck_session::KillLog::default();
     MATCH_CTX.with(|c| *c.borrow_mut() = None);
@@ -1949,7 +1956,9 @@ pub(super) fn guest_frame(speed: f32) -> (Snapshot, Vec<ScoreEntry>) {
 /// and from how far. Every text lies inside the part and clear of the others.
 #[test]
 fn a_couch_guest_rides_with_the_speed_kills_hud() {
-    let (rules, victim, death) = first_death_by(|r| r.weapon == Weapon::Laser);
+    // From rules v70 bots fire only ahead, and a newcomer's Rookies seldom
+    // hold a beam on each other long enough: a Club field has the laser kill.
+    let (rules, victim, death) = first_death_by((5, 1), |r| r.weapon == Weapon::Laser);
     for size in [(540., 324.), (640., 360.)] {
         let ctx = audit_context();
         // A rival 12 m ahead at 25 m/s, coming at the guest, beak down.

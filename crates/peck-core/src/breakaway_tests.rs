@@ -1506,7 +1506,7 @@ fn the_beam_is_steady_and_grows_with_speed() {
         shot_damage(schema, &r, Weapon::Laser, LaserTier::at(speed), true).unwrap()
     };
     assert_eq!(at(10., VERSION), (1, BEAM_REFIRE));
-    assert_eq!(at(30., VERSION), at(24., VERSION - 1));
+    assert_eq!(at(30., VERSION), at(24., BEAM_VERSION - 1));
     let mut last = 0;
     for speed in 10..=34 {
         let (bite, refire) = at(speed as f32, VERSION);
@@ -1578,8 +1578,12 @@ fn a_laser_burn_lasts_as_long_as_the_beam_was_strong() {
     };
     // A pointer at a trot leaves nothing; before v69 every shot burned for good.
     assert!(burns(10., VERSION).is_empty());
-    assert!(burns(10., VERSION - 1).iter().all(|&(e, _)| e == u32::MAX));
-    assert_eq!(burns(10., VERSION - 1).len(), 3);
+    assert!(
+        burns(10., BEAM_VERSION - 1)
+            .iter()
+            .all(|&(e, _)| e == u32::MAX)
+    );
+    assert_eq!(burns(10., BEAM_VERSION - 1).len(), 3);
     // Halfway, a burn that ends, its last second on the wire.
     let half = burns(20., VERSION);
     assert_eq!(half.len(), 3);

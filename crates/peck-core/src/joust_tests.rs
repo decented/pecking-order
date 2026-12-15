@@ -363,7 +363,7 @@ fn a_charge_turns_sharply_only_into_a_banking() {
     assert!(into > 2., "{into}");
     assert_eq!(out, crate::CHARGED_TURN);
     assert_eq!(
-        crate::charge_turn(map, &r, -1., VERSION - 1),
+        crate::charge_turn(map, &r, -1., BEAM_VERSION - 1),
         crate::CHARGED_TURN
     );
     r.pos = Vec3::new(0., 0.02, 0.);

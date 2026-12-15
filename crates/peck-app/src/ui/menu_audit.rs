@@ -943,12 +943,14 @@ fn pages() -> Vec<Fixture> {
     results.shot.scores = done_scores;
     results.shot.kills = kills;
     results.shot.lan_role = Some(LanRole::Host);
+    results.shot.rematch = Some(RematchDials::Room);
     // Round 19: with the XP card under the standings.
     let mut with_xp = fixture("results-xp", Page::Results, signed());
     with_xp.shot.frame = Some(finished);
     with_xp.shot.scores = done_scores;
     with_xp.shot.kills = kills;
     with_xp.shot.lan_role = Some(LanRole::Host);
+    with_xp.shot.rematch = Some(RematchDials::Room);
     with_xp.shot.award = Some(course_report());
     out.push(results);
     out.push(with_xp);
@@ -984,6 +986,8 @@ fn pages() -> Vec<Fixture> {
         f.shot.scores = done_scores;
         f.shot.kills = kills;
         f.shot.award = award;
+        // A skirmish's: Rematch with its dials.
+        f.shot.rematch = Some(RematchDials::Skirmish);
         out.push(f);
     }
     // Round 20: the Nemesis line and "Watch how you died" together.
@@ -2888,7 +2892,9 @@ fn pause_shows_the_last_death_and_results_offer_how_you_died() {
         ] {
             let said = texts(name, text);
             assert_eq!(
-                said.iter().any(|t| t == "Watch how you died"),
+                // Under the Rematch dials it shares a row with the replay.
+                said.iter()
+                    .any(|t| t == "Watch how you died" || t == "How you died"),
                 died,
                 "{name} {text:?}: {said:?}"
             );
