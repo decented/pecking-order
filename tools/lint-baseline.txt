@@ -1,7 +1,6 @@
 # clippy 0.1.100 (20ddd01716 2026-11-25)
 1	/rustc/20ddd01716a87c0fcf06ae4752d85a4abc15bcdf/library/core/src/macros/mod.rs	clippy::cloned_ref_to_slice_refs
 3	crates/peck-app/src/account.rs	clippy::cloned_ref_to_slice_refs
-9	crates/peck-app/src/account.rs	rustfmt
 1	crates/peck-app/src/assets.rs	clippy::chunks_exact_to_as_chunks
 1	crates/peck-app/src/basic_training.rs	clippy::type_complexity
 1	crates/peck-app/src/cake_mesh.rs	clippy::manual_is_multiple_of
@@ -9,8 +8,6 @@
 1	crates/peck-app/src/composite.rs	clippy::too_many_arguments
 1	crates/peck-app/src/controls.rs	clippy::items_after_test_module
 1	crates/peck-app/src/daily_board.rs	clippy::manual_is_multiple_of
-4	crates/peck-app/src/desktop_host.rs	rustfmt
-16	crates/peck-app/src/fairground.rs	rustfmt
 1	crates/peck-app/src/finale.rs	clippy::wrong_self_convention
 1	crates/peck-app/src/gallery_capture.rs	clippy::manual_is_multiple_of
 1	crates/peck-app/src/gpu.rs	clippy::chunks_exact_to_as_chunks
@@ -20,13 +17,10 @@
 1	crates/peck-app/src/jockey_anim.rs	clippy::manual_inspect
 1	crates/peck-app/src/jockey_anim.rs	clippy::manual_range_contains
 1	crates/peck-app/src/jockey_capture.rs	clippy::field_reassign_with_default
-10	crates/peck-app/src/keeps.rs	rustfmt
 1	crates/peck-app/src/main.rs	clippy::large_enum_variant
 2	crates/peck-app/src/main.rs	clippy::manual_is_multiple_of
 1	crates/peck-app/src/passes.rs	clippy::unnecessary_sort_by
-26	crates/peck-app/src/passes.rs	rustfmt
 1	crates/peck-app/src/played.rs	clippy::manual_is_multiple_of
-7	crates/peck-app/src/played.rs	rustfmt
 1	crates/peck-app/src/presence.rs	clippy::collapsible_if
 1	crates/peck-app/src/presence.rs	dead_code
 1	crates/peck-app/src/ragdoll.rs	clippy::manual_memcpy
@@ -36,12 +30,10 @@
 2	crates/peck-app/src/relay_test.rs	dead_code
 1	crates/peck-app/src/rider_shadow.rs	clippy::chunks_exact_to_as_chunks
 1	crates/peck-app/src/scene.rs	clippy::chunks_exact_to_as_chunks
-2	crates/peck-app/src/social.rs	rustfmt
 2	crates/peck-app/src/sound.rs	clippy::chunks_exact_to_as_chunks
 1	crates/peck-app/src/sound.rs	clippy::field_reassign_with_default
 1	crates/peck-app/src/sound.rs	clippy::manual_is_multiple_of
 1	crates/peck-app/src/sound.rs	clippy::needless_range_loop
-4	crates/peck-app/src/sound.rs	rustfmt
 2	crates/peck-app/src/stadium.rs	clippy::chunks_exact_to_as_chunks
 3	crates/peck-app/src/stadium.rs	clippy::manual_is_multiple_of
 1	crates/peck-app/src/stadium.rs	clippy::needless_range_loop
@@ -50,11 +42,8 @@
 6	crates/peck-app/src/ui.rs	clippy::needless_borrow
 1	crates/peck-app/src/ui.rs	clippy::too_many_arguments
 1	crates/peck-app/src/ui.rs	dead_code
-12	crates/peck-app/src/ui/account.rs	rustfmt
 1	crates/peck-app/src/ui/arena.rs	clippy::needless_borrow
-1	crates/peck-app/src/ui/arena.rs	rustfmt
 1	crates/peck-app/src/ui/cake_hud.rs	clippy::empty_line_after_doc_comments
-16	crates/peck-app/src/ui/friends.rs	rustfmt
 2	crates/peck-app/src/ui/hud_audit.rs	clippy::field_reassign_with_default
 1	crates/peck-app/src/ui/hurt.rs	clippy::too_many_arguments
 1	crates/peck-app/src/ui/hurt.rs	clippy::unnecessary_sort_by
@@ -68,17 +57,7 @@
 1	crates/peck-app/src/ui/progress.rs	clippy::too_many_arguments
 1	crates/peck-app/src/ui/replay_hud.rs	clippy::needless_return
 1	crates/peck-app/src/ui/service.rs	clippy::manual_checked_ops
-1	crates/peck-app/src/ui/stats.rs	rustfmt
-1	crates/peck-app/src/ui/stick_meter.rs	rustfmt
-4	crates/peck-app/src/ui/training.rs	rustfmt
 1	crates/peck-app/src/ui/widgets.rs	clippy::manual_contains
 3	crates/peck-app/src/vfx_capture.rs	clippy::chunks_exact_to_as_chunks
-2	crates/peck-app/src/wall_wedge.rs	rustfmt
-1	crates/peck-core/src/joust_tests.rs	rustfmt
-1	crates/peck-core/src/round_11_tests.rs	rustfmt
-4	crates/peck-core/src/round_12_tests.rs	rustfmt
-7	crates/peck-core/src/round_13_tests.rs	rustfmt
 6	crates/peck-session/examples/relay_playtest.rs	rustfmt
-1	crates/peck-session/src/net.rs	rustfmt
-8	crates/peck-session/src/net/keep_net.rs	rustfmt
 1	crates/peck-session/src/net/reconnect.rs	clippy::collapsible_if

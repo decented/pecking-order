@@ -20,6 +20,11 @@ deb=$root/dist/pecking-order_${version}_amd64.deb
     echo 'Package metadata does not match this release' >&2
     exit 1
 }
+# The release must have passed CI, balance probes included, on the commit its
+# tag names (PECK_SKIP_CI_CHECK=1 only to republish an already checked build).
+if [[ ${PECK_SKIP_CI_CHECK:-} != 1 ]]; then
+    "$root/tools/release-check.sh" "$(git -C "$root" rev-list -n 1 "v$version")"
+fi
 export GNUPGHOME=${PECK_APT_GNUPG:-$HOME/.local/opt/peck-apt/gnupg}
 # Existing installs trust this published primary key. Never select another
 # key just because it appears first in the developer's keyring.

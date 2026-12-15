@@ -330,7 +330,7 @@ pub(super) fn offer(p: &mut Panel<'_>, screen: Rect, m: &Menu<'_>) -> Option<Cho
         MINT,
         false,
     );
-    let blurb = "A guided ride on The Coop against one Rookie, where speed kills. Steer round the oval, run to fire, charge an egg, joust, then score your first frag. Leave from the pause menu any time. You can return to it from the Field guide and the main menu.";
+    let blurb = "A guided ride on the Classic Coop against one Rookie, where speed kills. Steer round the oval, run to fire, charge an egg, joust, then score your first frag. Leave from the pause menu any time. You can return to it from the Field guide and the main menu.";
     let galley = wrapped(p, blurb, 17., PAPER, width - 60.);
     p.ui.painter()
         .galley(p.xy(x + 30., y + 114.), galley, PAPER);

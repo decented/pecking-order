@@ -105,6 +105,71 @@ fn normalised(mut samples: Vec<f32>, peak: f32) -> Vec<f32> {
     samples
 }
 
+/// What a footfall adds on ground that is not firm (v69): a squelch in mud
+/// and soft going, a crunch on gravel, a splash in the wet and a hiss on ice
+/// and oil. Index by [`ground_layer`].
+fn ground_steps() -> [Clip; 4] {
+    const RATE: u32 = 24000;
+    let make = |length: f32, seed: u32, voice: &dyn Fn(f32, f32, &mut f32, &mut f32) -> f32| {
+        let len = (RATE as f32 * length) as usize;
+        let mut noise = seed;
+        let (mut low, mut high) = (0_f32, 0_f32);
+        let samples = (0..len)
+            .map(|i| {
+                noise ^= noise << 13;
+                noise ^= noise >> 17;
+                noise ^= noise << 5;
+                let hiss = (noise as f32 / u32::MAX as f32 - 0.5) * 2.;
+                voice(i as f32 / RATE as f32, hiss, &mut low, &mut high)
+            })
+            .collect();
+        SamplesBuffer::new(1, RATE, normalised(samples, 0.7))
+    };
+    // A suck: dark noise under a tone that drops away.
+    let squelch = make(0.22, 0x5eed_0001, &|t, hiss, low, _| {
+        *low += (hiss - *low) * 0.08;
+        let tone = (std::f32::consts::TAU * (150. - 260. * t) * t).sin();
+        (*low * 2.4 + tone * 0.5) * (t / 0.02).min(1.) * (-t * 14.).exp()
+    });
+    // Grit: sparse clicks through a bright band.
+    let crunch = make(0.16, 0x5eed_0002, &|t, hiss, low, high| {
+        let click = if hiss.abs() > 0.93 {
+            hiss * 2.
+        } else {
+            hiss * 0.15
+        };
+        *low += (click - *low) * 0.55;
+        let band = click - *low;
+        *high = band;
+        *high * (-t * 22.).exp()
+    });
+    // A slap of water: a burst that rings briefly.
+    let splash = make(0.25, 0x5eed_0003, &|t, hiss, low, _| {
+        *low += (hiss - *low) * 0.3;
+        let ring = (std::f32::consts::TAU * 900. * t).sin() * (-t * 30.).exp() * 0.3;
+        ((hiss - *low) * 0.9 + ring) * (t / 0.005).min(1.) * (-t * 16.).exp()
+    });
+    // A skate's hiss: thin, high and steady, fading.
+    let skid = make(0.3, 0x5eed_0004, &|t, hiss, low, _| {
+        *low += (hiss - *low) * 0.6;
+        (hiss - *low) * 0.8 * (t / 0.03).min(1.) * (-t * 7.).exp()
+    });
+    [squelch, crunch, splash, skid]
+}
+
+/// The layer [`ground_steps`] adds for `surface`, and how loud.
+fn ground_layer(surface: peck_session::Surface) -> Option<(usize, f32)> {
+    use peck_session::Surface;
+    match surface {
+        Surface::Mud => Some((0, 1.)),
+        Surface::Soft => Some((0, 0.45)),
+        Surface::Gravel => Some((1, 0.8)),
+        Surface::Wet => Some((2, 0.8)),
+        Surface::Slick => Some((3, 0.7)),
+        _ => None,
+    }
+}
+
 /// The Gallop Gallery's hit: a wooden tock and a bright, short ping from two
 /// inharmonic partials, nothing like the round start bell.
 fn target_ping() -> Vec<f32> {
@@ -1893,6 +1958,8 @@ pub struct Sound {
     return_call: ReturnCall,
     honks: Honks,
     hoof: [Clip; BREEDS],
+    /// Laid over a footfall on ground that is not firm.
+    ground: [Clip; 4],
     landing: [Clip; BREEDS],
     boot: Clip,
     spring: Clip,
@@ -2105,6 +2172,7 @@ impl Sound {
             return_call: ReturnCall::default(),
             honks: Honks::default(),
             hoof: mounted_variants(HOOF_PCM),
+            ground: ground_steps(),
             landing: mounted_variants(LANDING_PCM),
             boot: clip!("jockey-step"),
             spring: clip!("return-spring"),
@@ -2822,16 +2890,25 @@ impl Sound {
             let (levels, cutoff) =
                 arena_stereo(s.arena.map, view, runner.pos + Vec3::Y * 0.15, 0.055);
             let pace = (runner.speed / 22.).clamp(0.25, 1.);
-            self.in_world(
-                &self.hoof[runner.breed],
-                levels,
-                cutoff,
-                effects * 0.70 * pace * (1. - distance / 20.),
-                0.95 + (runner.id % 5) as f32 * 0.025,
-            );
+            let near = effects * 0.70 * pace * (1. - distance / 20.);
+            let pitch = 0.95 + (runner.id % 5) as f32 * 0.025;
+            self.in_world(&self.hoof[runner.breed], levels, cutoff, near, pitch);
+            let ground = peck_session::Surface::under(s.arena.map, runner.pos, s.version);
+            if let Some((layer, gain)) = ground_layer(ground) {
+                self.in_world(&self.ground[layer], levels, cutoff, near * gain, pitch);
+            }
         }
         if step_contact(&mut self.planted_side, strides.rider_foot(s), landing) {
             let pitch = 0.96 + (s.tick % 7) as f32 * 0.025;
+            let ground = peck_session::Surface::under(s.arena.map, s.own.pos, s.version);
+            if let Some((layer, gain)) = ground_layer(ground) {
+                let pace = if on_foot {
+                    0.35
+                } else {
+                    (speed / 23.).clamp(0.2, 0.8)
+                };
+                self.effect(&self.ground[layer], effects * pace * gain, pitch);
+            }
             if !on_foot {
                 self.effect(
                     &self.hoof[breed],
@@ -2855,6 +2932,26 @@ impl Sound {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Each kind of ground has its own audible footfall layer, and firm
+    /// ground adds none.
+    #[test]
+    fn soft_wet_and_slick_ground_add_their_own_footfall() {
+        use peck_session::Surface;
+        let clips = ground_steps();
+        for clip in &clips {
+            let samples: Vec<f32> = clip.clone().collect();
+            let peak = samples.iter().fold(0_f32, |m, s| m.max(s.abs()));
+            assert!(samples.len() > 2000 && (0.6..=0.71).contains(&peak));
+        }
+        let layers: Vec<_> = [Surface::Mud, Surface::Gravel, Surface::Wet, Surface::Slick]
+            .map(|s| ground_layer(s).unwrap().0)
+            .to_vec();
+        assert_eq!(layers, [0, 1, 2, 3]);
+        for firm in [Surface::Firm, Surface::Boards, Surface::Hardpan] {
+            assert_eq!(ground_layer(firm), None);
+        }
+    }
 
     /// A device change swaps only the stream: every bus volume, stem gain
     /// and pause is the same after it, and the mix carries on. No device is

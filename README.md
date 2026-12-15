@@ -13,7 +13,7 @@ This README covers **Pecking Order 0.9.64 (rules 69)**. Choose an arena in **Are
 
 The ground matters. Mud and powder slow you; gravel lets you go on the firm lane; wet slate and puddles lose grip; ice and oil hardly let you turn, and a hard turn there can spill you off your bird. A word beside your speed names the ground when it is not firm (hide it under Accessibility). In a blower, thermal or geyser, hold jump to glide.
 
-Old recordings on the retired arenas (Coop and Coop XL classic, Red Gorge, Thornwatch and Mirage Serpent) still play in Replays, and the Cups and courses keep their own layouts.
+The retired arenas (the Classic Coop, Coop XL, Red Gorge, Thornwatch and Mirage Serpent) still play in Replays, and the Cups and basic training keep riding them.
 
 ## Download and play
 
@@ -141,7 +141,7 @@ On the **Graphics** tab, choose **Ultra** for extra surface detail, softer sunli
 
 ### Cups, skirmishes and courses
 
-**Salt Flats Cup** is a single-player series against local bots. Three 90-second heats take you through The Coop, Red Gorge and Thornwatch with five rookie bots, five club bots and seven club bots. Frags carry across heats and earn bronze at 3, silver at 8 and gold at 15. Bronze unlocks the **Red Rock Classic**: three 105-second heats against club and pro fields, with medals at 4, 10 and 18. Bronze there unlocks the **Thornwatch Crown**: three 120-second heats against 9–11 pro bots, with medals at 5, 12 and 22. Each medal tier you earn in a Cup unlocks a named colourway under **Rewards** in the Rider garage. If you fall behind the bronze pace, the results card offers **Retry heat**. It replays the last heat from your earlier total. The game saves each completed heat and your best result in every Cup. Leave mid-heat to retry it next time.
+**Salt Flats Cup** is a single-player series against local bots. Three 90-second heats take you through the Classic Coop, Red Gorge and Thornwatch with five rookie bots, five club bots and seven club bots. Frags carry across heats and earn bronze at 3, silver at 8 and gold at 15. Bronze unlocks the **Red Rock Classic**: three 105-second heats against club and pro fields, with medals at 4, 10 and 18. Bronze there unlocks the **Thornwatch Crown**: three 120-second heats against 9–11 pro bots, with medals at 5, 12 and 22. Each medal tier you earn in a Cup unlocks a named colourway under **Rewards** in the Rider garage. If you fall behind the bronze pace, the results card offers **Retry heat**. It replays the last heat from your earlier total. The game saves each completed heat and your best result in every Cup. Leave mid-heat to retry it next time.
 
 The **Field guide**, available from the main menu and Cup programme, shows your current bindings for riding, firing, pecking, swapping weapons and remounting. It leads into the movement course, and the Courses page has a firing range with three stationary targets and three weapons to try. The range reports your attack count and saves your fastest clear. Cup heats and solo skirmishes start with a grid countdown. At green each rider has a brief opening shield that ends early if they fire. Riders start facing around the arena, and in Team Frag each team starts on its own half. You can look around while the arena and match clock wait for green. The speed gauge shows how motion affects the equipped weapon, including laser damage, projectile launch speed and Zap charge time.
 

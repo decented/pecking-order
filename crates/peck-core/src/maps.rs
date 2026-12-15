@@ -153,7 +153,9 @@ impl ArenaId {
     pub fn title(self) -> &'static str {
         match self {
             Self::CoopXl => "The Coop XL",
-            Self::Coop => "The Coop",
+            // Kept for the Cups, basic training and old replays; the Coop
+            // in the arena list is the one rebuilt for speed.
+            Self::Coop => "Classic Coop",
             Self::RedGorge => "Red Gorge",
             Self::Thornwatch => "Thornwatch",
             Self::Gallery => "Gallop Gallery",
