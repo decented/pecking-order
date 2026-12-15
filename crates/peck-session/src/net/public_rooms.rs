@@ -687,6 +687,7 @@ mod tests {
     fn a_listed_room_shows_joins_and_goes() {
         let hub = FakeRelayHub::new();
         let rules = Rules {
+            map: ArenaId::ALL[0],
             twists: Twists::STANDARD,
             ..Default::default()
         };
@@ -1069,6 +1070,7 @@ mod tests {
         fn a_listed_room_lists_joins_and_goes_on_a_real_relay() {
             let (_relay, url) = local_relay();
             let rules = Rules {
+                map: ArenaId::ALL[0],
                 twists: Twists::STANDARD,
                 ..Default::default()
             };
