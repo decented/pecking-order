@@ -174,10 +174,11 @@ fn the_client_predicts_the_wake_as_the_authority_rides_it() {
 #[test]
 fn rookie_bots_play_speed_kills_to_a_smaller_target_from_v58() {
     let standard = Twists::STANDARD;
-    assert_eq!(score_target_at(VERSION, standard, 8, Some(0)), 15);
-    assert_eq!(score_target_at(VERSION, standard, 8, Some(1)), 25);
-    assert_eq!(score_target_at(VERSION, standard, 8, None), 25);
-    assert_eq!(score_target_at(VERSION, standard, 2, Some(0)), 5);
+    let v69 = BRAWL_VERSION - 1;
+    assert_eq!(score_target_at(v69, standard, 8, Some(0)), 15);
+    assert_eq!(score_target_at(v69, standard, 8, Some(1)), 25);
+    assert_eq!(score_target_at(v69, standard, 8, None), 25);
+    assert_eq!(score_target_at(v69, standard, 2, Some(0)), 5);
     assert_eq!(
         score_target_at(ROUND_11_VERSION - 1, standard, 8, Some(0)),
         25
@@ -193,5 +194,28 @@ fn rookie_bots_play_speed_kills_to_a_smaller_target_from_v58() {
     assert_eq!(
         g.frag_target(),
         score_target_at(VERSION, standard, 2, Some(0))
+    );
+}
+
+#[test]
+fn bot_fields_play_speed_kills_to_smaller_targets_from_v70() {
+    let standard = Twists::STANDARD;
+    let target = |riders, level| score_target_at(BRAWL_VERSION, standard, riders, level);
+    // Eight riders: Rookie, Club, Pro and a mixed field.
+    let eight = [0, 1, 2, MIXED_LEVEL].map(|level| target(8, Some(level)));
+    assert_eq!(eight, [6, 11, 18, 10]);
+    // The Ride ramp's smaller fields, and never below five.
+    assert_eq!(target(4, Some(0)), 5);
+    assert_eq!(target(4, Some(MIXED_LEVEL)), 5);
+    assert_eq!(target(5, Some(MIXED_LEVEL)), 7);
+    assert_eq!(target(7, Some(MIXED_LEVEL)), 9);
+    assert_eq!(target(7, Some(1)), 10);
+    assert_eq!(target(2, Some(1)), 5);
+    // Without bots, and under other twists, the frag target stands.
+    assert_eq!(target(8, None), 25);
+    let nobody_dies = Twists::default().with(Twists::NOBODY_DIES, true);
+    assert_eq!(
+        score_target_at(BRAWL_VERSION, nobody_dies, 8, Some(1)),
+        score_target(BRAWL_VERSION, nobody_dies, 8)
     );
 }

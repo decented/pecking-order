@@ -88,8 +88,10 @@ const REACTION_TICKS: [u32; 3] = [21, 13, 7];
 /// second) comes back without a fresh reaction delay.
 const SIGHT_GRACE: u32 = 15;
 /// From v70 a bot turns round for a rival behind it within this many metres,
-/// by skill: about the reach of its Laser Eyes.
-const TURN_ROUND_REACH: [f32; 3] = [30., 45., 52.];
+/// by skill: about the reach of its Laser Eyes. A Rookie turned only inside
+/// 30 m at first, and a small Rookie field on a big arena rode past each
+/// other for minutes.
+const TURN_ROUND_REACH: [f32; 3] = [45., 45., 52.];
 /// From v70 a bot takes up the Bag of Seed, and blasts it, only within this
 /// many metres: past it the pellets have spent most of their bite.
 const BRAWL_SEED_RANGE: f32 = 10.;
@@ -160,6 +162,12 @@ const EARLY_JOUST_RANGE: f32 = 55.;
 /// From v60, how many spells in how many a bot thinks of the joust, by
 /// skill (Rookie, Club, Pro): it passes up a joust too late to announce.
 const EARLY_JOUST_SPELLS: [(u32, u32); 3] = [(1, 2), (1, 1), (2, 3)];
+/// From v70, with bots firing only ahead, the joust spells for Club and Pro
+/// bots: thinking of the joust in every spell, as from v68, jousts made
+/// almost two kills in five, and a bot committed to a joust passed up shots
+/// it could take. A Rookie thinks of the charged joust in every spell
+/// instead of three in five: the joust is most of what a Rookie scores.
+const BRAWL_JOUST_SPELLS: [(u32, u32); 3] = [(1, 2), (2, 5), (1, 2)];
 /// From v68 a bot too slow for the laser shoots the slingshot no further
 /// than this, by skill (Rookie, Club, Pro): its stones fly straight and at
 /// once, so without a limit a bot would plink from across the arena.
@@ -762,12 +770,21 @@ impl Game {
             (
                 12.,
                 if self.schema >= crate::ROUND_13_VERSION {
+                    let fewer = self.schema >= BRAWL_VERSION && !rookie;
                     let (thinks, of) = if rookie {
-                        if charged { (3, 5) } else { (1, 3) }
+                        if charged && self.schema >= BRAWL_VERSION {
+                            (1, 1)
+                        } else if charged {
+                            (3, 5)
+                        } else {
+                            (1, 3)
+                        }
+                    } else if fewer {
+                        BRAWL_JOUST_SPELLS[skill_at]
                     } else {
                         EARLY_JOUST_SPELLS[skill_at]
                     };
-                    charged && !rookie || spell % of < thinks
+                    charged && !rookie && !fewer || spell % of < thinks
                 } else {
                     spell.is_multiple_of(KILLS_JOUST_SPELLS[skill_at])
                 },
@@ -1691,6 +1708,12 @@ impl Game {
         };
         let (forward, side) = if pull_up { (0, 0) } else { (forward, side) };
         let mut forward = forward;
+        // From v70 a Club rider with no rival ahead to shoot eases off at the
+        // redline rather than hold it: firing only ahead, it fights less and
+        // spent more of its riding there than the 2-8% a Club field aims at.
+        if brawl && skill == 1 && !(knows && ahead) && !jousting && speed >= SpeedBand::REDLINE {
+            forward = forward.min(0);
+        }
         if refocusing {
             // Releasing a charged Zap would still fire. Holster it instead.
             buttons &= !(FIRE | MELEE);

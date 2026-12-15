@@ -18,7 +18,9 @@ Bots could turn round and shoot you while running the other way. A person can do
 - A bot fires only at a rider ahead of where it is running. The cone is narrowest on Rookie and widest on Pro.
 - After you come into view, a bot waits before it shoots: 0.35 s on Rookie, down to about 0.1 s on Pro.
 - To shoot someone behind it, a bot has to curve round first.
-- Matches against bots run longer as a result, especially on Rookie and Club.
+- Bots score less often as a result, so matches with bots play to lower frag targets. An eight-rider match is first to 18 against Pros, 11 against Club bots, 10 against a mixed field and 6 against Rookies. Without bots it's still 25.
+- Club and Pro bots go for the joust less often and shoot more instead. Rookies try the joust more often.
+- Club bots ease off at the redline when nobody is ahead of them to shoot.
 
 ## Rematch
 

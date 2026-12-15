@@ -15,7 +15,7 @@ fn a_mixed_field_takes_turns_rookie_first_and_plays_to_its_own_target() {
     assert_eq!(skills, [0, 1, 0, 1, 0]);
     assert_eq!(game.bot_level(), Some(MIXED_LEVEL));
     // Between the Rookie and Club targets for six riders.
-    let target = |level| score_target_at(VERSION, Twists::STANDARD, 6, Some(level));
+    let target = |level| score_target_at(BRAWL_VERSION - 1, Twists::STANDARD, 6, Some(level));
     assert!(target(0) < target(MIXED_LEVEL) && target(MIXED_LEVEL) < target(1));
     assert_eq!(target(MIXED_LEVEL), 17);
     assert_eq!(

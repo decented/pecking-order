@@ -536,7 +536,7 @@ pub(super) fn recap(
     } else if record.is_some_and(|r| r.distance() >= peck_session::LONG_SHOT) {
         "A long shot: ride behind cover to break their line."
     } else {
-        "Outride them: the faster you ride, the harder you hit."
+        "Outride them: speed makes your hits harder."
     };
     Recap {
         how,

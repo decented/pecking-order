@@ -298,12 +298,25 @@ pub const MIXED_LEVEL: u8 = 3;
 /// With slower Rookie remounts a mixed field scores faster. Keep the earlier
 /// two-thirds target for existing recordings.
 pub const MIXED_TARGET_SCALE: (i16, i16) = (7, 8);
+/// From v70 bots fire only ahead of them and score about half as often, so
+/// under speed kills a field with bots plays to this share of the frag
+/// target, by level (Rookie, Club, Pro, [`MIXED_LEVEL`]), and to no fewer
+/// than five. At the full target nearly every Club and Rookie match ran the
+/// ten-minute clock. Eight riders play to 6, 11, 18 and 10.
+pub const BRAWL_TARGET_SCALE: [(i16, i16); 4] = [(1, 4), (4, 9), (3, 4), (5, 12)];
 /// [`score_target`] for a match with bots of level `bots` (0 Rookie, 1 Club,
 /// 2 Pro, [`MIXED_LEVEL`] a mixed field), or `None` without bots. From v58
 /// under speed kills, Rookie bots play to a smaller target:
 /// [`ROOKIE_TARGET_SCALE`], and a mixed field to [`MIXED_TARGET_SCALE`].
+/// From v70 every bot field does: [`BRAWL_TARGET_SCALE`].
 pub fn score_target_at(version: u8, twists: Twists, riders: usize, bots: Option<u8>) -> i16 {
     let frags = frag_target(version, riders);
+    if version >= BRAWL_VERSION
+        && twists.speed_kills()
+        && let Some(&(num, den)) = bots.and_then(|level| BRAWL_TARGET_SCALE.get(usize::from(level)))
+    {
+        return (frags * num / den).max(frags.min(5));
+    }
     if version >= ROUND_11_VERSION && twists.speed_kills() {
         let scale = match bots {
             Some(0) => Some(ROOKIE_TARGET_SCALE),
