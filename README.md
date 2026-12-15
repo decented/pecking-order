@@ -1,6 +1,6 @@
 # Pecking Order
 
-This README covers **Pecking Order 0.9.64 (rules 69)**. Choose an arena in **Arena skirmish** or **Host a match**. Click an arena or use Up and Down to preview it. Press Enter from the arena list or use the launch button. There are eight arenas, all built for speed: ride along a banking to build speed beyond a gallop and carry it onto the flat.
+This README covers **Pecking Order 0.9.65 (rules 70)**. Choose an arena in **Arena skirmish** or **Host a match**. Click an arena or use Up and Down to preview it. Press Enter from the arena list or use the launch button. There are eight arenas, all built for speed: ride along a banking to build speed beyond a gallop and carry it onto the flat.
 
 - **The Coop** is the bird-racing stadium rebuilt for speed: a steep plywood oval with a wall to ride, two henhouses with a tin roof run and a gap to jump between them, and blowers at each end that throw you up to glide.
 - **Clover Downs** has four banked loops round an open crossing in a meadow.
@@ -17,13 +17,13 @@ The retired arenas (the Classic Coop, Coop XL, Red Gorge, Thornwatch and Mirage 
 
 ## Download and play
 
-Check **[Releases](https://github.com/decented/pecking-order/releases/latest)** for the published downloads. The 0.9.64 packages use these filenames.
+Check **[Releases](https://github.com/decented/pecking-order/releases/latest)** for the published downloads. The 0.9.65 packages use these filenames.
 
 | System | Download | How to install |
 |---|---|---|
-| Linux (Debian, Ubuntu or Mint, 64-bit) | `pecking-order_0.9.64_amd64.deb` | Open it in your software installer, or run `sudo apt install ./pecking-order_0.9.64_amd64.deb`. Then open **Pecking Order** from Games in the menu. |
-| Windows 10 and 11 (64-bit) | `Pecking-Order-0.9.64-Windows-x64-Setup.exe` | Run setup under your own account. It adds **Pecking Order** to the Start menu and can add a desktop shortcut. |
-| Windows, no install | `Pecking-Order-0.9.64-Windows-x64.zip` | Unzip it and run the `.exe`. |
+| Linux (Debian, Ubuntu or Mint, 64-bit) | `pecking-order_0.9.65_amd64.deb` | Open it in your software installer, or run `sudo apt install ./pecking-order_0.9.65_amd64.deb`. Then open **Pecking Order** from Games in the menu. |
+| Windows 10 and 11 (64-bit) | `Pecking-Order-0.9.65-Windows-x64-Setup.exe` | Run setup under your own account. It adds **Pecking Order** to the Start menu and can add a desktop shortcut. |
+| Windows, no install | `Pecking-Order-0.9.65-Windows-x64.zip` | Unzip it and run the `.exe`. |
 
 **Windows upgrades.** Never run the 0.9.61 or earlier uninstaller, including through Settings → Apps. It can delete unrelated files in the install folder. Upgrade an official 0.9.61 installation in place under the same account. For 0.9.60 or earlier, use the portable ZIP in a separate folder. Read the [Windows upgrade guidance](docs/windows-upgrade.md) before changing an older install.
 
@@ -37,11 +37,11 @@ echo "deb [arch=amd64 signed-by=/usr/share/keyrings/pecking-order.gpg] https://d
 sudo apt update && sudo apt install pecking-order
 ```
 
-The Windows packages are unsigned. Check the SHA-256 digest against `SHA256SUMS-0.9.64.txt` from the same release. Windows saves settings and recordings under `%LOCALAPPDATA%\pecking-order`.
+The Windows packages are unsigned. Check the SHA-256 digest against `SHA256SUMS-0.9.65.txt` from the same release. Windows saves settings and recordings under `%LOCALAPPDATA%\pecking-order`.
 
 **Update check.** To see when a newer release is available, turn on **Check for new versions** in **Settings → Game options → Gameplay**. It is off by default. With the check on, the game sends one HTTPS request per session to `api.github.com` for this repository's latest release with a generic `pecking-order/<version>` User-Agent. A newer build shows as a quiet chip on Home that opens the release page (or, on an apt install, says to run your software updates). Public rooms show their build.
 
-`pecking-order --version` prints the build and its rules version (in this build, `pecking-order 0.9.64 (rules 69)`), and `pecking-order --help` lists every launch option, the `PECK_DATA_DIR` and `PECK_RELAYS` environment variables and where the data folder is.
+`pecking-order --version` prints the build and its rules version (in this build, `pecking-order 0.9.65 (rules 70)`), and `pecking-order --help` lists every launch option, the `PECK_DATA_DIR` and `PECK_RELAYS` environment variables and where the data folder is.
 
 On Apple Silicon Macs, build from source using the steps below. Earlier builds were smoke-tested on macOS 14.6.1.
 
@@ -82,7 +82,7 @@ Under Speed Kills in rules 66, Rookie bots take a moment to react to a thrown ri
 
 ### Airdrops and inventory
 
-In Standard and other matches with Breakaway, watch for parachute drops spread around the arena. A full wave brings an Egg Launcher, a Seed Shotgun, a Zap Cannon and a gadget. Health pads stay on the ground. Classic matches use weapon pads.
+In Standard and other matches with Breakaway, watch for parachute drops spread around the arena. A full wave brings an Egg Launcher, a Bag of Seed, a Zap Cannon and a gadget. Health pads stay on the ground. Classic matches use weapon pads.
 
 - **Weapons.** Ride over a landed crate in the saddle. A new weapon fills an empty pickup slot and equips at once. A duplicate refills its ammo. A full duplicate or a new weapon with no room stays in the crate. Slot **1** is your starter and **2–4** hold pickups. Scroll either way or press **X** on the keyboard or **Y** on the pad to cycle past empty slots. Firing the last round frees the slot and brings back the starter. On a pad, D-pad left selects the starter, up selects slot 2 and right selects slot 3. **Y cycle** on slot 4 means you can reach it by cycling. Each split-screen view follows that rider’s bindings.
 - **Gadgets.** You carry one gadget in its own slot. Ride over a landed gadget crate to collect it automatically. A different gadget replaces the one you have, including its remaining uses. A matching gadget refills its uses. A full duplicate stays for another rider. The HUD shows the gadget and uses left.
@@ -173,7 +173,7 @@ Your best clean run on each course, level and twist comes back as a **ghost**: a
 
 Up to four people can ride a course on one screen. On a course, press Y on another controller to join, and everyone starts again side by side, each in their own split view. To leave, press **B** on a guest’s controller on the pause page. Riding together, **Ride as** on the pause page switches between **Co-op** and **Versus**. Targets fly a flag in the colour of the rider they belong to. In co-op only that rider can drop them, the score is the team's, and a rockfall needs eggs from two riders within three seconds, each at least 70% charged. In versus anyone can shoot anything, and shooting a rival's target first steals 50 points. Riding close behind another bird pulls you along in its slipstream.
 
-Hold **Standings** (Tab by default) to see the minimap key. Filled pickup symbols are ready and hollow symbols are refilling. In Classic, look for the Egg Launcher at open pads, the Seed Shotgun in sheltered pits and the Zap Cannon on high ground. Seed pouches restore health. Running out of mounted health throws you clear of your ostrich. A high-speed peck or any direct egg hit also unseats you. On foot you have one hit left and can use your slingshot or a carried weapon. Your ostrich survives. Shooting it sends it running for a short distance. Jump beside it to regain the saddle and full health. When the jockey dies, you respawn in the saddle at full health with a brief shield. The shield ends as soon as you fire or peck, and shots pass straight through a shielded rider.
+Hold **Standings** (Tab by default) to see the minimap key. Filled pickup symbols are ready and hollow symbols are refilling. In Classic, look for the Egg Launcher at open pads, the Bag of Seed in sheltered pits and the Zap Cannon on high ground. Seed pouches restore health. Running out of mounted health throws you clear of your ostrich. A high-speed peck or any direct egg hit also unseats you. On foot you have one hit left and can use your slingshot or a carried weapon. Your ostrich survives. Shooting it sends it running for a short distance. Jump beside it to regain the saddle and full health. When the jockey dies, you respawn in the saddle at full health with a brief shield. The shield ends as soon as you fire or peck, and shots pass straight through a shielded rider.
 
 ### House rules
 
