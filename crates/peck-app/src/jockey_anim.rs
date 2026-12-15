@@ -1035,27 +1035,40 @@ impl State {
             0.7 * (1. - go)
         };
         let mut layers = self.layers(look, self.pitch, (s.hurt_age, s.hurt_side), s.heading, calm);
-        layers.head = Quat::from_rotation_z(-s.level.bank * 0.85)
-            * Quat::from_rotation_x(-s.level.pitch * 0.85)
-            * layers.head;
         let response = s.arena_motion.unwrap_or(1.);
+        let level = s.level;
+        // The head stays near the horizon while the body leans under it, and
+        // looks into the turn a moment before the bird goes there.
+        let into_turn = (0.2 * self.turn).clamp(-0.4, 0.4) * response;
+        layers.head = Quat::from_rotation_y(into_turn)
+            * Quat::from_rotation_z(-level.bank * 0.85)
+            * Quat::from_rotation_x(-level.pitch * 0.85)
+            * layers.head;
         let canter = (s.speed / 24.).clamp(0., 1.);
         let bob = 0.014 * canter * (2. * TAU * self.stride).sin() * response;
-        let roll = layers.roll - 0.030 * self.turn.clamp(-3., 3.) * response;
-        let pitch = layers.pitch + 0.0035 * self.brace.clamp(-30., 30.) / 6. * response;
+        // The rider leans further than the bird and hangs off inside, tucks
+        // with speed and in the air, and soaks up a landing in the knees.
+        let further = (level.rider - level.bank) * response;
+        let roll = layers.roll + further + 0.12 * level.flail * response;
+        let squat = level.land.max(-0.3);
+        let pitch = layers.pitch
+            + 0.0035 * self.brace.clamp(-30., 30.) / 6. * response
+            + (0.42 * level.crouch + 0.28 * squat) * response;
+        let shoulders = (0.07 * self.turn).clamp(-0.14, 0.14) * response;
         let twist = if arena {
             // Both reins are within reach while the rider looks over either shoulder.
             0.56 * (self.aim - s.heading).sin()
         } else {
             layers.twist
-        };
+        } + shoulders;
         let torso = Quat::from_rotation_y(twist)
             * Quat::from_rotation_x(pitch)
             * Quat::from_rotation_z(roll);
+        let hang = Vec3::new(-0.30 * further, -0.05 * squat * response, 0.);
         let hips_t = pose.local(rig.hips).map_or(Vec3::ZERO, |l| l.0);
         pose.set_translation(
             rig.hips,
-            hips_t + Vec3::new(layers.shift.x * 0.4, bob + layers.sink, 0.),
+            hips_t + Vec3::new(layers.shift.x * 0.4, bob + layers.sink, 0.) + hang,
         );
         let base_turn = pose.local(rig.hips).map_or(Quat::IDENTITY, |l| l.1);
         pose.set_rotation(rig.hips, torso * base_turn);
@@ -1101,7 +1114,17 @@ impl State {
                 } else if arena {
                     let pole =
                         base[arm.lower].w_axis.truncate() - base[arm.upper].w_axis.truncate();
-                    arm.solve(&nodes, &mut pose, rig.rein_hold[i], pole, None, None);
+                    // On ice the hands come up off the reins, windmilling.
+                    let wave = level.flail * if i == 0 { 1. } else { -1. };
+                    let flail = Vec3::new(0., 0.16 * wave.abs(), 0.05 * wave) * response;
+                    arm.solve(
+                        &nodes,
+                        &mut pose,
+                        rig.rein_hold[i] + flail,
+                        pole,
+                        None,
+                        None,
+                    );
                 } else {
                     pin(arm, &mut pose, &nodes, &base, false);
                 }

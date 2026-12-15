@@ -527,7 +527,7 @@ enum ReticleStyle {
     Dot,
 }
 
-#[derive(Clone, Default, serde::Serialize, serde::Deserialize)]
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
 #[serde(default)]
 pub struct Accessibility {
     reticle: ReticleStyle,
@@ -550,6 +550,28 @@ pub struct Accessibility {
     pub cruise: bool,
     /// The menu pages' text size (the riding HUD has Larger match HUD).
     pub text_size: TextSize,
+    /// The riding camera rolls a little as the bird leans into turns.
+    pub camera_lean: bool,
+}
+
+impl Default for Accessibility {
+    fn default() -> Self {
+        Self {
+            reticle: ReticleStyle::default(),
+            reduce_motion: false,
+            reduce_flashes: false,
+            directional_captions: false,
+            large_hud: false,
+            hide_damage_numbers: false,
+            hide_far_riders: false,
+            hide_bird_compass: false,
+            hide_ground_name: false,
+            toggles: 0,
+            cruise: false,
+            text_size: TextSize::default(),
+            camera_lean: true,
+        }
+    }
 }
 
 impl Accessibility {
@@ -5460,6 +5482,11 @@ fn accessibility_menu(
             "Disables camera shake, speed zoom and first-person weapon bob.",
         ),
         (
+            &mut options.camera_lean,
+            "Camera follows lean",
+            "Tilts the riding camera a little as your bird leans into turns. Reduce camera motion keeps it level.",
+        ),
+        (
             &mut options.reduce_flashes,
             "Reduce combat flashes",
             "Dims blast and charge glows and turns off weapon lighting and bloom.",
@@ -9400,6 +9427,13 @@ mod race_hud_tests {
         assert!(settings.accessibility.reticle == ReticleStyle::Standard);
         assert!(!settings.accessibility.reduce_motion);
         assert!(!settings.accessibility.reduce_flashes);
+        // An older file, or one with an accessibility block from before the
+        // lean, keeps the camera following the lean.
+        assert!(settings.accessibility.camera_lean);
+        let older: Settings =
+            serde_json::from_str(r#"{"accessibility":{"reduce_motion":true}}"#).unwrap();
+        assert!(older.accessibility.camera_lean && older.accessibility.reduce_motion);
+        settings.accessibility.camera_lean = false;
         settings.accessibility.reticle = ReticleStyle::Dot;
         settings.accessibility.reduce_motion = true;
         settings.accessibility.reduce_flashes = true;
@@ -9408,6 +9442,7 @@ mod race_hud_tests {
         assert!(restored.accessibility.reticle == ReticleStyle::Dot);
         assert!(restored.accessibility.reduce_motion);
         assert!(restored.accessibility.reduce_flashes);
+        assert!(!restored.accessibility.camera_lean);
         assert_eq!(restored.shake, 0.8);
         assert!(restored.speed_fov);
     }
