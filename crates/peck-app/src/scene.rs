@@ -24,6 +24,11 @@ pub(crate) mod ragdoll;
 mod ragdoll_capture;
 #[path = "saddle_pose.rs"]
 mod saddle_pose;
+#[path = "seed_bag.rs"]
+mod seed_bag;
+#[cfg(test)]
+#[path = "seed_capture.rs"]
+mod seed_capture;
 #[path = "training_gate.rs"]
 mod training_gate;
 use bytemuck::{Pod, Zeroable};
@@ -75,6 +80,8 @@ struct MountPose {
     saddle: Mat4,
     bridle: Mat4,
     pupils: [Vec3; 2],
+    /// The beak tip and the way it points, in world space.
+    beak: (Vec3, Vec3),
 }
 
 fn mounted_arena_pose(s: &Snapshot, rider: &peck_session::Remote) -> bool {
@@ -216,6 +223,7 @@ struct Mount {
     pupils: [usize; 2],
     eye_node: usize,
     neck_base: usize,
+    head: usize,
     eye_rest_inverse: Mat4,
     saddle_view: SaddleView,
     asset: CharacterAsset,
@@ -1104,6 +1112,8 @@ impl Reaction {
         yaw
     }
 }
+/// The Bag of Seed's sack, times its built size (about a third of a metre).
+const SACK_SIZE: f32 = 1.4;
 fn shown_weapon(
     held: peck_session::Weapon,
     fired: peck_session::Weapon,
@@ -2397,6 +2407,7 @@ impl Scene {
                 ],
                 eye_node,
                 neck_base: asset.node_index("neck_1").ok_or("Missing neck joint")?,
+                head: asset.node_index("head").ok_or("Missing head joint")?,
                 eye_rest_inverse,
                 saddle_view,
                 clips: crate::gait::MountClips::new(&asset)?,
@@ -2932,9 +2943,19 @@ impl Scene {
                             );
                         }
                         props.extend(self.gear.mechanical_glove(other.livery, palm, aim));
-                        props.push(item);
-                        if let Some(shot) = shot {
-                            shot.muzzle(&mut rays, muzzle, aim);
+                        if shown == Weapon::Seed
+                            && peck_session::Balance::at(s.version).seed_brawl()
+                        {
+                            let bag = seed_bag::Bag::of(s, other);
+                            seed_bag::sack(
+                                &mut dyns,
+                                seed_bag::sack_model(palm, aim, SACK_SIZE, 0., bag.shake()),
+                            );
+                        } else {
+                            props.push(item);
+                            if let Some(shot) = shot {
+                                shot.muzzle(&mut rays, muzzle, aim);
+                            }
                         }
                     }
                     bodies.push(body);
@@ -3261,6 +3282,8 @@ impl Scene {
             let peck = peck_extension(s.own.kit.last_weapon, s.own.shot, s.tick)
                 .filter(|_| s.own.kit.foot_ticks == 0);
             let mut grip_bob = 0.;
+            let own_bag = seed_bag::Bag::own(s);
+            let mut own_beak = None;
             if mounted {
                 let line = saddle.as_ref().map_or(aim, |p| p.line);
                 let pace = (s.own.speed() / 16.).min(1.0);
@@ -3315,6 +3338,12 @@ impl Scene {
                 if s.couched && s.own.kit.foot_ticks == 0 {
                     local.rotate(mount.neck_base, couched_neck());
                 }
+                // The Bag of Seed (v70), a little gentler under the camera.
+                seed_bag::Turn::of(own_bag, if reduce_motion { 0.3 } else { 0.8 }).apply(
+                    &mut local,
+                    mount.neck_base,
+                    mount.head,
+                );
                 let mut nodes = Vec::new();
                 mount.asset.model_space(&local, &mut nodes);
                 if settings.shadows >= 2 {
@@ -3366,6 +3395,10 @@ impl Scene {
                     swing,
                 );
                 riding_view = Some((rotation, livery));
+                own_beak = Some(seed_bag::beak(
+                    rotation * mount.asset.fit,
+                    nodes[mount.head],
+                ));
                 mount.asset.palette_from(&nodes, &mut first_person_pose);
                 if let Some(shot) = local_shot {
                     shot.seen_by_firer().eyes(
@@ -3488,10 +3521,44 @@ impl Scene {
                             peck_session::Balance::at(s.version),
                         );
                     }
-                    props.push(item);
-                    if let Some(shot) = local_shot {
-                        shot.muzzle(&mut rays, muzzle, direction);
+                    if held == Weapon::Seed && peck_session::Balance::at(s.version).seed_brawl() {
+                        // The Bag of Seed (v70): the sack in hand, tipped
+                        // toward the beak to pour between mouthfuls.
+                        let sack = seed_bag::sack_model(
+                            grip,
+                            direction,
+                            SACK_SIZE * 0.5,
+                            own_bag.pour(),
+                            own_bag.shake(),
+                        );
+                        seed_bag::sack(&mut dyns, sack);
+                        if let (Some(m), Some((beak, _))) =
+                            (own_bag.mouth.filter(|m| m.refill > 0), own_beak)
+                        {
+                            seed_bag::pour(
+                                &mut dyns,
+                                (seed_bag::sack_mouth(sack), beak),
+                                0.006,
+                                m.refill_progress(),
+                                clock,
+                            );
+                        }
+                    } else {
+                        props.push(item);
+                        if let Some(shot) = local_shot {
+                            shot.muzzle(&mut rays, muzzle, direction);
+                        }
                     }
+                }
+                if let (Some(age), Some((beak, _))) = (own_bag.since, own_beak) {
+                    seed_bag::spray(
+                        &mut dyns,
+                        &mut flashes,
+                        beak,
+                        forward,
+                        age,
+                        s.own.shot ^ s.id as u32,
+                    );
                 }
             }
             if matches!(camera, Camera::Home) {
@@ -3730,6 +3797,19 @@ impl Scene {
                     )),
                 );
             }
+            // The Bag of Seed (v70): the head kicks with each blast and tips
+            // back to be filled.
+            if let (Some(r), Some(s)) = (remote, f)
+                && r.mounted
+                && r.hp > 0
+            {
+                let amount = if reduce_motion { 0.35 } else { 1. };
+                seed_bag::Turn::of(seed_bag::Bag::of(s, r), amount).apply(
+                    &mut local_pose,
+                    mount.neck_base,
+                    mount.head,
+                );
+            }
             asset.model_space(&local_pose, &mut node_transforms);
             let reaction = self.reactions.get(&id).zip(f);
             let ground_tilt = reaction
@@ -3807,6 +3887,7 @@ impl Scene {
                 saddle: node_transforms[mount.saddle] * mount.saddle_basis_inverse,
                 bridle: model * node_transforms[mount.eye_node] * mount.eye_rest_inverse,
                 pupils: mount.pupils.map(|i| node_transforms[i].w_axis.truncate()),
+                beak: seed_bag::beak(model, node_transforms[mount.head]),
             });
             ground_shadow(
                 &mut shadows,
@@ -4014,8 +4095,10 @@ impl Scene {
                     mount: Some(pose.crown),
                 });
                 let palm = rider.palm;
+                let in_hand = shown_weapon(remote.held, remote.weapon, remote.last_shot, s.tick);
+                let bag = seed_bag::Bag::of(s, remote);
                 if let Some((item, muzzle)) = self.gear.held(
-                    shown_weapon(remote.held, remote.weapon, remote.last_shot, s.tick),
+                    in_hand,
                     palm,
                     aim,
                     0.62,
@@ -4033,10 +4116,40 @@ impl Scene {
                         );
                     }
                     props.extend(self.gear.mechanical_glove(livery, palm, aim));
-                    props.push(item);
-                    if let Some(shot) = shot {
-                        shot.muzzle(&mut rays, muzzle, aim);
+                    if in_hand == Weapon::Seed && peck_session::Balance::at(s.version).seed_brawl()
+                    {
+                        // The Bag of Seed (v70): a sack in hand, poured
+                        // into the beak between mouthfuls.
+                        let sack =
+                            seed_bag::sack_model(palm, aim, SACK_SIZE, bag.pour(), bag.shake());
+                        seed_bag::sack(&mut dyns, sack);
+                        if let Some(m) = bag.mouth.filter(|m| m.refill > 0) {
+                            seed_bag::pour(
+                                &mut dyns,
+                                (seed_bag::sack_mouth(sack), pose.beak.0),
+                                0.015,
+                                m.refill_progress(),
+                                clock,
+                            );
+                        }
+                    } else {
+                        props.push(item);
+                        if let Some(shot) = shot {
+                            shot.muzzle(&mut rays, muzzle, aim);
+                        }
                     }
+                }
+                if let Some(age) = bag.since
+                    && remote.mounted
+                {
+                    seed_bag::spray(
+                        &mut dyns,
+                        &mut flashes,
+                        pose.beak.0,
+                        aim,
+                        age,
+                        remote.last_shot ^ remote.id as u32,
+                    );
                 }
             }
             bodies.push(rider);

@@ -194,6 +194,75 @@ fn target_ping() -> Vec<f32> {
         .collect();
     normalised(samples, 0.8)
 }
+/// A short xorshift noise source in [-1, 1).
+fn hiss_source(seed: u32) -> impl FnMut() -> f32 {
+    let mut noise = seed;
+    move || {
+        noise ^= noise << 13;
+        noise ^= noise >> 17;
+        noise ^= noise << 5;
+        (noise as f32 / u32::MAX as f32 - 0.5) * 2.
+    }
+}
+
+/// The Bag of Seed's blast (v70): a soft "pf" of air and a round, dropping
+/// "oomp" from the beak, with a rattle of grain. A cartoon, not a gun.
+fn seed_pfoomp() -> Vec<f32> {
+    const RATE: u32 = 24000;
+    let len = (RATE as f32 * 0.34) as usize;
+    let mut hiss = hiss_source(0x5eed_b1a5);
+    let (mut low, mut phase) = (0_f32, 0_f32);
+    let samples = (0..len)
+        .map(|i| {
+            let t = i as f32 / RATE as f32;
+            let h = hiss();
+            low += (h - low) * 0.35;
+            let pf = (h - low) * (-t * 90.).exp() * 0.5;
+            // The pitch drops from a hollow pop to a low thump.
+            phase += std::f32::consts::TAU * (95. + 170. * (-t * 22.).exp()) / RATE as f32;
+            let oomp = phase.sin() * (t / 0.012).min(1.) * (-t * 11.).exp();
+            let rattle = if h.abs() > 0.97 { h * 0.35 } else { 0. } * (-t * 18.).exp();
+            pf + oomp + rattle
+        })
+        .collect();
+    normalised(samples, 0.62)
+}
+
+/// Seed poured into the beak (v70): a dry rustle of grain and three gulps,
+/// after a beat for the head to tip back.
+fn seed_glug() -> Vec<f32> {
+    const RATE: u32 = 24000;
+    let len = (RATE as f32 * 1.25) as usize;
+    let mut hiss = hiss_source(0x5eed_6106);
+    let mut low = 0_f32;
+    let samples = (0..len)
+        .map(|i| {
+            let t = i as f32 / RATE as f32;
+            let h = hiss();
+            low += (h - low) * 0.5;
+            let pour = ((t - 0.22) / 0.06).clamp(0., 1.) * ((1.18 - t) / 0.1).clamp(0., 1.);
+            let grit = if h.abs() > 0.9 { h } else { h * 0.1 };
+            let rustle = (grit - low) * pour * 0.22;
+            // Each gulp a rising bubble of a tone.
+            let gulp: f32 = [0.36, 0.66, 0.96]
+                .iter()
+                .map(|&at| {
+                    let g = t - at;
+                    if !(0. ..0.12).contains(&g) {
+                        return 0.;
+                    }
+                    let pitch = 170. + 1900. * g;
+                    (std::f32::consts::TAU * pitch * g).sin()
+                        * (g / 0.01).min(1.)
+                        * (-g * 32.).exp()
+                })
+                .sum();
+            rustle + gulp
+        })
+        .collect();
+    normalised(samples, 0.5)
+}
+
 fn target_ding() -> Clip {
     SamplesBuffer::new(1, 24000, oneshot(target_ping(), 24000))
 }
@@ -1965,6 +2034,11 @@ pub struct Sound {
     spring: Clip,
     spring_rising: bool,
     bird_startles: BirdStartles,
+    /// The Bag of Seed's blast and pour (v70), and whether the own beak was
+    /// being filled when last heard.
+    seed_blast: Clip,
+    seed_pour: Clip,
+    seed_refilling: bool,
     motion: AirSounds,
     listener: Option<u64>,
     nearby_steps: NearbySteps,
@@ -2178,6 +2252,9 @@ impl Sound {
             spring: clip!("return-spring"),
             spring_rising: false,
             bird_startles: BirdStartles::default(),
+            seed_blast: SamplesBuffer::new(1, 24000, oneshot(seed_pfoomp(), 24000)),
+            seed_pour: SamplesBuffer::new(1, 24000, oneshot(seed_glug(), 24000)),
+            seed_refilling: false,
             motion: AirSounds::default(),
             listener: None,
             nearby_steps: NearbySteps::default(),
@@ -2824,6 +2901,10 @@ impl Sound {
                 && peck_session::Balance::at(s.version).zap_arcs();
             if s.own.kit.last_weapon == Weapon::Laser && crate::steady_beam(s) {
                 self.beam_bite(s.own.speed(), effects);
+            } else if s.own.kit.last_weapon == Weapon::Seed
+                && peck_session::Balance::at(s.version).seed_brawl()
+            {
+                self.effect(&self.seed_blast, effects * 0.8, 1.);
             } else {
                 self.fire(
                     s.own.kit.last_weapon,
@@ -2839,8 +2920,14 @@ impl Sound {
                 r.position() + Vec3::Y * r.motion.eye_height(r.mounted),
                 0.07,
             );
+            let seed =
+                r.weapon == Weapon::Seed && peck_session::Balance::at(s.version).seed_brawl();
             self.in_world(
-                self.fire_clip(r.weapon),
+                if seed {
+                    &self.seed_blast
+                } else {
+                    self.fire_clip(r.weapon)
+                },
                 levels,
                 cutoff,
                 // A rival's faint beam is faint to the ear too.
@@ -2853,6 +2940,13 @@ impl Sound {
                 0.94 + (r.id % 5) as f32 * 0.035,
             );
         }
+        // The own bird gulps down the next mouthful (v70).
+        let refilling =
+            peck_session::SeedMouth::held(&s.own, s.tick, s.version).is_some_and(|m| m.refill > 0);
+        if refilling && !self.seed_refilling && mode != AudioMode::LanMatch {
+            self.effect(&self.seed_pour, effects * 0.55, 1.);
+        }
+        self.seed_refilling = refilling;
         let birds = self
             .bird_startles
             .observe(s, Some(self.observed), view.position);
@@ -3456,6 +3550,8 @@ mod tests {
         let wav = |name, clip| write_wav(&dir, name, clip);
         wav("bell", clip!("bell"));
         wav("target-hit", target_ding());
+        wav("seed-pfoomp", SamplesBuffer::new(1, 24000, seed_pfoomp()));
+        wav("seed-glug", SamplesBuffer::new(1, 24000, seed_glug()));
         wav("rock-smash", rock_smash());
         wav("notice-chime", notice_chime());
         wav("kill", clip!("elimination"));
