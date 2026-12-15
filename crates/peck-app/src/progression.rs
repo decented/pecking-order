@@ -307,7 +307,7 @@ pub const POOL: [Challenge; ARENA + COURSE] = [
         Rule::WeaponFrags(Weapon::Egg),
     ),
     challenge(
-        "Get 8 Seed Shotgun frags",
+        "Get 8 Bag of Seed frags",
         8,
         150,
         Rule::WeaponFrags(Weapon::Seed),

@@ -38,7 +38,7 @@ impl Weapon {
         match self {
             Self::Laser => "Laser eyes",
             Self::Egg => "Egg Launcher",
-            Self::Seed => "Seed Shotgun",
+            Self::Seed => "Bag of Seed",
             Self::Zap => "Zap Cannon",
             Self::Peck => "Peck",
             Self::Sling => "Slingshot",
@@ -238,6 +238,175 @@ impl Item {
         }
     }
 }
+// The Bag of Seed from rules v70: fun, silly and close. The rider holds a
+// bag of seed and, while it is the weapon in hand, the trigger makes the
+// bird blast a beakful of seed instead of the laser. Riders have 100 health.
+//
+// - Eight pellets a blast, hit-tested at once along their lines (lag
+//   compensated like Laser Eyes), so at close range there is no dodging.
+// - 8 damage a pellet up to 8 m, falling evenly to nothing at 16 m: one
+//   blast lands at most 64, so a single blast never finishes a full-health
+//   rider, while two blasts point-blank land up to 128 (13 of 16 pellets
+//   are enough).
+// - The rider's speed does not raise the damage. The cone widens instead,
+//   from 0.07 rad (about 4 degrees) at a walk or trot to double that at a
+//   gallop and over: slow and close is where it wins.
+// - A mouthful is 4 blasts, 0.3 s apart. Once the beak is empty the bird
+//   tips its head back while the rider pours the next mouthful in: 1.5 s
+//   with no blast (running and steering as ever). A bag is 3 mouthfuls, 12
+//   blasts; an empty bag is gone and Laser Eyes are back. The shell count
+//   alone says where in the mouthful the bird is (see [`SeedMouth`]).
+// - Each blast nudges the bird back 0.5 m/s along the shot.
+// - Stopping power: three pellets or more from one blast stagger the rider
+//   hit for 0.35 s (their weapon is held, as during a refire) and push them
+//   back along the shot, 0.75 m/s a pellet.
+/// Pellets in one blast of the Bag of Seed (v70).
+pub const SEED_PELLETS: usize = 8;
+/// One pellet's damage within [`SEED_FULL_RANGE`] (v70).
+pub const SEED_PELLET_DAMAGE: i16 = 8;
+/// Pellets land full damage up to this many metres (v70) ...
+pub const SEED_FULL_RANGE: f32 = 8.;
+/// ... and nothing from this many metres, the pellets' reach.
+pub const SEED_RANGE: f32 = 16.;
+/// The pellet cone's half-angle, radians, at a walk or trot (v70) ...
+pub const SEED_SPREAD_SLOW: f32 = 0.07;
+/// ... rising evenly to this at a gallop and faster.
+pub const SEED_SPREAD_FAST: f32 = 0.14;
+/// Blasts in one mouthful (v70).
+pub const SEED_MOUTHFUL: u8 = 4;
+/// Ticks between blasts of a mouthful (v70): 0.3 s.
+pub const SEED_BLAST_TICKS: u8 = 18;
+/// Ticks to pour in the next mouthful once the beak is empty (v70): 1.5 s.
+pub const SEED_RELOAD_TICKS: u8 = 90;
+/// Blasts in a bag, three mouthfuls, and the most a slot holds (v70).
+pub const SEED_BAG: u8 = 3 * SEED_MOUTHFUL;
+/// How far back each blast nudges the bird, m/s (v70).
+pub const SEED_RECOIL: f32 = 0.5;
+/// Pellets from one blast that stagger the rider they hit (v70) ...
+pub const SEED_STAGGER_PELLETS: usize = 3;
+/// ... holding their weapon this many ticks, 0.35 s ...
+pub const SEED_STAGGER_TICKS: u8 = 21;
+/// ... and pushing them back this many m/s for each pellet that landed.
+pub const SEED_KNOCK: f32 = 0.75;
+
+/// Where a Bag of Seed (v70) stands: what the HUD shows, and what a client
+/// animates (a head kick on each blast, the head tipped back to be filled).
+/// Worked out from the blasts left in the bag and the ticks since the last
+/// blast, so it needs no state of its own, and it travels to other clients
+/// in [`crate::Remote::charge`] ([`Self::pack`]).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct SeedMouth {
+    /// Blasts left in the beak, 0 to [`SEED_MOUTHFUL`]; 0 while refilling.
+    pub blasts: u8,
+    /// Whole mouthfuls still in the bag, not counting the one in the beak
+    /// or being poured in.
+    pub mouthfuls: u8,
+    /// Ticks of the refill still to go, 0 when the beak is not being
+    /// filled; out of [`SEED_RELOAD_TICKS`].
+    pub refill: u8,
+}
+impl SeedMouth {
+    /// A bag with `ammo` blasts left, `since` ticks after the rider's last
+    /// shot, which was a blast of seed (`seed_last`).
+    pub fn of(ammo: u8, seed_last: bool, since: u32) -> Self {
+        if ammo == 0 {
+            return Self::default();
+        }
+        let refilling =
+            seed_last && ammo.is_multiple_of(SEED_MOUTHFUL) && since < u32::from(SEED_RELOAD_TICKS);
+        if refilling {
+            return Self {
+                blasts: 0,
+                mouthfuls: ammo / SEED_MOUTHFUL - 1,
+                refill: SEED_RELOAD_TICKS - since as u8,
+            };
+        }
+        let blasts = (ammo - 1) % SEED_MOUTHFUL + 1;
+        Self {
+            blasts,
+            mouthfuls: (ammo - blasts) / SEED_MOUTHFUL,
+            refill: 0,
+        }
+    }
+    /// The held bag of rider `r` at `tick`, if they hold one under rules
+    /// that have it (v70).
+    pub fn held(r: &crate::Rider, tick: u32, schema: u8) -> Option<Self> {
+        let kit = r.kit;
+        if !Balance::at(schema).seed_brawl() || kit.handheld() != Weapon::Seed {
+            return None;
+        }
+        let ammo = kit.slots[usize::from(kit.selected) - 1].ammo;
+        Some(Self::of(
+            ammo,
+            kit.last_weapon == Weapon::Seed,
+            tick.wrapping_sub(r.shot),
+        ))
+    }
+    /// The refill done, 0 to 1; 1 when not refilling.
+    pub fn refill_progress(self) -> f32 {
+        1. - f32::from(self.refill) / f32::from(SEED_RELOAD_TICKS)
+    }
+    /// One byte for a rival's view: blasts in bits 0-2, mouthfuls in bits
+    /// 3-4, and bit 7 set while refilling. The refill's progress follows
+    /// from [`crate::Remote::last_shot`]: it starts at the blast that
+    /// emptied the beak.
+    pub fn pack(self) -> u8 {
+        self.blasts.min(7) | self.mouthfuls.min(3) << 3 | u8::from(self.refill > 0) << 7
+    }
+    /// [`Self::pack`] read back at `tick` for a rider whose last shot was
+    /// at `last_shot`.
+    pub fn unpack(byte: u8, last_shot: u32, tick: u32) -> Self {
+        let refilling = byte & 0x80 != 0;
+        Self {
+            blasts: byte & 7,
+            mouthfuls: byte >> 3 & 3,
+            refill: if refilling {
+                u32::from(SEED_RELOAD_TICKS)
+                    .saturating_sub(tick.wrapping_sub(last_shot))
+                    .max(1) as u8
+            } else {
+                0
+            },
+        }
+    }
+}
+
+/// The pellet cone's half-angle in radians for a shooter riding at `speed`
+/// (v70): tight at a walk or trot, twice as wide from the gallop line.
+pub fn seed_spread(speed: f32) -> f32 {
+    let t = ((speed - SpeedBand::TROT) / (GALLOP_SPEED - SpeedBand::TROT)).clamp(0., 1.);
+    SEED_SPREAD_SLOW + (SEED_SPREAD_FAST - SEED_SPREAD_SLOW) * t
+}
+
+/// What one pellet lands at `distance` metres (v70): full within
+/// [`SEED_FULL_RANGE`], then falling evenly to nothing at [`SEED_RANGE`].
+pub fn seed_pellet_damage(distance: f32) -> i16 {
+    let falloff = ((SEED_RANGE - distance) / (SEED_RANGE - SEED_FULL_RANGE)).clamp(0., 1.);
+    libm::roundf(f32::from(SEED_PELLET_DAMAGE) * falloff) as i16
+}
+
+/// The directions of one barrel's pellets fired along `dir` at `tick` by a
+/// shooter riding at `speed` (v70): one down the middle, the rest spread
+/// evenly over the cone in a sunflower turned a little each tick.
+pub fn seed_pellets(dir: Vec3, speed: f32, tick: u32) -> [Vec3; SEED_PELLETS] {
+    let dir = dir.normalize_or_zero();
+    let side = dir.cross(Vec3::Y);
+    let side = if side.length_squared() > 1e-6 {
+        side.normalize()
+    } else {
+        dir.any_orthonormal_vector()
+    };
+    let up = side.cross(dir);
+    let spread = seed_spread(speed);
+    let last = (SEED_PELLETS - 1) as f32;
+    std::array::from_fn(|n| {
+        let angle = n as f32 * 2.399_963 + tick as f32 * 0.071;
+        let offset = spread * libm::sqrtf(n as f32 / last);
+        (dir + (side * libm::cosf(angle) + up * libm::sinf(angle)) * libm::tanf(offset))
+            .normalize_or_zero()
+    })
+}
+
 /// Every rule number that differs between rules versions. The simulation and
 /// the client both read them here, with the version being played or replayed,
 /// so a replay of an older match explains and draws that match's rules.
@@ -258,6 +427,11 @@ impl Balance {
     pub fn zap_arcs(self) -> bool {
         self.schema >= crate::matchplay::WEAPONS_VERSION
     }
+    /// Whether the seed weapon is the v70 Bag of Seed, blasts of instant
+    /// pellets ([`SEED_PELLETS`]), rather than a burst of flying grain.
+    pub fn seed_brawl(self) -> bool {
+        self.schema >= crate::matchplay::BRAWL_VERSION
+    }
     pub(crate) fn pickup_slots(self) -> usize {
         if self.schema >= INVENTORY_VERSION {
             3
@@ -274,6 +448,7 @@ impl Balance {
     pub fn ammo(self, weapon: Weapon) -> u8 {
         let v39 = self.v39();
         match weapon {
+            Weapon::Seed if self.seed_brawl() => SEED_BAG,
             Weapon::Egg if v39 => 10,
             Weapon::Seed if v39 => 12,
             // From v68 the Zap's rounds are tenths of a second of contact.

@@ -822,38 +822,41 @@ fn respawns_avoid_exposed_entries_and_reserve_space_for_the_same_tick() {
 
 #[test]
 fn visible_shotgun_grain_follows_the_simulated_spread_within_the_packet_budget() {
-    let mut game = duel();
-    game.seats.get_mut(&1).unwrap().r.kit.collect(
-        Slot {
-            weapon: Weapon::Seed,
-            ammo: 8,
-        },
-        false,
-    );
-    game.seats.get_mut(&1).unwrap().last.buttons = FIRE;
-    step(&mut game);
-    let frame = game.snapshot(1).unwrap();
-    let grain: Vec<_> = frame
-        .arena
-        .objects
-        .iter()
-        .filter(|o| o.kind == ObjectKind::Seed)
-        .collect();
-    assert_eq!(grain.len(), 10);
-    assert!(encode(&frame).len() <= 1023);
-    let mut distinct = std::collections::BTreeSet::new();
-    for pellet in grain {
-        let physical = game
-            .field
+    for (schema, count) in [(BRAWL_VERSION - 1, 10), (VERSION, SEED_PELLETS)] {
+        let mut game = duel();
+        game.schema = schema;
+        game.seats.get_mut(&1).unwrap().r.kit.collect(
+            Slot {
+                weapon: Weapon::Seed,
+                ammo: 8,
+            },
+            false,
+        );
+        game.seats.get_mut(&1).unwrap().last.buttons = FIRE;
+        step(&mut game);
+        let frame = game.snapshot(1).unwrap();
+        let grain: Vec<_> = frame
+            .arena
             .objects
             .iter()
-            .find(|o| o.id == pellet.id)
-            .unwrap();
-        assert!(unpack(pellet.xyz).distance(physical.pos) < 0.014);
-        assert!(Vec3::from_array(pellet.velocity.map(f32::from)).distance(physical.vel) < 0.88);
-        distinct.insert(pellet.velocity);
+            .filter(|o| o.kind == ObjectKind::Seed)
+            .collect();
+        assert_eq!(grain.len(), count);
+        assert!(encode(&frame).len() <= 1023);
+        let mut distinct = std::collections::BTreeSet::new();
+        for pellet in grain {
+            let physical = game
+                .field
+                .objects
+                .iter()
+                .find(|o| o.id == pellet.id)
+                .unwrap();
+            assert!(unpack(pellet.xyz).distance(physical.pos) < 0.014);
+            assert!(Vec3::from_array(pellet.velocity.map(f32::from)).distance(physical.vel) < 0.88);
+            distinct.insert(pellet.velocity);
+        }
+        assert!(distinct.len() >= count - 2, "{schema}: {distinct:?}");
     }
-    assert!(distinct.len() >= 8);
 }
 
 #[test]
@@ -1537,6 +1540,8 @@ fn a_recalled_ostrich_reaches_every_arena_spawn_from_across_the_map() {
 fn a_loose_bird_survives_shotgun_grain_and_explosions() {
     for kind in [ObjectKind::Seed, ObjectKind::Egg] {
         let mut g = duel();
+        // From v70 shotgun grain is only a picture: the flying kind is older.
+        g.schema = BRAWL_VERSION - 1;
         let p = Vec3::new(0., 0.006, -25.);
         put(&mut g, 1, p - Vec3::Z * 10.);
         put(&mut g, 2, p + Vec3::X * 8.);
@@ -2060,4 +2065,222 @@ fn the_map_can_place_every_living_rider_in_a_full_room() {
             })
         }
     );
+}
+
+/// A duel on open ground under rules `schema`: rider 1 holds a full Bag of
+/// Seed `range` metres short of rider 2, both standing, shields gone.
+fn shotgun_duel(schema: u8, range: f32) -> Game {
+    let mut g = duel();
+    g.schema = schema;
+    g.tick_no = 31 + SPAWN_SHIELD_TICKS;
+    let p = Vec3::new(0., 0.006, -32.);
+    put(&mut g, 1, p);
+    put(&mut g, 2, p + Vec3::Z * range);
+    let seat = g.seats.get_mut(&1).unwrap();
+    seat.r.kit.collect(
+        Slot {
+            weapon: Weapon::Seed,
+            ammo: Balance::at(schema).ammo(Weapon::Seed),
+        },
+        false,
+    );
+    // Long enough for the shot's rewind to see both standing.
+    for _ in 0..MAX_REWIND_TICKS + 2 {
+        put(&mut g, 1, p);
+        put(&mut g, 2, p + Vec3::Z * range);
+        step(&mut g);
+    }
+    g
+}
+
+/// Hold the trigger with rider 1's eyes on rider 2's middle.
+fn hold_fire_at_rival(g: &mut Game) {
+    let target = g.rider(2).unwrap().pos + Vec3::Y * 1.3;
+    let seat = g.seats.get_mut(&1).unwrap();
+    let to = target - seat.r.eye();
+    seat.last.yaw = (libm::atan2f(to.x, to.z) * 10430.378) as i16;
+    seat.last.pitch = (libm::atan2f(to.y, to.with_y(0.).length()) * 20860.) as i16;
+    seat.last.buttons = FIRE;
+    seat.last.view = g.tick_no;
+    seat.seen = g.tick_no;
+}
+
+fn finished(g: &Game) -> bool {
+    let r = g.rider(2).unwrap();
+    r.hp <= 0 || r.dead > 0 || r.kit.foot_ticks > 0
+}
+
+#[test]
+fn a_point_blank_pair_of_seed_blasts_finishes_a_slow_rider_from_v70() {
+    let mut g = shotgun_duel(VERSION, 3.);
+    hold_fire_at_rival(&mut g);
+    step(&mut g);
+    let first = g.rider(2).unwrap();
+    // Most of one blast's eight pellets: hurt, staggered, not finished.
+    assert!(first.hp <= 100 - 6 * SEED_PELLET_DAMAGE, "{}", first.hp);
+    assert!(!finished(&g));
+    assert!(first.recharge >= SEED_STAGGER_TICKS - 1);
+    assert!(first.vel.z > 3., "pushed back: {:?}", first.vel);
+    // The bird is nudged back a little.
+    assert!(
+        g.rider(1).unwrap().vel.z < -0.4,
+        "{:?}",
+        g.rider(1).unwrap().vel
+    );
+    // The second blast 0.3 s later finishes them.
+    for _ in 0..SEED_BLAST_TICKS {
+        hold_fire_at_rival(&mut g);
+        step(&mut g);
+    }
+    assert!(finished(&g), "{:?}", g.rider(2).unwrap());
+}
+
+#[test]
+fn one_seed_blast_at_eight_metres_hurts_but_does_not_finish_from_v70() {
+    let mut g = shotgun_duel(VERSION, 8.);
+    hold_fire_at_rival(&mut g);
+    step(&mut g);
+    let r = g.rider(2).unwrap();
+    assert!(r.hp < 100 && !finished(&g), "{}", r.hp);
+}
+
+#[test]
+fn seed_pellets_do_nothing_past_sixteen_metres_from_v70() {
+    assert_eq!(seed_pellet_damage(0.5), SEED_PELLET_DAMAGE);
+    assert_eq!(seed_pellet_damage(SEED_FULL_RANGE), SEED_PELLET_DAMAGE);
+    assert_eq!(seed_pellet_damage(12.), SEED_PELLET_DAMAGE / 2);
+    assert_eq!(seed_pellet_damage(SEED_RANGE), 0);
+    assert_eq!(seed_pellet_damage(40.), 0);
+    let mut g = shotgun_duel(VERSION, 17.);
+    hold_fire_at_rival(&mut g);
+    step(&mut g);
+    assert_eq!(g.rider(1).unwrap().shot, g.tick_no, "it fired");
+    assert_eq!(g.rider(2).unwrap().hp, 100);
+}
+
+#[test]
+fn the_seed_cone_widens_with_the_riders_speed_from_v70() {
+    let widest = |speed: f32| {
+        seed_pellets(Vec3::Z, speed, 7)
+            .iter()
+            .map(|p| p.angle_between(Vec3::Z))
+            .fold(0., f32::max)
+    };
+    let walk = widest(5.);
+    assert!((walk - SEED_SPREAD_SLOW).abs() < 1e-3, "{walk}");
+    assert_eq!(widest(10.), walk, "a trot is as tight as a walk");
+    let sprint = widest(30.);
+    assert!(
+        sprint > 1.9 * walk && sprint < 2.1 * walk,
+        "{walk} {sprint}"
+    );
+}
+
+#[test]
+fn a_bag_of_seed_blasts_mouthfuls_of_four_then_refills_from_v70() {
+    // Far from the rival, so nothing staggers anyone.
+    let mut g = shotgun_duel(VERSION, 40.);
+    assert_eq!(Balance::at(VERSION).ammo(Weapon::Seed), SEED_BAG);
+    assert_eq!((SEED_BAG, SEED_MOUTHFUL), (12, 4));
+    assert_eq!(g.rider(1).unwrap().kit.slots[0].ammo, 12);
+    let mouth = |g: &Game| SeedMouth::held(&g.rider(1).unwrap(), g.tick_no, VERSION);
+    assert_eq!(
+        mouth(&g),
+        Some(SeedMouth {
+            blasts: 4,
+            mouthfuls: 2,
+            refill: 0
+        })
+    );
+    let start = g.tick_no + 1;
+    let mut shots = Vec::new();
+    let mut refills = Vec::new();
+    for _ in 0..400 {
+        hold_fire_at_rival(&mut g);
+        // Keep the bird still: the blasts nudge it back.
+        put(&mut g, 1, Vec3::new(0., 0.006, -32.));
+        hold_fire_at_rival(&mut g);
+        step(&mut g);
+        let r = g.rider(1).unwrap();
+        // Once the bag is empty, the held trigger fires Laser Eyes.
+        if r.shot == g.tick_no && r.kit.last_weapon == Weapon::Seed {
+            shots.push(g.tick_no - start);
+            if let Some(m) = mouth(&g) {
+                refills.push((m.blasts, m.mouthfuls, m.refill));
+            }
+        }
+    }
+    let gap = u32::from(SEED_BLAST_TICKS);
+    let mouthful = 3 * gap + u32::from(SEED_RELOAD_TICKS);
+    let expected: Vec<u32> = (0..3)
+        .flat_map(|m| (0..4).map(move |b| m * mouthful + b * gap))
+        .collect();
+    assert_eq!(shots, expected);
+    // After each fourth blast the beak is empty and refilling, with one
+    // mouthful fewer in the bag; the bag's last blast leaves nothing.
+    assert_eq!(refills[3], (0, 1, SEED_RELOAD_TICKS));
+    assert_eq!(refills[4], (3, 1, 0));
+    assert_eq!(refills[7], (0, 0, SEED_RELOAD_TICKS));
+    assert_eq!(refills.len(), 11, "the last blast empties the bag");
+    // An empty bag is gone: Laser Eyes are back.
+    let r = g.rider(1).unwrap();
+    assert_eq!(r.kit.slots[0].ammo, 0);
+    assert_eq!(r.kit.handheld(), Weapon::Laser);
+}
+
+#[test]
+fn a_rivals_bag_of_seed_travels_in_the_charge_byte_from_v70() {
+    let mut g = shotgun_duel(VERSION, 40.);
+    hold_fire_at_rival(&mut g);
+    step(&mut g);
+    let fired = g.tick_no;
+    let seen = g.snapshot(2).unwrap();
+    let rival = seen.others.iter().find(|o| o.id == 1).unwrap();
+    assert_eq!(rival.held, Weapon::Seed);
+    assert_eq!(rival.last_shot, fired);
+    assert_eq!(
+        rival.seed_mouth(seen.version, seen.tick),
+        SeedMouth::held(&g.rider(1).unwrap(), g.tick_no, VERSION)
+    );
+    assert_eq!(rival.seed_mouth(seen.version, seen.tick).unwrap().blasts, 3);
+    for (blasts, mouthfuls, refill) in [(4, 2, 0), (0, 1, 30), (1, 0, 0), (0, 0, 90)] {
+        let m = SeedMouth {
+            blasts,
+            mouthfuls,
+            refill,
+        };
+        let shot = 1000 - u32::from(SEED_RELOAD_TICKS - refill.max(1)) * u32::from(refill > 0);
+        let back = SeedMouth::unpack(m.pack(), shot, 1000);
+        assert_eq!((back.blasts, back.mouthfuls), (blasts, mouthfuls));
+        assert_eq!(back.refill > 0, refill > 0);
+    }
+    assert!(encode(&seen).len() <= 1023);
+    // Older rules keep the byte for the Zap and the egg.
+    assert_eq!(rival.seed_mouth(BRAWL_VERSION - 1, seen.tick), None);
+}
+
+#[test]
+fn the_v69_shotgun_still_flies_its_grain() {
+    let schema = BRAWL_VERSION - 1;
+    assert_eq!(Balance::at(schema).ammo(Weapon::Seed), 12);
+    let mut g = shotgun_duel(schema, 3.);
+    hold_fire_at_rival(&mut g);
+    step(&mut g);
+    // No pellet has landed yet: ten grains are in the air.
+    assert_eq!(g.rider(2).unwrap().hp, 100);
+    let grain = || {
+        g.field
+            .objects
+            .iter()
+            .filter(|o| o.kind == ObjectKind::Seed)
+            .count()
+    };
+    assert_eq!(grain(), 10);
+    assert_eq!(g.rider(1).unwrap().recharge, Weapon::Seed.refire_ticks());
+    for _ in 0..4 {
+        g.seats.get_mut(&1).unwrap().last.buttons = 0;
+        step(&mut g);
+    }
+    let hurt = 100 - g.rider(2).unwrap().hp;
+    assert!(hurt > 0 && hurt % 9 == 0, "{hurt}");
 }

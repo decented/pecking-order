@@ -216,6 +216,7 @@ fn line_up(rival_at: f32, mate_at: f32) -> (Input, Game, u64, u64) {
     }
     let mut seat = g.seats[&bot].clone();
     seat.mind = brains::Mind::sighted(rival, g.seats[&rival].r.eye(), g.tick_no);
+    seat.sight = Some(brains::Sight::ready(rival));
     let eye = seat.r.eye();
     assert!(!g.rules.map.occluded(eye, g.seats[&mate].r.eye()));
     let (input, _) = g.think(bot, &seat);

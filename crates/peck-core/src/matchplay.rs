@@ -68,7 +68,12 @@ pub use cake::{
 pub use weapons::{PECK_DAMAGE, shot_damage};
 /// Current wire protocol and deterministic match rules. New recordings
 /// carry this value. Old recordings use the rules in their own header.
-pub const VERSION: u8 = 69;
+pub const VERSION: u8 = 70;
+/// Rules v70, the brawler: the Bag of Seed has the bird blast mouthfuls of
+/// instant pellets for close scraps ([`crate::SEED_PELLETS`]), and a bot fires
+/// only at what lies ahead of where it is going, after a moment to react
+/// (see `brains::fire_cone`).
+pub const BRAWL_VERSION: u8 = 70;
 /// Rules v69: Laser Eyes are one steady beam from a trot, its strength rising
 /// with speed to [`FULL_BEAM_SPEED`], and a charging rider turns sharply into
 /// a banking.
@@ -715,6 +720,13 @@ impl Remote {
             height: hit_height(self.motion.crouched(), self.mounted),
         }
     }
+    /// Rules v70: this rider's Bag of Seed at `tick`, if it is in hand. A
+    /// new [`Self::last_shot`] while it is in hand is a blast: kick the
+    /// bird's head back.
+    pub fn seed_mouth(&self, version: u8, tick: u32) -> Option<crate::SeedMouth> {
+        (Balance::at(version).seed_brawl() && self.held == Weapon::Seed)
+            .then(|| crate::SeedMouth::unpack(self.charge, self.last_shot, tick))
+    }
     pub fn sight_intersection(self, eye: Vec3, direction: Vec3) -> Option<f32> {
         ray_capsule(eye, direction, &self.hit_body())
     }
@@ -941,6 +953,9 @@ struct Seat {
     // From v52 in every mode: Breakaway's gadget, laser and hook.
     #[serde(skip_serializing_if = "Option::is_none")]
     gear: Option<breakaway::Gear>,
+    // From v70 in every mode: since when a bot has had its rival ahead.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    sight: Option<brains::Sight>,
     // Diagnostics only: a bot that never attacks. Outside the checkpoint.
     #[serde(skip)]
     holding_fire: bool,
@@ -954,6 +969,13 @@ struct Seat {
 pub const INPUT_BURST_LIMIT: usize = 6;
 
 impl Seat {
+    /// Keep a bot's new plan, and from v70 its sight of its rival.
+    fn keep_mind(&mut self, mind: brains::Mind) {
+        if let Some(sight) = &mut self.sight {
+            *sight = mind.sight();
+        }
+        self.mind = mind;
+    }
     fn trim_input_burst(&mut self, schema: u8) {
         const LIMIT: usize = INPUT_BURST_LIMIT;
         if self.pending.len() <= LIMIT {
@@ -1013,6 +1035,7 @@ impl Seat {
             joust: Some(Default::default()),
             bunting: Some(Default::default()),
             gear: Some(Default::default()),
+            sight: Some(Default::default()),
             holding_fire: false,
             skill: None,
         }
@@ -1334,6 +1357,7 @@ impl Game {
         seat.joust = (self.schema >= JOUST_VERSION).then(Default::default);
         seat.bunting = (self.schema >= BUNTING_VERSION).then(Default::default);
         seat.gear = (self.schema >= BREAKAWAY_VERSION).then(Default::default);
+        seat.sight = (self.schema >= BRAWL_VERSION).then(Default::default);
         if self.gallery() {
             self.gallery_seat(&mut seat, bot);
             return seat;
@@ -1615,7 +1639,7 @@ impl Game {
             input = bot_ride(self.rules.map, &s.r, input, self.schema);
         }
         let s = self.seats.get_mut(&id)?;
-        s.mind = mind;
+        s.keep_mind(mind);
         s.skill = own;
         Some(input)
     }
@@ -1934,6 +1958,10 @@ impl Game {
     /// spawn protection, so the wire size is unchanged.
     fn remote(&self, id: u64, r: &Rider) -> Remote {
         let mut remote = Remote::from_rider(id, *r, self.tick_no);
+        // A held Bag of Seed (v70) sends its mouthful in the charge byte.
+        if let Some(mouth) = crate::SeedMouth::held(r, self.tick_no, self.schema) {
+            remote.charge = mouth.pack();
+        }
         if self.shielded(r) {
             remote.motion = remote.motion.with_shield();
         }
@@ -2086,7 +2114,7 @@ impl Game {
             // A bot presses Peck itself, so it needs no right click mapped to
             // it, and it keeps its gadget.
             s.last = input;
-            s.mind = mind;
+            s.keep_mind(mind);
             s.seen = tick;
         }
         let mut arrivals = self.respawn_sites();

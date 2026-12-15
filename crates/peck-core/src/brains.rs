@@ -44,8 +44,86 @@ pub(super) struct Mind {
     last_position: Vec3,
     detour: Vec3,
     detour_until: u32,
+    /// This think's [`Sight`], carried back to the seat, which keeps it in
+    /// the checkpoint from v70. Older recordings never had it.
+    #[serde(skip)]
+    sight: Sight,
+}
+/// From rules v70: the rival a bot has ahead of it, inside its
+/// [`fire_cone`], and the tick it came into the cone, or 0.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub(super) struct Sight {
+    opponent: u64,
+    since: u32,
+    /// The last tick the rival was in the cone.
+    last: u32,
+}
+impl Sight {
+    /// A sight of `opponent` held since the first tick, for tests: a bot
+    /// that has long since reacted.
+    #[cfg(test)]
+    pub(super) fn ready(opponent: u64) -> Self {
+        Self {
+            opponent,
+            since: 1,
+            // Still in the cone, whatever tick the test asks about.
+            last: u32::MAX,
+        }
+    }
+}
+/// From v70 a bot shoots as a player does: only at what lies ahead of where
+/// it is going. At a run that is a cone round its direction of travel, this
+/// half-angle in degrees by skill (Rookie, Club, Pro): none of them shoots
+/// over the shoulder while running away ...
+const MOVING_CONE: [f32; 3] = [50., 65., 75.];
+/// ... and nearly still, a wider cone round the way it faces.
+const STILL_CONE: [f32; 3] = [100., 110., 120.];
+/// Below this speed, m/s, a rider is nearly still and its body faces where
+/// it looks; from it to a trot the cone narrows to the moving one.
+const STILL_SPEED: f32 = 4.;
+/// From v70, once a rival comes into the cone, a bot takes this many ticks
+/// to react before it fires, by skill: 0.35 s, 0.22 s and 0.12 s.
+const REACTION_TICKS: [u32; 3] = [21, 13, 7];
+/// A rival out of the cone for no longer than this many ticks (a quarter
+/// second) comes back without a fresh reaction delay.
+const SIGHT_GRACE: u32 = 15;
+/// From v70 a bot turns round for a rival behind it within this many metres,
+/// by skill: about the reach of its Laser Eyes.
+const TURN_ROUND_REACH: [f32; 3] = [30., 45., 52.];
+/// From v70 a bot takes up the Bag of Seed, and blasts it, only within this
+/// many metres: past it the pellets have spent most of their bite.
+const BRAWL_SEED_RANGE: f32 = 10.;
+
+/// Whether a bot of `skill` riding as `r` has `toward` (from its eye) inside
+/// its fire cone (v70): round its travel when it moves faster than a walk,
+/// round its facing when nearly still.
+pub(super) fn fire_cone(skill: usize, r: &Rider, toward: Vec3) -> bool {
+    let bearing = horizontal(toward).normalize_or_zero();
+    if bearing == Vec3::ZERO {
+        return true;
+    }
+    let speed = horizontal(r.vel).length();
+    let axis = if speed > STILL_SPEED {
+        horizontal(r.vel) / speed
+    } else {
+        Input {
+            yaw: r.yaw,
+            ..Default::default()
+        }
+        .direction()
+        .with_y(0.)
+        .normalize_or_zero()
+    };
+    let blend = ((speed - STILL_SPEED) / (SpeedBand::TROT - STILL_SPEED)).clamp(0., 1.);
+    let skill = skill.min(2);
+    let half = STILL_CONE[skill] + (MOVING_CONE[skill] - STILL_CONE[skill]) * blend;
+    axis.dot(bearing) >= libm::cosf(half.to_radians())
 }
 impl Mind {
+    /// This think's sight of its rival (v70).
+    pub(super) fn sight(&self) -> Sight {
+        self.sight
+    }
     /// The rival this bot last saw, or 0.
     pub(super) fn opponent(&self) -> u64 {
         self.opponent
@@ -652,8 +730,12 @@ impl Game {
                 // carve back round rather than stop and backpedal.
                 mind.aim
                     + Vec3::Y.cross(radial) * strafe * if carrying(Weapon::Seed) { 2.5 } else { 6. }
-            } else if range < comfortable {
+            } else if range < comfortable && self.schema < BRAWL_VERSION {
                 r.pos - radial * 5. + Vec3::Y.cross(radial) * strafe * 3.
+            } else if range < comfortable {
+                // From v70 backing away would turn the gun away too (bots
+                // fire only ahead): ride past the flank instead.
+                mind.aim + Vec3::Y.cross(radial) * strafe * 3.
             } else {
                 mind.aim
                     + Vec3::Y.cross(radial) * strafe * if carrying(Weapon::Seed) { 1.5 } else { 4. }
@@ -745,6 +827,25 @@ impl Game {
             // The long wind-up asks for a longer look ahead.
             let lead = (range / r.speed()).min(if charged { 2. } else { 1. });
             goal = mind.aim + horizontal(mind.velocity) * lead;
+            engaging = true;
+        }
+        // From v70 a bot fires only ahead (see `fire_cone`). A rider with a
+        // rival within reach behind curves round to face them, as a player
+        // would, unless it is badly hurt or racing for something better.
+        let brawl = self.schema >= BRAWL_VERSION;
+        let ahead = !brawl || fire_cone(skill_at, &r, direction_to_enemy);
+        let turn_round = brawl
+            && knows
+            && !ahead
+            && !jousting
+            && !power_run
+            && !carrying_cake
+            && !trainer
+            && r.kit.foot_ticks == 0
+            && r.hp >= 40
+            && range < TURN_ROUND_REACH[skill_at];
+        if turn_round {
+            goal = mind.aim;
             engaging = true;
         }
         let mut clear_to_mount = false;
@@ -907,6 +1008,9 @@ impl Game {
         // Basic training's Rookie leaves crates and the egg to the newcomer.
         if !trainer && let Some(g) = self.bot_breakaway_goal(id, &r, skill) {
             goal = g;
+        } else if turn_round && !chasing_cake {
+            // Nothing more pressing: come round for the rival (v70).
+            goal = mind.aim;
         }
         // Basic training's Rookie waits where a newcomer out in the service
         // lane lands when a spring throws them back.
@@ -1023,7 +1127,20 @@ impl Game {
         // A Club rider carrying a crate pickup can use it through a mid-range
         // pass. Save the starter for gaps in the inventory and distant aims.
         let club_pickup = paced_recovery && skill == 1;
-        let seed_range = if club_pickup { 22. } else { 17. };
+        // From v70 the Bag of Seed is for scraps: no use past 10 m, and
+        // best taken up slow and close.
+        let seed_range = if brawl {
+            BRAWL_SEED_RANGE
+        } else if club_pickup {
+            22.
+        } else {
+            17.
+        };
+        let scrap = if brawl && r.speed() < SpeedBand::TROT {
+            0.5
+        } else {
+            0.
+        };
         let zap_min = if club_pickup { 12. } else { 20. };
         // A dismounted jockey falls to any hit, so spend a pickup on the finish
         // and keep the starter for mounted riders.
@@ -1055,7 +1172,7 @@ impl Game {
                 }
                 Weapon::Seed if finishing && range < seed_range => 3.5,
                 Weapon::Egg if finishing && range < 28. => 3.3,
-                Weapon::Seed if range < seed_range => 3.2,
+                Weapon::Seed if range < seed_range => 3.2 + scrap,
                 Weapon::Seed if !tactical || !knows => 0.6,
                 Weapon::Egg if !tactical || !knows || range < 42. || keep_egg => 2.6,
                 Weapon::Zap if self.schema < 35 && range > 4. => 3.,
@@ -1116,10 +1233,15 @@ impl Game {
                     + horizontal(r.vel).dot(horizontal(direction_to_enemy).normalize_or_zero()))
                 .max(12.))
             .min(1.4),
+            Weapon::Seed if brawl => 0.,
             Weapon::Seed => (range / 70.).min(0.30),
             _ => 0.,
         };
-        let lead = if let Some(projectile_speed) = armed.projectile_speed() {
+        // The v70 shotgun's pellets land at once: nothing to lead.
+        let flying = armed
+            .projectile_speed()
+            .filter(|_| !(brawl && armed == Weapon::Seed));
+        let lead = if let Some(projectile_speed) = flying {
             let rel = horizontal(mind.velocity - r.vel);
             let offset = horizontal(direction_to_enemy + mind.velocity * flight_age);
             (0..3)
@@ -1353,7 +1475,7 @@ impl Game {
                 range < SLING_REACH[skill_at]
                     && (t / SLING_SPELL + phase) % 3 < SLING_SPELLS[skill_at]
             }
-            Weapon::Seed => range < 17.,
+            Weapon::Seed => range < seed_range.min(17.),
             // A charging egg waits until it is worth the throw.
             Weapon::Egg if charged_eggs => range < 42. && (r.kit.charge >= 60 || finishing),
             Weapon::Egg => range < 42.,
@@ -1363,6 +1485,32 @@ impl Game {
         if armed == Weapon::Zap && r.kit.charge > 0 && !arcs {
             buttons |= FIRE;
         }
+        // From v70: a rival ahead, and seen there for long enough to react.
+        // A rival who slips out of the cone for a moment and back is still
+        // the one the bot was reacting to.
+        let held = s.sight.unwrap_or_default();
+        let same = held.opponent == mind.opponent && held.since != 0;
+        mind.sight = if !brawl || !knows {
+            Sight::default()
+        } else if ahead {
+            Sight {
+                opponent: mind.opponent,
+                since: if same && t.saturating_sub(held.last) <= SIGHT_GRACE {
+                    held.since
+                } else {
+                    t.max(1)
+                },
+                last: t.max(1),
+            }
+        } else if same && t.saturating_sub(held.last) <= SIGHT_GRACE {
+            held
+        } else {
+            Sight::default()
+        };
+        let reacted = !brawl
+            || (ahead
+                && mind.sight.since != 0
+                && t.saturating_sub(mind.sight.since) >= REACTION_TICKS[skill_at]);
         if knows
             && track
             && attack
@@ -1375,7 +1523,7 @@ impl Game {
                 && !cold
                 && (r.speed() > 12. || armed == Weapon::Laser);
             buttons |= if !pecking {
-                FIRE
+                if reacted { FIRE } else { 0 }
             } else if !charged {
                 MELEE
             } else if r.recharge <= 1
@@ -1888,6 +2036,7 @@ mod tests {
         bot.mind.opponent = 2;
         bot.mind.aim = bot.r.eye() + Vec3::Z * 50.;
         bot.mind.last_sensed = g.tick_no;
+        bot.sight = Some(Sight::ready(2));
         bot.mind.plan_until = 200;
         let (input, _) = g.think(1, &bot);
         assert_eq!(input.slot, 1);
@@ -1982,7 +2131,7 @@ mod tests {
             }
             let bot = turning.seats.get_mut(&1001).unwrap();
             bot.r.yaw = input.yaw;
-            bot.mind = mind;
+            bot.keep_mind(mind);
         }
         assert!(matches!((saw,fired), (Some(seen),Some(shot)) if seen > 26 && shot >= seen));
         println!("Rear shot heard at tick 26, acquired at {saw:?}, returned fire at {fired:?}");
@@ -2151,6 +2300,7 @@ mod tests {
         bot.mind = Mind::sighted(2, bot.r.eye() + Vec3::Z * range, game.tick_no);
         bot.mind.vitality = 100;
         bot.mind.plan_until = 100_000;
+        bot.sight = Some(Sight::ready(2));
         (game, bot)
     }
 
@@ -2248,6 +2398,7 @@ mod tests {
         rival.r.vel = Vec3::ZERO;
         bot.mind = Mind::sighted(2, rival.r.eye(), game.tick_no);
         bot.mind.vitality = 100;
+        bot.sight = Some(Sight::ready(2));
         game.seats.insert(1, bot);
         game.seats.insert(2, rival);
         let time = Time::at_tick(u64::from(game.tick_no) + 1, HZ).unwrap();
@@ -2264,5 +2415,116 @@ mod tests {
         let near = face_off(2.8, 14.);
         assert_eq!(near.rider(1).unwrap().kit.last_weapon, Weapon::Laser);
         assert!(near.rider(1).unwrap().shot > 0);
+    }
+
+    /// A bot of `difficulty` riding along `travel` at `speed`, with a rival
+    /// seen `behind` metres the other way, then turned to face them. The
+    /// bot's view turns as it likes; it keeps its sight between ticks as a
+    /// match does. Returns the ticks it fired on, counted from the start.
+    fn ride_past(schema: u8, difficulty: u8, speed: f32, ticks: u32, turn_at: u32) -> Vec<u32> {
+        let (mut game, mut bot) = empty_handed(schema, difficulty, 15., speed);
+        // Past the first pad, which lies behind with the rival: a Pro keeps
+        // its eyes on the way to its pad.
+        bot.r.pos = game.rules.map.pads()[0].1 + Vec3::Z * 8.;
+        // The rival stays put, 15 m behind the bot's direction of travel.
+        let rival = bot.r.eye() - Vec3::Z * 15.;
+        bot.mind.aim = rival;
+        bot.sight = Some(Sight::default());
+        bot.r.yaw = i16::MIN;
+        let mut fired = Vec::new();
+        for n in 0..ticks {
+            let tick = 540 + n;
+            game.tick_no = tick;
+            // Turned round: now riding toward the rival.
+            bot.r.vel = Vec3::Z * if n < turn_at { speed } else { -speed };
+            bot.mind.last_sensed = tick;
+            bot.mind.aim = rival;
+            let (input, mind) = game.think(1, &bot);
+            bot.keep_mind(mind);
+            bot.r.yaw = input.yaw;
+            if input.buttons & FIRE != 0 {
+                fired.push(n);
+            }
+        }
+        fired
+    }
+
+    #[test]
+    fn a_bot_running_away_never_shoots_back_over_its_shoulder_from_v70() {
+        for difficulty in 0..3u8 {
+            for speed in [12., 20., 30.] {
+                let fired = ride_past(VERSION, difficulty, speed, 300, u32::MAX);
+                assert!(fired.is_empty(), "skill {difficulty} at {speed}: {fired:?}");
+            }
+        }
+        // Older rules turned and fired while running away.
+        let fired = ride_past(BRAWL_VERSION - 1, 1, 20., 300, u32::MAX);
+        assert!(!fired.is_empty(), "v69 shot back");
+    }
+
+    #[test]
+    fn a_bot_that_turns_to_face_fires_after_its_reaction_delay_from_v70() {
+        let turn_at = 120;
+        let mut first = [0; 2];
+        // A Pro keeps its nose on the lane to its pad (v36), wherever the
+        // rival is, so the Rookie and the Club rider show the delay here.
+        for difficulty in 0..2usize {
+            let fired = ride_past(VERSION, difficulty as u8, 20., 300, turn_at);
+            let Some(&shot) = fired.first() else {
+                panic!("skill {difficulty} never fired once it faced the rival");
+            };
+            assert!(
+                shot >= turn_at + REACTION_TICKS[difficulty],
+                "skill {difficulty}: {shot}"
+            );
+            assert!(shot < turn_at + 90, "skill {difficulty}: {shot}");
+            first[difficulty] = shot;
+        }
+        // A Rookie takes longer to react than a Club rider, and a Pro least.
+        assert!(REACTION_TICKS[0] > REACTION_TICKS[1] && REACTION_TICKS[1] > REACTION_TICKS[2]);
+        assert!(first[0] > first[1], "{first:?}");
+    }
+
+    #[test]
+    fn the_fire_cone_follows_travel_at_a_run_and_facing_when_still() {
+        let mut r = Rider::spawn(1, 0);
+        r.yaw = 0;
+        // Running along +Z, facing back the other way.
+        r.vel = Vec3::Z * 20.;
+        r.yaw = i16::MIN;
+        let side = |degrees: f32| {
+            let a = degrees.to_radians();
+            Vec3::new(libm::sinf(a), 0., libm::cosf(a))
+        };
+        for skill in 0..3 {
+            assert!(fire_cone(skill, &r, side(0.)));
+            assert!(!fire_cone(skill, &r, side(180.)));
+            assert!(!fire_cone(skill, &r, side(90.)));
+        }
+        // A Rookie's cone is the narrowest.
+        assert!(!fire_cone(0, &r, side(60.)));
+        assert!(fire_cone(2, &r, side(60.)));
+        // Nearly still, the body faces where it looks, with a wider cone.
+        r.vel = Vec3::Z * 1.;
+        assert!(fire_cone(0, &r, side(180.)));
+        assert!(fire_cone(2, &r, side(70.)));
+        assert!(!fire_cone(2, &r, side(0.)));
+    }
+
+    #[test]
+    fn a_bot_takes_up_the_shotgun_only_close_from_v70() {
+        let choose = |schema: u8, range: f32, speed: f32| {
+            let (game, mut bot) = empty_handed(schema, 1, range, speed);
+            bot.r.kit.slots[0] = Slot {
+                weapon: Weapon::Seed,
+                ammo: Balance::at(schema).ammo(Weapon::Seed),
+            };
+            // The first carried slot is the input's second choice.
+            game.think(1, &bot).0.slot == 2
+        };
+        assert!(choose(VERSION, 6., 4.));
+        assert!(!choose(VERSION, 14., 4.));
+        // Older rules took it up further out.
+        assert!(choose(BRAWL_VERSION - 1, 14., 4.));
     }
 }

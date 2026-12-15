@@ -359,13 +359,15 @@ mod tests {
         );
         // From v60 the lowered beak itself leads, and the warning is rare
         // enough to mean something. Riders live longer under the v69 laser,
-        // so more passes are lined up than the 6% before it.
+        // so more passes are lined up than the 6% before it, and from v70
+        // bots come round to face a rival behind them (they fire only
+        // ahead) and live longer still, so a few more passes are head-on.
         assert!(
             beak_down * 10 >= jousts * 8,
             "beak down half a second ahead in {beak_down} of {jousts}"
         );
         assert!(
-            warning * 100 <= riding * 7,
+            warning * 100 <= riding * 9,
             "a warning showed {:.1}% of the time alive",
             100. * warning as f32 / riding as f32
         );

@@ -1697,6 +1697,8 @@ pub(super) fn speed_gauge(
         damage
     } else if primary == Weapon::Peck {
         "PECK".into()
+    } else if let Some(seed) = seed_gauge(s).filter(|_| armed == Weapon::Seed) {
+        seed
     } else if let Some(speed) = armed.projectile_speed() {
         let direction = peck_session::Input {
             yaw: s.own.yaw,
@@ -2228,6 +2230,20 @@ mod wall_wedge_tests {
 /// kills). Under Breakaway, Laser Eyes read per second, since a gallop's
 /// beam lands many small hits where a trot lands fewer big ones. `None`
 /// when nothing fires now or the weapon is not one direct hit.
+/// A Bag of Seed (rules v70) in hand: the blasts left in the beak and the
+/// mouthfuls still in the bag, or the refill still to wait.
+pub(super) fn seed_gauge(s: &Snapshot) -> Option<String> {
+    let mouth = peck_session::SeedMouth::held(&s.own, s.tick, s.version)?;
+    Some(if mouth.refill > 0 {
+        format!(
+            "REFILL  {:.1} s",
+            f32::from(mouth.refill) / peck_session::HZ as f32
+        )
+    } else {
+        format!("BEAK {}  BAG {}", mouth.blasts, mouth.mouthfuls)
+    })
+}
+
 pub(super) fn gauge_damage(s: &Snapshot, weapon: Weapon) -> Option<String> {
     use peck_session::LaserTier;
     if s.own.kit.foot_ticks > 0 {
@@ -2299,6 +2315,40 @@ mod gauge_tests {
                 (f32::from(peck_session::PECK_DAMAGE) * peck_session::hit_scale(speed)).round();
             assert_eq!(peck.unwrap(), format!("PECK  {pecked} DMG"));
         }
+    }
+
+    /// A Bag of Seed (v70) shows the beak, the bag and the refill.
+    #[test]
+    fn the_gauge_counts_the_beak_the_bag_and_the_refill() {
+        let mut s = Game::new(
+            Rules {
+                bots: 1,
+                ..Rules::default()
+            },
+            4,
+        )
+        .snapshot(1001)
+        .unwrap();
+        s.tick = 1000;
+        s.own.kit.slots[0] = peck_session::Slot {
+            weapon: Weapon::Seed,
+            ammo: 12,
+        };
+        s.own.kit.selected = 1;
+        assert_eq!(seed_gauge(&s).as_deref(), Some("BEAK 4  BAG 2"));
+        s.own.kit.slots[0].ammo = 10;
+        s.own.kit.last_weapon = Weapon::Seed;
+        s.own.shot = 990;
+        assert_eq!(seed_gauge(&s).as_deref(), Some("BEAK 2  BAG 2"));
+        // The fourth blast just now: head back for the next mouthful.
+        s.own.kit.slots[0].ammo = 8;
+        s.own.shot = 1000 - 18;
+        assert_eq!(seed_gauge(&s).as_deref(), Some("REFILL  1.2 s"));
+        s.own.shot = 1000 - 90;
+        assert_eq!(seed_gauge(&s).as_deref(), Some("BEAK 4  BAG 1"));
+        // Older rules have no mouthfuls to count.
+        s.version = peck_session::BRAWL_VERSION - 1;
+        assert_eq!(seed_gauge(&s), None);
     }
 }
 
