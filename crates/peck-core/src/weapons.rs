@@ -917,14 +917,22 @@ impl Game {
                 continue;
             }
             self.damage(id, target, damage, false, Weapon::Seed, eye, false);
-            // Stopping power: the rider hit hard is held and pushed back.
+            // Stopping power: the rider hit hard is held and pushed back,
+            // then cannot be staggered again for a second, so a mouthful
+            // never locks anyone up.
+            let tick = self.tick_no;
             if pellets >= SEED_STAGGER_PELLETS
-                && let Some(r) = self.seats.get_mut(&target).map(|s| &mut s.r)
-                && r.hp > 0
-                && r.dead == 0
+                && let Some(seat) = self.seats.get_mut(&target)
+                && seat.r.hp > 0
+                && seat.r.dead == 0
+                && seat.stagger_free.is_none_or(|free| tick >= free)
             {
+                let r = &mut seat.r;
                 r.recharge = r.recharge.max(SEED_STAGGER_TICKS);
                 r.vel += push.normalize_or_zero() * SEED_KNOCK * pellets as f32;
+                if let Some(free) = &mut seat.stagger_free {
+                    *free = tick + u32::from(SEED_STAGGER_TICKS + SEED_STAGGER_IMMUNE_TICKS);
+                }
             }
         }
     }

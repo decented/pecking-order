@@ -2136,6 +2136,52 @@ fn a_point_blank_pair_of_seed_blasts_finishes_a_slow_rider_from_v70() {
 }
 
 #[test]
+fn seed_blasts_cannot_chain_staggers_into_a_lock_from_v70() {
+    let mut g = shotgun_duel(VERSION, 3.);
+    let p = Vec3::new(0., 0.006, -32.);
+    let start = g.tick_no + 1;
+    // (tick, staggered) for every blast that landed on rider 2.
+    let mut blasts: Vec<(u32, bool)> = Vec::new();
+    for _ in 0..240 {
+        // Both held in place at point range, the target kept alive.
+        put(&mut g, 1, p);
+        put(&mut g, 2, p + Vec3::Z * 3.);
+        g.seats.get_mut(&2).unwrap().r.hp = 100;
+        hold_fire_at_rival(&mut g);
+        let held = g.rider(2).unwrap().recharge;
+        step(&mut g);
+        let r = g.rider(2).unwrap();
+        if r.hp < 100 {
+            let staggered = r.recharge >= SEED_STAGGER_TICKS - 1 && r.recharge > held;
+            blasts.push((g.tick_no - start, staggered));
+        }
+    }
+    // Every blast of the first mouthful and a few of the next landed.
+    assert!(blasts.len() >= 6, "{blasts:?}");
+    assert_eq!(
+        &blasts[..4].iter().map(|b| b.0).collect::<Vec<_>>(),
+        &[0, 18, 36, 54]
+    );
+    // The first blast staggers; the rest of the mouthful only hurts.
+    assert_eq!(
+        blasts[..4].iter().map(|b| b.1).collect::<Vec<_>>(),
+        [true, false, false, false]
+    );
+    // Staggers are a stagger plus a second of immunity apart, so no
+    // 1.5 s holds more than two of them.
+    let staggers: Vec<u32> = blasts.iter().filter(|b| b.1).map(|b| b.0).collect();
+    let apart = u32::from(SEED_STAGGER_TICKS + SEED_STAGGER_IMMUNE_TICKS);
+    assert!(staggers.len() >= 2, "{blasts:?}");
+    assert!(
+        staggers.windows(2).all(|w| w[1] - w[0] >= apart),
+        "{staggers:?}"
+    );
+    for &t in &staggers {
+        assert!(staggers.iter().filter(|&&u| u >= t && u < t + 90).count() <= 2);
+    }
+}
+
+#[test]
 fn one_seed_blast_at_eight_metres_hurts_but_does_not_finish_from_v70() {
     let mut g = shotgun_duel(VERSION, 8.);
     hold_fire_at_rival(&mut g);

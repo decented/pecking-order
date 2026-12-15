@@ -259,7 +259,9 @@ impl Item {
 // - Each blast nudges the bird back 0.5 m/s along the shot.
 // - Stopping power: three pellets or more from one blast stagger the rider
 //   hit for 0.35 s (their weapon is held, as during a refire) and push them
-//   back along the shot, 0.75 m/s a pellet.
+//   back along the shot, 0.75 m/s a pellet. Once a stagger ends that rider
+//   cannot be staggered again for 1.0 s (the pellets still hurt), so the
+//   four blasts of a mouthful never lock anyone up.
 /// Pellets in one blast of the Bag of Seed (v70).
 pub const SEED_PELLETS: usize = 8;
 /// One pellet's damage within [`SEED_FULL_RANGE`] (v70).
@@ -288,6 +290,9 @@ pub const SEED_STAGGER_PELLETS: usize = 3;
 pub const SEED_STAGGER_TICKS: u8 = 21;
 /// ... and pushing them back this many m/s for each pellet that landed.
 pub const SEED_KNOCK: f32 = 0.75;
+/// After a stagger ends, the same rider cannot be staggered again for
+/// this many ticks, 1.0 s; the pellets still hurt (v70).
+pub const SEED_STAGGER_IMMUNE_TICKS: u8 = 60;
 
 /// Where a Bag of Seed (v70) stands: what the HUD shows, and what a client
 /// animates (a head kick on each blast, the head tipped back to be filled).

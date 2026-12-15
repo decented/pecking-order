@@ -956,6 +956,10 @@ struct Seat {
     // From v70 in every mode: since when a bot has had its rival ahead.
     #[serde(skip_serializing_if = "Option::is_none")]
     sight: Option<brains::Sight>,
+    // From v70 in every mode: the tick from which a Bag of Seed blast may
+    // stagger this rider again (a stagger, then a second of immunity).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    stagger_free: Option<u32>,
     // Diagnostics only: a bot that never attacks. Outside the checkpoint.
     #[serde(skip)]
     holding_fire: bool,
@@ -1036,6 +1040,7 @@ impl Seat {
             bunting: Some(Default::default()),
             gear: Some(Default::default()),
             sight: Some(Default::default()),
+            stagger_free: Some(0),
             holding_fire: false,
             skill: None,
         }
@@ -1358,6 +1363,7 @@ impl Game {
         seat.bunting = (self.schema >= BUNTING_VERSION).then(Default::default);
         seat.gear = (self.schema >= BREAKAWAY_VERSION).then(Default::default);
         seat.sight = (self.schema >= BRAWL_VERSION).then(Default::default);
+        seat.stagger_free = (self.schema >= BRAWL_VERSION).then_some(0);
         if self.gallery() {
             self.gallery_seat(&mut seat, bot);
             return seat;
