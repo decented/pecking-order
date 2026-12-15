@@ -526,23 +526,27 @@ mod tests {
     }
 
     #[test]
-    fn xl_selection_and_results_survive_a_profile_reload() {
+    fn the_coop_selection_and_results_survive_a_profile_reload() {
         use crate::ui::Settings;
+        // A profile last set to the retired Coop XL comes back on the Coop
+        // rebuilt for speed, which replaces it.
         let mut settings = Settings {
             map: ArenaId::CoopXl,
             ..Default::default()
         };
         settings.migrate();
+        assert_eq!(settings.map, ArenaId::CoopOval);
         let summary = MatchSummary::new(settings.map, ME, &table(3, &[(2, 1)]), &[], 20.).unwrap();
         let result = crate::settlement::finish(&mut settings, &summary, true, 1_700_000_000);
         assert!(result.report.xp_after > result.report.xp_before);
         let bytes = serde_json::to_vec(&settings).unwrap();
         let mut loaded: Settings = serde_json::from_slice(&bytes).unwrap();
         loaded.migrate();
-        assert_eq!(loaded.map, ArenaId::CoopXl);
+        assert_eq!(loaded.map, ArenaId::CoopOval);
         assert_eq!(loaded.progress.xp, result.report.xp_after);
-        assert_eq!(loaded.career.arena(ArenaId::CoopXl).won, 1);
+        assert_eq!(loaded.career.arena(ArenaId::CoopOval).won, 1);
         assert_eq!(loaded.career.arena(ArenaId::Coop), Tally::default());
+        assert_eq!(loaded.career.arena(ArenaId::CoopXl), Tally::default());
     }
 
     #[test]

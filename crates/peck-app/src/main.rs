@@ -50,6 +50,7 @@ mod rider_cues;
 mod rival_marker;
 mod rotation;
 mod rumble;
+mod saved_media;
 mod scene;
 mod settlement;
 mod social;
@@ -145,6 +146,12 @@ fn mouse_look(settings: &ui::Settings, yaw: f32, pitch: f32, x: f64, y: f64) -> 
         (yaw + x * 0.0023 * speed).rem_euclid(std::f32::consts::TAU),
         (pitch - y * 0.0023 * speed * vertical * sign).clamp(-1.48, 1.48),
     )
+}
+
+/// Laser Eyes are one steady beam in this match (v69 under Breakaway), its
+/// strength rising with speed.
+pub(crate) fn steady_beam(s: &Snapshot) -> bool {
+    s.version >= peck_session::BEAM_VERSION && s.twists.breakaway()
 }
 
 /// Arena movement uses our predicted rider on the speed circuit.
@@ -563,6 +570,8 @@ struct GameApp {
     replay_listed: bool,
     /// The recording whose replay card has been written.
     noted_recording: Option<PathBuf>,
+    /// Replays' Clips and photos tab.
+    media: saved_media::Gallery,
     /// A clip being written on a worker thread.
     clip_saving: Option<std::sync::mpsc::Receiver<std::result::Result<PathBuf, String>>>,
     replay_path: String,
@@ -648,8 +657,10 @@ impl GameApp {
             Some("--daily") => Some(Choice::DailyGorge),
             Some("--skirmish") => Some(Choice::Bots),
             Some("--ride") => Some(Choice::Ride),
+            // The old switch for the big Coop now rides the Coop that
+            // replaced it.
             Some("--ride-xl") => {
-                settings.map = ArenaId::CoopXl;
+                settings.map = ArenaId::CoopOval;
                 Some(Choice::Ride)
             }
             Some("--host") => Some(Choice::Host),
@@ -784,6 +795,7 @@ impl GameApp {
             replay_unreadable: None,
             replay_listed: false,
             noted_recording: None,
+            media: Default::default(),
             clip_saving: None,
             replay_path: String::new(),
             pending_recording,
@@ -1829,6 +1841,11 @@ impl GameApp {
                 self.saved_replays.remove(index);
                 self.status = "Replay deleted.".into();
             }
+            Choice::Media(act) => {
+                let window = self.display.as_ref().map(|d| &*d.window);
+                let still = self.settings.accessibility.reduce_motion;
+                self.status = self.media.act(act, &data_dir(), window, still)?;
+            }
             Choice::RemoveUnreadable => {
                 if let Some(unreadable) = self.replay_unreadable.take() {
                     let removed =
@@ -2764,6 +2781,9 @@ impl GameApp {
             Page::Replay if matches!(&self.link, Some(Link::Playback(viewer)) if viewer.photo.is_some()) => {
                 Choice::ReplayPhoto
             }
+            Page::ReplayLibrary if self.media.view.is_some() => {
+                Choice::Media(saved_media::Act::Close)
+            }
             Page::Replay if self.from_cup => Choice::CupCard,
             Page::Replay if self.replay_from_library => Choice::ReplayLibrary,
             Page::Results if self.mode == Choice::Heat => Choice::CupCard,
@@ -3487,8 +3507,17 @@ impl GameApp {
             &mut self.pitch,
             input,
         );
+        let input = match own.filter(|_| self.charging()) {
+            Some(own) => steering::charge(self.charge_map(), &own, &mut self.yaw, input),
+            None => input,
+        };
         self.held_forward = input.forward > 0;
         input
+    }
+    fn charge_map(&self) -> peck_session::ArenaId {
+        self.view()
+            .and_then(|v| v.latest.as_ref())
+            .map_or_else(Default::default, |s| s.arena.map)
     }
     fn view(&self) -> Option<&ClientView> {
         match &self.link {
@@ -4267,6 +4296,9 @@ impl GameApp {
         for number in leaving {
             self.drop_guest(number);
         }
+        if let Some(news) = self.media.poll(self.page == Page::ReplayLibrary) {
+            self.status = news;
+        }
         if let Some(scan) = &self.replay_scan {
             use std::sync::mpsc::TryRecvError;
             for _ in 0..16 {
@@ -4748,7 +4780,13 @@ impl GameApp {
                             let arc = weapon == peck_session::Weapon::Zap;
                             let volume =
                                 self.settings.effects_volume() * if arc { 0.35 } else { 1. };
-                            sound.fire(weapon, rider.laser_power(), volume);
+                            let steady = weapon == peck_session::Weapon::Laser
+                                && client.view.latest.as_ref().is_some_and(steady_beam);
+                            if steady {
+                                sound.beam_bite(rider.speed(), volume);
+                            } else {
+                                sound.fire(weapon, rider.laser_power(), volume);
+                            }
                         }
                     }
                 }
@@ -5643,6 +5681,7 @@ impl GameApp {
                     camera_yaw: g.view.viewpoint().yaw,
                     calm: settings.accessibility.reduce_flashes,
                     still: settings.accessibility.reduce_motion,
+                    hide_ground: settings.accessibility.hide_ground_name,
                 })
                 .collect()
         } else {
@@ -5820,6 +5859,7 @@ impl GameApp {
                     focus_pause: self.focus_pause,
                     replay_from_library: self.replay_from_library,
                     saved_replays: &self.saved_replays,
+                    media: &mut self.media,
                     replay_scan: self.replay_scan.is_some() && !self.replay_listed,
                     replay_unreadable: self.replay_unreadable.as_ref(),
                     replay_path: &mut self.replay_path,
@@ -5957,7 +5997,10 @@ impl GameApp {
         }
         if let Some(saving) = &self.clip_saving {
             let status = match saving.try_recv() {
-                Ok(Ok(path)) => Some(format!("Clip saved to {}", path.display())),
+                Ok(Ok(_)) => {
+                    self.media.added(&data_dir());
+                    Some("Clip saved. It’s in Replays, under Clips and photos.".into())
+                }
                 Ok(Err(error)) => Some(format!("Couldn’t save the clip. {error}")),
                 Err(std::sync::mpsc::TryRecvError::Disconnected) => {
                     Some("Couldn’t save the clip. The export stopped early.".into())
@@ -5976,7 +6019,9 @@ impl GameApp {
         }
         if let Some(saved) = d.photo_saved.take() {
             self.status = match saved {
-                Ok(path) => format!("Photo saved to {}", path.display()),
+                // A scripted shot goes to a path of its own.
+                Ok(path) if self.script.is_some() => format!("Photo saved to {}", path.display()),
+                Ok(_) => "Photo saved. It’s in Replays, under Clips and photos.".into(),
                 Err(error) => format!("Couldn’t save the photo. {error}"),
             };
             if self.script.is_some() {
@@ -6505,7 +6550,7 @@ fn photo_path() -> std::path::PathBuf {
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap_or_default();
-    data_dir().join("photos").join(format!(
+    data_dir().join(saved_media::PHOTOS).join(format!(
         "pecking-order-{}-{:03}.png",
         now.as_secs(),
         now.subsec_millis()
@@ -6536,7 +6581,7 @@ fn help_text() -> String {
         ),
         (
             "--ride-xl",
-            "Start a Ride on The Coop XL with automatic difficulty",
+            "Start a Ride on The Coop with automatic difficulty",
         ),
         (
             "--skirmish",
@@ -6570,7 +6615,7 @@ fn help_text() -> String {
         ("  --rules PROFILE", "  standard (default) or classic"),
         (
             "  --arena NAME",
-            "  coop, red-gorge, thornwatch, coop-xl, clover, serpent, quarry or polder",
+            "  coop-oval, clover, polder, quarry, cinder, glacier, flyover or mesa",
         ),
         ("  --bots N", "  1-16 bots (default 8)"),
         ("  --views N", "  Follow 1-4 riders using the couch layouts"),

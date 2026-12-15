@@ -325,7 +325,13 @@ pub(super) fn dress(v: &mut Vec<Vertex>) {
     super::stadium::bunting(v, a, b, 0.5, 7);
     for side in [-1., 1.] {
         let foot = graphics(Vec3::new(90. * side, TOP, -30.));
-        super::stadium::flagpole(v, foot, 8., Vec3::new(0.9, 0., 0.3), 3 + side as i32 as u32);
+        super::stadium::flagpole(
+            v,
+            foot,
+            8.,
+            Vec3::new(0.9, 0., 0.3),
+            (3 + side as i32) as u32,
+        );
     }
 }
 

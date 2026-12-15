@@ -1110,7 +1110,14 @@ fn riding_hud(p: Panel<'_>, screen: Rect, scale: f32, m: Menu<'_>) -> Option<Cho
     }
     let kit = s.own.kit;
     let armed = s.in_hand();
-    speed_gauge(&p, h, s, primary, m.cruise);
+    speed_gauge(
+        &p,
+        h,
+        s,
+        primary,
+        m.cruise,
+        !m.settings.accessibility.hide_ground_name,
+    );
     let carried = (1..=kit.slots.len()).contains(&usize::from(kit.selected));
     let weapon = if carried && armed == Weapon::Zap && s.version >= peck_session::WEAPONS_VERSION {
         let ammo = kit.slots[(kit.selected - 1) as usize].ammo;
@@ -1426,6 +1433,25 @@ fn riding_hud(p: Panel<'_>, screen: Rect, scale: f32, m: Menu<'_>) -> Option<Cho
                 .filter(|panel| panel.top() > screen.center().y),
         )
         .collect();
+    if !m.scoreboard && !m.settings.accessibility.hide_bird_compass {
+        let name = |id: u64| {
+            m.scores
+                .iter()
+                .find(|e| e.id == id)
+                .map(|e| rider_name(m.scores, id, e.rider))
+                .or_else(|| roster::name(id))
+                .unwrap_or_else(|| format!("Rider {id}"))
+        };
+        let pointers = bird_compass::pointers(s, companion.map(|bird| bird.at), name);
+        bird_compass::draw(
+            p.ui.painter(),
+            screen.center(),
+            scale,
+            m.viewpoint.position,
+            m.viewpoint.yaw,
+            &pointers,
+        );
+    }
     for marker in markers.into_iter().flatten() {
         // Markers steer round the panels and the training card.
         HudLoad::world_label(p.ui.painter(), true, || {
@@ -1642,7 +1668,14 @@ fn riding_hud(p: Panel<'_>, screen: Rect, scale: f32, m: Menu<'_>) -> Option<Cho
 /// speed band, the damage a hit of `primary` lands now, the speed and its
 /// rail, CRUISE when Run forward is latched, and the slipstream chip above.
 /// Shared by the main player's HUD and a couch guest's.
-pub(super) fn speed_gauge(p: &Panel<'_>, h: f32, s: &Snapshot, primary: Weapon, cruise: bool) {
+pub(super) fn speed_gauge(
+    p: &Panel<'_>,
+    h: f32,
+    s: &Snapshot,
+    primary: Weapon,
+    cruise: bool,
+    ground: bool,
+) {
     let rect = p.rect(20., h - 88., 176., 68.);
     HudLoad::panel(p.ui.ctx(), rect);
     p.ui.painter()
@@ -1703,6 +1736,23 @@ pub(super) fn speed_gauge(p: &Panel<'_>, h: f32, s: &Snapshot, primary: Weapon, 
         true,
     );
     p.text(112., h - 52., 13., "m/s", PAPER, false);
+    // The ground underfoot, when it drives differently (v69): mud, ice...
+    let surface = peck_session::Surface::under(s.arena.map, s.own.pos, s.version);
+    if ground && s.own.grounded && surface != peck_session::Surface::Firm {
+        let shade = match surface {
+            peck_session::Surface::Slick => Color32::from_rgb(150, 215, 250),
+            peck_session::Surface::Mud | peck_session::Surface::Soft => ORANGE,
+            _ => MINT,
+        };
+        p.text(
+            134.,
+            h - 69.,
+            13.,
+            &surface.name().to_uppercase(),
+            shade,
+            true,
+        );
+    }
     // Run forward latched (a toggle or Cruise, Accessibility).
     if cruise && s.own.kit.foot_ticks == 0 {
         let tag = p.rect(140., h - 54., 48., 16.);
@@ -2240,14 +2290,9 @@ mod gauge_tests {
                 assert_eq!((laser, peck), (None, None), "{speed} m/s: run to fire");
                 continue;
             }
-            let (beam, refire) = if speed >= peck_session::BEAM_SPEED {
-                (7, peck_session::BEAM_REFIRE)
-            } else {
-                (
-                    (s.own.laser_damage() * 4 + 2) / 5,
-                    Weapon::Laser.refire_ticks(),
-                )
-            };
+            // One steady beam (v69): a faint bite at a trot, 7 at the redline.
+            let raw = (1. + 8. * peck_session::beam_strength(speed)).round() as i16;
+            let (beam, refire) = ((raw * 4 + 2) / 5, peck_session::BEAM_REFIRE);
             let per_second = f32::from(beam) * 60. / f32::from(refire);
             assert_eq!(laser.unwrap(), format!("LASER  {per_second:.0} DMG/s"));
             let pecked =

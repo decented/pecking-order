@@ -1451,8 +1451,8 @@ fn a_shot_at_a_loose_bird_beside_a_rail_starts_a_chase() {
             game.rules.map = map;
             step(&mut game);
             let start = map.scale_xz(Vec3::new(x, 0.006, z));
-            // The Coop's corner lies beyond a smaller arena's nets.
-            if start.z.abs() >= map.half_length() {
+            // The Coop's corner, or its side, lies beyond a smaller arena's nets.
+            if start.z.abs() >= map.half_length() || start.x.abs() >= map.half_width() {
                 continue;
             }
             // Nor is the spot open floor in every data arena: a terrace may

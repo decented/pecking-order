@@ -1,7 +1,11 @@
 //! Arenas that are wholly data: what an arena is besides its hulls. Each
 //! comes from one file in `assets/runtime/arenas`, written by its generator
 //! in `tools`.
+#[allow(unused_imports)]
+use crate::lifts::{Lift, LiftKind};
 use crate::movers::{Mover, MoverKind, Path, Shape};
+#[allow(unused_imports)]
+use crate::surface::{Patch, Surface};
 use crate::{ArenaId, Item, Vec3};
 
 /// A place on the grid and the way it faces (radians, 0 along +z).
@@ -46,6 +50,10 @@ pub struct ArenaSpec {
     pub roads: &'static [&'static [Vec3]],
     /// What moves about it: see [`crate::movers`].
     pub movers: &'static [Mover],
+    /// Pads that throw a rider up to glide (v69): see [`crate::lifts`].
+    pub lifts: &'static [Lift],
+    /// Ground that drives differently (v69): see [`crate::surface`].
+    pub patches: &'static [Patch],
 }
 
 include!(concat!(env!("OUT_DIR"), "/arenas.rs"));
@@ -67,6 +75,10 @@ impl ArenaId {
             Self::Quarry => Some(&QUARRY),
             Self::Polder => Some(&POLDER),
             Self::Cinder => Some(&CINDER),
+            Self::CoopOval => Some(&COOP_OVAL),
+            Self::Glacier => Some(&GLACIER),
+            Self::Flyover => Some(&FLYOVER),
+            Self::Mesa => Some(&MESA),
             _ => None,
         }
     }

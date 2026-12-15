@@ -3011,6 +3011,13 @@ pub(super) fn landscape(v: &mut Vec<Vertex>, map: peck_session::ArenaId) {
         super::cinder::landscape(v);
         return;
     }
+    match map {
+        peck_session::ArenaId::CoopOval => return super::coop_oval::landscape(v),
+        peck_session::ArenaId::Glacier => return super::glacier::landscape(v),
+        peck_session::ArenaId::Flyover => return super::flyover::landscape(v),
+        peck_session::ArenaId::Mesa => return super::mesa::landscape(v),
+        _ => {}
+    }
     let savanna = map == peck_session::ArenaId::Thornwatch;
     quad(
         v,
@@ -5274,6 +5281,10 @@ pub(super) fn dressing(v: &mut Vec<Vertex>, map: peck_session::ArenaId) {
         ArenaId::Quarry => super::quarry::dress(v),
         ArenaId::Polder => super::polder::dress(v),
         ArenaId::Cinder => super::cinder::dress(v),
+        ArenaId::CoopOval => super::coop_oval::dress(v),
+        ArenaId::Glacier => super::glacier::dress(v),
+        ArenaId::Flyover => super::flyover::dress(v),
+        ArenaId::Mesa => super::mesa::dress(v),
     }
 }
 

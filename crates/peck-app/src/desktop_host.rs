@@ -591,14 +591,23 @@ mod tests {
         let _ = std::fs::remove_dir_all(&directory);
         std::fs::create_dir_all(&directory)?;
         let passes = crate::passes::Passes::open(&directory);
-        let host_key = fray_net::Identity::load_or_create(&directory)?.pubkey().to_bytes();
+        let host_key = fray_net::Identity::load_or_create(&directory)?
+            .pubkey()
+            .to_bytes();
         let now = crate::account::unix_now();
         let made = passes.new_guest("Cousin", now, &host_key)?;
-        let Some(crate::keeps::Pass::Join { secret, .. }) = crate::keeps::pass_in_text(&made.link) else {
+        let Some(crate::keeps::Pass::Join { secret, .. }) = crate::keeps::pass_in_text(&made.link)
+        else {
             panic!("a pass link");
         };
-        let mut host =
-            DesktopHost::open_as(&directory, Rules::default(), 42, false, None, Some(passes.clone()))?;
+        let mut host = DesktopHost::open_as(
+            &directory,
+            Rules::default(),
+            42,
+            false,
+            None,
+            Some(passes.clone()),
+        )?;
         until(|| {
             host.poll()?;
             Ok(host.address.is_some())
@@ -623,7 +632,13 @@ mod tests {
         let id = rider.id.unwrap();
         assert_eq!(host.admitted.get(&id).copied(), Some(made_id(&made.id)));
         let rows = passes.rows(now, &host_key, &|h| h.into());
-        assert_eq!(rows[0].who, format!("Guest pass · used by {}", crate::keeps::hex(&cousin.pubkey().to_bytes())));
+        assert_eq!(
+            rows[0].who,
+            format!(
+                "Guest pass · used by {}",
+                crate::keeps::hex(&cousin.pubkey().to_bytes())
+            )
+        );
 
         // A plain LAN join still works beside it.
         let token = host.address.as_ref().unwrap().token.clone();
@@ -638,7 +653,12 @@ mod tests {
 
         // A pass back, over the room link.
         let back = passes
-            .give_back(None, &crate::keeps::hex(&host.personas[&walk_in_id].pubkey), "", now)?
+            .give_back(
+                None,
+                &crate::keeps::hex(&host.personas[&walk_in_id].pubkey),
+                "",
+                now,
+            )?
             .expect("a new pass");
         host.send_keep_pass(walk_in_id, back);
         until(|| {
@@ -667,7 +687,11 @@ mod tests {
         let directory =
             std::env::temp_dir().join(format!("peck-host-rules-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&directory);
-        let mut host = DesktopHost::open(&directory, Rules::default(), 42, false)?;
+        let start = Rules {
+            map: ArenaId::ALL[0],
+            ..Rules::default()
+        };
+        let mut host = DesktopHost::open(&directory, start, 42, false)?;
         until(|| {
             host.poll()?;
             Ok(host.address.is_some())
@@ -680,21 +704,19 @@ mod tests {
             for rider in &mut riders {
                 rider.poll()?;
             }
-            Ok(riders.iter().all(|rider| {
-                rider
-                    .room_rules()
-                    .is_some_and(|r| r == &Rules::default().into())
-            }))
+            Ok(riders
+                .iter()
+                .all(|rider| rider.room_rules().is_some_and(|r| r == &start.into())))
         })?;
         let first = host.recording_path.clone();
         assert!(first.exists());
         let rules = Rules {
-            map: ArenaId::Thornwatch,
+            map: ArenaId::Mesa,
             mode: Mode::Teams,
             twists: Twists(Twists::NOBODY_DIES),
             bots: 2,
             difficulty: 2,
-            ..Rules::default()
+            ..start
         };
         host.set_rules(rules);
         until(|| {
@@ -708,7 +730,7 @@ mod tests {
                     rider.room_rules() == Some(&rules.into())
                         && rider.lobby.as_ref().is_some_and(|l| {
                             (l.arena, l.mode, l.bots, l.seats)
-                                == (ArenaId::Thornwatch, Mode::Teams, 2, 14)
+                                == (ArenaId::Mesa, Mode::Teams, 2, 14)
                         })
                 }))
         })?;
@@ -725,7 +747,7 @@ mod tests {
                     .view
                     .latest
                     .as_ref()
-                    .is_some_and(|s| s.arena.map == ArenaId::Thornwatch)
+                    .is_some_and(|s| s.arena.map == ArenaId::Mesa)
             }))
         })?;
         host.set_rules(Rules::default());
@@ -988,7 +1010,9 @@ mod tests {
             for g in &mut guests {
                 g.poll()?;
             }
-            Ok(guests.iter().all(|g| g.riders().len() == 1 && g.host_shares_riders))
+            Ok(guests
+                .iter()
+                .all(|g| g.riders().len() == 1 && g.host_shares_riders))
         })?;
         let other = guests[0].riders()[0].clone();
         let checked = crate::account::verify_peer(&other).expect("the guest checks the note");

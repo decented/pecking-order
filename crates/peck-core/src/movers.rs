@@ -10,6 +10,14 @@ pub enum MoverKind {
     Log,
     Gate,
     Sail,
+    /// Glacier Pipe's snowball, rolling down the ice river.
+    Snowball,
+    /// Midnight Flyover's wrecking ball, swinging across the gap.
+    WreckingBall,
+    /// Not a mover: a spill coming off ice onto ground that grips (v69).
+    Ice,
+    /// Not a mover: a spill coming off oil.
+    Oil,
 }
 
 impl MoverKind {
@@ -20,6 +28,10 @@ impl MoverKind {
             Self::Log => "Swatted by a log",
             Self::Gate => "Shut out by the gate",
             Self::Sail => "Swept off by a sail",
+            Self::Snowball => "Flattened by a snowball",
+            Self::WreckingBall => "Clocked by the wrecking ball",
+            Self::Ice => "Spun out on the ice",
+            Self::Oil => "Spun out on the oil",
         }
     }
 }

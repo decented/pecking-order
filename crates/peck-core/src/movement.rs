@@ -286,7 +286,11 @@ impl Rider {
             | ArenaId::Serpent
             | ArenaId::Quarry
             | ArenaId::Polder
-            | ArenaId::Cinder => return r,
+            | ArenaId::Cinder
+            | ArenaId::CoopOval
+            | ArenaId::Glacier
+            | ArenaId::Flyover
+            | ArenaId::Mesa => return r,
             ArenaId::Thornwatch => [
                 (-12., 0., -51.),
                 (9., 0., 48.),
@@ -469,24 +473,59 @@ pub const COUCHED_TURN: f32 = 2.;
 /// The same for a charging rider (v68), who can barely steer at all.
 pub const CHARGED_TURN: f32 = 0.7;
 
+/// The most a charging rider can turn into a steep banking (v69).
+pub const BANKED_CHARGE_TURN: f32 = 2.2;
+
+/// How far below a charging bird a banking still steers it. Diving into the
+/// corner it drops off the slope faster than it falls, and skims.
+const BANK_GRIP: f32 = 1.;
+
+/// How fast a charging rider can swing their line towards `side` (+1 is
+/// left, -1 right), in radians a second. On the flat they barely steer; from
+/// v69 a banking lets them carve hard into its corner, but not out of it.
+pub fn charge_turn(map: ArenaId, r: &Rider, side: f32, schema: u8) -> f32 {
+    let line = r.vel.with_y(0.).normalize_or_zero();
+    if schema < crate::BEAM_VERSION || line == Vec3::ZERO {
+        return CHARGED_TURN;
+    }
+    let Some((_, n)) = map.trace(
+        r.pos + Vec3::Y * 0.05,
+        Vec3::NEG_Y * BANK_GRIP,
+        RADIUS,
+        HEIGHT,
+    ) else {
+        return CHARGED_TURN;
+    };
+    let toward = Vec3::new(line.z, 0., -line.x) * side;
+    if toward.dot(n) <= 0. {
+        return CHARGED_TURN;
+    }
+    let bank = (arena_drive::banked(n, line) * 1.6).min(1.);
+    CHARGED_TURN + (BANKED_CHARGE_TURN - CHARGED_TURN) * bank
+}
+
 /// The joust's cost (v50): with the beak down, the bird's line of travel
-/// swings no faster than [`COUCHED_TURN`], or [`CHARGED_TURN`] when
+/// swings no faster than [`COUCHED_TURN`], or [`charge_turn`] when
 /// `charging`. The view turns freely.
-pub fn couched_carve(r: &mut Rider, before: Vec3, charging: bool) {
+pub fn couched_carve(map: ArenaId, r: &mut Rider, before: Vec3, charging: bool, schema: u8) {
     let (old, new) = (before.with_y(0.), r.vel.with_y(0.));
     if old.length_squared() < 4. || new.length_squared() < 4. {
         return;
     }
     let angle = old.angle_between(new);
-    let limit = if charging { CHARGED_TURN } else { COUCHED_TURN } * DT;
-    if angle <= limit {
-        return;
-    }
     let side = if old.x * new.z - old.z * new.x > 0. {
         -1.
     } else {
         1.
     };
+    let limit = if charging {
+        charge_turn(map, r, side, schema)
+    } else {
+        COUCHED_TURN
+    } * DT;
+    if angle <= limit {
+        return;
+    }
     let turned = glam::Quat::from_rotation_y(side * limit) * old.normalize();
     let swung = turned * new.length();
     r.vel.x = swung.x;
@@ -671,6 +710,12 @@ pub(crate) fn move_drafting(
         .trace(r.pos, Vec3::NEG_Y * 0.035, RADIUS, height)
         .map(|(_, n)| n);
     r.grounded = support.is_some_and(|n| n.y > 0.68) && r.vel.y <= 0.5;
+    // What the ground is made of (v69, arenas built from data).
+    let surface = if support.is_some() {
+        crate::Surface::under(map, r.pos, schema)
+    } else {
+        crate::Surface::Firm
+    };
     let mut jumped = false;
     // A jump can carry the feet across a spring edge before the end-of-tick contact test.
     let spring_takeoff =
@@ -694,8 +739,9 @@ pub(crate) fn move_drafting(
             if r.grounded { 75. } else { 8. },
             1.,
         );
-        if r.grounded && r.speed() > 5. {
-            let scale = 5. / r.speed();
+        let afoot = 5. * surface.feel(0.).foot;
+        if r.grounded && r.speed() > afoot {
+            let scale = afoot / r.speed();
             r.vel.x *= scale;
             r.vel.z *= scale;
         }
@@ -720,6 +766,15 @@ pub(crate) fn move_drafting(
                 wish
             };
             let charging = i.slot & CHARGING_MOVEMENT != 0;
+            // Into a banking a charging rider carves harder than a run (v69).
+            let carve = if charging && schema >= crate::BEAM_VERSION {
+                let cross = r.vel.z * direction.x - r.vel.x * direction.z;
+                // Skimming just off the banking still counts as riding it.
+                let turn = charge_turn(map, r, cross.signum(), schema);
+                if turn > CHARGED_TURN { turn } else { 0. }
+            } else {
+                0.
+            };
             arena_drive::drive_on(
                 r,
                 direction,
@@ -729,6 +784,8 @@ pub(crate) fn move_drafting(
                 support,
                 practice,
                 map.spec().is_some(),
+                carve,
+                surface,
             );
         }
     } else if r.grounded {
@@ -749,7 +806,20 @@ pub(crate) fn move_drafting(
             let ground = support.filter(|_| map.spec().is_some() && i.forward > 0);
             let bank = ground.map_or(0., |n| arena_drive::banked(n, wish));
             let fall = ground.map_or(0., |n| arena_drive::descent(n, wish));
-            let drive = (if drafting {
+            // The ground underfoot (v69): its pace, as the arena controls
+            // feel it, so mud bogs a bot's gallop down too. Grip and the
+            // pull away are left as they were: a bot's search pattern, all
+            // short swings of the head, never gets going in mud on them.
+            let feel = {
+                let line = r.vel.with_y(0.);
+                let angle = if line.length_squared() > 1. && wish != Vec3::ZERO {
+                    libm::atan2f(line.cross(wish).y, line.dot(wish))
+                } else {
+                    0.
+                };
+                surface.feel(angle)
+            };
+            let base = if drafting {
                 SLIPSTREAM_TOP
             } else if charging {
                 CHARGE_TOP
@@ -757,15 +827,19 @@ pub(crate) fn move_drafting(
                 GALLOP_SPEED
             } else {
                 8.
-            } + arena_drive::BANK_GAIN * bank)
-                .min(MAX_RIDE_SPEED - 2.)
+            };
+            // The ground's change to the top speed is a gallop's: a walk
+            // in mud loses its share of it, not all of it.
+            let ground_top = feel.top * (base / GALLOP_SPEED).min(1.);
+            let drive = (base + arena_drive::BANK_GAIN * bank + ground_top)
+                .clamp(0., MAX_RIDE_SPEED - 2.)
                 * throttle;
             let drag = if r.slide > 0 { 0.26 } else { 6.8 };
             let current = r.vel.dot(wish);
             let along = if carry && current > drive && r.slide == 0 {
                 // The excess over the drive fades at CARRY_FADE, not at the
                 // drag: solve for the share the drag step gives back.
-                let fade = CARRY_FADE * (1. - fall / 2.).max(0.);
+                let fade = CARRY_FADE * feel.fade * (1. - fall / 2.).max(0.);
                 let excess = (current - drive) * (1. - fade * DT) + fall * DT;
                 (drive + excess - current * (1. - drag * DT)) / (drag * DT)
             } else {

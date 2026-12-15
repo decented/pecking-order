@@ -95,7 +95,8 @@ impl Social {
     /// Note the signed-in riders seen in this room (attestation verified).
     pub fn meet(&mut self, peers: impl IntoIterator<Item = PeerPersona>) {
         for p in peers {
-            if account::verify_peer(&p).is_some() && !self.met.iter().any(|m| m.pubkey == p.pubkey) {
+            if account::verify_peer(&p).is_some() && !self.met.iter().any(|m| m.pubkey == p.pubkey)
+            {
                 self.met.push(p);
             }
         }
@@ -350,7 +351,10 @@ pub fn view(
             })
             .collect(),
         friend_link: s.friend_link.clone(),
-        link_opened: s.link_opened.as_ref().map(|_| a.friend_name().unwrap_or_else(|| "Someone".into())),
+        link_opened: s
+            .link_opened
+            .as_ref()
+            .map(|_| a.friend_name().unwrap_or_else(|| "Someone".into())),
         room_code: room_code.map(str::to_owned),
         keeps: keep_rows,
         rooms,

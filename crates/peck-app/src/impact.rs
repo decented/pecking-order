@@ -502,6 +502,10 @@ pub(super) fn dust(out: &mut Vec<Vertex>, fall: &FallPath, age: u32, detail: u8)
         ArenaId::Quarry => [0.62, 0.65, 0.68],
         ArenaId::Polder => [0.50, 0.56, 0.33],
         ArenaId::Cinder => [0.34, 0.30, 0.30],
+        ArenaId::CoopOval => [0.89, 0.72, 0.52],
+        ArenaId::Glacier => [0.92, 0.95, 1.0],
+        ArenaId::Flyover => [0.30, 0.30, 0.32],
+        ArenaId::Mesa => [0.86, 0.64, 0.42],
     };
     for impact in &fall.trajectory().impacts {
         let since = age as i32 - i32::from(impact.tick);

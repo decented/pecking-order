@@ -572,6 +572,10 @@ fn render_maps() -> impl Iterator<Item = ArenaId> {
         ArenaId::Quarry,
         ArenaId::Polder,
         ArenaId::Cinder,
+        ArenaId::CoopOval,
+        ArenaId::Glacier,
+        ArenaId::Flyover,
+        ArenaId::Mesa,
     ])
 }
 
@@ -590,6 +594,117 @@ fn render_buffers_follow_arena_discriminants() {
 pub fn check_arena() -> Result<(), String> {
     render_maps().try_for_each(|id| arena_vertices(id).map(|_| ()))
 }
+/// How a patch of different ground looks: its own colour, and its edge.
+fn patch_paint(kind: &str) -> [f32; 3] {
+    match kind {
+        "ice" => [0.62, 0.84, 0.97],
+        "oil" => [0.05, 0.05, 0.07],
+        "mud" => [0.31, 0.23, 0.15],
+        "puddle" => [0.30, 0.38, 0.45],
+        "wet_slate" => [0.25, 0.30, 0.37],
+        "gravel" | "scree" => [0.56, 0.56, 0.55],
+        "ash" => [0.44, 0.42, 0.43],
+        "sawdust" => [0.88, 0.76, 0.54],
+        "powder" => [0.98, 0.99, 1.0],
+        "sand" => [0.86, 0.67, 0.43],
+        "salt_pan" | "clay_pan" => [0.95, 0.93, 0.87],
+        _ => [0.5, 0.5, 0.5],
+    }
+}
+
+/// A patch of different ground drawn flat just above the ground it lies on,
+/// filled and edged.
+fn ground_patch(v: &mut Vec<Vertex>, patch: &peck_session::surface::Patch) {
+    let y = patch.low + 0.5 + 0.035;
+    let paint = patch_paint(patch.kind);
+    let at = |(x, z): (f32, f32), lift: f32| graphics(Vec3::new(x, y + lift, z));
+    for [a, b, c] in ear_clip(patch.corners) {
+        let (a, b, c) = (
+            at(patch.corners[a], 0.),
+            at(patch.corners[b], 0.),
+            at(patch.corners[c], 0.),
+        );
+        if (b - a).cross(c - a).y >= 0. {
+            tri(v, a, b, c, paint, 20.);
+        } else {
+            tri(v, a, c, b, paint, 20.);
+        }
+    }
+    // The edge: a darker band astride every side.
+    let edge = paint.map(|c| c * 0.45);
+    let n = patch.corners.len();
+    for k in 0..n {
+        let (p, q) = (patch.corners[k], patch.corners[(k + 1) % n]);
+        let run = Vec3::new(q.0 - p.0, 0., q.1 - p.1);
+        let across = Vec3::new(-run.z, 0., run.x).normalize_or_zero() * 0.22;
+        let (a, b) = (at(p, 0.01), at(q, 0.01));
+        let w = graphics(across) - graphics(Vec3::ZERO);
+        let corners = [a - w, b - w, b + w, a + w];
+        if (corners[1] - corners[0]).cross(corners[2] - corners[0]).y >= 0. {
+            quad(v, corners, edge, 20.);
+        } else {
+            quad(
+                v,
+                [corners[3], corners[2], corners[1], corners[0]],
+                edge,
+                20.,
+            );
+        }
+    }
+}
+
+/// Triangles covering a simple polygon given in order, convex or not.
+fn ear_clip(points: &[(f32, f32)]) -> Vec<[usize; 3]> {
+    let area: f32 = (0..points.len())
+        .map(|k| {
+            let (p, q) = (points[k], points[(k + 1) % points.len()]);
+            p.0 * q.1 - q.0 * p.1
+        })
+        .sum();
+    let mut left: Vec<usize> = (0..points.len()).collect();
+    if area < 0. {
+        left.reverse();
+    }
+    let cross = |o: (f32, f32), a: (f32, f32), b: (f32, f32)| {
+        (a.0 - o.0) * (b.1 - o.1) - (a.1 - o.1) * (b.0 - o.0)
+    };
+    let mut out = Vec::new();
+    let mut guard = 0;
+    while left.len() > 3 && guard < 10_000 {
+        guard += 1;
+        let n = left.len();
+        let mut clipped = false;
+        for k in 0..n {
+            let (i, j, l) = (left[(k + n - 1) % n], left[k], left[(k + 1) % n]);
+            let (a, b, c) = (points[i], points[j], points[l]);
+            if cross(a, b, c) <= 1e-6 {
+                continue;
+            }
+            let inside = left.iter().any(|&m| {
+                m != i
+                    && m != j
+                    && m != l
+                    && cross(a, b, points[m]) >= 0.
+                    && cross(b, c, points[m]) >= 0.
+                    && cross(c, a, points[m]) >= 0.
+            });
+            if !inside {
+                out.push([i, j, l]);
+                left.remove(k);
+                clipped = true;
+                break;
+            }
+        }
+        if !clipped {
+            break;
+        }
+    }
+    if left.len() == 3 {
+        out.push([left[0], left[1], left[2]]);
+    }
+    out
+}
+
 /// One arena piece: its collision hull, material, render-space corners and triangles.
 type Piece = (
     &'static peck_session::arena::Hull,
@@ -627,7 +742,11 @@ fn model_pieces(map: ArenaId) -> Result<Vec<Piece>, String> {
         | ArenaId::Serpent
         | ArenaId::Quarry
         | ArenaId::Polder
-        | ArenaId::Cinder => {
+        | ArenaId::Cinder
+        | ArenaId::CoopOval
+        | ArenaId::Glacier
+        | ArenaId::Flyover
+        | ArenaId::Mesa => {
             return Ok(hull_pieces(map));
         }
     })?;
@@ -730,6 +849,41 @@ fn arena_vertices(map: ArenaId) -> Result<Vec<Vertex>, String> {
                 Some("cinder_bank") => (20., [0.27, 0.24, 0.25]),
                 Some("cinder_line") => (20., [0.42, 0.27, 0.21]),
                 Some("basalt") => (13., [0.20, 0.18, 0.20]),
+                Some("ash") => (20., [0.46, 0.44, 0.45]),
+                // Polder's mud and Quarry's gravel (v69 surfaces).
+                Some("mud") => (20., [0.29, 0.22, 0.15]),
+                Some("puddle") => (20., [0.36, 0.42, 0.47]),
+                Some("gravel") => (20., [0.55, 0.55, 0.54]),
+                Some("wet_slate") => (20., [0.28, 0.32, 0.38]),
+                // The Coop, rebuilt: plywood, tin, dirt, sawdust and straw.
+                Some("boards") => (15., [0.80, 0.63, 0.42]),
+                Some("boards_bank") => (15., [0.76, 0.58, 0.38]),
+                Some("boards_line") => (15., [0.86, 0.42, 0.22]),
+                Some("boards_wall") => (15., [0.70, 0.52, 0.34]),
+                Some("tin_roof") => (16., [0.62, 0.30, 0.18]),
+                Some("dirt") => (20., [0.62, 0.47, 0.32]),
+                Some("sawdust") => (20., [0.86, 0.74, 0.52]),
+                Some("straw") => (19., [0.84, 0.69, 0.37]),
+                // Glacier Pipe: packed snow, its walls and decks, ice and powder.
+                Some("snow") => (20., [0.86, 0.90, 0.95]),
+                Some("snow_bank") => (20., [0.82, 0.87, 0.94]),
+                Some("snow_line") => (20., [0.95, 0.62, 0.48]),
+                Some("snow_wall") => (20., [0.78, 0.84, 0.93]),
+                Some("snow_deck") => (20., [0.90, 0.93, 0.97]),
+                Some("ice") => (20., [0.56, 0.80, 0.94]),
+                Some("powder") => (20., [0.97, 0.98, 1.0]),
+                // Midnight Flyover: tarmac, concrete, oil.
+                Some("tarmac") => (20., [0.19, 0.20, 0.22]),
+                Some("tarmac_bank") => (20., [0.22, 0.23, 0.26]),
+                Some("tarmac_line") => (20., [0.86, 0.70, 0.18]),
+                Some("concrete") => (17., [0.55, 0.55, 0.53]),
+                Some("oil") => (20., [0.06, 0.06, 0.08]),
+                // Red Mesa: sandstone, salt pan and sand.
+                Some("mesa_rock") => (13., [0.73, 0.42, 0.27]),
+                Some("mesa_top") => (20., [0.70, 0.45, 0.30]),
+                Some("mesa_line") => (20., [0.86, 0.55, 0.32]),
+                Some("salt_pan") => (20., [0.94, 0.92, 0.86]),
+                Some("sand") => (20., [0.85, 0.66, 0.42]),
                 name => return Err(format!("Unmapped arena material {name:?}")),
             };
             if indices.len() % 3 != 0 || indices.iter().any(|&i| i as usize >= positions.len()) {
@@ -764,6 +918,28 @@ fn arena_vertices(map: ArenaId) -> Result<Vec<Vertex>, String> {
                     | "cinder_road"
                     | "cinder_bank"
                     | "cinder_line"
+                    | "ash"
+                    | "mud"
+                    | "puddle"
+                    | "gravel"
+                    | "wet_slate"
+                    | "dirt"
+                    | "sawdust"
+                    | "snow"
+                    | "snow_bank"
+                    | "snow_line"
+                    | "snow_wall"
+                    | "snow_deck"
+                    | "ice"
+                    | "powder"
+                    | "tarmac"
+                    | "tarmac_bank"
+                    | "tarmac_line"
+                    | "oil"
+                    | "mesa_top"
+                    | "mesa_line"
+                    | "salt_pan"
+                    | "sand"
             ) && !hull.name.starts_with("COL_Wall")
                 && !hull.name.starts_with("COL_Alcove");
             for t in indices.chunks_exact(3) {
@@ -806,6 +982,13 @@ fn arena_vertices(map: ArenaId) -> Result<Vec<Vertex>, String> {
             }
         }
     }
+    // Ground that drives differently (v69), each patch with a hard edge a
+    // rider reads at a gallop.
+    if let Some(spec) = map.spec() {
+        for patch in spec.patches {
+            ground_patch(&mut v, patch);
+        }
+    }
     if v.is_empty() {
         return Err("Arena contains no triangles".into());
     }
@@ -815,12 +998,20 @@ fn arena_vertices(map: ArenaId) -> Result<Vec<Vertex>, String> {
 mod cinder;
 #[path = "clover.rs"]
 mod clover;
+#[path = "coop_oval.rs"]
+mod coop_oval;
 #[path = "fairground.rs"]
 pub(crate) mod fairground;
+#[path = "flyover.rs"]
+mod flyover;
+#[path = "glacier.rs"]
+mod glacier;
 #[path = "gorge_npcs.rs"]
 mod gorge_npcs;
 #[path = "gorge_props.rs"]
 mod gorge_props;
+#[path = "mesa.rs"]
+mod mesa;
 #[path = "mover_draw.rs"]
 mod mover_draw;
 #[path = "polder.rs"]
@@ -1201,6 +1392,9 @@ fn venue_air(map: ArenaId, calm: &crate::ui::Accessibility) -> f32 {
         ArenaId::Serpent if calm.reduce_motion || calm.reduce_flashes => 0.25,
         ArenaId::Serpent => 1.,
         ArenaId::Cinder => -1.,
+        ArenaId::Flyover => -1.,
+        ArenaId::Mesa if calm.reduce_motion || calm.reduce_flashes => 0.25,
+        ArenaId::Mesa => 1.,
         _ => 0.,
     }
 }
@@ -1214,6 +1408,10 @@ pub(crate) fn speed_arena_overview(map: ArenaId) -> (Vec3, Vec3) {
         ArenaId::Quarry => (Vec3::new(105., 120., 190.), Vec3::new(0., 0., 16.)),
         ArenaId::Polder => (Vec3::new(125., 135., 210.), Vec3::new(0., 0., 24.)),
         ArenaId::Cinder => (Vec3::new(95., 150., 185.), Vec3::new(0., 0., 12.)),
+        ArenaId::CoopOval => (Vec3::new(110., 120., 200.), Vec3::new(0., 0., 10.)),
+        ArenaId::Glacier => (Vec3::new(95., 110., -200.), Vec3::new(0., 6., 20.)),
+        ArenaId::Flyover => (Vec3::new(125., 120., 200.), Vec3::new(0., 4., 0.)),
+        ArenaId::Mesa => (Vec3::new(130., 140., 215.), Vec3::new(0., 4., 0.)),
         _ => (Vec3::new(140., 150., 235.), Vec3::new(0., 0., 28.)),
     }
 }
@@ -2664,7 +2862,8 @@ impl Scene {
                         other.last_shot,
                         s.tick,
                         f32::from(other.speed) / 7.,
-                    );
+                    )
+                    .map(|shot| shot.steady(crate::steady_beam(s), f32::from(other.speed) / 7.));
                     if let Some((item, muzzle)) = self.gear.held(
                         shown,
                         palm,
@@ -2871,13 +3070,14 @@ impl Scene {
                     _ => {}
                 }
             }
-            embers = self.fx.scorches(
-                self.map,
-                s,
-                eye,
-                &mut decals,
-                if reduce_flashes { 1. } else { f32::INFINITY },
-            );
+            embers = settings.burn_marks
+                && self.fx.scorches(
+                    self.map,
+                    s,
+                    eye,
+                    &mut decals,
+                    if reduce_flashes { 1. } else { f32::INFINITY },
+                );
             if !s.practice {
                 for (i, (item, p)) in self.map.pads().iter().enumerate() {
                     if !crate::pickups::pad_visible(s, *item) {
@@ -2991,7 +3191,11 @@ impl Scene {
                 s.own.shot,
                 s.tick,
                 s.own.speed(),
-            );
+            )
+            .map(|shot| {
+                shot.steady(crate::steady_beam(s), s.own.speed())
+                    .held_on(eye, forward)
+            });
             let held = shown_weapon(s.in_hand(), s.own.kit.last_weapon, s.own.shot, s.tick);
             let mounted = !cinematic && s.own.hp > 0 && s.own.kit.foot_ticks == 0;
             let saddle = if mounted && s.twists.breakaway() {
@@ -3297,7 +3501,11 @@ impl Scene {
                 | ArenaId::Serpent
                 | ArenaId::Quarry
                 | ArenaId::Polder
-                | ArenaId::Cinder => speed_arena_overview(self.map),
+                | ArenaId::Cinder
+                | ArenaId::CoopOval
+                | ArenaId::Glacier
+                | ArenaId::Flyover
+                | ArenaId::Mesa => speed_arena_overview(self.map),
                 ArenaId::GorgeRun | ArenaId::Narrows => {
                     (Vec3::new(0., 160., 260.), Vec3::new(0., 0., 0.))
                 }
@@ -3595,6 +3803,10 @@ impl Scene {
                 ArenaId::Quarry => quarry::DUST,
                 ArenaId::Polder => polder::DUST,
                 ArenaId::Cinder => cinder::DUST,
+                ArenaId::CoopOval => coop_oval::DUST,
+                ArenaId::Glacier => glacier::DUST,
+                ArenaId::Flyover => flyover::DUST,
+                ArenaId::Mesa => mesa::DUST,
             };
             for i in 0..(2 + usize::from(settings.effects.min(2))) {
                 let k = i as f32;
@@ -3738,7 +3950,8 @@ impl Scene {
                     remote.last_shot,
                     s.tick,
                     f32::from(remote.speed) / 7.,
-                );
+                )
+                .map(|shot| shot.steady(crate::steady_beam(s), f32::from(remote.speed) / 7.));
                 if let Some(shot) = shot {
                     shot.eyes(
                         &mut rays,
@@ -3860,12 +4073,17 @@ impl Scene {
         }
         // What moves about the arena is where the tick says. With no match
         // to show, the menu's view of the arena keeps it turning.
+        if !self.map.lifts().is_empty() {
+            let tick = f.map_or((clock * 60.) as u32, |s| s.tick);
+            mover_draw::lifts(self.map, tick, &mut dyns);
+        }
         if !self.map.movers().is_empty() {
             let tick = f.map_or((clock * 60.) as u32, |s| s.tick);
-            let dust = if self.map == ArenaId::Quarry {
-                quarry::DUST
-            } else {
-                polder::DUST
+            let dust = match self.map {
+                ArenaId::Quarry => quarry::DUST,
+                ArenaId::Glacier => glacier::DUST,
+                ArenaId::Flyover => flyover::DUST,
+                _ => polder::DUST,
             };
             mover_draw::draw(
                 self.map,

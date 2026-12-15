@@ -164,7 +164,8 @@ fn the_client_predicts_the_wake_as_the_authority_rides_it() {
         g.tick(Time::at_tick(u64::from(g.tick_no) + 1, HZ).unwrap())
             .unwrap();
         let truth = g.rider(1).unwrap();
-        worst = worst.max(rider.pos.distance(truth.pos) + rider.vel.distance(truth.vel) / HZ as f32);
+        worst =
+            worst.max(rider.pos.distance(truth.pos) + rider.vel.distance(truth.vel) / HZ as f32);
     }
     assert!(g.rider(1).unwrap().speed() >= SpeedBand::REDLINE);
     assert!(worst < 1e-3, "the prediction strayed {worst} m");

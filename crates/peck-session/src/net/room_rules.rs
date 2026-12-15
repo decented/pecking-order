@@ -472,6 +472,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         let rules = Rules {
             seats: 4,
+            map: ArenaId::CoopOval,
             ..Rules::default()
         };
         let mut host = Host::open(&dir, rules, false, 42)
@@ -493,36 +494,43 @@ mod tests {
         let mut room = Room { host, new, old };
         let idle = Input::default();
         room.until("both seated", idle, |r| {
-            r.lobbies() == [Some((ArenaId::Coop, 1)); 2]
+            r.lobbies() == [Some((ArenaId::CoopOval, 1)); 2]
                 && r.new.lobby.as_ref().is_some_and(|l| l.riders.len() == 2)
         });
-        assert_eq!(room.new.room_rules().map(|r| r.map), Some(ArenaId::Coop));
+        assert_eq!(
+            room.new.room_rules().map(|r| r.map),
+            Some(ArenaId::CoopOval)
+        );
 
         // Match 1 on The Coop.
         room.host.start_grid();
         let red = Rules {
-            map: ArenaId::RedGorge,
+            map: ArenaId::Glacier,
             ..rules
         };
         assert_eq!(room.host.set_rules(red), Err(RulesRefused::Countdown));
-        room.ride_on(ArenaId::Coop);
+        room.ride_on(ArenaId::CoopOval);
         let first = room.host.runner.path.clone();
         assert_eq!(room.host.set_rules(red), Err(RulesRefused::MidMatch));
         assert_eq!(room.host.rules(), rules);
-        assert_eq!(room.host.runner.game.arena(), ArenaId::Coop);
+        assert_eq!(room.host.runner.game.arena(), ArenaId::CoopOval);
         assert_eq!(room.host.runner.path, first);
         room.finish();
 
         // On the results: Red Gorge, taken by the rematch.
         assert_eq!(room.host.set_rules(red), Ok(red));
-        assert_eq!(room.host.runner.game.arena(), ArenaId::Coop, "results kept");
+        assert_eq!(
+            room.host.runner.game.arena(),
+            ArenaId::CoopOval,
+            "results kept"
+        );
         assert!(room.host.rematch(&dir, 43).unwrap());
-        assert_eq!(room.host.runner.game.arena(), ArenaId::RedGorge);
+        assert_eq!(room.host.runner.game.arena(), ArenaId::Glacier);
         room.until("the lobby on Red Gorge", idle, |r| {
-            r.lobbies() == [Some((ArenaId::RedGorge, 2)); 2]
+            r.lobbies() == [Some((ArenaId::Glacier, 2)); 2]
                 && r.new
                     .room_rules()
-                    .is_some_and(|x| x.map == ArenaId::RedGorge)
+                    .is_some_and(|x| x.map == ArenaId::Glacier)
         });
 
         // In the lobby: Thornwatch with Team Frag and three bots, which two
@@ -531,7 +539,7 @@ mod tests {
         let waiting = room.host.runner.path.clone();
         assert!(waiting.exists());
         let teams = Rules {
-            map: ArenaId::Thornwatch,
+            map: ArenaId::Mesa,
             mode: Mode::Teams,
             bots: 3,
             difficulty: 9,
@@ -539,11 +547,11 @@ mod tests {
         };
         let applied = room.host.set_rules(teams).unwrap();
         assert_eq!((applied.bots, applied.difficulty), (2, 2));
-        assert_eq!(room.host.runner.game.arena(), ArenaId::Thornwatch);
+        assert_eq!(room.host.runner.game.arena(), ArenaId::Mesa);
         assert_ne!(room.host.runner.path, waiting);
         assert!(!waiting.exists(), "the unused recording was removed");
         room.until("the lobby on Thornwatch", idle, |r| {
-            r.lobbies() == [Some((ArenaId::Thornwatch, 2)); 2]
+            r.lobbies() == [Some((ArenaId::Mesa, 2)); 2]
                 && r.new.room_rules() == Some(&RoomRules::from(applied))
                 && r.old.lobby.as_ref().is_some_and(|l| {
                     (l.mode, l.bots, l.difficulty, l.seats) == (Mode::Teams, 2, 2, 2)
@@ -564,22 +572,22 @@ mod tests {
         assert!(refused.contains("Room full"), "{refused}");
         assert_eq!(room.host.riders(), 2);
         let xl = Rules {
-            map: ArenaId::CoopXl,
+            map: ArenaId::Flyover,
             ..rules
         };
         assert_eq!(room.host.set_rules(xl), Ok(xl));
         room.until("the lobby on The Coop XL", idle, |r| {
-            r.lobbies() == [Some((ArenaId::CoopXl, 2)); 2]
+            r.lobbies() == [Some((ArenaId::Flyover, 2)); 2]
                 && r.new.room_rules() == Some(&RoomRules::from(xl))
         });
         // Back to Red Gorge, no bots, for the second match.
         assert_eq!(room.host.set_rules(red), Ok(red));
         room.until("the lobby on Red Gorge again", idle, |r| {
-            r.lobbies() == [Some((ArenaId::RedGorge, 2)); 2]
+            r.lobbies() == [Some((ArenaId::Glacier, 2)); 2]
                 && r.old.lobby.as_ref().is_some_and(|l| l.bots == 0)
         });
         room.host.start_grid();
-        room.ride_on(ArenaId::RedGorge);
+        room.ride_on(ArenaId::Glacier);
         assert!(room.host.runner.game.rider(1001).is_none(), "no bots");
         room.host.runner.flush().unwrap();
         assert_eq!(
@@ -610,7 +618,11 @@ mod tests {
     #[test]
     fn a_lobby_takes_only_room_rules() {
         let dir = std::env::temp_dir().join(format!("peck-room-rules-ok-{}", std::process::id()));
-        let mut host = Host::open(&dir, Rules::default(), false, 42)
+        let start = Rules {
+            map: ArenaId::CoopOval,
+            ..Rules::default()
+        };
+        let mut host = Host::open(&dir, start, false, 42)
             .unwrap()
             .single_match()
             .with_grid_lobby();
@@ -621,25 +633,21 @@ mod tests {
                 Mode::FreeForAll,
                 RulesRefused::NotAnArena,
             ),
-            (ArenaId::Coop, Mode::Cake, RulesRefused::LocalOnly),
+            (ArenaId::CoopOval, Mode::Cake, RulesRefused::LocalOnly),
         ] {
-            let wanted = Rules {
-                map,
-                mode,
-                ..Rules::default()
-            };
+            let wanted = Rules { map, mode, ..start };
             assert_eq!(host.set_rules(wanted), Err(refused));
         }
-        assert_eq!(host.rules(), Rules::default());
+        assert_eq!(host.rules(), start);
         // The same rules change nothing, not even the recording.
         let path = host.runner.path.clone();
-        assert_eq!(host.set_rules(Rules::default()), Ok(Rules::default()));
+        assert_eq!(host.set_rules(start), Ok(start));
         assert_eq!(host.runner.path, path);
         let wanted = Rules {
             seats: 2,
             practice: true,
             bots: 4,
-            ..Rules::default()
+            ..start
         };
         let applied = host.set_rules(wanted).unwrap();
         assert_eq!(

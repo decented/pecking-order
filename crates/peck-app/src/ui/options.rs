@@ -455,6 +455,14 @@ pub(super) fn advanced_options(
                 ] {
                     toggle(u, scale, value, label, true, look);
                 }
+                toggle(
+                    u,
+                    scale,
+                    &mut settings.burn_marks,
+                    "Laser burn marks",
+                    true,
+                    look,
+                );
             }
             Tab::Audio => {
                 if !audio_available {

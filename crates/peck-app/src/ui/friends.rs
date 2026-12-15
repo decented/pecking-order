@@ -171,14 +171,25 @@ fn keep_join(u: &mut egui::Ui, scale: f32, k: &KeepRow) -> bool {
 }
 
 /// A button that asks to be pressed again before it acts.
-fn row_confirm(u: &mut egui::Ui, scale: f32, w: f32, id: egui::Id, label: &str, name: &str) -> bool {
+fn row_confirm(
+    u: &mut egui::Ui,
+    scale: f32,
+    w: f32,
+    id: egui::Id,
+    label: &str,
+    name: &str,
+) -> bool {
     let now = u.ctx().input(|i| i.time);
     let armed = u
         .ctx()
         .data(|d| d.get_temp::<f64>(id))
         .is_some_and(|at| now - at < 3.);
     let text = if armed { "Again" } else { label };
-    let said = if armed { format!("Again: {label} {name}") } else { format!("{label} {name}") };
+    let said = if armed {
+        format!("Again: {label} {name}")
+    } else {
+        format!("{label} {name}")
+    };
     let b = widgets::row_button(u, scale, Some(w), text, &said, (true, armed));
     if armed {
         u.ctx()
@@ -302,7 +313,15 @@ pub(super) fn friends_menu(
         Some(line) => {
             copy_line_button(p, 40., y, bw, "Copy my friend link", line);
             y += 46.;
-            y += para(p, 40., y, 400., 13., "Lasts a week. Whoever opens it is asked to send you their details; you add them here.", MINT) + 10.;
+            y += para(
+                p,
+                40.,
+                y,
+                400.,
+                13.,
+                "Lasts a week. Whoever opens it is asked to send you their details; you add them here.",
+                MINT,
+            ) + 10.;
         }
         None => {
             if p.primary_button(40., y, bw, "Make a friend link") {
@@ -323,11 +342,36 @@ pub(super) fn friends_menu(
     }
     y += 66.;
     for (i, name) in s.hellos.iter().enumerate().take(3) {
-        p.text(40., y + 6., 15., &format!("{} wants to be friends", crate::account::clean(name)), PAPER, false);
-        if p.button_with_id(egui::Id::new(("hello add", i)), 40., y + 28., 140., "Add", true).clicked() {
+        p.text(
+            40.,
+            y + 6.,
+            15.,
+            &format!("{} wants to be friends", crate::account::clean(name)),
+            PAPER,
+            false,
+        );
+        if p.button_with_id(
+            egui::Id::new(("hello add", i)),
+            40.,
+            y + 28.,
+            140.,
+            "Add",
+            true,
+        )
+        .clicked()
+        {
             return Some(Choice::AcceptHello(i));
         }
-        if p.button_with_id(egui::Id::new(("hello no", i)), 190., y + 28., 140., "Decline", false).clicked() {
+        if p.button_with_id(
+            egui::Id::new(("hello no", i)),
+            190.,
+            y + 28.,
+            140.,
+            "Decline",
+            false,
+        )
+        .clicked()
+        {
             return Some(Choice::DeclineHello(i));
         }
         y += 74.;
@@ -389,7 +433,14 @@ pub(super) fn friends_menu(
             if row_button(u, scale, 44., "Pass", &f.name) {
                 return Some(Choice::PassForFriend(i));
             }
-            if row_confirm(u, scale, 60., egui::Id::new(("unfriend", i)), "Remove", &f.name) {
+            if row_confirm(
+                u,
+                scale,
+                60.,
+                egui::Id::new(("unfriend", i)),
+                "Remove",
+                &f.name,
+            ) {
                 return Some(Choice::RemoveFriend(i));
             }
             None
@@ -409,7 +460,12 @@ pub(super) fn friends_menu(
 
 /// Played with: everyone you've shared a match with, newest first, each with
 /// Add friend. On this computer only; it grants nothing.
-pub(super) fn played_menu(p: &mut Panel<'_>, screen: Rect, base: f32, a: &AccountView) -> Option<Choice> {
+pub(super) fn played_menu(
+    p: &mut Panel<'_>,
+    screen: Rect,
+    base: f32,
+    a: &AccountView,
+) -> Option<Choice> {
     let s = &a.social;
     let bw = 297.;
     let mut y = base + 150.;
@@ -417,7 +473,15 @@ pub(super) fn played_menu(p: &mut Panel<'_>, screen: Rect, base: f32, a: &Accoun
         y += para(p, 40., y, 400., 15., notice, ORANGE) + 10.;
     }
     if a.name.is_none() {
-        para(p, 40., y, 400., 16., "Sign in with My Signet to keep a list of the riders you've played with.", PAPER);
+        para(
+            p,
+            40.,
+            y,
+            400.,
+            16.,
+            "Sign in with My Signet to keep a list of the riders you've played with.",
+            PAPER,
+        );
         if p.primary_button(40., y + 70., bw, "Sign in") {
             return Some(Choice::Account);
         }
@@ -460,30 +524,49 @@ pub(super) fn played_menu(p: &mut Panel<'_>, screen: Rect, base: f32, a: &Accoun
             u.set_min_height(42. * scale);
             u.vertical(|u| {
                 u.set_width(150. * scale);
-                u.add(egui::Label::new(egui::RichText::new(&name).size(15. * scale).color(PAPER)).truncate());
+                u.add(
+                    egui::Label::new(egui::RichText::new(&name).size(15. * scale).color(PAPER))
+                        .truncate(),
+                );
                 u.label(egui::RichText::new(&r.detail).size(12. * scale).color(MINT));
             });
-            let picked = match r.status {
-                PlayedStatus::Friend => {
-                    u.allocate_ui_with_layout(vec2(110., 26.) * scale, egui::Layout::left_to_right(egui::Align::Center), |u| {
-                        u.set_width(110. * scale);
-                        u.label(egui::RichText::new("Friend").size(14. * scale).color(MINT).strong());
-                    });
-                    None
-                }
-                PlayedStatus::AskedYou(h) => {
-                    row_button(u, scale, 110., "Add back", &name).then_some(Choice::AcceptHello(h))
-                }
-                PlayedStatus::AddBack => {
-                    row_button(u, scale, 110., "Add back", &name).then_some(Choice::AddPlayed(i))
-                }
-                PlayedStatus::Add => row_button(u, scale, 110., "Add friend", &name).then_some(Choice::AddPlayed(i)),
-            };
+            let picked =
+                match r.status {
+                    PlayedStatus::Friend => {
+                        u.allocate_ui_with_layout(
+                            vec2(110., 26.) * scale,
+                            egui::Layout::left_to_right(egui::Align::Center),
+                            |u| {
+                                u.set_width(110. * scale);
+                                u.label(
+                                    egui::RichText::new("Friend")
+                                        .size(14. * scale)
+                                        .color(MINT)
+                                        .strong(),
+                                );
+                            },
+                        );
+                        None
+                    }
+                    PlayedStatus::AskedYou(h) => row_button(u, scale, 110., "Add back", &name)
+                        .then_some(Choice::AcceptHello(h)),
+                    PlayedStatus::AddBack => row_button(u, scale, 110., "Add back", &name)
+                        .then_some(Choice::AddPlayed(i)),
+                    PlayedStatus::Add => row_button(u, scale, 110., "Add friend", &name)
+                        .then_some(Choice::AddPlayed(i)),
+                };
             if picked.is_some() {
                 return picked;
             }
-            row_confirm(u, scale, 64., egui::Id::new(("forget played", i)), "Remove", &name)
-                .then_some(Choice::ForgetPlayed(i))
+            row_confirm(
+                u,
+                scale,
+                64.,
+                egui::Id::new(("forget played", i)),
+                "Remove",
+                &name,
+            )
+            .then_some(Choice::ForgetPlayed(i))
         },
     );
     if chosen.is_some() {
@@ -518,14 +601,29 @@ pub(super) fn copy_line_button(p: &mut Panel<'_>, x: f32, y: f32, w: f32, label:
 pub(super) fn friend_link_menu(p: &mut Panel<'_>, base: f32, a: &AccountView) -> Option<Choice> {
     let bw = 297.;
     let mut y = base + 150.;
-    y += para(p, 40., y, 400., 18., "Send your details so they can add you?", PAPER) + 14.;
+    y += para(
+        p,
+        40.,
+        y,
+        400.,
+        18.,
+        "Send your details so they can add you?",
+        PAPER,
+    ) + 14.;
     let name = a
         .social
         .link_opened
         .clone()
         .unwrap_or_else(|| "Someone".into());
     p.text(40., y, 13., "THEY WILL SEE", MINT, true);
-    p.text(40., y + 18., 26., &crate::account::clean(&name), ORANGE, true);
+    p.text(
+        40.,
+        y + 18.,
+        26.,
+        &crate::account::clean(&name),
+        ORANGE,
+        true,
+    );
     y += 64.;
     if p.primary_button(40., y, bw, "Send") {
         return Some(Choice::SendFriendHello);
@@ -714,8 +812,15 @@ pub(super) fn keeps_menu(
             u.set_min_height(42. * scale);
             u.vertical(|u| {
                 u.set_width(200. * scale);
-                u.add(egui::Label::new(egui::RichText::new(&k.name).size(16. * scale).color(PAPER)).truncate());
-                let (status, color) = if k.open { (k.status.clone(), MINT) } else { (format!("{} · {}", k.status, k.when), DIM) };
+                u.add(
+                    egui::Label::new(egui::RichText::new(&k.name).size(16. * scale).color(PAPER))
+                        .truncate(),
+                );
+                let (status, color) = if k.open {
+                    (k.status.clone(), MINT)
+                } else {
+                    (format!("{} · {}", k.status, k.when), DIM)
+                };
                 let line = egui::RichText::new(status).size(12. * scale).color(color);
                 u.add(egui::Label::new(if k.open { line.strong() } else { line }).truncate());
             });
@@ -745,7 +850,12 @@ pub(super) fn keeps_menu(
 }
 
 /// The passes this player's Keep gives out.
-pub(super) fn passes_menu(p: &mut Panel<'_>, screen: Rect, base: f32, a: &AccountView) -> Option<Choice> {
+pub(super) fn passes_menu(
+    p: &mut Panel<'_>,
+    screen: Rect,
+    base: f32,
+    a: &AccountView,
+) -> Option<Choice> {
     let s = &a.social;
     let bw = 297.;
     let mut y = base + 150.;
@@ -839,7 +949,14 @@ pub(super) fn passes_menu(p: &mut Panel<'_>, screen: Rect, base: f32, a: &Accoun
             };
             u.vertical(|u| {
                 u.set_width(190. * scale);
-                u.add(egui::Label::new(egui::RichText::new(&who).size(15. * scale).color(if r.live { PAPER } else { MINT })).truncate());
+                u.add(
+                    egui::Label::new(
+                        egui::RichText::new(&who)
+                            .size(15. * scale)
+                            .color(if r.live { PAPER } else { MINT }),
+                    )
+                    .truncate(),
+                );
                 u.label(egui::RichText::new(&r.state).size(12. * scale).color(MINT));
             });
             if let Some(link) = &r.link {
@@ -856,7 +973,8 @@ pub(super) fn passes_menu(p: &mut Panel<'_>, screen: Rect, base: f32, a: &Accoun
     if chosen.is_some() {
         return chosen;
     }
-    if s.passes.iter().any(|r| !r.live) && p.button(40., base + 518., bw, "Clear old passes", false) {
+    if s.passes.iter().any(|r| !r.live) && p.button(40., base + 518., bw, "Clear old passes", false)
+    {
         return Some(Choice::ClearPasses);
     }
     if p.button(40., base + 570., bw, "Back", false) {
@@ -915,7 +1033,12 @@ pub(super) fn friends_rooms(
 }
 
 /// The lobby's invite list: each friend with Invite, into this internet room.
-pub(super) fn lobby_friends(p: &mut Panel<'_>, screen: Rect, base: f32, a: &AccountView) -> Option<Choice> {
+pub(super) fn lobby_friends(
+    p: &mut Panel<'_>,
+    screen: Rect,
+    base: f32,
+    a: &AccountView,
+) -> Option<Choice> {
     let s = &a.social;
     let chosen = list_card(
         p,

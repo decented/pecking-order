@@ -468,6 +468,22 @@ impl Display {
                 "Cinder",
                 include_bytes!(concat!(env!("OUT_DIR"), "/cinder-plan.png")).as_slice(),
             ),
+            (
+                "CoopOval",
+                include_bytes!(concat!(env!("OUT_DIR"), "/coop-oval-plan.png")).as_slice(),
+            ),
+            (
+                "Glacier",
+                include_bytes!(concat!(env!("OUT_DIR"), "/glacier-plan.png")).as_slice(),
+            ),
+            (
+                "Flyover",
+                include_bytes!(concat!(env!("OUT_DIR"), "/flyover-plan.png")).as_slice(),
+            ),
+            (
+                "Mesa",
+                include_bytes!(concat!(env!("OUT_DIR"), "/mesa-plan.png")).as_slice(),
+            ),
         ];
         for (name, bytes) in baked {
             let im = image::load_from_memory(bytes)?.to_rgba8();

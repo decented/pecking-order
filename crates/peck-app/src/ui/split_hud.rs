@@ -36,6 +36,8 @@ pub struct GuestHud {
     pub calm: bool,
     /// Reduce motion: the frag word fades in place, with no pop.
     pub still: bool,
+    /// Hide the ground name beside the speed (Accessibility).
+    pub hide_ground: bool,
 }
 
 /// How long player 1's part says a couch rider joins the next match.
@@ -851,7 +853,7 @@ fn guest_panels(p: &Panel<'_>, rect: Rect, hud: &GuestHud) {
     }
     // Bottom left: the speed gauge, with health beside it.
     let primary = s.primary_sight(aim).weapon;
-    speed_gauge(p, h - pad + 20., s, primary, hud.cruise);
+    speed_gauge(p, h - pad + 20., s, primary, hud.cruise, !hud.hide_ground);
     let hp = s.own.hp.max(0);
     let danger = hp <= 25;
     let label = if thrown {
@@ -862,9 +864,16 @@ fn guest_panels(p: &Panel<'_>, rect: Rect, hud: &GuestHud) {
         format!("{hp} HP")
     };
     let left = if compact { 20. } else { 204. };
+    // In a small part the slipstream chip sits where the number was.
+    let lifted = compact && crate::rider_cues::drafting(s);
     p.text(
         left,
-        h - pad - if compact { 98. } else { 46. },
+        h - pad
+            - match (compact, lifted) {
+                (_, true) => 115.,
+                (true, _) => 98.,
+                _ => 46.,
+            },
         if compact { 16. } else { 22. },
         &label,
         if danger { ORANGE } else { PAPER },

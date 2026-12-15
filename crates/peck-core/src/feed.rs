@@ -115,7 +115,7 @@ impl KillRecord {
         use crate::movers::MoverKind::*;
         self.by_obstacle()
             .then(|| {
-                [Boulder, Log, Gate, Sail]
+                [Boulder, Log, Gate, Sail, Snowball, WreckingBall, Ice, Oil]
                     .get(usize::from(self.distance))
                     .copied()
             })

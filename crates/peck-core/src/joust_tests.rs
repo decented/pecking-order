@@ -189,17 +189,17 @@ fn with_the_beak_down_the_line_of_travel_swings_slowly() {
     let mut r = Rider::spawn(1, 0);
     let before = Vec3::Z * 20.;
     r.vel = Vec3::X * 20.;
-    couched_carve(&mut r, before, false);
+    couched_carve(ArenaId::Coop, &mut r, before, false, VERSION);
     let swung = Vec3::Z.angle_between(r.vel.with_y(0.));
     assert!((swung - COUCHED_TURN * DT).abs() < 1e-3, "{swung}");
     assert!((r.vel.length() - 20.).abs() < 1e-3, "speed is kept");
     // A small change passes untouched, and so does a slow rider.
     let mut r = Rider::spawn(1, 0);
     r.vel = Vec3::new(0.2, 0., 20.);
-    couched_carve(&mut r, before, false);
+    couched_carve(ArenaId::Coop, &mut r, before, false, VERSION);
     assert_eq!(r.vel, Vec3::new(0.2, 0., 20.));
     r.vel = Vec3::X;
-    couched_carve(&mut r, Vec3::Z, false);
+    couched_carve(ArenaId::Coop, &mut r, Vec3::Z, false, VERSION);
     assert_eq!(r.vel, Vec3::X);
 }
 
@@ -336,4 +336,41 @@ fn step(game: &mut Game) {
     let tick = game.tick_no + 1;
     game.tick(Time::at_tick(u64::from(tick), crate::HZ).unwrap())
         .unwrap();
+}
+
+/// v69: with the head down only a banking allows a sharp turn, and only into
+/// its corner.
+#[test]
+fn a_charge_turns_sharply_only_into_a_banking() {
+    let map = ArenaId::Clover;
+    let mut r = Rider::spawn(1, 0);
+    r.kit.foot_ticks = 0;
+    // The middle of the east leaf's high band, at its far point.
+    let x = 72. + 41.;
+    let (ground, _) = map
+        .trace(
+            Vec3::new(x, 20., 0.),
+            Vec3::NEG_Y * 30.,
+            crate::RADIUS,
+            crate::HEIGHT,
+        )
+        .unwrap();
+    r.pos = Vec3::new(x, 20. - 30. * ground + 0.02, 0.);
+    r.vel = Vec3::Z * 30.;
+    // The corner's centre is towards -X.
+    let into = crate::charge_turn(map, &r, -1., VERSION);
+    let out = crate::charge_turn(map, &r, 1., VERSION);
+    assert!(into > 2., "{into}");
+    assert_eq!(out, crate::CHARGED_TURN);
+    assert_eq!(
+        crate::charge_turn(map, &r, -1., VERSION - 1),
+        crate::CHARGED_TURN
+    );
+    r.pos = Vec3::new(0., 0.02, 0.);
+    for side in [-1., 1.] {
+        assert_eq!(
+            crate::charge_turn(map, &r, side, VERSION),
+            crate::CHARGED_TURN
+        );
+    }
 }

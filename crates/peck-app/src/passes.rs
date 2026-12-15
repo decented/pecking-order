@@ -179,7 +179,13 @@ pub struct Table {
 impl Table {
     /// Apply the rules to a joiner who proved pass `id` as `persona` (hex),
     /// and count the use.
-    pub fn admit(&mut self, id: InviteId, persona: &str, name: &str, now: u64) -> Result<Kind, Refusal> {
+    pub fn admit(
+        &mut self,
+        id: InviteId,
+        persona: &str,
+        name: &str,
+        now: u64,
+    ) -> Result<Kind, Refusal> {
         let invite = self
             .invites
             .iter_mut()
@@ -247,7 +253,11 @@ impl Table {
             }
             return Ok(None);
         }
-        let kind = if persona.is_some() { Kind::Personal } else { Kind::Guest };
+        let kind = if persona.is_some() {
+            Kind::Personal
+        } else {
+            Kind::Guest
+        };
         self.add(
             Invite {
                 id: id_hex(InviteId::of(&secret)),
@@ -289,9 +299,15 @@ impl Table {
 
     /// Add a pass, making room by dropping the oldest dead ones.
     pub fn add(&mut self, invite: Invite, now: u64) -> Result<(), String> {
-        let live = self.invites.iter().filter(|i| i.status(now) == Status::Live).count();
+        let live = self
+            .invites
+            .iter()
+            .filter(|i| i.status(now) == Status::Live)
+            .count();
         if live >= MAX_LIVE {
-            return Err(format!("You have {MAX_LIVE} live passes. Cancel one first."));
+            return Err(format!(
+                "You have {MAX_LIVE} live passes. Cancel one first."
+            ));
         }
         while self.invites.len() >= MAX_ENTRIES {
             let oldest_dead = self
@@ -314,7 +330,10 @@ impl Table {
 
     /// Mark a pass revoked: `None` if there is no such pass, else whether it changed.
     pub fn revoke(&mut self, id: InviteId) -> Option<bool> {
-        let invite = self.invites.iter_mut().find(|i| i.invite_id() == Some(id))?;
+        let invite = self
+            .invites
+            .iter_mut()
+            .find(|i| i.invite_id() == Some(id))?;
         let changed = !invite.revoked;
         invite.revoked = true;
         Some(changed)
@@ -386,8 +405,16 @@ pub fn plan(
     desired: &[(InviteId, [u8; 32])],
 ) -> (Vec<(InviteId, [u8; 32])>, Vec<InviteId>) {
     let want: BTreeSet<InviteId> = desired.iter().map(|(id, _)| *id).collect();
-    let add = desired.iter().filter(|(id, _)| !held.contains(id)).copied().collect();
-    let remove = held.iter().filter(|id| !want.contains(id)).copied().collect();
+    let add = desired
+        .iter()
+        .filter(|(id, _)| !held.contains(id))
+        .copied()
+        .collect();
+    let remove = held
+        .iter()
+        .filter(|id| !want.contains(id))
+        .copied()
+        .collect();
     (add, remove)
 }
 
@@ -476,10 +503,16 @@ impl Passes {
         let (table, problem) = match std::fs::read_to_string(&path) {
             Ok(text) => match Table::parse(&text) {
                 Ok(t) => (t, None),
-                Err(e) => (Table::default(), Some(format!("{FILE} couldn't be read: {e}"))),
+                Err(e) => (
+                    Table::default(),
+                    Some(format!("{FILE} couldn't be read: {e}")),
+                ),
             },
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => (Table::default(), None),
-            Err(e) => (Table::default(), Some(format!("{FILE} couldn't be read: {e}"))),
+            Err(e) => (
+                Table::default(),
+                Some(format!("{FILE} couldn't be read: {e}")),
+            ),
         };
         if let Some(p) = &problem {
             crate::diag!("passes: off. {p}");
@@ -509,7 +542,9 @@ impl Passes {
     fn change<T>(&self, f: impl FnOnce(&mut Table) -> Result<T, String>) -> Result<T, String> {
         let mut inner = self.lock();
         if let Some(p) = &inner.problem {
-            return Err(format!("Passes are off: {p}. Fix or move the file and restart."));
+            return Err(format!(
+                "Passes are off: {p}. Fix or move the file and restart."
+            ));
         }
         let mut table = inner.table.clone();
         let out = f(&mut table)?;
@@ -522,7 +557,15 @@ impl Passes {
         Ok(out)
     }
 
-    fn create(&self, kind: Kind, holder: Option<String>, label: Option<String>, ttl: u64, now: u64, host_key: &[u8; 32]) -> Result<Created, String> {
+    fn create(
+        &self,
+        kind: Kind,
+        holder: Option<String>,
+        label: Option<String>,
+        ttl: u64,
+        now: u64,
+        host_key: &[u8; 32],
+    ) -> Result<Created, String> {
         let secret = peck_session::generate_invite_secret();
         let id = id_hex(InviteId::of(&secret));
         let invite = Invite {
@@ -549,22 +592,51 @@ impl Passes {
 
     /// A new guest pass: 24 hours, for the first person who uses it.
     pub fn new_guest(&self, label: &str, now: u64, host_key: &[u8; 32]) -> Result<Created, String> {
-        self.create(Kind::Guest, None, clean_label(label), GUEST_TTL_SECS, now, host_key)
+        self.create(
+            Kind::Guest,
+            None,
+            clean_label(label),
+            GUEST_TTL_SECS,
+            now,
+            host_key,
+        )
     }
 
     /// A new personal pass for `persona` (hex), for `days` (1 to 365).
-    pub fn new_personal(&self, persona: &str, label: &str, days: u32, now: u64, host_key: &[u8; 32]) -> Result<Created, String> {
+    pub fn new_personal(
+        &self,
+        persona: &str,
+        label: &str,
+        days: u32,
+        now: u64,
+        host_key: &[u8; 32],
+    ) -> Result<Created, String> {
         let key = parse_hex32(persona).ok_or("That isn't a persona key.")?;
         let days = days.clamp(1, MAX_DAYS);
-        self.create(Kind::Personal, Some(hex_encode(&key)), clean_label(label), u64::from(days) * 86_400, now, host_key)
+        self.create(
+            Kind::Personal,
+            Some(hex_encode(&key)),
+            clean_label(label),
+            u64::from(days) * 86_400,
+            now,
+            host_key,
+        )
     }
 
     /// At the end of a match: a pass back to this Keep for a rider who has
     /// none (see [`Table::give_back`]). `Ok(Some(secret))` to send them;
     /// `Ok(None)` when they need none. `persona` and `rider` are hex keys.
-    pub fn give_back(&self, persona: Option<&str>, rider: &str, name: &str, now: u64) -> Result<Option<[u8; 32]>, String> {
+    pub fn give_back(
+        &self,
+        persona: Option<&str>,
+        rider: &str,
+        name: &str,
+        now: u64,
+    ) -> Result<Option<[u8; 32]>, String> {
         let persona = match persona {
-            Some(p) => Some(hex_encode(&parse_hex32(p).ok_or("That isn't a persona key.")?)),
+            Some(p) => Some(hex_encode(
+                &parse_hex32(p).ok_or("That isn't a persona key.")?,
+            )),
             None => None,
         };
         let rider = hex_encode(&parse_hex32(rider).ok_or("That isn't a rider key.")?);
@@ -585,7 +657,13 @@ impl Passes {
 
     /// A joiner proved pass `id` as `persona` (hex): let them in? The use is
     /// on disk before this says yes.
-    pub fn admit(&self, id: InviteId, persona: &str, name: &str, now: u64) -> Result<Kind, Refusal> {
+    pub fn admit(
+        &self,
+        id: InviteId,
+        persona: &str,
+        name: &str,
+        now: u64,
+    ) -> Result<Kind, Refusal> {
         let mut out = Err(Refusal::Unknown);
         let saved = self.change(|t| {
             out = t.admit(id, persona, name, now);
@@ -608,7 +686,12 @@ impl Passes {
     }
 
     /// The passes, newest first, for the page. `name` names a persona (hex).
-    pub fn rows(&self, now: u64, host_key: &[u8; 32], name: &dyn Fn(&str) -> String) -> Vec<PassRow> {
+    pub fn rows(
+        &self,
+        now: u64,
+        host_key: &[u8; 32],
+        name: &dyn Fn(&str) -> String,
+    ) -> Vec<PassRow> {
         let inner = self.lock();
         let mut rows: Vec<(u64, PassRow)> = inner
             .table
@@ -625,7 +708,9 @@ impl Passes {
                         })
                     ),
                     (Kind::Guest, None) => "Unused guest pass".to_string(),
-                    (Kind::Guest, Some(h)) => format!("Guest pass · used by {}", used_name(i, h, name)),
+                    (Kind::Guest, Some(h)) => {
+                        format!("Guest pass · used by {}", used_name(i, h, name))
+                    }
                     (Kind::Personal, Some(h)) => format!("For {}", used_name(i, h, name)),
                     (Kind::Personal, None) => "Personal pass".into(),
                 };
@@ -708,11 +793,24 @@ mod tests {
         let id = id_of(&c.link);
         assert_eq!(p.wanted(NOW).0.len(), 1);
         assert_eq!(p.admit(id, "aa", "Sam", NOW + 1), Ok(Kind::Guest));
-        assert_eq!(p.admit(id, "aa", "Sam", NOW + 2), Ok(Kind::Guest), "the same person again");
+        assert_eq!(
+            p.admit(id, "aa", "Sam", NOW + 2),
+            Ok(Kind::Guest),
+            "the same person again"
+        );
         assert_eq!(p.admit(id, "bb", "Lee", NOW + 3), Err(Refusal::SomeoneElse));
-        assert_eq!(p.admit(id, "aa", "Sam", NOW + GUEST_TTL_SECS), Err(Refusal::Expired));
-        assert!(p.wanted(NOW + GUEST_TTL_SECS).0.is_empty(), "an expired pass is not held");
-        assert_eq!(p.admit(InviteId([9; 16]), "aa", "", NOW), Err(Refusal::Unknown));
+        assert_eq!(
+            p.admit(id, "aa", "Sam", NOW + GUEST_TTL_SECS),
+            Err(Refusal::Expired)
+        );
+        assert!(
+            p.wanted(NOW + GUEST_TTL_SECS).0.is_empty(),
+            "an expired pass is not held"
+        );
+        assert_eq!(
+            p.admit(InviteId([9; 16]), "aa", "", NOW),
+            Err(Refusal::Unknown)
+        );
         let rows = p.rows(NOW + 5, &HOST, &|h| h.to_string());
         assert_eq!(rows[0].who, "Guest pass · used by Sam");
         assert_eq!(rows[0].label.as_deref(), Some("Cousin"));
@@ -727,10 +825,20 @@ mod tests {
         let friend = "cd".repeat(32);
         let c = p.new_personal(&friend, "", 400, NOW, &HOST).unwrap();
         let id = id_of(&c.link);
-        assert_eq!(p.admit(id, &"ef".repeat(32), "", NOW), Err(Refusal::SomeoneElse));
+        assert_eq!(
+            p.admit(id, &"ef".repeat(32), "", NOW),
+            Err(Refusal::SomeoneElse)
+        );
         assert_eq!(p.admit(id, &friend, "Dee", NOW), Ok(Kind::Personal));
-        assert_eq!(p.admit(id, &friend, "Dee", NOW + 364 * 86_400), Ok(Kind::Personal));
-        assert_eq!(p.admit(id, &friend, "Dee", NOW + 365 * 86_400), Err(Refusal::Expired), "at most 365 days");
+        assert_eq!(
+            p.admit(id, &friend, "Dee", NOW + 364 * 86_400),
+            Ok(Kind::Personal)
+        );
+        assert_eq!(
+            p.admit(id, &friend, "Dee", NOW + 365 * 86_400),
+            Err(Refusal::Expired),
+            "at most 365 days"
+        );
         assert!(p.new_personal("npub-ish", "", 3, NOW, &HOST).is_err());
         let _ = std::fs::remove_dir_all(&d);
     }
@@ -766,13 +874,19 @@ mod tests {
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
-            let mode = std::fs::metadata(d.join(FILE)).unwrap().permissions().mode();
+            let mode = std::fs::metadata(d.join(FILE))
+                .unwrap()
+                .permissions()
+                .mode();
             assert_eq!(mode & 0o777, 0o600);
         }
         let again = Passes::open(&d);
         assert_eq!(again.problem(), None);
         assert_eq!(again.wanted(NOW).0, p.wanted(NOW).0);
-        assert_eq!(again.admit(id_of(&c.link), &lee, "", NOW), Err(Refusal::SomeoneElse));
+        assert_eq!(
+            again.admit(id_of(&c.link), &lee, "", NOW),
+            Err(Refusal::SomeoneElse)
+        );
         assert_eq!(again.admit(id_of(&c.link), &sam, "", NOW), Ok(Kind::Guest));
         let _ = std::fs::remove_dir_all(&d);
     }
@@ -805,32 +919,63 @@ mod tests {
         let p = Passes::open(&d);
         let (sam, sam_key, guest_key) = ("aa".repeat(32), "a1".repeat(32), "b1".repeat(32));
         // A signed-in rider: a personal pass for their persona, 30 days.
-        let secret = p.give_back(Some(&sam), &sam_key, "Sam", NOW).unwrap().expect("a new pass");
+        let secret = p
+            .give_back(Some(&sam), &sam_key, "Sam", NOW)
+            .unwrap()
+            .expect("a new pass");
         let id = InviteId::of(&secret);
         assert_eq!(p.wanted(NOW).0, vec![(id, secret)]);
-        assert_eq!(p.admit(id, &"bb".repeat(32), "", NOW), Err(Refusal::SomeoneElse), "only Sam's");
+        assert_eq!(
+            p.admit(id, &"bb".repeat(32), "", NOW),
+            Err(Refusal::SomeoneElse),
+            "only Sam's"
+        );
         assert_eq!(p.admit(id, &sam, "Sam", NOW), Ok(Kind::Personal));
         // The next match: nothing new, the same pass lasts longer.
         let later = NOW + 10 * 86_400;
         assert_eq!(p.give_back(Some(&sam), &sam_key, "Sam", later), Ok(None));
         assert_eq!(p.wanted(later).0.len(), 1, "no pile of passes");
-        assert_eq!(p.admit(id, &sam, "", later + 29 * 86_400), Ok(Kind::Personal), "moved out");
+        assert_eq!(
+            p.admit(id, &sam, "", later + 29 * 86_400),
+            Ok(Kind::Personal),
+            "moved out"
+        );
         let rows = p.rows(NOW, &HOST, &|h| h.into());
         assert_eq!(rows[0].who, "Return pass · Sam");
         assert_eq!(rows[0].label, None);
 
         // A signed-out rider: a guest pass, theirs once they use it.
-        let guest = p.give_back(None, &guest_key, "", NOW).unwrap().expect("a guest pass");
-        assert_eq!(p.give_back(None, &guest_key, "", NOW + 60), Ok(None), "the same rider again");
+        let guest = p
+            .give_back(None, &guest_key, "", NOW)
+            .unwrap()
+            .expect("a guest pass");
+        assert_eq!(
+            p.give_back(None, &guest_key, "", NOW + 60),
+            Ok(None),
+            "the same rider again"
+        );
         let gid = InviteId::of(&guest);
-        assert!(p.rows(NOW + 60, &HOST, &|h| h.into()).iter().any(|r| r.who == "Return pass · a guest"));
-        assert_eq!(p.admit(gid, &"cc".repeat(32), "", NOW + 61), Ok(Kind::Guest));
-        assert_eq!(p.admit(gid, &"dd".repeat(32), "", NOW + 62), Err(Refusal::SomeoneElse));
+        assert!(
+            p.rows(NOW + 60, &HOST, &|h| h.into())
+                .iter()
+                .any(|r| r.who == "Return pass · a guest")
+        );
+        assert_eq!(
+            p.admit(gid, &"cc".repeat(32), "", NOW + 61),
+            Ok(Kind::Guest)
+        );
+        assert_eq!(
+            p.admit(gid, &"dd".repeat(32), "", NOW + 62),
+            Err(Refusal::SomeoneElse)
+        );
 
         // Survives a restart.
         let reopened = Passes::open(&d);
         assert_eq!(reopened.problem(), None);
-        assert_eq!(reopened.give_back(Some(&sam), &sam_key, "Sam", later), Ok(None));
+        assert_eq!(
+            reopened.give_back(Some(&sam), &sam_key, "Sam", later),
+            Ok(None)
+        );
         let _ = std::fs::remove_dir_all(&d);
     }
 
@@ -844,9 +989,15 @@ mod tests {
         assert_eq!(p.give_back(Some(&dee), &key, "Dee", NOW), Ok(None));
         assert_eq!(p.wanted(NOW).0.len(), 1);
         // A pass the host cancelled is never handed back.
-        let secret = p.give_back(Some(&lee), &"c2".repeat(32), "Lee", NOW).unwrap().unwrap();
+        let secret = p
+            .give_back(Some(&lee), &"c2".repeat(32), "Lee", NOW)
+            .unwrap()
+            .unwrap();
         p.revoke(&id_hex(InviteId::of(&secret))).unwrap();
-        assert_eq!(p.give_back(Some(&lee), &"c3".repeat(32), "Lee", NOW + 5), Ok(None));
+        assert_eq!(
+            p.give_back(Some(&lee), &"c3".repeat(32), "Lee", NOW + 5),
+            Ok(None)
+        );
         // Bad keys are refused.
         assert!(p.give_back(Some("nope"), &key, "", NOW).is_err());
         assert!(p.give_back(None, "nope", "", NOW).is_err());
@@ -860,7 +1011,11 @@ mod tests {
             let rider = format!("{:064x}", n + 1);
             let mut secret = [0u8; 32];
             secret[..8].copy_from_slice(&(n as u64).to_le_bytes());
-            assert!(t.give_back(None, &rider, "", NOW, secret).unwrap().is_some());
+            assert!(
+                t.give_back(None, &rider, "", NOW, secret)
+                    .unwrap()
+                    .is_some()
+            );
         }
         let refused = t.give_back(None, &"ff".repeat(32), "", NOW, [0xfe; 32]);
         assert!(refused.is_err(), "no more than {MAX_LIVE} live passes");
@@ -877,13 +1032,19 @@ mod tests {
         );
         let t = Table::parse(&text).unwrap();
         assert_eq!(t.invites[0].returned_to, None);
-        assert!(!t.render().contains("returned_to"), "Stampede's format unless it is one");
+        assert!(
+            !t.render().contains("returned_to"),
+            "Stampede's format unless it is one"
+        );
     }
 
     #[test]
     fn labels_are_cleaned() {
         assert_eq!(clean_label("  Cou\nsin  "), Some("Cou sin".into()));
         assert_eq!(clean_label("   "), None);
-        assert_eq!(clean_label(&"x".repeat(90)).unwrap().chars().count(), MAX_LABEL);
+        assert_eq!(
+            clean_label(&"x".repeat(90)).unwrap().chars().count(),
+            MAX_LABEL
+        );
     }
 }

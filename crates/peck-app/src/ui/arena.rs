@@ -185,16 +185,7 @@ pub(super) fn arena_menu(
         (rect, response)
     });
     m.settings.map = ArenaId::ALL[selected];
-    let subtitles: [&str; ArenaId::ALL.len()] = [
-        "Banked stadium",
-        "Canyon riverbed",
-        "Savannah relay",
-        "Wider and longer",
-        "Four banked loops",
-        "Salt flat ribbon",
-        "Terraces, boulders",
-        "Dike circuit and mill",
-    ];
+    let subtitles: Vec<&str> = ArenaId::ALL.iter().map(|&map| subtitle(map)).collect();
     // One text size for every card: the largest at which each one's title
     // and subtitle fit it.
     let lines = |i: usize, hot: bool| {
@@ -865,6 +856,31 @@ pub(super) fn short_name(arena: peck_session::ArenaId) -> &'static str {
         peck_session::ArenaId::Quarry => "Quarry",
         peck_session::ArenaId::Polder => "Polder",
         peck_session::ArenaId::Cinder => "Cinder",
+        peck_session::ArenaId::CoopOval => "Coop",
+        peck_session::ArenaId::Glacier => "Glacier",
+        peck_session::ArenaId::Flyover => "Flyover",
+        peck_session::ArenaId::Mesa => "Mesa",
         _ => arena.title(),
+    }
+}
+
+/// The line under an arena's name on its card.
+fn subtitle(map: peck_session::ArenaId) -> &'static str {
+    use peck_session::ArenaId;
+    match map {
+        ArenaId::Coop => "Banked stadium",
+        ArenaId::RedGorge => "Canyon riverbed",
+        ArenaId::Thornwatch => "Savannah relay",
+        ArenaId::CoopXl => "Wider and longer",
+        ArenaId::Clover => "Four banked loops",
+        ArenaId::Serpent => "Salt flat ribbon",
+        ArenaId::Quarry => "Terraces, boulders",
+        ArenaId::Polder => "Dike circuit and mill",
+        ArenaId::Cinder => "Spiral road, geyser",
+        ArenaId::CoopOval => "Wall ride, tin roof",
+        ArenaId::Glacier => "Quarter pipes, ice",
+        ArenaId::Flyover => "Bridge gap, oil",
+        ArenaId::Mesa => "Thermals, gliding",
+        _ => "",
     }
 }

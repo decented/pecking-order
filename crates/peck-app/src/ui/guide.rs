@@ -47,7 +47,7 @@ const CHAPTERS: &[Chapter] = &[
             ),
             (
                 "LASER EYES",
-                "Slot 1 is always LASER EYES. DMG/S tracks damage per second. Full HEAT means COOLING. If EMPTY, RUN TO REFILL. Fast finishes earn GALLOP KILL or REDLINE KILL.",
+                "Slot 1 is always LASER EYES: a thin beam at a trot, full burn at 30 m/s. DMG/S tracks damage per second. Full HEAT means COOLING. If EMPTY, RUN TO REFILL. Fast finishes earn GALLOP KILL or REDLINE KILL.",
             ),
             (
                 "PECK",
@@ -73,7 +73,7 @@ const CHAPTERS: &[Chapter] = &[
             ),
             (
                 "GADGET CRATES",
-                "A mystery crate keeps quiet about what is inside until you take it. Ride over a landed gadget crate to replace or refill your gadget; more of what you carry stacks. Check uses LEFT. TAP LASSO WORM to TUG or PLUCK. HOLD the GRAPPLING HOOK to swing; HOOK WALL NOW means a wall is within reach. While SWINGING, RELEASE to LET GO. Tap LIGHTNING ROD or HOT POTATO EGG near rivals. WAIT while one is ACTIVE.",
+                "A mystery crate keeps quiet about what is inside until you take it. Ride over a landed gadget crate to replace or refill your gadget; more of what you carry stacks. Check uses LEFT. TAP LASSO WORM to TUG or PLUCK. HOLD the GRAPPLING HOOK to swing; HOOK WALL NOW means a wall is within reach. While SWINGING, RELEASE to LET GO. Tap LIGHTNING ROD to CALL an EMP, or PLANT a HOT POTATO EGG, near rivals. WAIT while one is ACTIVE.",
             ),
             (
                 "EMP",

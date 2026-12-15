@@ -2,7 +2,7 @@
 //! Width includes a pixel footprint for distant shots.
 use super::{Vertex, graphics};
 use glam::Vec3;
-use peck_session::{ArenaId, Balance, ObjectKind, Snapshot, SpeedBand, Weapon};
+use peck_session::{ArenaId, Balance, ObjectKind, ObjectView, Snapshot, SpeedBand, Weapon};
 
 /// Ticks a laser beam stays live, then the ticks of its cooling afterglow.
 const LASER_LIVE: u32 = 7;
@@ -125,6 +125,8 @@ pub(super) struct Shot {
     fired: u32,
     /// Seen from the firer's own saddle: the glow is toned down a little.
     firer: bool,
+    /// One steady beam (v69): no fading between bites, its strength in `heat`.
+    steady: bool,
 }
 
 /// How much of the beam's glow the firer sees of their own Laser Eyes
@@ -155,7 +157,31 @@ impl Shot {
             band: SpeedBand::of(speed),
             fired,
             firer: false,
+            steady: false,
         })
+    }
+    /// The v69 beam at `speed`: a thin red line at a trot that widens, brightens
+    /// and whitens smoothly to the full burn, without pulsing.
+    pub fn steady(self, on: bool, speed: f32) -> Self {
+        if !on || self.weapon != Weapon::Laser {
+            return self;
+        }
+        Self {
+            heat: peck_session::beam_strength(speed),
+            power: 1.,
+            steady: true,
+            ..self
+        }
+    }
+    /// Keeps the beam on the sight between bites, at the last one's reach.
+    pub fn held_on(self, eye: Vec3, aim: Vec3) -> Self {
+        if !self.steady || self.age >= LASER_LIVE {
+            return self;
+        }
+        Self {
+            end: eye + aim * self.end.distance(eye),
+            ..self
+        }
     }
     /// The shot as its firer sees it, from their own saddle.
     pub fn seen_by_firer(self) -> Self {
@@ -176,6 +202,10 @@ impl Shot {
     /// laser power, flares at the eyes and the far end, then a brief cooling afterglow.
     pub fn eyes(self, rays: &mut Vec<Ray>, flashes: &mut Vec<Flash>, eyes: [Vec3; 2]) {
         if self.weapon != Weapon::Laser {
+            return;
+        }
+        if self.steady {
+            self.steady_eyes(rays, flashes, eyes);
             return;
         }
         let heat = self.heat;
@@ -248,6 +278,57 @@ impl Shot {
                     .beam(4., 3.5 + heat, phase),
                 );
             }
+        }
+    }
+    fn steady_eyes(self, rays: &mut Vec<Ray>, flashes: &mut Vec<Flash>, eyes: [Vec3; 2]) {
+        let heat = self.heat;
+        let soft = self.view_glow();
+        // Cools over the afterglow once the trigger is let go.
+        let left = if self.age < LASER_LIVE {
+            1.
+        } else {
+            (1. - (self.age - LASER_LIVE) as f32 / LASER_AFTERGLOW as f32).powi(2)
+        };
+        let [from, to] = [[1., 0.03, 0.02], beam_colour(SpeedBand::Redline)];
+        let colour: [f32; 3] = std::array::from_fn(|k| from[k] + (to[k] - from[k]) * heat * heat);
+        let width = 0.003 + 0.072 * heat;
+        let glow = 1. + 3.6 * heat;
+        // The shader reads this as how white the core burns.
+        let mode = 2.61 + 0.39 * heat;
+        for eye in eyes {
+            rays.push(
+                Ray::new(eye, self.end, colour, width, (0.7 + 0.3 * heat) * left)
+                    .glow(glow * soft)
+                    .beam(mode, 1.3 + 5.2 * heat, 0.),
+            );
+            if heat > 0.15 {
+                flashes.push(Flash::flare(
+                    eye,
+                    [1., 0.34, 0.16],
+                    4.2 * heat * soft,
+                    0.075 * heat,
+                    0.6 * left,
+                ));
+            }
+        }
+        flashes.push(Flash::flare(
+            self.end,
+            [1., 0.12 + 0.30 * heat, 0.05 + 0.13 * heat],
+            (1. + 4.5 * heat) * soft,
+            (0.02 + 0.34 * heat) * soft.sqrt(),
+            left,
+        ));
+        if heat > 0.3 && self.age < 5 {
+            let toward = (eyes[0] - self.end).normalize_or_zero();
+            splash(
+                rays,
+                self.end,
+                toward,
+                self.age,
+                (8. * heat) as u32,
+                self.fired,
+                [1., 0.62, 0.26],
+            );
         }
     }
     pub fn muzzle(self, rays: &mut Vec<Ray>, start: Vec3, forward: Vec3) {
@@ -439,7 +520,7 @@ impl Ray {
     /// The introductory close-up is framed much tighter than a playable
     /// camera. Preserve the shot path while keeping the two eyes distinct.
     pub fn frame_opening(&mut self) {
-        if self.mode == 3. || self.mode == 4. {
+        if self.mode > 2.5 {
             self.width *= 0.52;
             self.pixels *= 0.72;
         }
@@ -780,6 +861,8 @@ struct Mark {
     length: f32,
     width: f32,
     born: u32,
+    /// The tick the burn is gone (v69), `None` for one that stays all match.
+    ends: Option<u32>,
 }
 
 const MARKS: usize = 64;
@@ -804,6 +887,9 @@ impl Effects {
             self.map = Some(map);
         }
         self.tick = s.tick;
+        // A burn that has run its time (v69) is gone.
+        self.marks
+            .retain(|mark| mark.ends.is_none_or(|end| s.tick < end));
         for o in s
             .arena
             .objects
@@ -817,8 +903,11 @@ impl Effects {
             if self.marks.len() >= MARKS {
                 self.marks.remove(0);
             }
-            self.marks
-                .push(Mark::new(map, s, o.id, pos, eye, !rejoined));
+            let mut mark = Mark::new(map, s, o.id, pos, eye, !rejoined);
+            mark.ends = burn_end(s, o);
+            if mark.ends.is_none_or(|end| s.tick < end) {
+                self.marks.push(mark);
+            }
         }
         let mut glowing = false;
         for mark in &self.marks {
@@ -826,8 +915,13 @@ impl Effects {
             if range > DECAL_RANGE || mark.length == 0. {
                 continue;
             }
-            let fade =
-                (1. - ((range - 46.) / (DECAL_RANGE - 46.)).clamp(0., 1.)) * near_fade(range);
+            // The last second of a burn's time it fades away.
+            let ending = mark
+                .ends
+                .map_or(1., |end| (end.saturating_sub(s.tick) as f32 / 60.).min(1.));
+            let fade = (1. - ((range - 46.) / (DECAL_RANGE - 46.)).clamp(0., 1.))
+                * near_fade(range)
+                * ending;
             let age = s.tick.saturating_sub(mark.born) as f32 / 60.;
             let ember = (-age / 1.15).exp() * (1. - ((age - 3.) / 2.).clamp(0., 1.));
             glowing |= ember * fade > 0.03;
@@ -916,6 +1010,7 @@ impl Mark {
                 length: 0.,
                 width: 0.,
                 born,
+                ends: None,
             };
         };
         let graze = 1. - approach.dot(normal).abs();
@@ -931,8 +1026,15 @@ impl Mark {
             length: 0.6 + 0.6 * graze.max(0.2 * jitter),
             width: 0.30 + 0.10 * jitter,
             born,
+            ends: None,
         }
     }
+}
+
+/// When a scorch's burn is gone: from v69 it carries its last second in its
+/// heading, 0 for one that stays all match.
+fn burn_end(s: &Snapshot, o: &ObjectView) -> Option<u32> {
+    (s.version >= peck_session::BEAM_VERSION && o.yaw > 0).then(|| o.yaw as u32 * 60)
 }
 
 /// Burns closer than 1.5 m vanish and reach full strength by 4 m, so a mark on close
@@ -1120,6 +1222,19 @@ mod tests {
             "a burn from the shot just fired glows"
         );
         assert_eq!(out.len(), 12);
+        // v69: a burn with an end second goes when it is reached; one
+        // without stays. Neither comes back while it is still sent.
+        snap.version = peck_session::BEAM_VERSION;
+        let mut timed = scorch(9);
+        timed.yaw = (snap.tick / 60 + 2) as i16;
+        snap.arena.objects.push(timed);
+        out.clear();
+        fx.scorches(map, &snap, graphics(eye), &mut out, f32::INFINITY);
+        assert_eq!(out.len(), 18, "the timed burn is drawn");
+        snap.tick = timed.yaw as u32 * 60;
+        out.clear();
+        fx.scorches(map, &snap, graphics(eye), &mut out, f32::INFINITY);
+        assert_eq!(out.len(), 12, "and gone at its end");
     }
 }
 

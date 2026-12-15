@@ -252,22 +252,22 @@ pub const POOL: [Challenge; ARENA + COURSE] = [
         Rule::Medal(Medal::PeckFinish),
     ),
     challenge(
-        "Win a match on Red Gorge",
+        "Win a match on Glacier Pipe",
         1,
         150,
-        Rule::WinOn(ArenaId::RedGorge),
+        Rule::WinOn(ArenaId::Glacier),
     ),
     challenge(
-        "Win a match on Thornwatch",
+        "Win a match on The Flyover",
         1,
         150,
-        Rule::WinOn(ArenaId::Thornwatch),
+        Rule::WinOn(ArenaId::Flyover),
     ),
     challenge(
         "Win a match on The Coop",
         1,
         150,
-        Rule::WinOn(ArenaId::Coop),
+        Rule::WinOn(ArenaId::CoopOval),
     ),
     challenge("Frag 30 riders", 30, 200, Rule::Frags),
     challenge(
@@ -1861,7 +1861,7 @@ mod tests {
 
     #[test]
     fn results_drive_the_win_speed_and_heat_challenges() {
-        let gorge = pool_index("Win a match on Red Gorge");
+        let gorge = pool_index("Win a match on Glacier Pipe");
         let team = pool_index("Win a Team Frag match");
         let speed = pool_index("Reach 35 m/s");
         let silver = pool_index("Finish a Cup heat with silver pace");
@@ -1875,17 +1875,17 @@ mod tests {
             p.slots[slot_of(&p, now, index)].progress
         };
         let mut won = summary(1, 8, 5);
-        won.arena = ArenaId::RedGorge;
+        won.arena = ArenaId::Glacier;
         assert_eq!(run(gorge, &won), 1);
         won.arena = ArenaId::Coop;
         assert_eq!(run(gorge, &won), 0);
-        won.arena = ArenaId::RedGorge;
+        won.arena = ArenaId::Glacier;
         won.place = 2;
         won.won = false;
         assert_eq!(run(gorge, &won), 0);
         // A Cup heat is not a skirmish win.
         let mut heat = summary(1, 6, 4).heat(true, 4);
-        heat.arena = ArenaId::RedGorge;
+        heat.arena = ArenaId::Glacier;
         assert_eq!(run(gorge, &heat), 0);
         assert_eq!(run(silver, &heat), 1);
         assert_eq!(run(silver, &summary(1, 6, 4).heat(false, 4)), 0);

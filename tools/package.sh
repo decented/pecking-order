@@ -151,6 +151,7 @@ Architecture: amd64
 Maintainer: Pecking Order Project <maintainers@localhost>
 Homepage: https://github.com/decented/pecking-order
 Depends: libc6 (>= 2.39), libgcc-s1, libasound2t64 | libasound2, libudev1, libxkbcommon0, libvulkan1 | libegl1, libwayland-client0, libx11-6, libx11-xcb1, libxcursor1, libxi6, libxkbcommon-x11-0
+Recommends: libdbus-1-3, xdg-desktop-portal
 Section: games
 Priority: optional
 Description: Mounted momentum arena shooter

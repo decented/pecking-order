@@ -16,9 +16,9 @@ use std::sync::Arc;
 
 use decented_signet::relay::FakeNetwork;
 use decented_signet::{
-    Contact, ContactsPairing, FriendEvent, FriendHello, FriendLink, ContactsSync, Invite, InviteInbox, InvitePayload, PairingEvent,
-    PersonaInfo, PlayedWithEntry, RUNTIME_KEY_USED, SignIn, SignInEvent, Signet, SignetConfig,
-    Task, verify_attestation,
+    Contact, ContactsPairing, ContactsSync, FriendEvent, FriendHello, FriendLink, Invite,
+    InviteInbox, InvitePayload, PairingEvent, PersonaInfo, PlayedWithEntry, RUNTIME_KEY_USED,
+    SignIn, SignInEvent, Signet, SignetConfig, Task, verify_attestation,
 };
 use fray_net::Identity;
 use nostr::PublicKey;
@@ -752,7 +752,11 @@ impl Account {
                 continue;
             }
             let name = self.name_of(&info.persona);
-            let name = if name.starts_with("npub") { String::new() } else { name };
+            let name = if name.starts_with("npub") {
+                String::new()
+            } else {
+                name
+            };
             self.played_list()
                 .record(&info.persona.to_hex(), peer, &name, now);
         }
@@ -858,8 +862,7 @@ impl Account {
         let Some(me) = self.signet.persona() else {
             return;
         };
-        let Some(them) =
-            crate::added_me::check(statement, riders, APP_ID, &me, room, unix_now())
+        let Some(them) = crate::added_me::check(statement, riders, APP_ID, &me, room, unix_now())
         else {
             return;
         };
@@ -922,10 +925,8 @@ impl Account {
 
     /// Take a friend out of the played-with book.
     pub fn remove_friend(&mut self, persona_hex: &str) {
-        if let (Some(book), Ok(pk)) = (
-            self.signet.played_with(),
-            PublicKey::from_hex(persona_hex),
-        ) {
+        if let (Some(book), Ok(pk)) = (self.signet.played_with(), PublicKey::from_hex(persona_hex))
+        {
             let _ = book.forget(&pk);
         }
         self.added_list().remove(persona_hex);
@@ -1636,7 +1637,10 @@ mod tests {
         // Remove and clear touch only the list.
         alex.forget_played(&sam_persona.to_hex());
         assert!(alex.played_riders().is_empty());
-        assert!(alex.is_friend(&sam_persona), "removing from the list keeps the friend");
+        assert!(
+            alex.is_friend(&sam_persona),
+            "removing from the list keeps the friend"
+        );
         alex.record_played(&[peer]);
         alex.clear_played();
         assert!(alex.played_riders().is_empty());
@@ -1736,7 +1740,9 @@ mod tests {
         // Nothing to say to a rider you haven't added.
         assert!(alex.added_you_for(&shown(&sam), &room).is_none());
         alex.add_friend(&shown(&sam)).unwrap();
-        let (to, statement) = alex.added_you_for(&shown(&sam), &room).expect("a statement");
+        let (to, statement) = alex
+            .added_you_for(&shown(&sam), &room)
+            .expect("a statement");
         assert_eq!(to, shown(&sam).pubkey);
         // Kim, in the same room, can't use it: it names Sam.
         kim.take_added_you(&statement, &[shown(&alex)], &room);
@@ -1813,7 +1819,11 @@ mod tests {
             assert!(Instant::now() < deadline, "not friends both ways");
             std::thread::sleep(Duration::from_millis(10));
         }
-        assert_eq!(alex.played_with()[0].games, 0, "added by link, not played yet");
+        assert_eq!(
+            alex.played_with()[0].games,
+            0,
+            "added by link, not played yet"
+        );
         // The answer to Sam's hello says Alex added Sam.
         while !sam.has_added_me(&alex_persona) {
             sam.poll();
@@ -1835,7 +1845,11 @@ mod tests {
         assert_eq!(before.to_bytes(), a.runtime_key(), "not a throwaway key");
         drop(a);
         let a = Account::with_fake_network(&d, FakeNetwork::new(), Some("Alex"));
-        assert_eq!(a.runtime_key(), before.to_bytes(), "the same key after a restart");
+        assert_eq!(
+            a.runtime_key(),
+            before.to_bytes(),
+            "the same key after a restart"
+        );
         let _ = std::fs::remove_dir_all(&d);
     }
 
@@ -1855,8 +1869,14 @@ mod tests {
         assert_eq!(friend_link_in(&line, now).unwrap(), link);
         assert!(is_friend_link(&link.encode(FRIEND_LINK_PREFIX)));
         assert!(!is_friend_link("pecking-order://keep/ab"));
-        assert_eq!(friend_link_in("nothing", now), Err("No friend link found there."));
-        assert_eq!(friend_link_in(&line, link.exp), Err("That friend link has expired."));
+        assert_eq!(
+            friend_link_in("nothing", now),
+            Err("No friend link found there.")
+        );
+        assert_eq!(
+            friend_link_in(&line, link.exp),
+            Err("That friend link has expired.")
+        );
     }
 
     #[test]

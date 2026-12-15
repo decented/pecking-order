@@ -10,7 +10,7 @@ seconds=${BENCH_SECONDS:-600}
 warmup=${BENCH_WARMUP:-30}
 resolution=${BENCH_RESOLUTION:-1080p}
 software=${BENCH_SOFTWARE:-0}
-read -r -a arenas <<< "${BENCH_ARENAS:-coop coop-xl red-gorge thornwatch}"
+read -r -a arenas <<< "${BENCH_ARENAS:-coop-oval glacier flyover mesa}"
 read -r -a presets <<< "${BENCH_PRESETS:-medium}"
 read -r -a seats <<< "${BENCH_BOTS:-8 16}"
 read -r -a views <<< "${BENCH_VIEWS:-1 2 3 4}"
@@ -34,7 +34,7 @@ esac
 count=$((${#arenas[@]} * ${#seats[@]} * ${#presets[@]} * ${#views[@]}))
 ((count)) || fail "empty selection"
 for arena in "${arenas[@]}"; do
-    [[ $arena =~ ^(coop|coop-xl|red-gorge|thornwatch|clover|serpent|quarry|polder)$ ]] || fail "unknown arena $arena"
+    [[ $arena =~ ^(coop|coop-xl|red-gorge|thornwatch|clover|serpent|quarry|polder|cinder|coop-oval|glacier|flyover|mesa)$ ]] || fail "unknown arena $arena"
 done
 for preset in "${presets[@]}"; do
     [[ $preset =~ ^(ultra-low|low|medium|high|ultra)$ ]] || fail "unknown preset $preset"

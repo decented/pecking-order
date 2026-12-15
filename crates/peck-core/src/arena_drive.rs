@@ -61,12 +61,22 @@ pub(super) fn drive(
     practice: bool,
 ) {
     drive_on(
-        r, wish, throttle, drafting, charging, support, practice, false,
+        r,
+        wish,
+        throttle,
+        drafting,
+        charging,
+        support,
+        practice,
+        false,
+        0.,
+        crate::Surface::Firm,
     );
 }
 
 /// As [`drive`]. On an arena built for speed (`fast`) a banking raises the
-/// top speed and a descent keeps what gravity gives.
+/// top speed and a descent keeps what gravity gives. The rider can always
+/// swing their line by `carve` radians a second.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn drive_on(
     r: &mut Rider,
@@ -77,6 +87,8 @@ pub(super) fn drive_on(
     support: Option<Vec3>,
     practice: bool,
     fast: bool,
+    carve: f32,
+    surface: crate::Surface,
 ) {
     let speed = r.speed();
     let sliding = r.slide > 0;
@@ -88,7 +100,7 @@ pub(super) fn drive_on(
                 0.2
             } else {
                 2.8
-            };
+            } * surface.feel(0.).brake;
             r.vel.x *= 1. - drag * DT;
             r.vel.z *= 1. - drag * DT;
         }
@@ -116,6 +128,12 @@ pub(super) fn drive_on(
     };
     let alignment = line.dot(wish).clamp(-1., 1.);
     let angle = libm::atan2f(line.z * wish.x - line.x * wish.z, alignment);
+    // What the ground under the feet makes of the turn (v69).
+    let feel = if r.grounded {
+        surface.feel(angle)
+    } else {
+        crate::surface::Feel::FIRM
+    };
     // Braking straight back must not choose a side from rounding at +/- pi.
     let reverse = ((-alignment - 0.65) / 0.35).clamp(0., 1.);
     let traction = if !r.grounded {
@@ -123,10 +141,10 @@ pub(super) fn drive_on(
     } else if sliding {
         0.38
     } else {
-        grip
+        grip * feel.grip
     };
     let rate = 1.45 * breakaway_turn_rate(speed) + (6. - speed).max(0.);
-    let limit = rate * traction * throttle * (1. - reverse) * DT;
+    let limit = (rate * traction).max(carve) * throttle * (1. - reverse) * DT;
     let turn = angle.clamp(-limit, limit);
     let heading = if angle.abs() < 1e-6 {
         line
@@ -146,8 +164,11 @@ pub(super) fn drive_on(
         // Small corrections are free. A hard cut loses speed over several
         // footfalls, then recovers as the bird catches the requested line.
         let scrub = ((0.97 - alignment) / 0.97).clamp(0., 1.);
-        next -=
-            (speed * 0.86 * scrub + (1. - alignment).max(0.) * 2. + 22. * reverse) * throttle * DT;
+        next -= (speed * 0.86 * scrub * feel.scrub
+            + (1. - alignment).max(0.) * 2.
+            + 22. * reverse * feel.brake)
+            * throttle
+            * DT;
         let top = if drafting {
             SLIPSTREAM_TOP
         } else if charging {
@@ -158,11 +179,11 @@ pub(super) fn drive_on(
         let ground = support.filter(|_| fast);
         let bank = ground.map_or(0., |n| banked(n, heading));
         let fall = ground.map_or(0., |n| descent(n, heading));
-        let top = (top + BANK_GAIN * bank).min(MAX_RIDE_SPEED - 2.) * throttle;
+        let top = (top + BANK_GAIN * bank + feel.top).min(MAX_RIDE_SPEED - 2.) * throttle;
         next += fall * alignment.max(0.) * DT;
         if speed > top {
             // A descent holds its speed; the flat bleeds it.
-            next -= (speed - top) * CARRY_FADE * DT * (1. - fall / 2.).max(0.);
+            next -= (speed - top) * CARRY_FADE * feel.fade * DT * (1. - fall / 2.).max(0.);
         } else {
             let grade = support.map_or(0., |n| (-heading.dot(n) / n.y.max(0.68)).clamp(0., 1.));
             let pull = if drafting {
@@ -173,7 +194,8 @@ pub(super) fn drive_on(
                 0.
             };
             let acceleration =
-                thrust * (4.5 + (12. - speed).max(0.)) + pull + BANK_PULL * bank + 35. * grade;
+                (thrust * (4.5 + (12. - speed).max(0.)) + pull + BANK_PULL * bank + 35. * grade)
+                    * feel.drive;
             next += (acceleration * alignment.max(0.) * DT).min(top - speed);
         }
     }
