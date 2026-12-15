@@ -1053,7 +1053,7 @@ impl State {
         let squat = level.land.max(-0.3);
         let pitch = layers.pitch
             + 0.0035 * self.brace.clamp(-30., 30.) / 6. * response
-            + (0.42 * level.crouch + 0.28 * squat) * response;
+            + (0.62 * level.crouch + 0.28 * squat) * response;
         let shoulders = (0.07 * self.turn).clamp(-0.14, 0.14) * response;
         let twist = if arena {
             // Both reins are within reach while the rider looks over either shoulder.
@@ -1064,7 +1064,7 @@ impl State {
         let torso = Quat::from_rotation_y(twist)
             * Quat::from_rotation_x(pitch)
             * Quat::from_rotation_z(roll);
-        let hang = Vec3::new(-0.30 * further, -0.05 * squat * response, 0.);
+        let hang = Vec3::new(-0.45 * further, -0.05 * squat * response, 0.);
         let hips_t = pose.local(rig.hips).map_or(Vec3::ZERO, |l| l.0);
         pose.set_translation(
             rig.hips,

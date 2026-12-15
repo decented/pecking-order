@@ -4,20 +4,23 @@
 //! drawn over time, so it is the same live, for rivals and in replays.
 //!
 //! The turn lean is the physical one, `atan(a / g)` for the bird's sideways
-//! acceleration `a = v * turn rate`, at [`STRENGTH`] of the full angle and
-//! measured from the ground under the feet. Springs carry every angle, so a
+//! acceleration `a = v * turn rate`, in full, and taken from the ground
+//! under the feet: on a banking turned just as hard as it is built for, a
+//! bird stands square to it. Springs carry every angle, so a
 //! change never snaps: critically damped for the body, a little loose for
 //! the neck and the landing, which overshoot once and settle.
 use glam::{Quat, Vec3};
 
-/// The most a bird banks into a turn off its ground, radians (35 degrees).
-pub const MAX_BANK: f32 = 0.61;
-/// The share of the physical lean a bird shows.
-pub const STRENGTH: f32 = 0.6;
+/// The most a bird banks into a turn off its ground, radians (45 degrees).
+pub const MAX_BANK: f32 = 0.785;
+/// The share of the physical lean a bird shows: all of it.
+pub const STRENGTH: f32 = 1.0;
+/// How square to a banking a bird stands with no turn to lean into.
+pub const SQUARE: f32 = 0.6;
 /// The rider leans this much further than the bird, and hangs off inside.
-pub const RIDER_LEAN: f32 = 1.3;
-/// The most a rider leans off the ground, radians (45 degrees).
-pub const MAX_RIDER: f32 = 0.79;
+pub const RIDER_LEAN: f32 = 1.5;
+/// The most a rider leans off the ground, radians (55 degrees).
+pub const MAX_RIDER: f32 = 0.96;
 /// Lean targets smaller than this (radians, about 0.9 degrees) are none, so
 /// a bird on the straight stands still instead of twitching.
 pub const DEADZONE: f32 = 0.016;
@@ -80,13 +83,20 @@ fn smoothstep(edge0: f32, edge1: f32, x: f32) -> f32 {
     t * t * (3. - 2. * t)
 }
 
-/// The bird's lean off its ground into a turn, radians, for a speed (m/s)
-/// and turn rate (rad/s, positive toward a rising heading), on ground that
-/// is already banked `surface` radians the same way.
+/// The bird's lean into a turn off its ground, radians, for a speed (m/s)
+/// and turn rate (rad/s, positive toward a rising heading), on ground banked
+/// `surface` radians the same way. Short of what the banking is built for,
+/// the bird stays [`SQUARE`] of the way square to it.
 pub fn turn_lean(speed: f32, turn: f32, surface: f32) -> f32 {
     let physical = (speed * turn / GRAVITY).atan();
     let going = (speed / 4.).clamp(0., 1.);
-    deadzone(STRENGTH * (physical - surface), DEADZONE).clamp(-MAX_BANK, MAX_BANK) * going
+    let off = physical - surface;
+    let share = if off * surface < 0. {
+        1. - SQUARE
+    } else {
+        STRENGTH
+    };
+    deadzone(share * off, DEADZONE).clamp(-MAX_BANK, MAX_BANK) * going
 }
 
 /// How far the rider leans off the ground for the bird's lean `bird` off it.
@@ -392,10 +402,10 @@ mod tests {
         let at = |v: f32, r: f32| turn_lean(v, v / r, 0.);
         let leans: Vec<f32> = [8., 14., 20., 26.].iter().map(|&v| at(v, 40.)).collect();
         assert!(leans.windows(2).all(|w| w[1] > w[0]), "{leans:?}");
-        // At 20 m/s round 40 m: a = 10 m/s², atan(10 / 23) = 23.5°, so 14° less
-        // the deadzone.
+        // At 20 m/s round 40 m: a = 10 m/s², atan(10 / 23) = 23.5°, less the
+        // deadzone.
         assert!(
-            (at(20., 40.).to_degrees() - 13.2).abs() < 0.3,
+            (at(20., 40.).to_degrees() - 22.6).abs() < 0.3,
             "{}",
             at(20., 40.)
         );
@@ -412,7 +422,7 @@ mod tests {
         assert_eq!(turn_lean(30., 0.01, 0.), 0.);
         assert_eq!(turn_lean(30., -0.01, 0.), 0.);
         // Just past it the lean grows from zero, without a step.
-        let small = turn_lean(30., 0.03, 0.);
+        let small = turn_lean(30., 0.018, 0.);
         assert!(small > 0. && small < 0.01, "{small}");
     }
 
@@ -444,7 +454,7 @@ mod tests {
         let mut lean = bird;
         for frame in 1..=60 {
             let t = frame as f32 / 60.;
-            let tilt = lean.update(Sample::new(t, 0.7 * t, 26.));
+            let tilt = lean.update(Sample::new(t, 0.45 * t, 26.));
             if frame == 6 {
                 early = Some(tilt);
             }
