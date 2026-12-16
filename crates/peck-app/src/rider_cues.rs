@@ -298,7 +298,7 @@ mod tests {
         let lead = peck_session::HZ / 2;
         let (mut jousts, mut warned, mut beak_down) = (0, 0, 0);
         let (mut riding, mut warning, mut down_warning) = (0, 0, 0);
-        for seed in [3, 7, 11, 19] {
+        for seed in [3, 7, 11, 19, 23, 31] {
             let mut game = standard(seed, 8, 1);
             let ids: Vec<u64> = game.scores().map(|row| row.id).collect();
             let mut log = KillLog::default();
