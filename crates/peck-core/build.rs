@@ -314,7 +314,7 @@ fn hulls(output: &mut String, symbol: &str, data: &[Value]) {
     output.push_str(&format!(
         "#[allow(clippy::approx_constant)]\npub static {symbol}: &[Hull] = &[\n"
     ));
-    for h in data {
+    for (index, h) in data.iter().enumerate() {
         let planes = h["planes"]
             .as_array()
             .unwrap()
@@ -341,16 +341,9 @@ fn hulls(output: &mut String, symbol: &str, data: &[Value]) {
             })
         };
         let (lo, hi) = (bounds(true), bounds(false));
-        // A hull with no face looking straight up gets a top bevel at its
-        // highest vertex, used from rules v73 (see `HULL_BEVEL_VERSION`).
-        let flat_top = h["planes"].as_array().unwrap().iter().any(|p| {
-            let n = |axis: usize| p[axis].as_f64().unwrap() as f32;
-            n(1) > 0.9999 && n(0).abs() < 0.0001 && n(2).abs() < 0.0001
-        });
-        let bevel = if flat_top {
-            "None".to_string()
-        } else {
-            format!("Some({:?})", hi[1])
+        let bevel = match seam_top(data, index) {
+            Some(top) => format!("Some({top:?})"),
+            None => "None".to_string(),
         };
         *output += &format!(
             "Hull{{min:Vec3::from_array({lo:?}),max:Vec3::from_array({hi:?}),name:{},kind:{},planes:&[{planes}],bevel:{bevel},vertices:&[{vertices}],triangles:&{}}},\n",
@@ -358,6 +351,80 @@ fn hulls(output: &mut String, symbol: &str, data: &[Value]) {
         );
     }
     *output += "];";
+}
+
+/// The flat top bevel a hull meets a rider with from rules v73 (see
+/// `HULL_BEVEL_VERSION`): at its highest vertex, for a hull with no face
+/// looking straight up whose top edge meets a walkable neighbour at the same
+/// height. There, pushed out by the rider's shape, its side face stood as a
+/// low wall across the seam. A free-standing crest keeps its old shape.
+fn seam_top(data: &[Value], index: usize) -> Option<f32> {
+    type Plane = [f64; 4];
+    let planes = |h: &Value| -> Vec<Plane> { serde_json::from_value(h["planes"].clone()).unwrap() };
+    let bounds = |h: &Value| {
+        let vertices: Vec<[f64; 3]> = serde_json::from_value(h["vertices"].clone()).unwrap();
+        let lo = std::array::from_fn::<f64, 3, _>(|a| {
+            vertices.iter().map(|v| v[a]).fold(f64::MAX, f64::min)
+        });
+        let hi = std::array::from_fn::<f64, 3, _>(|a| {
+            vertices.iter().map(|v| v[a]).fold(f64::MIN, f64::max)
+        });
+        (lo, hi)
+    };
+    const TOUCH: f64 = 0.1;
+    const LEVEL: f64 = 0.05;
+    let hull = &data[index];
+    let flat_top = planes(hull)
+        .iter()
+        .any(|n| n[1] > 0.9999 && n[0].abs() < 0.0001 && n[2].abs() < 0.0001);
+    if flat_top {
+        return None;
+    }
+    let (_, hi) = bounds(hull);
+    let top = hi[1];
+    let vertices: Vec<[f64; 3]> = serde_json::from_value(hull["vertices"].clone()).unwrap();
+    // Each side face whose top edge runs level at the hull's top, and that
+    // edge's ends.
+    let edges = planes(hull).into_iter().filter_map(|n| {
+        let ends: Vec<_> = vertices
+            .iter()
+            .filter(|v| {
+                (n[0] * v[0] + n[1] * v[1] + n[2] * v[2] - n[3]).abs() < 0.001
+                    && (v[1] - top).abs() <= LEVEL
+            })
+            .copied()
+            .collect();
+        let long = ends.iter().any(|a| {
+            ends.iter()
+                .any(|b| (a[0] - b[0]).hypot(a[2] - b[2]) > TOUCH)
+        });
+        (n[1] <= 0.68 && long).then_some((n, ends))
+    });
+    let edges: Vec<_> = edges.collect();
+    // A walkable face across that edge, level with it along its length.
+    let seam = edges.iter().any(|(face, ends)| {
+        data.iter().enumerate().any(|(other, h)| {
+            if other == index {
+                return false;
+            }
+            let (olo, ohi) = bounds(h);
+            let centre = [0, 1, 2].map(|a| (olo[a] + ohi[a]) / 2.);
+            let across = face[0] * centre[0] + face[1] * centre[1] + face[2] * centre[2] > face[3];
+            let near = ends.iter().all(|v| {
+                v[0] >= olo[0] - TOUCH
+                    && v[0] <= ohi[0] + TOUCH
+                    && v[2] >= olo[2] - TOUCH
+                    && v[2] <= ohi[2] + TOUCH
+            });
+            across
+                && near
+                && planes(h).iter().filter(|n| n[1] > 0.68).any(|n| {
+                    ends.iter()
+                        .all(|v| ((n[3] - n[0] * v[0] - n[2] * v[2]) / n[1] - top).abs() <= LEVEL)
+                })
+        })
+    });
+    seam.then_some(top as f32)
 }
 
 // Use the authored loading ramp, including its capsule bevel planes. Turn it
