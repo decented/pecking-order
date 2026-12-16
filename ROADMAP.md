@@ -180,8 +180,7 @@ This plan proposes a premium desktop release on Linux and Windows. Apple Silicon
     - Can you read the Zap's heat and wear in time?
     - Is the lean natural now? At 45° the inside wing comes close to the ground.
   - **Known:**
-    - A chick's laser can pass through a stack of bales: its sight test sees walls but not props.
-    - Eggs follow the line the bird was running when it started laying.
+    - Fixed in 0.9.67: chicks no longer fire through cover, and eggs follow the bird's real path.
     - The balance probes pass with no spare at ramp step 5 (93 of 96).
   - **Golden Goose** (the rare super weapon):
     - A big golden egg parachutes in once a match, announced to everyone. You grab it by riding over it.
