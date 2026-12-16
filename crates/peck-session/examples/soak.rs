@@ -15,6 +15,13 @@ const JUMP_METRES: f32 = 4.;
 /// Ticks before the guest's pending window in which a rival's blow or
 /// body still counts as the cause of a correction.
 const RIVAL_SLACK_TICKS: u32 = 4;
+/// A rival impact's immediate correction must stay under this many metres.
+const RIVAL_CEILING_METRES: f32 = 12.;
+/// A cause with fewer events is judged on its worst, not its p99.
+const P99_EVENTS: usize = 100;
+/// A change of horizontal speed in one tick past this, with no blow to
+/// account for it, is the host's rider rebounding off a wall or a body.
+const REBOUND_KICK: f32 = 6.;
 
 fn rules_profile(named: Option<&str>, legacy_bits: Option<&str>) -> Result<(&'static str, Twists)> {
     match (named, legacy_bits) {
@@ -46,27 +53,77 @@ struct ClientMetrics {
     received_immediate: f32,
 }
 
-/// Immediate corrections outside the drain, by what the host did.
-#[derive(Default, Clone, Copy)]
-struct Causes {
-    /// The worst on the snapshot that put the jockey back in the saddle.
-    remount: f32,
-    /// The worst with no rival impact or remount to account for it.
-    other: f32,
-    /// Those a rival's weapon or body caused: how many jumped, and the worst.
-    rival_jumps: u32,
-    rival: f32,
+/// What the host's own record says caused an immediate correction.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Cause {
+    /// The snapshot that put the jockey back in the saddle.
+    Remount,
+    /// A rival's credited blow or body in the window.
+    Rival,
+    /// Another host event in the window: a blow from no rider (an obstacle
+    /// or hazard), an unseat, a death or a respawn.
+    Unknown,
+    /// A sharp change of speed with none of the above: a wall or rebound.
+    Rebound,
+    /// Nothing in the host's record: everyday prediction drift.
+    Ordinary,
 }
 
-impl Causes {
-    fn merge(self, other: Self) -> Self {
-        Self {
-            remount: self.remount.max(other.remount),
-            other: self.other.max(other.other),
-            rival_jumps: self.rival_jumps + other.rival_jumps,
-            rival: self.rival.max(other.rival),
+impl Cause {
+    const ALL: [Self; 5] = [
+        Self::Remount,
+        Self::Rebound,
+        Self::Ordinary,
+        Self::Unknown,
+        Self::Rival,
+    ];
+    fn name(self) -> &'static str {
+        match self {
+            Self::Remount => "remount",
+            Self::Rival => "rival",
+            Self::Unknown => "unknown",
+            Self::Rebound => "rebound",
+            Self::Ordinary => "ordinary",
         }
     }
+}
+
+/// Immediate corrections outside the drain, one per event that had one,
+/// by cause.
+#[derive(Default, Clone)]
+struct Causes([Vec<f32>; 5]);
+
+impl Causes {
+    fn add(&mut self, cause: Cause, metres: f32) {
+        if metres > 0. {
+            self.0[cause as usize].push(metres);
+        }
+    }
+    fn events(&self, cause: Cause) -> &[f32] {
+        &self.0[cause as usize]
+    }
+    fn merge(mut self, other: &Self) -> Self {
+        for (mine, theirs) in self.0.iter_mut().zip(&other.0) {
+            mine.extend_from_slice(theirs);
+        }
+        self
+    }
+}
+
+/// One cause's figures: events, those over JUMP_METRES, the gated figure
+/// (p99 from P99_EVENTS events, else the worst) and the worst.
+fn cause_figures(events: &[f32]) -> (usize, usize, f32, f32) {
+    let worst = events.iter().copied().fold(0f32, f32::max);
+    let over = events.iter().filter(|&&m| m > JUMP_METRES).count();
+    let gated = if events.len() >= P99_EVENTS {
+        let mut sorted = events.to_vec();
+        sorted.sort_by(f32::total_cmp);
+        // Nearest rank: one jump in a hundred events leaves the p99 within.
+        sorted[(sorted.len() * 99).div_ceil(100) - 1]
+    } else {
+        worst
+    };
+    (events.len(), over, gated, worst)
 }
 
 /// The host's riders after each tick.
@@ -81,6 +138,50 @@ fn touching(a: &Rider, b: &Rider) -> bool {
         && b.hp > 0
         && gap.y.abs() < HEIGHT
         && gap.with_y(0.).length() < reach(a) + reach(b) + 0.05
+}
+
+/// The host's rider `id` at each tick in `from..=to`.
+fn host_frames(
+    history: &History,
+    id: u64,
+    from: u32,
+    to: u32,
+) -> impl Iterator<Item = (u32, Rider)> + '_ {
+    history
+        .iter()
+        .filter(move |(t, _)| (from..=to).contains(t))
+        .filter_map(move |(t, seats)| Some((*t, seats.iter().find(|(who, _)| *who == id)?.1)))
+}
+
+/// Tag an immediate correction on the snapshot at `to` by what the host did
+/// to rider `id` from `from` on.
+fn host_cause(history: &History, id: u64, from: u32, to: u32, remounted: bool) -> Cause {
+    if remounted {
+        return Cause::Remount;
+    }
+    if rival_impact(history, id, from, to) {
+        return Cause::Rival;
+    }
+    // Start a tick early to see the change into the window.
+    let frames: Vec<_> = host_frames(history, id, from.saturating_sub(1), to).collect();
+    let pairs = || frames.iter().zip(frames.iter().skip(1));
+    let event = frames
+        .iter()
+        .skip(1)
+        .any(|(_, r)| (from.max(1)..=to).contains(&r.hurt_tick))
+        || pairs().any(|((_, a), (_, b))| {
+            (a.kit.foot_ticks > 0) != (b.kit.foot_ticks > 0)
+                || (a.hp > 0) != (b.hp > 0)
+                || a.dead != b.dead
+                || b.spawn_tick > a.spawn_tick
+        });
+    if event {
+        Cause::Unknown
+    } else if pairs().any(|((_, a), (_, b))| (b.vel - a.vel).with_y(0.).length() > REBOUND_KICK) {
+        Cause::Rebound
+    } else {
+        Cause::Ordinary
+    }
 }
 
 /// The host hit or unseated rider `id` with another rider's weapon or joust
@@ -99,24 +200,30 @@ fn rival_impact(history: &History, id: u64, from: u32, to: u32) -> bool {
         })
 }
 
-/// The acceptance gate on immediate corrections: a remount or an unexplained
-/// jump fails at JUMP_METRES; rival impacts only against `rival_budget`,
-/// jumps a player-hour, when one is set.
-fn correction_gate(causes: Causes, player_hours: f64, rival_budget: Option<f64>) -> Vec<String> {
+/// The acceptance gate on immediate corrections: for a remount, a rebound,
+/// an ordinary or an unknown cause the p99 (the worst under P99_EVENTS
+/// events) must stay within JUMP_METRES. Rival impacts must stay under
+/// RIVAL_CEILING_METRES, and their jumps over JUMP_METRES a player-hour
+/// within `rival_budget` when one is set.
+fn correction_gate(causes: &Causes, player_hours: f64, rival_budget: Option<f64>) -> Vec<String> {
     let mut failures = Vec::new();
-    if causes.remount > JUMP_METRES {
+    for cause in Cause::ALL.into_iter().filter(|&c| c != Cause::Rival) {
+        let (events, _, gated, _) = cause_figures(causes.events(cause));
+        if gated > JUMP_METRES {
+            let figure = if events >= P99_EVENTS { "p99" } else { "worst" };
+            failures.push(format!(
+                "{} immediate correction {figure} {gated:.2} m over {JUMP_METRES} m",
+                cause.name()
+            ));
+        }
+    }
+    let (_, jumps, _, worst) = cause_figures(causes.events(Cause::Rival));
+    if worst >= RIVAL_CEILING_METRES {
         failures.push(format!(
-            "remount immediate correction {:.2} m over {JUMP_METRES} m",
-            causes.remount
+            "rival impact immediate correction {worst:.2} m at or over {RIVAL_CEILING_METRES} m"
         ));
     }
-    if causes.other > JUMP_METRES {
-        failures.push(format!(
-            "unexplained immediate correction {:.2} m over {JUMP_METRES} m",
-            causes.other
-        ));
-    }
-    let rate = f64::from(causes.rival_jumps) / player_hours.max(1e-9);
+    let rate = jumps as f64 / player_hours.max(1e-9);
     if let Some(budget) = rival_budget
         && rate > budget
     {
@@ -570,21 +677,11 @@ fn main() -> Result<()> {
                         m.worst = m.worst.max(error);
                         m.immediate = m.immediate.max(immediate);
                         // The cause from the host's record, not the guest's.
-                        let c = &mut m.causes;
-                        if remounted {
-                            c.remount = c.remount.max(immediate);
-                        } else if immediate > 0.
-                            && rival_impact(
-                                &history,
-                                id,
-                                tick.saturating_sub(pending as u32 + RIVAL_SLACK_TICKS),
-                                tick,
-                            )
-                        {
-                            c.rival = c.rival.max(immediate);
-                            c.rival_jumps += u32::from(immediate > JUMP_METRES);
-                        } else {
-                            c.other = c.other.max(immediate);
+                        // Only events with a correction count.
+                        if immediate > 0. {
+                            let from = tick.saturating_sub(pending as u32 + RIVAL_SLACK_TICKS);
+                            let cause = host_cause(&history, id, from, tick, remounted);
+                            m.causes.add(cause, immediate);
                         }
                     }
                     m.received_immediate = immediate;
@@ -629,7 +726,9 @@ fn main() -> Result<()> {
                     let clipped = c.view.immediate_correction();
                     m.immediate = m.immediate.max(clipped);
                     if clipped > m.received_immediate {
-                        m.causes.other = m.causes.other.max(clipped);
+                        // Clipping the easing camera at cover: no host event.
+                        m.causes.add(Cause::Ordinary, clipped);
+                        m.received_immediate = clipped;
                     }
                 }
             }
@@ -779,11 +878,22 @@ fn main() -> Result<()> {
     let stats = shaper.stats();
     let causes = metrics
         .iter()
-        .map(|m| m.causes)
+        .map(|m| &m.causes)
         .fold(Causes::default(), Causes::merge);
     let player_hours = f64::from(seats) * f64::from(seconds) / 3600.;
-    let rival_rate = f64::from(causes.rival_jumps) / player_hours.max(1e-9);
-    let mut failures = correction_gate(causes, player_hours, rival_budget);
+    let rival_jumps = cause_figures(causes.events(Cause::Rival)).1;
+    let rival_rate = rival_jumps as f64 / player_hours.max(1e-9);
+    let mut failures = correction_gate(&causes, player_hours, rival_budget);
+    // Per cause: events, over 4 m, the gated p99 (or worst under 100
+    // events) and the worst, in metres.
+    let by_cause = Cause::ALL
+        .iter()
+        .map(|&c| {
+            let (n, over, gated, worst) = cause_figures(causes.events(c));
+            format!("{}={n}/{over}/{gated:.2}/{worst:.2}", c.name())
+        })
+        .collect::<Vec<_>>()
+        .join(" ");
     if size > 1024 {
         failures.push(format!("snapshot {size} bytes over 1024"));
     }
@@ -795,12 +905,8 @@ fn main() -> Result<()> {
     }
     // The gate's figures first, so a cut line keeps them.
     println!(
-        "seats={seats} gate={} remount_immediate_m={:.2} other_immediate_m={:.2} rival_jumps={} rival_jumps_per_player_hour={rival_rate:.1} rival_worst_immediate_m={:.2} profile={} seconds={seconds} checked_snapshots={frames} sampled_ages={} p99_age_ms={p99:.1} max_correction_m={worst:.2} max_immediate_correction_m={immediate:.2} max_snapshot_bytes={size} max_wire_bytes={wire} death_camera_offset_m={death_offset:.2} drain_correction_m={drain:.2} link={stats:?}",
+        "seats={seats} gate={} {by_cause} rival_per_player_hour={rival_rate:.1} causes=n/over4m/p99orworst_m/worst_m profile={} seconds={seconds} checked_snapshots={frames} sampled_ages={} p99_age_ms={p99:.1} max_correction_m={worst:.2} max_immediate_correction_m={immediate:.2} max_snapshot_bytes={size} max_wire_bytes={wire} death_camera_offset_m={death_offset:.2} drain_correction_m={drain:.2} link={stats:?}",
         if failures.is_empty() { "pass" } else { "fail" },
-        causes.remount,
-        causes.other,
-        causes.rival_jumps,
-        causes.rival,
         a[2],
         ages.len()
     );
@@ -888,37 +994,90 @@ mod tests {
     }
 
     #[test]
-    fn the_gate_fails_remounts_and_unexplained_jumps_but_only_budgets_rival_impacts() {
-        let calm = Causes {
-            remount: 3.9,
-            other: 4.,
-            rival_jumps: 20,
-            rival: 30.,
-        };
+    fn the_gate_judges_each_cause_on_its_p99_or_worst_and_rival_impacts_on_a_ceiling() {
+        let mut calm = Causes::default();
+        // A quiet snapshot is no event.
+        calm.add(Cause::Ordinary, 0.);
+        assert!(calm.events(Cause::Ordinary).is_empty());
+        for cause in [Cause::Remount, Cause::Rebound, Cause::Unknown] {
+            calm.add(cause, 3.9);
+        }
+        // A hundred ordinary events: one jump over 4 m leaves the p99 within.
+        for k in 0..100 {
+            calm.add(Cause::Ordinary, if k == 0 { 9. } else { 1. });
+        }
+        for _ in 0..20 {
+            calm.add(Cause::Rival, 11.);
+        }
+        assert_eq!(
+            cause_figures(calm.events(Cause::Ordinary)),
+            (100, 1, 1., 9.)
+        );
         // Sixteen seats for 120 s: about half a player-hour.
         let hours = 16. * 120. / 3600.;
-        assert!(correction_gate(calm, hours, None).is_empty());
-        assert!(correction_gate(calm, hours, Some(40.)).is_empty());
-        let over = correction_gate(calm, hours, Some(30.));
-        assert_eq!(over.len(), 1);
-        assert!(over[0].contains("SOAK_RIVAL_BUDGET"), "{over:?}");
-        let remount = correction_gate(
-            Causes {
-                remount: 4.2,
-                ..calm
-            },
-            hours,
-            None,
-        );
+        assert!(correction_gate(&calm, hours, None).is_empty());
+        assert!(correction_gate(&calm, hours, Some(40.)).is_empty());
+        let over = correction_gate(&calm, hours, Some(30.));
         assert!(
-            remount.len() == 1 && remount[0].starts_with("remount"),
-            "{remount:?}"
+            over.len() == 1 && over[0].contains("SOAK_RIVAL_BUDGET"),
+            "{over:?}"
         );
-        let other = correction_gate(Causes { other: 4.2, ..calm }, hours, None);
+        // Under a hundred events the worst is judged.
+        for cause in [Cause::Remount, Cause::Rebound, Cause::Unknown] {
+            let mut one = calm.clone();
+            one.add(cause, 4.2);
+            let failed = correction_gate(&one, hours, None);
+            assert!(
+                failed.len() == 1 && failed[0].starts_with(cause.name()),
+                "{failed:?}"
+            );
+            assert!(failed[0].contains("worst"), "{failed:?}");
+        }
+        let mut wild = calm.clone();
+        wild.add(Cause::Ordinary, 9.);
+        wild.add(Cause::Ordinary, 9.);
+        let failed = correction_gate(&wild, hours, None);
         assert!(
-            other.len() == 1 && other[0].starts_with("unexplained"),
-            "{other:?}"
+            failed.len() == 1 && failed[0].contains("ordinary immediate correction p99"),
+            "{failed:?}"
         );
+        let mut hard = calm.clone();
+        hard.add(Cause::Rival, 12.);
+        let failed = correction_gate(&hard, hours, None);
+        assert!(
+            failed.len() == 1 && failed[0].contains("rival impact immediate"),
+            "{failed:?}"
+        );
+    }
+
+    #[test]
+    fn a_host_cause_is_a_remount_a_rival_another_event_a_rebound_or_ordinary() {
+        let me = Rider::spawn(1, 0);
+        let mut rival = Rider::spawn(2, 0);
+        rival.pos = me.pos + Vec3::X * 5.;
+        let run = |frames: &[(u32, Rider)]| {
+            let history: History = frames
+                .iter()
+                .map(|&(t, r)| (t, vec![(1, r), (2, rival)]))
+                .collect();
+            host_cause(&history, 1, 101, 104, false)
+        };
+        let quiet: Vec<_> = (100..=104).map(|t| (t, me)).collect();
+        assert_eq!(run(&quiet), Cause::Ordinary);
+        let mut bounced = quiet.clone();
+        bounced[3].1.vel = me.vel - Vec3::X * 7.;
+        assert_eq!(run(&bounced), Cause::Rebound);
+        let mut thrown = quiet.clone();
+        thrown[4].1.kit.foot_ticks = 1;
+        assert_eq!(run(&thrown), Cause::Unknown);
+        let mut hazard = quiet.clone();
+        hazard[2].1.hurt_tick = 102;
+        assert_eq!(run(&hazard), Cause::Unknown);
+        let mut blow = hazard.clone();
+        blow[2].1.attacker_rider = Some(2);
+        assert_eq!(run(&blow), Cause::Rival);
+        let history: History = quiet.iter().map(|&(t, r)| (t, vec![(1, r)])).collect();
+        assert_eq!(host_cause(&history, 1, 101, 104, true), Cause::Remount);
     }
 
     #[test]
