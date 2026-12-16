@@ -612,3 +612,141 @@ fn a_loose_birds_pace_keeps_to_the_wire() {
     // Set down beside its rider between the two snapshots.
     assert_eq!(pace(at - Vec3::X * 2.), Vec3::new(3., 0., 0.));
 }
+
+/// Where a jockey went back into the saddle: the tick, the input that did
+/// it and the speed it left at.
+type Mount = (u32, u32, Vec3);
+
+/// A jockey thrown by the Quarry's boulder walks off and stands, then jumps
+/// every ten ticks from `phase` on once the host calls its bird back, so
+/// the bird comes in at a run. The host misses one input at `stall` and
+/// holds the last one, as on a stalled uplink: from there it plays input
+/// `seq` at tick `seq + 1`. Returns the host's mount and its snapshots.
+fn held_tick_host(phase: u32, stall: u32) -> (Option<Mount>, Vec<Snapshot>, Vec<Input>) {
+    let map = ArenaId::Quarry;
+    let boulder = the(map, MoverKind::Boulder);
+    let Path::Slide { a, b, .. } = boulder.path else {
+        panic!()
+    };
+    let mut game = solo(map, Twists::STANDARD);
+    {
+        let r = &mut game.seats.get_mut(&1).unwrap().r;
+        r.pos = ((a + b) / 2.).with_y(a.y - 1.999);
+        r.vel = Vec3::ZERO;
+    }
+    let cap = u32::from(RUN_BACK_CAP_TICKS);
+    let mut down = None;
+    let mut inputs = vec![Input::default()];
+    let mut frames = vec![game.snapshot(1).unwrap()];
+    let (mut played, mut mount) = (Input::default(), None);
+    for n in 1..=boulder.period() + 30 * HZ {
+        // The input the guest sends at tick n.
+        let walking = down.is_some_and(|d| n > d + 2 * HZ && n <= d + 4 * HZ);
+        inputs.push(Input {
+            slot: ARENA_MOVEMENT,
+            seq: n,
+            forward: if walking { 110 } else { 0 },
+            yaw: (n.wrapping_mul(40)) as i16,
+            buttons: if down.is_some_and(|d| n > d + cap) && n % 10 == phase {
+                JUMP
+            } else {
+                0
+            },
+            ..Default::default()
+        });
+        if n != stall {
+            played = inputs[if n > stall { n - 1 } else { n } as usize];
+        }
+        let was = game.rider(1).unwrap();
+        step(&mut game, played);
+        frames.push(game.snapshot(1).unwrap());
+        let host = game.rider(1).unwrap();
+        if down.is_none() && host.kit.foot_ticks > 0 {
+            down = Some(n);
+        }
+        if was.kit.foot_ticks > 0 && host.kit.foot_ticks == 0 && host.hp > 0 && down.is_some() {
+            mount = mount.or(Some((n, host.ack, host.vel)));
+        }
+        // The guest's replay reaches a little past the mount.
+        if mount.is_some_and(|(at, ..)| n >= at + 12) {
+            break;
+        }
+    }
+    (mount, frames, inputs)
+}
+
+/// The guest's forecast from the snapshot at `tick`: it replays the inputs
+/// the host has yet to play, leaving out `skip` of them, from the tick after.
+fn held_tick_guest(frames: &[Snapshot], inputs: &[Input], tick: u32, skip: u32) -> Option<Mount> {
+    let current = &frames[tick as usize];
+    let older = &frames[tick as usize - 6];
+    let mut predictor = predicted_blast::RiderPredictor::default();
+    predictor.observe_rivals(current, Some(older));
+    let mut guest = current.own;
+    let ack = current.own.ack;
+    for (k, seq) in (ack + 1 + skip..=ack + 10).enumerate() {
+        let at = tick + 1 + k as u32;
+        let was = guest.kit.foot_ticks;
+        predictor.step_with_rivals(
+            &mut guest,
+            inputs[seq as usize],
+            false,
+            at,
+            &current.arena,
+            &[],
+            &[],
+        );
+        if was > 0 && guest.kit.foot_ticks == 0 {
+            return Some((at, seq, guest.vel));
+        }
+    }
+    None
+}
+
+/// The capped Polder miss, on the Quarry: a guest one tick behind the host
+/// after a held input jumped for a returning bird a tick out of step, and
+/// mounted it at rest where the host had it leave at the bird's run, or
+/// the other way round. Replaying the held input as well puts the jump on
+/// the host's tick: the forecast mounts where, when and as fast as the host.
+#[test]
+fn a_guest_one_held_tick_behind_remounts_on_the_hosts_tick() {
+    let (mut checked, mut out_of_step, mut wrong_speed) = (0, 0, 0);
+    for phase in 0..10 {
+        let (Some((free, ..)), ..) = held_tick_host(phase, u32::MAX) else {
+            continue;
+        };
+        // The host holds one input a few ticks before the mount, and the
+        // guest has the snapshot of the tick after.
+        let stall = free - 4;
+        let (Some(host), frames, inputs) = held_tick_host(phase, stall) else {
+            continue;
+        };
+        let snapshot = stall + 1;
+        assert_eq!(
+            snapshot - frames[snapshot as usize].own.ack,
+            1,
+            "one held tick"
+        );
+        if host.0 <= snapshot || host.0 > snapshot + 8 {
+            continue;
+        }
+        let narrow = held_tick_guest(&frames, &inputs, snapshot, 0);
+        let skipped = held_tick_guest(&frames, &inputs, snapshot, 1);
+        println!("phase {phase}: host {host:?} guest {narrow:?} one held left out {skipped:?}");
+        let (tick, seq, velocity) = narrow.expect("the remount was not foreseen");
+        assert_eq!((tick, seq), (host.0, host.1), "phase {phase}");
+        assert!(
+            velocity.distance(host.2) < 0.5,
+            "phase {phase}: {velocity} {}",
+            host.2
+        );
+        checked += 1;
+        out_of_step += usize::from(skipped.is_none_or(|g| (g.0, g.1) != (host.0, host.1)));
+        wrong_speed += usize::from(skipped.is_some_and(|g| g.2.distance(host.2) > 10.));
+    }
+    assert!(checked >= 5, "{checked}");
+    // Leaving the held input out reproduces the fault: out of step at every
+    // phase, and for some the jockey leaves at the bird's run, not at rest.
+    assert_eq!(out_of_step, checked);
+    assert!(wrong_speed > 0);
+}

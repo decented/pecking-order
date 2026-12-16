@@ -11,6 +11,10 @@ pub struct ClientView {
     /// Commands still awaiting a real acknowledgement whose elapsed ticks
     /// are already represented by a network snapshot with held input.
     held_ticks: usize,
+    /// The leading pending commands the replay leaves out, and the prediction
+    /// steps past, until the next snapshot: `held_ticks`, except that a lone
+    /// held tick is replayed for a jockey on foot while the ack advances.
+    replay_skip: usize,
     sequence: u32,
     motion: RiderPredictor,
     fired_weapon: Option<Weapon>,
@@ -144,6 +148,7 @@ impl ClientView {
         if self.pending.len() > 160 {
             self.pending.pop_front();
             self.held_ticks = self.held_ticks.saturating_sub(1);
+            self.replay_skip = self.replay_skip.saturating_sub(1);
         }
         self.before = self.predicted;
         if let (Some(r), Some(s)) = (&mut self.predicted, &self.latest)
@@ -155,7 +160,7 @@ impl ClientView {
                 input,
                 s.practice,
                 s.tick
-                    .saturating_add((self.pending.len() - self.held_ticks) as u32),
+                    .saturating_add((self.pending.len() - self.replay_skip) as u32),
                 &s.arena,
                 &s.others,
                 &s.allies,
@@ -292,12 +297,24 @@ impl ClientView {
                     .saturating_sub(advanced as usize)
                     .min(self.pending.len().saturating_sub(INPUT_BURST_LIMIT))
             });
+        // A jockey on foot is playing again once the ack advances, and the
+        // host plays the next command on the tick after this snapshot. Left
+        // out, a lone held tick puts every replayed command, a jump for the
+        // returning bird among them, one tick early: the remount comes a tick
+        // off the host's, at rest instead of at the bird's run or the other
+        // way round. Replay it then; otherwise leave out every held tick.
+        let ack_advancing = previous_wire_frame.is_some_and(|prior| s.own.ack > prior.own.ack);
+        self.replay_skip = if self.held_ticks == 1 && s.own.kit.foot_ticks > 0 && ack_advancing {
+            0
+        } else {
+            self.held_ticks
+        };
         self.motion.reconcile(s.own.ack, s.own.hp > 0);
         self.motion.observe_rivals(&s, previous_wire_frame);
         self.immediate_correction = 0.;
         let mut r = s.own;
         if r.hp > 0 && s.outcome.is_none() {
-            for (n, &i) in self.pending.iter().skip(self.held_ticks).enumerate() {
+            for (n, &i) in self.pending.iter().skip(self.replay_skip).enumerate() {
                 let _ = self.motion.step_with_rivals(
                     &mut r,
                     i,
@@ -698,6 +715,144 @@ mod tests {
         assert_eq!(view.held_ticks, 0);
         assert_eq!(view.pending_inputs(), 0);
         assert!(view.unacknowledged().is_none());
+    }
+
+    fn on_foot_snapshot() -> Snapshot {
+        let mut s = crate::Exhibition::new().frame().unwrap();
+        s.tick = 300;
+        s.twists = Twists::STANDARD;
+        s.practice = false;
+        s.others.clear();
+        s.arena.objects.clear();
+        s.own = Rider::spawn(s.id, 0);
+        s.own.vel = Vec3::ZERO;
+        s.own.grounded = true;
+        s.own.kit.foot_ticks = 200;
+        s.own.ack = 270;
+        s
+    }
+
+    fn wire(s: &Snapshot) -> Vec<u8> {
+        let mut packet = vec![0];
+        packet.extend(encode(s));
+        packet
+    }
+
+    #[test]
+    fn a_stalled_ack_on_foot_does_not_move_a_jockey_twice() {
+        let walk = Input {
+            forward: 127,
+            ..Default::default()
+        };
+        // Ten held ticks, then one: with no ack advance the jockey on foot
+        // is not walked over the held ticks again.
+        for held in [10, 1] {
+            let mut s = on_foot_snapshot();
+            let mut view = ClientView {
+                sequence: 270,
+                ..Default::default()
+            };
+            view.receive_wire(&wire(&s));
+            for _ in 0..held {
+                view.queue_input(walk);
+            }
+            s.own = view.predicted.unwrap();
+            s.own.ack = 270;
+            s.tick += held as u32;
+            for _ in 0..8 {
+                view.queue_input(walk);
+            }
+            let before = view.predicted.unwrap();
+            assert!(before.pos.distance(s.own.pos) > 0.1, "walking");
+            view.receive_wire(&wire(&s));
+            assert_eq!((view.held_ticks, view.replay_skip), (held, held));
+            assert!(view.predicted.unwrap().pos.distance(before.pos) < 0.01);
+            assert_eq!(view.pending_inputs(), held + 8);
+        }
+    }
+
+    #[test]
+    fn a_jockey_on_foot_one_held_tick_behind_jumps_on_the_hosts_tick() {
+        // The capped Polder miss: the host held one command and has since
+        // played two, so it plays the next on the tick after the snapshot.
+        // The bird runs back at 72 m/s and comes to rest within reach; the
+        // jump on the tick after must find it at rest, as the host does.
+        const JUMPS: u32 = 278;
+        let bird = |s: &mut Snapshot, metres: f32| {
+            s.arena.own_bird = 77;
+            s.arena.objects = vec![ObjectView {
+                velocity: [0, 0, -72],
+                life_left: 0,
+                id: 77,
+                kind: ObjectKind::ReturningBird,
+                livery: 0,
+                xyz: pack(s.own.pos + Vec3::Z * metres),
+                yaw: 0,
+            }];
+        };
+        let mut s = on_foot_snapshot();
+        bird(&mut s, 8. + 3. * RETURN_SPEED * DT);
+        let mut view = ClientView {
+            sequence: 270,
+            ..Default::default()
+        };
+        view.trace_remounts(true);
+        view.receive_wire(&wire(&s));
+        let command = |seq: u32| Input {
+            buttons: if seq == JUMPS { JUMP } else { 0 },
+            ..Default::default()
+        };
+        for seq in 271..=280 {
+            view.queue_input(command(seq));
+        }
+        let previous = s.clone();
+        s.tick += 3;
+        s.own.ack = 272;
+        s.own.kit.foot_ticks += 3;
+        bird(&mut s, 8.);
+        view.receive_wire(&wire(&s));
+        assert_eq!((view.held_ticks, view.replay_skip), (1, 0));
+        let trace = view.remount_traces().1.clone();
+        for step in &trace.steps {
+            // Command `seq` runs on the host's tick for it.
+            assert_eq!(step.tick, s.tick + step.seq - s.own.ack, "{step:?}");
+        }
+        let mount = trace
+            .steps
+            .iter()
+            .find(|step| step.mounted)
+            .expect("no remount");
+        assert_eq!((mount.seq, mount.tick), (JUMPS, s.tick + JUMPS - s.own.ack));
+        assert!(mount.bird_velocity.length() < 1., "{mount:?}");
+        assert_eq!(view.predicted.unwrap().kit.foot_ticks, 0);
+        // Leaving the held command out, the jump finds the bird still running.
+        let mut skipped = RiderPredictor::default();
+        skipped.trace_remounts(true);
+        skipped.observe_rivals(&s, Some(&previous));
+        let mut r = s.own;
+        for (n, seq) in (s.own.ack + 2..=280).enumerate() {
+            let _ = skipped.step_with_rivals(
+                &mut r,
+                command(seq),
+                false,
+                s.tick + n as u32 + 1,
+                &s.arena,
+                &s.others,
+                &s.allies,
+            );
+        }
+        let early = skipped
+            .remount_traces()
+            .1
+            .steps
+            .iter()
+            .find(|step| step.mounted)
+            .cloned()
+            .unwrap();
+        assert!(early.bird_velocity.length() > 40., "{early:?}");
+        // The skip holds until the next snapshot, past the remount.
+        view.queue_input(command(281));
+        assert_eq!(view.replay_skip, 0);
     }
 
     #[test]
