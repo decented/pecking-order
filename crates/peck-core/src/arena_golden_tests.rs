@@ -293,12 +293,8 @@ fn the_speed_arenas_ride_fast_and_never_stall() {
             "{map:?} {alone} {drafting}"
         );
         // The quarry and the polder have long flats between their bankings.
-        // From v73 a hull meets a rider with a top bevel, so a crest no
-        // longer throws a rider a little higher than its shape; the
-        // Flyover's lone tour holds 30 m/s for 15% of the ride, not 20%.
         let share = match map {
             ArenaId::Quarry | ArenaId::Polder => 0.1,
-            ArenaId::Flyover => 0.13,
             ArenaId::Mesa => 0.,
             _ => 0.15,
         };

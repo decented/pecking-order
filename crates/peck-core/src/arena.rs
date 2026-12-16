@@ -7,9 +7,6 @@ pub struct Hull {
     pub name: &'static str,
     pub kind: &'static str,
     pub planes: &'static [[f32; 4]],
-    /// The height of a flat top plane for a hull with no face looking
-    /// straight up. Movement meets it from [`crate::HULL_BEVEL_VERSION`].
-    pub bevel: Option<f32>,
     pub vertices: &'static [Vec3],
     pub triangles: &'static [[usize; 3]],
 }
@@ -103,30 +100,8 @@ impl crate::ArenaId {
         self.first_hull(origin, delta, radius, height)
             .map(|(t, n, _)| (t, n))
     }
-    /// [`Self::trace`], meeting the top bevels too when `bevel` is set.
-    pub fn sweep(
-        self,
-        bevel: bool,
-        origin: Vec3,
-        delta: Vec3,
-        radius: f32,
-        height: f32,
-    ) -> Option<(f32, Vec3)> {
-        self.first_hull_with(bevel, origin, delta, radius, height)
-            .map(|(t, n, _)| (t, n))
-    }
     pub(crate) fn first_hull(
         self,
-        origin: Vec3,
-        delta: Vec3,
-        radius: f32,
-        height: f32,
-    ) -> Option<(f32, Vec3, &'static Hull)> {
-        self.first_hull_with(false, origin, delta, radius, height)
-    }
-    fn first_hull_with(
-        self,
-        bevel: bool,
         origin: Vec3,
         delta: Vec3,
         radius: f32,
@@ -167,7 +142,7 @@ impl crate::ArenaId {
             let mut enter = -1.0f32;
             let mut leave = 1.0f32;
             let mut normal = Vec3::ZERO;
-            for [x, y, z, d] in planes(solid, bevel) {
+            for &[x, y, z, d] in solid.planes {
                 let n = Vec3::new(x, y, z);
                 let support = radius - y * if y >= 0. { radius } else { height - radius };
                 let dist = n.dot(origin) - d - support;
@@ -229,17 +204,6 @@ impl crate::ArenaId {
     /// first slide can put the capsule just inside the other hull. Recover using
     /// the least penetrating face before the next sweep starts.
     pub fn separate(self, pos: &mut Vec3, velocity: &mut Vec3, radius: f32, height: f32) {
-        self.separate_with(false, pos, velocity, radius, height);
-    }
-    /// [`Self::separate`], meeting the top bevels too when `bevel` is set.
-    pub fn separate_with(
-        self,
-        bevel: bool,
-        pos: &mut Vec3,
-        velocity: &mut Vec3,
-        radius: f32,
-        height: f32,
-    ) {
         for _ in 0..4 {
             let mut repaired = false;
             for hull in self.hulls() {
@@ -251,7 +215,7 @@ impl crate::ArenaId {
                 }
                 let mut face = Vec3::ZERO;
                 let mut gap = f32::NEG_INFINITY;
-                for [x, y, z, d] in planes(hull, bevel) {
+                for &[x, y, z, d] in hull.planes {
                     let n = Vec3::new(x, y, z);
                     let support = radius - y * if y >= 0. { radius } else { height - radius };
                     let signed = n.dot(*pos) - d - support;
@@ -275,10 +239,4 @@ impl crate::ArenaId {
             }
         }
     }
-}
-
-/// A hull's faces, then its top bevel when `bevel` is set and it has one.
-fn planes(hull: &Hull, bevel: bool) -> impl Iterator<Item = [f32; 4]> + '_ {
-    let top = hull.bevel.filter(|_| bevel).map(|top| [0., 1., 0., top]);
-    hull.planes.iter().copied().chain(top)
 }

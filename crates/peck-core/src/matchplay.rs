@@ -87,11 +87,6 @@ pub const VERSION: u8 = 73;
 /// at up to 42 m/s, and a guest whose forecast caught it a tick apart from
 /// the host's was corrected by metres.
 pub const REMOUNT_PACE_VERSION: u8 = 73;
-/// Rules v73: a rider's own movement meets each hull with a flat top bevel
-/// as well as its faces. Without it the back face of a slope pushed out by
-/// the rider's shape stood as a wall some 0.3 m tall where the slope met a
-/// flat deck, and a rider landing there could be pinned for good.
-pub const HULL_BEVEL_VERSION: u8 = 73;
 /// From v73 the most a remount carries on of the bird's speed. A trot
 /// (10 m/s) cost the newcomer's Ride ramp its first step on the design
 /// probe's wide seeds; 20 m/s keeps the ramp, and a guest whose forecast
