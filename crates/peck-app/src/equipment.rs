@@ -642,6 +642,19 @@ impl Equipment {
                 );
                 continue;
             }
+            if o.kind == ObjectKind::ZapWreck {
+                // v71: a spent Zap Cannon on its side, tumbling as it flies
+                // if it was thrown away.
+                let (pos, tumble) = crate::scene::combat_fx::zap_cannon::wreck_place(o);
+                let m = &self.0[2];
+                let model = Mat4::from_translation(pos + Vec3::Y * 0.12)
+                    * Mat4::from_rotation_y(o.id as f32 * 2.4)
+                    * Mat4::from_rotation_z(tumble)
+                    * Mat4::from_scale(Vec3::splat(0.75))
+                    * m.asset.fit;
+                submit(2, CharDraw::new(m.id, model, &m.palette));
+                continue;
+            }
             let (index, height) = match o.kind {
                 ObjectKind::EggDrop => (0, 0.85),
                 ObjectKind::SeedDrop => (1, 0.85),
@@ -747,6 +760,8 @@ pub fn weapon_color(weapon: Weapon) -> [f32; 3] {
         Weapon::Rod => [0.45, 0.85, 1.],
         // Safety yellow.
         Weapon::Hazard => [0.95, 0.74, 0.08],
+        // Gold.
+        Weapon::Goose => [1., 0.82, 0.2],
     }
 }
 

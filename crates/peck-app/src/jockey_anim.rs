@@ -375,6 +375,18 @@ impl Rig {
     }
 }
 
+/// Where hand `i` reaches to hug a big egg to the chest, and the elbow's
+/// pole, in the hips' space from the two shoulders: round the egg's sides,
+/// low and out in front, elbows wide.
+pub(crate) fn hug_reach(shoulders: [Vec3; 2], i: usize) -> (Vec3, Vec3) {
+    let mid = (shoulders[0] + shoulders[1]) * 0.5;
+    let out = shoulders[i] - mid;
+    let width = out.length().max(1e-4) * 2.;
+    let side = out / (width * 0.5);
+    let target = mid + side * 0.62 * width + Vec3::new(0., -0.95 * width, 1.05 * width);
+    (target, side + Vec3::new(0., -0.2, -0.3))
+}
+
 /// What the snapshot says about a jockey on foot this frame.
 #[derive(Clone, Copy)]
 pub struct Frame {
@@ -411,6 +423,9 @@ pub struct Seat {
     /// Metres per second.
     pub speed: f32,
     pub armed: bool,
+    /// Both arms wrapped round something big held to the chest: the Golden
+    /// Goose's egg (v71). The palms come back as the reins.
+    pub hug: bool,
     pub hp: u8,
     pub hurt_age: u8,
     pub hurt_side: i8,
@@ -1035,27 +1050,40 @@ impl State {
             0.7 * (1. - go)
         };
         let mut layers = self.layers(look, self.pitch, (s.hurt_age, s.hurt_side), s.heading, calm);
-        layers.head = Quat::from_rotation_z(-s.level.bank * 0.85)
-            * Quat::from_rotation_x(-s.level.pitch * 0.85)
-            * layers.head;
         let response = s.arena_motion.unwrap_or(1.);
+        let level = s.level;
+        // The head stays near the horizon while the body leans under it, and
+        // looks into the turn a moment before the bird goes there.
+        let into_turn = (0.2 * self.turn).clamp(-0.4, 0.4) * response;
+        layers.head = Quat::from_rotation_y(into_turn)
+            * Quat::from_rotation_z(-level.bank * 0.85)
+            * Quat::from_rotation_x(-level.pitch * 0.85)
+            * layers.head;
         let canter = (s.speed / 24.).clamp(0., 1.);
         let bob = 0.014 * canter * (2. * TAU * self.stride).sin() * response;
-        let roll = layers.roll - 0.030 * self.turn.clamp(-3., 3.) * response;
-        let pitch = layers.pitch + 0.0035 * self.brace.clamp(-30., 30.) / 6. * response;
+        // The rider leans further than the bird and hangs off inside, tucks
+        // with speed and in the air, and soaks up a landing in the knees.
+        let further = (level.rider - level.bank) * response;
+        let roll = layers.roll + further + 0.12 * level.flail * response;
+        let squat = level.land.max(-0.3);
+        let pitch = layers.pitch
+            + 0.0035 * self.brace.clamp(-30., 30.) / 6. * response
+            + (0.62 * level.crouch + 0.28 * squat) * response;
+        let shoulders = (0.07 * self.turn).clamp(-0.14, 0.14) * response;
         let twist = if arena {
             // Both reins are within reach while the rider looks over either shoulder.
             0.56 * (self.aim - s.heading).sin()
         } else {
             layers.twist
-        };
+        } + shoulders;
         let torso = Quat::from_rotation_y(twist)
             * Quat::from_rotation_x(pitch)
             * Quat::from_rotation_z(roll);
+        let hang = Vec3::new(-0.45 * further, -0.05 * squat * response, 0.);
         let hips_t = pose.local(rig.hips).map_or(Vec3::ZERO, |l| l.0);
         pose.set_translation(
             rig.hips,
-            hips_t + Vec3::new(layers.shift.x * 0.4, bob + layers.sink, 0.),
+            hips_t + Vec3::new(layers.shift.x * 0.4, bob + layers.sink, 0.) + hang,
         );
         let base_turn = pose.local(rig.hips).map_or(Quat::IDENTITY, |l| l.1);
         pose.set_rotation(rig.hips, torso * base_turn);
@@ -1089,7 +1117,17 @@ impl State {
                 * Quat::from_rotation_x(-self.pitch)
                 * Vec3::Z;
             for (i, arm) in arms.iter().enumerate() {
-                if i == 1 && armed > 0.001 {
+                if s.hug {
+                    let (target, pole) = hug_reach(rig.shoulder, i);
+                    arm.solve(
+                        &nodes,
+                        &mut pose,
+                        torso.transform_point3(target),
+                        torso.transform_vector3(pole),
+                        None,
+                        None,
+                    );
+                } else if i == 1 && armed > 0.001 {
                     let hold = rig.hold_in(&base, arm, rig.hips);
                     let shoulder = rig.shoulder[1];
                     let rel = Quat::from_rotation_x(-0.75 * self.pitch) * (hold - shoulder);
@@ -1101,7 +1139,17 @@ impl State {
                 } else if arena {
                     let pole =
                         base[arm.lower].w_axis.truncate() - base[arm.upper].w_axis.truncate();
-                    arm.solve(&nodes, &mut pose, rig.rein_hold[i], pole, None, None);
+                    // On ice the hands come up off the reins, windmilling.
+                    let wave = level.flail * if i == 0 { 1. } else { -1. };
+                    let flail = Vec3::new(0., 0.16 * wave.abs(), 0.05 * wave) * response;
+                    arm.solve(
+                        &nodes,
+                        &mut pose,
+                        rig.rein_hold[i] + flail,
+                        pole,
+                        None,
+                        None,
+                    );
                 } else {
                     pin(arm, &mut pose, &nodes, &base, false);
                 }
@@ -1113,7 +1161,9 @@ impl State {
             pose.set_rotation(head, hips_rot.inverse() * layers.head * base_head);
         }
         let mut solved = self.finish(rig, asset, &pose, nodes, 0.);
-        if arena && let Some(arms) = &rig.arms {
+        if (arena || s.hug)
+            && let Some(arms) = &rig.arms
+        {
             let left = &arms[0];
             let left_palm = left.tip.map_or_else(
                 || left.grip(&solved.nodes),
@@ -1875,6 +1925,7 @@ mod tests {
                     stride: 0.1 * tick as f32,
                     speed: 8.,
                     armed: true,
+                    hug: false,
                     hp: 100,
                     hurt_age: 2,
                     hurt_side: -1,
@@ -1984,6 +2035,7 @@ mod tests {
                         stride: tick as f32 * 0.03,
                         speed: 15.,
                         armed: true,
+                        hug: false,
                         hp: 100,
                         hurt_age: (tick % 50) as u8,
                         hurt_side: -1,
@@ -2014,6 +2066,7 @@ mod tests {
                     stride,
                     speed: 20.,
                     armed: false,
+                    hug: false,
                     hp: 100,
                     hurt_age: u8::MAX,
                     hurt_side: 1,
@@ -2058,6 +2111,7 @@ mod tests {
             stride: 0.,
             speed: 18.,
             armed: false,
+            hug: false,
             hp: 100,
             hurt_age: u8::MAX,
             hurt_side: 1,
@@ -2114,6 +2168,7 @@ mod tests {
                             stride: t * 2.,
                             speed: speed * 4.,
                             armed: true,
+                            hug: false,
                             hp: 100,
                             hurt_age: (frame % 40) as u8,
                             hurt_side: 1,

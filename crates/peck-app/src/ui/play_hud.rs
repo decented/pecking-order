@@ -1119,7 +1119,18 @@ fn riding_hud(p: Panel<'_>, screen: Rect, scale: f32, m: Menu<'_>) -> Option<Cho
         !m.settings.accessibility.hide_ground_name,
     );
     let carried = (1..=kit.slots.len()).contains(&usize::from(kit.selected));
-    let weapon = if carried && armed == Weapon::Zap && s.version >= peck_session::WEAPONS_VERSION {
+    let zap = peck_session::ZapGauge::of(s.version, armed, kit.charge).filter(|_| carried);
+    let weapon = if let Some(gauge) = zap {
+        // v71: how hot it is, and how long a hold from cold it has left.
+        match gauge.hold_seconds() {
+            Some(hold) => format!(
+                "{}   /   HEAT {:.0}%  ·  {hold} s",
+                armed.name(),
+                gauge.heat() * 100.
+            ),
+            None => format!("{}   /   WRECK  ·  LAST BURST", armed.name()),
+        }
+    } else if carried && armed == Weapon::Zap && s.version >= peck_session::WEAPONS_VERSION {
         let ammo = kit.slots[(kit.selected - 1) as usize].ammo;
         format!("{}   /   {:.1} s", armed.name(), f32::from(ammo) / 10.)
     } else if carried {
@@ -1895,7 +1906,7 @@ pub(super) fn death_record<'k>(
         .iter()
         .rev()
         // An obstacle's record names no rival: the card words that itself.
-        .find(|r| r.victim == s.id && r.tick <= s.tick && r.tick + 30 >= down && !r.by_obstacle())
+        .find(|r| r.victim == s.id && r.tick <= s.tick && r.tick + 30 >= down && !r.notice())
 }
 
 /// What the arena did to the rider of frame `s`, in the words of the

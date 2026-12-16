@@ -14,7 +14,7 @@ use peck_session::*;
 const W: u32 = 1024;
 const H: u32 = 640;
 
-fn render(
+pub(super) fn render(
     device: &wgpu::Device,
     queue: &wgpu::Queue,
     scene: &mut Scene,

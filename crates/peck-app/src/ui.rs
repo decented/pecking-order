@@ -527,7 +527,7 @@ enum ReticleStyle {
     Dot,
 }
 
-#[derive(Clone, Default, serde::Serialize, serde::Deserialize)]
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
 #[serde(default)]
 pub struct Accessibility {
     reticle: ReticleStyle,
@@ -550,6 +550,28 @@ pub struct Accessibility {
     pub cruise: bool,
     /// The menu pages' text size (the riding HUD has Larger match HUD).
     pub text_size: TextSize,
+    /// The riding camera rolls a little as the bird leans into turns.
+    pub camera_lean: bool,
+}
+
+impl Default for Accessibility {
+    fn default() -> Self {
+        Self {
+            reticle: ReticleStyle::default(),
+            reduce_motion: false,
+            reduce_flashes: false,
+            directional_captions: false,
+            large_hud: false,
+            hide_damage_numbers: false,
+            hide_far_riders: false,
+            hide_bird_compass: false,
+            hide_ground_name: false,
+            toggles: 0,
+            cruise: false,
+            text_size: TextSize::default(),
+            camera_lean: true,
+        }
+    }
 }
 
 impl Accessibility {
@@ -5460,6 +5482,11 @@ fn accessibility_menu(
             "Disables camera shake, speed zoom and first-person weapon bob.",
         ),
         (
+            &mut options.camera_lean,
+            "Camera follows lean",
+            "Tilts the riding camera a little as your bird leans into turns. Reduce camera motion keeps it level.",
+        ),
+        (
             &mut options.reduce_flashes,
             "Reduce combat flashes",
             "Dims blast and charge glows and turns off weapon lighting and bloom.",
@@ -8094,6 +8121,24 @@ fn circuit_map(
     if let Some(cake) = &s.cake {
         cake_hud::map_icon(&painter, plot(cake.pos.x, cake.pos.z), p.scale);
     }
+    // The Golden Goose's beacon (v71): a pulsing gold ring on the egg, or
+    // on whoever carries it.
+    if let Some(egg) = s
+        .arena
+        .objects
+        .iter()
+        .find_map(peck_session::GoldenEggView::from_object)
+    {
+        let at = map.shrink(4. * p.scale).clamp(plot(egg.pos.x, egg.pos.z));
+        let pulse = 0.5 + 0.5 * (s.tick as f32 * 0.1).sin();
+        painter.circle_filled(at, 4.2 * p.scale, INK);
+        painter.circle_filled(at, 3.2 * p.scale, GOOSE_GOLD);
+        painter.circle_stroke(
+            at,
+            (6. + 3. * pulse) * p.scale,
+            Stroke::new(1.5 * p.scale, GOOSE_GOLD.gamma_multiply(1. - 0.6 * pulse)),
+        );
+    }
     let here = plot(s.own.pos.x, s.own.pos.z);
     if let Some(bird) = companion {
         let at = plot(bird.at.x, bird.at.z);
@@ -8416,7 +8461,7 @@ fn latest_feed_entries(
         .iter()
         .rev()
         .take_while(|r| tick.saturating_sub(r.tick) < FEED_TICKS)
-        .filter(|r| r.is_frag() || r.killer == me || r.victim == me || r.by_obstacle())
+        .filter(|r| r.is_frag() || r.killer == me || r.victim == me || r.notice())
         .take(most)
         .collect();
     rows.reverse();
@@ -8448,8 +8493,8 @@ fn feed_sentence(r: &KillRecord, roster: &[ScoreEntry], awards: &[MedalAward]) -
         feed_name(roster, r.victim, r.victim_rider),
         side(r.victim)
     );
-    if r.by_obstacle() {
-        return format!("{victim} {}", obstacle_words(r));
+    if r.notice() {
+        return notice_words(r, &feed_name(roster, r.victim, r.victim_rider));
     }
     let verb = match (r.is_frag(), wording::knock_offs()) {
         (true, true) => "knocked off",
@@ -8463,6 +8508,21 @@ fn feed_sentence(r: &KillRecord, roster: &[ScoreEntry], awards: &[MedalAward]) -
     }
     line
 }
+
+/// The feed's line for a record nobody scored ([`KillRecord::notice`]):
+/// `name` is its rider's.
+fn notice_words(r: &KillRecord, name: &str) -> String {
+    if r.goose_landing() {
+        "THE GOLDEN GOOSE HAS LANDED".to_owned()
+    } else if r.backfired() {
+        format!("{name}'s Zap Cannon went BANG")
+    } else {
+        format!("{name} {}", obstacle_words(r))
+    }
+}
+
+/// The feed's gold for the Golden Goose.
+const GOOSE_GOLD: Color32 = Color32::from_rgb(255, 205, 60);
 
 /// What an obstacle did to the victim of its record: "was flattened by a
 /// boulder".
@@ -8544,6 +8604,20 @@ fn weapon_glyph(painter: &egui::Painter, center: Pos2, size: f32, weapon: Weapon
             for pair in bolt.windows(2) {
                 painter.line_segment([pair[0], pair[1]], stroke);
             }
+        }
+        // A golden egg.
+        Weapon::Goose => {
+            let points = (0..14)
+                .map(|n| {
+                    let a = n as f32 / 14. * std::f32::consts::TAU;
+                    let (sin, cos) = a.sin_cos();
+                    let squash = if sin < 0. { 0.95 } else { 0.75 };
+                    at(cos * 0.62, sin * squash)
+                })
+                .collect();
+            painter.add(egui::Shape::convex_polygon(points, ink, Stroke::NONE));
+            painter.circle_filled(at(0.55, -0.7), s * 0.14, ink);
+            painter.circle_filled(at(-0.6, -0.55), s * 0.1, ink);
         }
         // A warning triangle.
         Weapon::Hazard => {
@@ -8655,9 +8729,17 @@ fn feed_panel(
                 (if mine { MINT } else { ORANGE }).gamma_multiply(fade),
             );
         }
-        if r.by_obstacle() {
-            // Nobody scored: the victim, a warning sign and what struck.
-            let ink = if against { ORANGE } else { PAPER }.gamma_multiply(fade);
+        if r.notice() {
+            // Nobody scored: the victim, a warning sign and what struck; a
+            // Zap Cannon gone bang; or the Golden Goose's landing, in gold.
+            let ink = if r.goose_landing() {
+                GOOSE_GOLD
+            } else if against {
+                ORANGE
+            } else {
+                PAPER
+            }
+            .gamma_multiply(fade);
             let centre = row.center().y;
             let left = row.left() + px(10., 8.);
             weapon_glyph(
@@ -8668,7 +8750,7 @@ fn feed_panel(
                 ink,
             );
             let name = feed_name(roster, r.victim, r.victim_rider);
-            let line = format!("{name} {}", obstacle_words(r));
+            let line = notice_words(r, &name);
             let room = row.width() - px(18., 14.) - glyph - gap;
             let line = fitted(painter, &line, &font, ink, room);
             let at = pos2(left + glyph + gap, centre - line.size().y * 0.5);
@@ -9400,6 +9482,13 @@ mod race_hud_tests {
         assert!(settings.accessibility.reticle == ReticleStyle::Standard);
         assert!(!settings.accessibility.reduce_motion);
         assert!(!settings.accessibility.reduce_flashes);
+        // An older file, or one with an accessibility block from before the
+        // lean, keeps the camera following the lean.
+        assert!(settings.accessibility.camera_lean);
+        let older: Settings =
+            serde_json::from_str(r#"{"accessibility":{"reduce_motion":true}}"#).unwrap();
+        assert!(older.accessibility.camera_lean && older.accessibility.reduce_motion);
+        settings.accessibility.camera_lean = false;
         settings.accessibility.reticle = ReticleStyle::Dot;
         settings.accessibility.reduce_motion = true;
         settings.accessibility.reduce_flashes = true;
@@ -9408,6 +9497,7 @@ mod race_hud_tests {
         assert!(restored.accessibility.reticle == ReticleStyle::Dot);
         assert!(restored.accessibility.reduce_motion);
         assert!(restored.accessibility.reduce_flashes);
+        assert!(!restored.accessibility.camera_lean);
         assert_eq!(restored.shake, 0.8);
         assert!(restored.speed_fov);
     }

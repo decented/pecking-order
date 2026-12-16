@@ -39,7 +39,7 @@ pub(super) fn line(kills: &[KillRecord], id: u64) -> Line {
     let mut streak = 0u16;
     let mut by: Vec<(u64, u8, u16)> = Vec::new();
     // What an obstacle did is nobody's unseat.
-    for r in kills.iter().filter(|r| !r.by_obstacle()) {
+    for r in kills.iter().filter(|r| !r.notice()) {
         if r.killer == id {
             if is_frag(r) {
                 out.frags += 1;

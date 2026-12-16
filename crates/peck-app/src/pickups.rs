@@ -191,6 +191,10 @@ pub struct Collection {
 impl Collection {
     fn text(self) -> String {
         let mut detail = match self.weapon {
+            // From v68 a Zap Cannon's count is contact, and from v71 wear:
+            // neither is rounds.
+            Some((Weapon::Zap, count, true)) if count > 4 => Weapon::Zap.name().into(),
+            Some((Weapon::Zap, count, false)) if count > 4 => "Zap Cannon  renewed".into(),
             Some((w, 1, true)) => format!("{}  ·  1 round", w.name()),
             Some((w, count, true)) => format!("{}  ·  {count} rounds", w.name()),
             Some((w, count, false)) => format!("{}  +{count} ammo", w.name()),

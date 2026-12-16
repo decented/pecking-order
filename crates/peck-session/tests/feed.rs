@@ -62,7 +62,13 @@ fn check_against_truth(records: &[KillRecord], ticks: &BTreeMap<u32, TickTruth>)
         let mut killers: Vec<_> = here.iter().map(|r| r.killer).collect();
         killers.sort_unstable();
         assert_eq!(killers, t.killers, "killers at tick {tick}");
-        let mut weapons: Vec<_> = here.iter().map(|r| r.weapon).collect();
+        // The match tallies count the classic weapons only: the Golden
+        // Goose (v71) scores outside them.
+        let mut weapons: Vec<_> = here
+            .iter()
+            .map(|r| r.weapon)
+            .filter(|w| (*w as usize) < Weapon::TALLIED)
+            .collect();
         weapons.sort_unstable_by_key(|w| *w as u8);
         assert_eq!(weapons, t.weapons, "weapons at tick {tick}");
         let mut victims: Vec<_> = here.iter().map(|r| r.victim).collect();
@@ -123,7 +129,12 @@ fn an_eight_bot_match_feed_matches_the_authority_even_when_messages_are_lost() -
     assert_eq!(clean.finished, runner.game.outcome());
     check_against_truth(clean.kills.records(), &ticks);
     assert_eq!(
-        clean.kills.records().iter().filter(|r| r.is_frag()).count(),
+        clean
+            .kills
+            .records()
+            .iter()
+            .filter(|r| r.is_frag() && (r.weapon as usize) < Weapon::TALLIED)
+            .count(),
         total as usize
     );
     assert!(clean.kills.records().iter().any(|r| !r.is_frag()));

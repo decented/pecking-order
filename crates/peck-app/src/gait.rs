@@ -308,6 +308,11 @@ pub struct MountClips {
     idle: usize,
     torso: Vec<usize>,
     rest: Pose,
+    /// The crouch a landing squats toward, and the bones it moves.
+    brake: Option<usize>,
+    squat: Vec<usize>,
+    /// The base of the neck and the root of the tail, for the turn's lead and lag.
+    pub tail: Option<usize>,
 }
 impl MountClips {
     pub fn new(asset: &CharacterAsset) -> Result<Self, String> {
@@ -330,7 +335,33 @@ impl MountClips {
             .filter_map(|n| asset.node_index(n))
             .collect(),
             rest: asset.rest_pose(),
+            brake: asset.clips.iter().position(|c| c.name == "Brake"),
+            squat: [
+                "body", "thigh_L", "thigh_R", "shin_L", "shin_R", "tarsus_L", "tarsus_R", "toe_L",
+                "toe_R",
+            ]
+            .iter()
+            .filter_map(|n| asset.node_index(n))
+            .collect(),
+            tail: asset.node_index("tail_1"),
         })
+    }
+    /// Sink the body and fold the legs `amount` (0 to 1) of the way toward
+    /// the braking crouch, which keeps the feet on the ground: a landing's
+    /// squat.
+    pub fn squat(&self, asset: &CharacterAsset, amount: f32, out: &mut Pose) {
+        let amount = amount.clamp(0., 1.);
+        if amount <= 0. {
+            return;
+        }
+        let mut crouch = Pose::default();
+        asset.sample(self.brake, 0., &mut crouch);
+        for &n in &self.squat {
+            if let (Some((t, r, _)), Some((ct, cr, _))) = (out.local(n), crouch.local(n)) {
+                out.set_translation(n, t.lerp(ct, amount));
+                out.set_rotation(n, r.slerp(cr, amount));
+            }
+        }
     }
     pub fn sample(
         &self,

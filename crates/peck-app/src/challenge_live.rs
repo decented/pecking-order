@@ -128,7 +128,7 @@ mod tests {
     fn so_far(records: &[KillRecord]) -> MatchSummary {
         let frags = records
             .iter()
-            .filter(|r| r.killer == ME && !r.by_obstacle())
+            .filter(|r| r.killer == ME && !r.notice())
             .count() as i16;
         let scores = [
             ScoreEntry {

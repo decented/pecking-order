@@ -80,6 +80,10 @@ const CHAPTERS: &[Chapter] = &[
                 "EMP! RIDE OUT OF THE RING before the countdown ends.",
             ),
             (
+                "GOLDEN GOOSE",
+                "Once a match a giant golden egg parachutes in. Follow the gold beacon and ride over it. FIRE to lay twelve eggs behind you: the chicks laser nearby rivals for 10 s. Any hit pops a chick.",
+            ),
+            (
                 "HOT EGG",
                 "Pass the egg to a nearby rival before it goes off.",
             ),
@@ -439,7 +443,7 @@ fn gear(p: &mut Panel<'_>, x: f32, base: f32, width: f32, settings: &Settings) -
         183.,
         "WEAPONS",
         &cycle,
-        "Laser Eyes stays in slot 1. Crates fill slots 2–4. Hold Zap to arc: speed reaches further.",
+        "Laser Eyes stays in slot 1. Crates fill slots 2–4. Zap chains rider to rider but heats: let go before it blows.",
     );
     let tile = (room - 3. * 10.) / 4.;
     for (i, weapon) in [Weapon::Laser, Weapon::Egg, Weapon::Seed, Weapon::Zap]

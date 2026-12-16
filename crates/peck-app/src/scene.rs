@@ -6,6 +6,9 @@ mod cake_mesh;
 #[path = "combat_fx.rs"]
 pub(crate) mod combat_fx;
 pub(crate) use combat_fx::MYSTERY as MYSTERY_CRATE;
+#[cfg(test)]
+#[path = "goose_capture.rs"]
+mod goose_capture;
 #[path = "impact.rs"]
 mod impact;
 #[cfg(test)]
@@ -13,6 +16,9 @@ mod impact;
 mod jockey_capture;
 #[path = "lean.rs"]
 pub(crate) mod lean;
+#[cfg(test)]
+#[path = "lean_capture.rs"]
+mod lean_capture;
 #[path = "marshal_board.rs"]
 mod marshal_board;
 #[path = "menu_idle.rs"]
@@ -155,10 +161,18 @@ fn a_thrown_bird_reels_and_ends_up_square_on_the_ground() {
     assert!(most > 0.4 && most < 0.85 && high > 0.25, "{most} {high}");
 }
 
-/// Where each arcing Zap (v68) has hold of a rider this tick, game space.
+/// Where each arcing Zap (v68) has hold of a rider this tick, game space:
+/// from v71 every rider down its chain, or its own shooter.
 fn zapped_points(s: &Snapshot) -> Vec<Vec3> {
     if s.version < peck_session::WEAPONS_VERSION {
         return Vec::new();
+    }
+    if peck_session::Balance::at(s.version).zap_heats() {
+        return combat_fx::zap_cannon::chains(s, s.arena.map)
+            .into_iter()
+            .flatten()
+            .map(|at| at - Vec3::Y * 1.3)
+            .collect();
     }
     let me = peck_session::Remote::from_rider(s.id, s.own, s.tick);
     let riders: Vec<_> = s
@@ -1146,6 +1160,74 @@ fn couched_neck() -> glam::Quat {
 }
 const COUCH_NECK: f32 = 0.9;
 
+/// How the ground under a bird lies, against the way it faces: its bank
+/// toward `inward` and its fall ahead along `forward` (both graphics-space
+/// unit vectors along the ground), radians.
+fn ground_lie(map: ArenaId, at: Vec3, forward: Vec3, inward: Vec3) -> (f32, f32) {
+    map.trace(at + Vec3::Y * 0.5, Vec3::NEG_Y * 1.2, 0., 0.)
+        .map_or((0., 0.), |(_, n)| {
+            let n = graphics(n);
+            (n.dot(inward).atan2(n.y), n.dot(forward).atan2(n.y))
+        })
+}
+
+/// What a frame says about a ridden bird, for its lean: all of it from the
+/// snapshot, so rivals and replays lean just as the own bird does.
+fn bird_sample(
+    map: ArenaId,
+    s: &Snapshot,
+    r: &peck_session::Remote,
+    clock: f32,
+    forward: Vec3,
+    inward: Vec3,
+) -> lean::Sample {
+    let at = r.position();
+    let grounded = r.motion.grounded() || map.on_surf_bank(at);
+    let (roll, slope) = if grounded {
+        ground_lie(map, at, forward, inward)
+    } else {
+        (0., 0.)
+    };
+    let travel = f32::from(r.heading) * std::f32::consts::PI / 32768.;
+    lean::Sample {
+        clock,
+        heading: travel,
+        speed: f32::from(r.speed) / 7.,
+        height: at.y,
+        grounded,
+        slick: grounded
+            && peck_session::Surface::under(map, at, s.version) == peck_session::Surface::Slick,
+        roll,
+        slope,
+        aim: f32::from(r.yaw) * std::f32::consts::PI / 32768. - travel,
+    }
+}
+
+/// The neck reaches into a turn ahead of the body, the head keeps nearer
+/// level than the body under it, and the tail swings out. `nodes` is the
+/// pose in model space before any of it.
+fn lead_neck(
+    pose: &mut character_render::Pose,
+    nodes: &[Mat4],
+    mount: &Mount,
+    tilt: lean::Tilt,
+    amount: f32,
+) {
+    let model_turn = |node: usize| nodes[node].to_scale_rotation_translation().1;
+    // A rising heading turns toward model -X: a turn about -Y.
+    let neck = glam::Quat::from_rotation_y(-tilt.neck * amount);
+    let base = model_turn(mount.neck_base);
+    pose.rotate(mount.neck_base, base.inverse() * neck * base);
+    let head = neck * model_turn(mount.head);
+    let level = glam::Quat::from_rotation_z(-0.7 * tilt.bank);
+    pose.rotate(mount.head, head.inverse() * level * head);
+    if let Some(tail) = mount.clips.tail {
+        let root = model_turn(tail);
+        let swing = glam::Quat::from_rotation_y(0.8 * tilt.neck * amount);
+        pose.rotate(tail, root.inverse() * swing * root);
+    }
+}
+
 fn peck_turn(swing: f32) -> glam::Quat {
     glam::Quat::from_axis_angle(Vec3::new(0., -0.5, 0.75_f32.sqrt()), swing)
 }
@@ -2038,6 +2120,7 @@ pub struct ViewState {
     target_markers: Vec<crate::rival_marker::TargetMarker>,
     /// Each LAN guest's frames keep their own clock, so their leans do too.
     leans: std::collections::BTreeMap<u64, lean::Lean>,
+    camera_roll: lean::CameraRoll,
     matrix: Mat4,
     viewpoint: Viewpoint,
     first_person: bool,
@@ -2084,6 +2167,8 @@ pub struct Scene {
     jockey_grip: crate::gait::JockeyGrip,
     wings: std::collections::BTreeMap<u64, crate::gait::Wings>,
     leans: std::collections::BTreeMap<u64, lean::Lean>,
+    /// How far the riding camera rolls with its rider's lean.
+    camera_roll: lean::CameraRoll,
     faceoffs: crate::gait::Faceoffs,
     travel_faceoffs: crate::gait::Faceoffs,
     maps: Vec<MapMesh>,
@@ -2131,6 +2216,8 @@ pub struct Scene {
     /// How strongly distant scenery is calmed behind riders in play: 1 normally,
     /// 0 for a comparison frame.
     pub backdrop_calm: f32,
+    /// The Golden Goose's pops and runaway chicks (v71).
+    goose: combat_fx::golden_goose::Memory,
 }
 impl Scene {
     /// An arena with the anisotropy that goes with its texture limit.
@@ -2438,6 +2525,7 @@ impl Scene {
             strides: Default::default(),
             wings: Default::default(),
             leans: Default::default(),
+            camera_roll: Default::default(),
             faceoffs: Default::default(),
             travel_faceoffs: Default::default(),
             footprints: Vec::new(),
@@ -2465,6 +2553,7 @@ impl Scene {
             chars,
 
             target_markers: Vec::new(),
+            goose: Default::default(),
             matrix: Mat4::IDENTITY,
             viewpoint: Viewpoint::default(),
             first_person: false,
@@ -2484,6 +2573,7 @@ impl Scene {
         swap(&mut self.fallen_shot, &mut v.fallen_shot);
         swap(&mut self.target_markers, &mut v.target_markers);
         swap(&mut self.leans, &mut v.leans);
+        swap(&mut self.camera_roll, &mut v.camera_roll);
         swap(&mut self.matrix, &mut v.matrix);
         swap(&mut self.viewpoint, &mut v.viewpoint);
         swap(&mut self.first_person, &mut v.first_person);
@@ -2498,6 +2588,7 @@ impl Scene {
         self.jockeys.clear();
         self.wings.clear();
         self.leans.clear();
+        self.camera_roll = Default::default();
         self.faceoffs = Default::default();
         self.travel_faceoffs = Default::default();
         self.strides = Default::default();
@@ -2935,6 +3026,7 @@ impl Scene {
                             combat_fx::zap_charge(
                                 &mut rays,
                                 &mut flashes,
+                                &mut dyns,
                                 item.model,
                                 other.charge,
                                 s.tick,
@@ -3008,6 +3100,11 @@ impl Scene {
                 }
             }
             // Sparks where an arcing Zap has hold of someone.
+            for chain in combat_fx::zap_cannon::chains(s, self.map) {
+                let chain: Vec<Vec3> = chain.into_iter().map(graphics).collect();
+                let tick = if reduce_flashes { 0 } else { s.tick };
+                combat_fx::zap_cannon::links(&mut rays, &mut flashes, &chain, tick);
+            }
             let zapped = zapped_points(s);
             for &point in &zapped {
                 // Held still with reduced flashes.
@@ -3111,6 +3208,25 @@ impl Scene {
                         ));
                     }
                     peck_session::ObjectKind::Bunting => combat_fx::bunting(&mut dyns, o, clock),
+                    peck_session::ObjectKind::ZapWreck => {
+                        combat_fx::zap_cannon::wreck(&mut dyns, &mut rays, &mut flashes, o, s.tick)
+                    }
+                    peck_session::ObjectKind::GoldenEgg => combat_fx::golden_goose::golden_egg(
+                        &mut dyns,
+                        &mut rays,
+                        &mut flashes,
+                        o,
+                        s.tick,
+                    ),
+                    peck_session::ObjectKind::Brood => combat_fx::golden_goose::brood(
+                        &mut dyns,
+                        &mut rays,
+                        &mut flashes,
+                        &mut self.goose,
+                        combat_fx::golden_goose::Sight(self.matrix),
+                        o,
+                        s,
+                    ),
                     peck_session::ObjectKind::Crate
                     | peck_session::ObjectKind::EmpWarning
                     | peck_session::ObjectKind::EmpBlast
@@ -3374,15 +3490,25 @@ impl Scene {
                     )
                 };
                 // Rider and bird tilt under a view that stays level.
-                let tilt = self.leans.entry(s.id).or_default().update(
-                    s.tick as f32 / 60.,
-                    line.yaw_rad(),
-                    if s.own.kit.foot_ticks == 0 {
-                        s.own.speed()
-                    } else {
-                        0.
-                    },
-                );
+                // The view stays level, so the ground's lie is left out here.
+                let travel = if s.own.vel.with_y(0.).length() > 1. {
+                    s.own.vel.x.atan2(s.own.vel.z)
+                } else {
+                    line.yaw_rad()
+                };
+                let tilt = self.leans.entry(s.id).or_default().update(lean::Sample {
+                    height: s.own.pos.y,
+                    grounded: s.own.grounded || self.map.on_surf_bank(s.own.pos),
+                    ..lean::Sample::new(
+                        s.tick as f32 / 60.,
+                        travel,
+                        if s.own.kit.foot_ticks == 0 {
+                            s.own.speed()
+                        } else {
+                            0.
+                        },
+                    )
+                });
                 let amount = if reduce_motion { 0.3 } else { 1. };
                 let frame = frame
                     * Mat4::from_rotation_z(tilt.bank * 0.6 * amount)
@@ -3412,8 +3538,50 @@ impl Scene {
                 let bridle =
                     rotation * mount.asset.fit * nodes[mount.eye_node] * mount.eye_rest_inverse;
                 let rein_color = crate::garage::paint(livery)[1].map(|c| c * 0.78 + 0.018);
+                // The Golden Goose (v71): both hands off the reins, hugging
+                // the giant egg against the saddle.
+                let hugging = held == Weapon::Goose && first_person && s.own.hp > 0;
+                if hugging {
+                    const TALL: f32 = 0.5;
+                    let foot = frame.transform_point3(Vec3::new(0., -0.6, 0.6));
+                    let egg =
+                        Mat4::from_cols(frame.x_axis, frame.y_axis, frame.z_axis, foot.extend(1.))
+                            * Mat4::from_rotation_x(-0.15);
+                    combat_fx::golden_goose::hugged(
+                        &mut dyns,
+                        &mut rays,
+                        &mut flashes,
+                        egg,
+                        TALL,
+                        s.tick,
+                        s.id as u32,
+                    );
+                    let r = combat_fx::golden_goose::egg_radius(0.) * TALL * 0.5;
+                    for sign in [-1., 1.] {
+                        let mirror = -sign;
+                        let right = sign < 0.;
+                        let grip = egg.transform_point3(Vec3::new(
+                            -(r + 0.02) * mirror,
+                            TALL * 0.52,
+                            -0.03,
+                        ));
+                        let fingers = (frame.z_axis.truncate()
+                            + frame.x_axis.truncate() * mirror * 0.7)
+                            .normalize();
+                        let glove = glove_frame(grip, fingers, sign * 0.9, mirror);
+                        let (glove, shoulder) = saddle.as_ref().map_or_else(
+                            || (glove, view_shoulder(0.32 * mirror)),
+                            |p| p.arm(grip, glove, mirror),
+                        );
+                        props.push(self.gear.glove(right, glove, livery));
+                        riding_sleeve(&mut dyns, glove, shoulder, mirror);
+                    }
+                }
                 for sign in [-1., 1.] {
                     let bit = bridle_ring(&mut dyns, bridle, sign);
+                    if hugging {
+                        continue;
+                    }
                     let right = sign < 0.;
                     if right
                         && !matches!(
@@ -3514,6 +3682,7 @@ impl Scene {
                         combat_fx::zap_charge(
                             &mut rays,
                             &mut flashes,
+                            &mut dyns,
                             item.model,
                             s.own.kit.charge,
                             s.tick,
@@ -3672,9 +3841,31 @@ impl Scene {
             (eye, center - lateral * offset, angle)
         };
         self.viewpoint = Viewpoint::from_camera(eye, focus);
+        // The riding cameras roll a little with the rider's lean: a quarter
+        // of it behind, hardly at all at the eye.
+        let roll_subject = match camera {
+            Camera::Rider(_) => f.map(|s| (s.id, aim.map_or(s.own.yaw, |a| a.yaw))),
+            Camera::RideChase(..) | Camera::Chase => chase_subject
+                .as_ref()
+                .zip(f)
+                .map(|(r, s)| (r.id, mounted_yaw(s, r))),
+            _ => None,
+        };
+        let follows = settings.accessibility.camera_lean && !reduce_motion;
+        let bank = roll_subject
+            .filter(|_| follows)
+            .and_then(|(id, _)| self.leans.get(&id))
+            .map(|l| l.tilt().bank);
+        let roll = self
+            .camera_roll
+            .update(clock, bank, matches!(camera, Camera::Rider(_)));
+        let up = roll_subject.map_or(Vec3::Y, |(_, yaw)| {
+            let yaw = f32::from(yaw) * std::f32::consts::PI / 32768.;
+            Vec3::Y * roll.cos() + lean::inward(yaw) * roll.sin()
+        });
         self.matrix = Mat4::from_translation(Vec3::new(view_shift, 0., 0.))
             * projection(fov, w as f32 / h as f32)
-            * Mat4::look_at_rh(eye, focus, Vec3::Y);
+            * Mat4::look_at_rh(eye, focus, up);
         if !self.paddock {
             self.gear
                 .populate(&mut props, self.map, f, clock, settings.detail, self.matrix);
@@ -3756,9 +3947,38 @@ impl Scene {
             } else {
                 stride
             };
+            let reaction = self.reactions.get(&id).zip(f);
+            let ground_tilt = reaction
+                .filter(|(r, _)| r.hp == 0)
+                .map_or(glam::Quat::IDENTITY, |(r, _)| r.ground_tilt);
+            let facing = |yaw: f32| {
+                Mat4::from_rotation_y(std::f32::consts::PI - yaw).transform_vector3(Vec3::Z)
+            };
+            let upright = idle.is_some() || reaction.is_some_and(|(r, _)| r.hp == 0);
+            let tilt = if upright || self.paddock {
+                self.leans.remove(&id);
+                lean::Tilt::default()
+            } else {
+                let clock = f.map_or(clock, |s| s.tick as f32 / 60.);
+                let sample = remote.zip(f).map_or_else(
+                    || lean::Sample::new(clock, yaw, speed),
+                    |(r, s)| {
+                        let forward = facing(yaw);
+                        let inward = (facing(yaw + 0.01) - forward).normalize_or_zero();
+                        bird_sample(self.map, s, r, clock, forward, inward)
+                    },
+                );
+                self.leans.entry(id).or_default().update(sample)
+            };
+            let amount = if reduce_motion { 0.4 } else { 1. };
             mount
                 .clips
                 .sample(asset, stride, clip, action_clock, &mut local_pose);
+            // A landing sinks the body and folds the legs; the rebound springs
+            // back through level.
+            mount
+                .clips
+                .squat(asset, 0.4 * tilt.land * amount, &mut local_pose);
             local_pose.rotate(
                 mount.neck_base,
                 glam::Quat::from_rotation_z(if arena {
@@ -3811,25 +4031,19 @@ impl Scene {
                 );
             }
             asset.model_space(&local_pose, &mut node_transforms);
-            let reaction = self.reactions.get(&id).zip(f);
-            let ground_tilt = reaction
-                .filter(|(r, _)| r.hp == 0)
-                .map_or(glam::Quat::IDENTITY, |(r, _)| r.ground_tilt);
-            let facing = |yaw: f32| {
-                Mat4::from_rotation_y(std::f32::consts::PI - yaw).transform_vector3(Vec3::Z)
-            };
-            let upright = idle.is_some() || reaction.is_some_and(|(r, _)| r.hp == 0);
-            let lean = if upright || self.paddock {
-                self.leans.remove(&id);
-                Default::default()
-            } else {
-                let clock = f.map_or(clock, |s| s.tick as f32 / 60.);
-                let tilt = self.leans.entry(id).or_default().update(clock, yaw, speed);
-                tilt.rotation(
-                    facing(yaw),
-                    (facing(yaw + 0.01) - facing(yaw)).normalize_or_zero(),
-                )
-            };
+            if tilt != lean::Tilt::default() {
+                // The neck reaches into the turn and overshoots a little, the
+                // head stays nearer level than the body, and the tail swings
+                // out.
+                lead_neck(&mut local_pose, &node_transforms, mount, tilt, amount);
+                asset.model_space(&local_pose, &mut node_transforms);
+            }
+            // In a skid the body turns off its line of travel.
+            let yaw = yaw + tilt.slide * amount;
+            let lean = tilt.rotation(
+                facing(yaw),
+                (facing(yaw + 0.01) - facing(yaw)).normalize_or_zero(),
+            );
             // A bird that has just lost its rider hops and staggers, and is
             // back on its mark by the time the flight from the blow ends.
             let (lean, pos) = tumbling.get(&id).map_or((lean, pos), |&age| {
@@ -3993,13 +4207,21 @@ impl Scene {
             } else {
                 Mat4::IDENTITY
             };
-            let heading = std::f32::consts::PI - yaw;
+            let level = self
+                .leans
+                .get(&id)
+                .map_or_else(Default::default, |l| l.tilt());
+            // The bird's body, turned off its line in a skid as it was drawn.
+            let heading =
+                std::f32::consts::PI - (yaw + level.slide * if reduce_motion { 0.4 } else { 1. });
             let shown = remote
                 .map(|r| shown_weapon(r.held, r.weapon, r.last_shot, f.map_or(0, |s| s.tick)));
             let armed = matches!(
                 shown,
                 Some(Weapon::Egg | Weapon::Seed | Weapon::Zap | Weapon::Sling)
             );
+            // The Golden Goose (v71): the giant egg hugged to the chest.
+            let hug = shown == Some(Weapon::Goose) && remote.is_some_and(|r| r.hp > 0);
             let arena_motion = (arena_pose
                 && f.zip(remote).is_some_and(|(s, r)| mounted_arena_pose(s, r)))
             .then(|| {
@@ -4045,19 +4267,45 @@ impl Scene {
                     stride: self.strides.phase(id).unwrap_or(0.),
                     speed,
                     armed,
+                    hug,
                     hp: remote.map_or(100, |r| r.hp),
                     hurt_age: remote.map_or(u8::MAX, |r| r.hurt_age),
                     hurt_side: remote.map_or(1, |r| r.hurt_side),
                     arena_motion,
-                    level: self
-                        .leans
-                        .get(&id)
-                        .map_or_else(Default::default, |l| l.tilt()),
+                    level,
                 },
             );
+            if hug && let Some([left, right]) = rider.reins {
+                let mid = (left + right) * 0.5;
+                let width = left.distance(right);
+                let ahead = Vec3::new(heading.sin(), 0., heading.cos());
+                let height = (width * 1.25).clamp(0.6, 1.0);
+                let foot = mid + ahead * width * 0.05 - Vec3::Y * height * 0.5;
+                let frame = Mat4::from_translation(foot)
+                    * Mat4::from_rotation_y(heading)
+                    * Mat4::from_rotation_x(-0.12);
+                combat_fx::golden_goose::hugged(
+                    &mut dyns,
+                    &mut rays,
+                    &mut flashes,
+                    frame,
+                    height,
+                    f.map_or(0, |s| s.tick),
+                    id as u32,
+                );
+                let tail = pose.model.transform_point3(Vec3::ZERO) * 2. - pose.beak.0;
+                combat_fx::golden_goose::glint(
+                    &mut rays,
+                    &mut flashes,
+                    pose.beak.0,
+                    tail.with_y(pose.beak.0.y - 0.4),
+                    f.map_or(0, |s| s.tick),
+                    id as u32,
+                );
+            }
             if let Some([left, right]) = rider
                 .reins
-                .filter(|_| pos.distance_squared(eye) < 24. * 24.)
+                .filter(|_| !hug && pos.distance_squared(eye) < 24. * 24.)
             {
                 let color = crate::garage::paint(livery)[1].map(|c| c * 0.78 + 0.018);
                 for (sign, grip) in [(1., left), (-1., if armed { left } else { right })] {
@@ -4108,6 +4356,7 @@ impl Scene {
                         combat_fx::zap_charge(
                             &mut rays,
                             &mut flashes,
+                            &mut dyns,
                             item.model,
                             remote.charge,
                             s.tick,

@@ -1428,7 +1428,12 @@ fn the_slingshot_stands_in_for_a_laser_too_slow_to_fire() {
 
 #[test]
 fn the_zap_arcs_to_whoever_is_aimed_at_and_bites_the_same_at_any_speed() {
+    // The v68 arc as it stayed through v70: v71 chains it (see zap_tests).
     let mut game = game();
+    game.schema = BRAWL_VERSION;
+    for seat in game.seats.values_mut() {
+        seat.zap = None;
+    }
     let setup = |game: &mut Game| {
         for (id, at) in [(1, Vec3::ZERO), (2, Vec3::Z * 9.), (3, Vec3::X * 6.)] {
             place(game, id, FIELD + at, Vec3::ZERO);

@@ -79,7 +79,7 @@ pub fn launch(weapon: Option<Weapon>) -> (f32, f32, f32) {
     match weapon {
         Some(Weapon::Egg) => (11.5, 9.5, 8.5),
         Some(Weapon::Zap) => (12.0, 8.5, 9.5),
-        Some(Weapon::Laser) => (6.5, 6.0, 6.0),
+        Some(Weapon::Laser | Weapon::Goose) => (6.5, 6.0, 6.0),
         Some(Weapon::Peck) => (7.0, 5.0, 5.0),
         Some(Weapon::Seed) => (6.0, 5.5, 6.0),
         Some(Weapon::Sling) => (3.0, 3.5, 3.0),

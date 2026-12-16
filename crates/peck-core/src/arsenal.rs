@@ -30,6 +30,8 @@ pub enum Weapon {
     Rod,
     /// A moving obstacle of the arena (v68): nobody's weapon.
     Hazard,
+    /// Rules v71: the Golden Goose, and the chicks of its brood.
+    Goose,
 }
 impl Weapon {
     /// The weapons counted in the match's shot and kill tallies.
@@ -47,6 +49,7 @@ impl Weapon {
             Self::HotEgg => "Hot Potato Egg",
             Self::Rod => "Lightning Rod",
             Self::Hazard => "Obstacle",
+            Self::Goose => "Golden Goose",
         }
     }
     /// Whether firing spends a round from the selected slot.
@@ -61,7 +64,7 @@ impl Weapon {
             Self::Zap => 90,
             Self::Peck => 42,
             Self::Sling => 27,
-            Self::Lasso | Self::Hook | Self::HotEgg | Self::Rod | Self::Hazard => 30,
+            Self::Lasso | Self::Hook | Self::HotEgg | Self::Rod | Self::Hazard | Self::Goose => 30,
         }
     }
     pub fn projectile_speed(self) -> Option<f32> {
@@ -84,6 +87,7 @@ impl Weapon {
             Self::HotEgg => "HOT EGG",
             Self::Rod => "EMP",
             Self::Hazard => "OBSTACLE",
+            Self::Goose => "GOLDEN GOOSE",
         }
     }
 }
@@ -432,6 +436,10 @@ impl Balance {
     pub fn zap_arcs(self) -> bool {
         self.schema >= crate::matchplay::WEAPONS_VERSION
     }
+    /// Whether the Zap Cannon chains, heats and wears (v71): see `zap`.
+    pub fn zap_heats(self) -> bool {
+        self.schema >= crate::matchplay::GOOSE_VERSION
+    }
     /// Whether the seed weapon is the v70 Bag of Seed, blasts of instant
     /// pellets ([`SEED_PELLETS`]), rather than a burst of flying grain.
     pub fn seed_brawl(self) -> bool {
@@ -456,12 +464,15 @@ impl Balance {
             Weapon::Seed if self.seed_brawl() => SEED_BAG,
             Weapon::Egg if v39 => 10,
             Weapon::Seed if v39 => 12,
+            // From v71 the Zap's count is its wear, tenths of a use left.
+            Weapon::Zap if self.zap_heats() => crate::ZAP_LIFE,
             // From v68 the Zap's rounds are tenths of a second of contact.
             Weapon::Zap if self.schema >= crate::matchplay::WEAPONS_VERSION => 40,
             Weapon::Zap if v39 => 4,
             Weapon::Egg => 6,
             Weapon::Seed => 8,
             Weapon::Zap => 3,
+            Weapon::Goose => 1,
             _ => 0,
         }
     }
@@ -554,6 +565,14 @@ pub enum ObjectKind {
     /// Breakaway: the Hot Potato Egg over its holder's saddle. Its life left
     /// is the ticks until it hatches.
     HotEgg,
+    /// Rules v71: a Zap Cannon thrown away, sputtered out or blown up. Its
+    /// yaw says which and how worn ([`crate::ZapWreck`]); nobody can take it.
+    ZapWreck,
+    /// Rules v71: the big golden egg ([`crate::GoldenEggView`]).
+    GoldenEgg,
+    /// Rules v71: a Golden Goose's laying, eggs and chicks
+    /// ([`crate::Brood`]).
+    Brood,
 }
 impl ObjectKind {
     pub fn is_bird(self) -> bool {

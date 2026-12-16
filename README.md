@@ -1,6 +1,6 @@
 # Pecking Order
 
-This README covers **Pecking Order 0.9.65 (rules 70)**. Choose an arena in **Arena skirmish** or **Host a match**. Click an arena or use Up and Down to preview it. Press Enter from the arena list or use the launch button. There are eight arenas, all built for speed: ride along a banking to build speed beyond a gallop and carry it onto the flat.
+This README covers **Pecking Order 0.9.66 (rules 71)**. Choose an arena in **Arena skirmish** or **Host a match**. Click an arena or use Up and Down to preview it. Press Enter from the arena list or use the launch button. There are eight arenas, all built for speed: ride along a banking to build speed beyond a gallop and carry it onto the flat.
 
 - **The Coop** is the bird-racing stadium rebuilt for speed: a steep plywood oval with a wall to ride, two henhouses with a tin roof run and a gap to jump between them, and blowers at each end that throw you up to glide.
 - **Clover Downs** has four banked loops round an open crossing in a meadow.
@@ -17,13 +17,13 @@ The retired arenas (the Classic Coop, Coop XL, Red Gorge, Thornwatch and Mirage 
 
 ## Download and play
 
-Check **[Releases](https://github.com/decented/pecking-order/releases/latest)** for the published downloads. The 0.9.65 packages use these filenames.
+Check **[Releases](https://github.com/decented/pecking-order/releases/latest)** for the published downloads. The 0.9.66 packages use these filenames.
 
 | System | Download | How to install |
 |---|---|---|
-| Linux (Debian, Ubuntu or Mint, 64-bit) | `pecking-order_0.9.65_amd64.deb` | Open it in your software installer, or run `sudo apt install ./pecking-order_0.9.65_amd64.deb`. Then open **Pecking Order** from Games in the menu. |
-| Windows 10 and 11 (64-bit) | `Pecking-Order-0.9.65-Windows-x64-Setup.exe` | Run setup under your own account. It adds **Pecking Order** to the Start menu and can add a desktop shortcut. |
-| Windows, no install | `Pecking-Order-0.9.65-Windows-x64.zip` | Unzip it and run the `.exe`. |
+| Linux (Debian, Ubuntu or Mint, 64-bit) | `pecking-order_0.9.66_amd64.deb` | Open it in your software installer, or run `sudo apt install ./pecking-order_0.9.66_amd64.deb`. Then open **Pecking Order** from Games in the menu. |
+| Windows 10 and 11 (64-bit) | `Pecking-Order-0.9.66-Windows-x64-Setup.exe` | Run setup under your own account. It adds **Pecking Order** to the Start menu and can add a desktop shortcut. |
+| Windows, no install | `Pecking-Order-0.9.66-Windows-x64.zip` | Unzip it and run the `.exe`. |
 
 **Windows upgrades.** Never run the 0.9.61 or earlier uninstaller, including through Settings → Apps. It can delete unrelated files in the install folder. Upgrade an official 0.9.61 installation in place under the same account. For 0.9.60 or earlier, use the portable ZIP in a separate folder. Read the [Windows upgrade guidance](docs/windows-upgrade.md) before changing an older install.
 
@@ -37,11 +37,11 @@ echo "deb [arch=amd64 signed-by=/usr/share/keyrings/pecking-order.gpg] https://d
 sudo apt update && sudo apt install pecking-order
 ```
 
-The Windows packages are unsigned. Check the SHA-256 digest against `SHA256SUMS-0.9.65.txt` from the same release. Windows saves settings and recordings under `%LOCALAPPDATA%\pecking-order`.
+The Windows packages are unsigned. Check the SHA-256 digest against `SHA256SUMS-0.9.66.txt` from the same release. Windows saves settings and recordings under `%LOCALAPPDATA%\pecking-order`.
 
 **Update check.** To see when a newer release is available, turn on **Check for new versions** in **Settings → Game options → Gameplay**. It is off by default. With the check on, the game sends one HTTPS request per session to `api.github.com` for this repository's latest release with a generic `pecking-order/<version>` User-Agent. A newer build shows as a quiet chip on Home that opens the release page (or, on an apt install, says to run your software updates). Public rooms show their build.
 
-`pecking-order --version` prints the build and its rules version (in this build, `pecking-order 0.9.65 (rules 70)`), and `pecking-order --help` lists every launch option, the `PECK_DATA_DIR` and `PECK_RELAYS` environment variables and where the data folder is.
+`pecking-order --version` prints the build and its rules version (in this build, `pecking-order 0.9.66 (rules 71)`), and `pecking-order --help` lists every launch option, the `PECK_DATA_DIR` and `PECK_RELAYS` environment variables and where the data folder is.
 
 On Apple Silicon Macs, build from source using the steps below. Earlier builds were smoke-tested on macOS 14.6.1.
 
@@ -85,6 +85,8 @@ Under Speed Kills in rules 66, Rookie bots take a moment to react to a thrown ri
 In Standard and other matches with Breakaway, watch for parachute drops spread around the arena. A full wave brings an Egg Launcher, a Bag of Seed, a Zap Cannon and a gadget. Health pads stay on the ground. Classic matches use weapon pads.
 
 - **Weapons.** Ride over a landed crate in the saddle. A new weapon fills an empty pickup slot and equips at once. A duplicate refills its ammo. A full duplicate or a new weapon with no room stays in the crate. Slot **1** is your starter and **2–4** hold pickups. Scroll either way or press **X** on the keyboard or **Y** on the pad to cycle past empty slots. Firing the last round frees the slot and brings back the starter. On a pad, D-pad left selects the starter, up selects slot 2 and right selects slot 3. **Y cycle** on slot 4 means you can reach it by cycling. Each split-screen view follows that rider’s bindings.
+- **Zap Cannon.** The best weapon, and a dangerous one. Hold fire to arc. The arc takes the rider you aim at, then jumps on to the nearest mounted rider within 12 m, up to four riders, each one hit a little less. It still finishes a rider on foot it hits, but never jumps on to one. With nobody in reach it arcs back into you, which stings and heats it faster. The barrel heats while you hold it, glowing blue, then orange, then white hot, with a rising whine. Let go and it cools in about three seconds. Hold it too long and it explodes, knocking you off your bird. It also wears out. Fresh it takes 8 seconds of holding to blow, then 6, 4 and 2 as it gets used, and it looks more battered each time: soot and dents, tape, loose sparking wires. A burst of a second or more counts as a use, and a quick tap barely counts. A wreck gets one last burst of up to 2 seconds, then sputters out in your hand. Press cycle twice quickly to throw it away. Nobody can pick it up.
+- **Golden Goose.** Once a match, at some point between minutes three and six, the feed calls THE GOLDEN GOOSE HAS LANDED and a giant golden egg comes down by parachute somewhere exposed, far from everyone. A gold beacon marks it on the map. Ride over it to take it into a pickup slot. Fire it and your bird lays a stream of twelve golden eggs behind you over three seconds. Each rolls, wobbles and cracks, and a little golden chick tumbles out. For ten seconds the chicks run about your trail, turning tiny laser eyes on the nearest rival within 10 m, never you. One chick barely stings; a dozen around you is deadly, so ride clear, stamp on them or shoot them. Any hit pops one. Then they scatter and run off. If you lose your seat while carrying it, it drops and anyone can grab it.
 - **Gadgets.** You carry one gadget in its own slot. Ride over a landed gadget crate to collect it automatically. A different gadget replaces the one you have, including its remaining uses. A matching gadget refills its uses. A full duplicate stays for another rider. The HUD shows the gadget and uses left.
 - **Use and remount.** Right-click to use your gadget. If that button already has a binding, assign **Use gadget** to a free button in Controls. On a pad use **Use / mount** (**X** by default). Press **Space** beside your bird to remount, or use **F** or the pad's **Use / mount** button.
 
@@ -143,7 +145,7 @@ On the **Graphics** tab, choose **Ultra** for extra surface detail, softer sunli
 
 **Salt Flats Cup** is a single-player series against local bots. Three 90-second heats take you through the Classic Coop, Red Gorge and Thornwatch with five rookie bots, five club bots and seven club bots. Frags carry across heats and earn bronze at 3, silver at 8 and gold at 15. Bronze unlocks the **Red Rock Classic**: three 105-second heats against club and pro fields, with medals at 4, 10 and 18. Bronze there unlocks the **Thornwatch Crown**: three 120-second heats against 9–11 pro bots, with medals at 5, 12 and 22. Each medal tier you earn in a Cup unlocks a named colourway under **Rewards** in the Rider garage. If you fall behind the bronze pace, the results card offers **Retry heat**. It replays the last heat from your earlier total. The game saves each completed heat and your best result in every Cup. Leave mid-heat to retry it next time.
 
-The **Field guide**, available from the main menu and Cup programme, shows your current bindings for riding, firing, pecking, swapping weapons and remounting. It leads into the movement course, and the Courses page has a firing range with three stationary targets and three weapons to try. The range reports your attack count and saves your fastest clear. Cup heats and solo skirmishes start with a grid countdown. At green each rider has a brief opening shield that ends early if they fire. Riders start facing around the arena, and in Team Frag each team starts on its own half. You can look around while the arena and match clock wait for green. The speed gauge shows how motion affects the equipped weapon, including laser damage, projectile launch speed and Zap charge time.
+The **Field guide**, available from the main menu and Cup programme, shows your current bindings for riding, firing, pecking, swapping weapons and remounting. It leads into the movement course, and the Courses page has a firing range with three stationary targets and three weapons to try. The range reports your attack count and saves your fastest clear. Cup heats and solo skirmishes start with a grid countdown. At green each rider has a brief opening shield that ends early if they fire. Riders start facing around the arena, and in Team Frag each team starts on its own half. You can look around while the arena and match clock wait for green. The speed gauge shows how motion affects the equipped weapon, including laser damage, projectile launch speed and the Zap Cannon's heat.
 
 Living riders bump and slide past each other. With Laser Eyes selected, primary fire pecks a rival directly ahead within beak reach. Two inward-facing marks show the contact point. The bird turns its neck into the peck and draws back after the hit. The marks turn mint when the peck is ready, even while Laser Eyes are cooling. Pressing **Peck** (Q by default) follows the same close target, including when you carry a launcher. When you take a hit, a red arc around the reticle points to where it came from, one arc per attacker, with a brief red edge flash (left out under Reduced combat flashes). On elimination the camera follows your fallen jockey until you respawn. The arena chooses a new start using cover from opponents and the distance your ostrich has to run back.
 
