@@ -1,0 +1,22 @@
+Package: pecking-order
+Architecture: amd64
+Version: 0.9.68
+Priority: optional
+Section: games
+Maintainer: Pecking Order Project <maintainers@localhost>
+Depends: libc6 (>= 2.39), libgcc-s1, libasound2t64 | libasound2, libudev1, libxkbcommon0, libvulkan1 | libegl1, libwayland-client0, libx11-6, libx11-xcb1, libxcursor1, libxi6, libxkbcommon-x11-0
+Recommends: libdbus-1-3, xdg-desktop-portal
+Filename: pool/main/pecking-order_0.9.68_amd64.deb
+Size: 54542098
+MD5sum: 37c61a3470b3e06e22269f9390853023
+SHA1: 78b1e1fd148326342778a240f9e60b287fbc6f88
+SHA256: 7af0bc51c79a5f2f5ec27f7863726db310c943642f86cfdfbac23b88816ae30b
+SHA512: e2de5e09bd0e4cd51e74e05a9e8fbc0d871c1c5fc9e60fde16445708b19f9c84d08a81b2a15d791da67ce1ac3495efd9eb7ac1496eacb5d3857e15336e8bb1ce
+Homepage: https://github.com/decented/pecking-order
+Description: Mounted momentum arena shooter
+ Ride a racing ostrich through four arenas, including the wider Coop XL.
+ Race for airdrops, spar against bots or tackle solo courses and the Gorge Run.
+ Share one screen with up to four players, play over a LAN or join internet
+ rooms by code. Optional My Signet sign-in adds friends, invites and passes
+ back to your room.
+

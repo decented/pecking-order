@@ -1,0 +1,23 @@
+Architectures: amd64
+Codename: stable
+Components: main
+Date: Wed, 16 Dec 2026 23:22:47 +0000
+Label: Pecking Order
+Origin: Pecking Order
+Suite: stable
+MD5Sum:
+ aecadee6ea4690948baaf9b97de0b75c              150 Release
+ f3448dbf2f8ac7c89da8163626c5f6ea             1176 main/binary-amd64/Packages
+ 25b8b49f2069651ee6e90b4bd1b35229              775 main/binary-amd64/Packages.gz
+SHA1:
+ 8e39d7a804054362ca82763ccbdcf20e225a8120              150 Release
+ a93ad5e41c2954c8f42386766f46697f9dc9ae5d             1176 main/binary-amd64/Packages
+ 77bac3e7ef12ad0380392561050ada52267472b1              775 main/binary-amd64/Packages.gz
+SHA256:
+ 6951535a671ed49812681a7b6fcea88859998fe017ecaa91c79e98b95b13509c              150 Release
+ 74737b86dcc3cb154aaee08a0409bed12086bec401d1ffa0373a46516500cbb6             1176 main/binary-amd64/Packages
+ d6209c8de34fb109ebdbcfe845541e3e95c18bb25848d4b325eb83cbca5e37d4              775 main/binary-amd64/Packages.gz
+SHA512:
+ 23fb5d40fd0cd90eadd70c301baf95c11bc62b86c4bf8631b9653c2805db6ce4685ef5f92cc88f161d1217bf6c11062ec067bffd1b828ad8a793468bceb71b30              150 Release
+ d99178b86f05fc69b672435b42be4c9a150f961b4b8cc8b345c25eb89b30e09116cac874e6b471d571b9bc8e9febcb4f08f214fb95fbb4c64e18b395433f8cca             1176 main/binary-amd64/Packages
+ 402e88b8cfed7fe3972bcd90c898d69a1ba4b14c30be7f71113b02b65a575f4e5c3e033ebc8d4c1487e74e36040804d75236ca177da71838ab7013a26b47c875              775 main/binary-amd64/Packages.gz
