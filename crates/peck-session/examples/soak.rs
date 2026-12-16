@@ -380,6 +380,9 @@ fn main() -> Result<()> {
         .map(|v| v.parse::<f64>())
         .transpose()
         .map_err(|_| "SOAK_RIVAL_BUDGET must be a number of jumps a player-hour")?;
+    // SOAK_NO_HELD_REPLAY=1: leave a lone held tick out of a jockey's replay
+    // on foot too, as before the narrow held-tick replay, for A/B runs.
+    let no_held_replay = std::env::var("SOAK_NO_HELD_REPLAY").is_ok_and(|v| v == "1");
     let legacy = std::env::var("SOAK_TWISTS").ok();
     let (profile, twists) =
         rules_profile(named, legacy.as_deref().filter(|bits| !bits.is_empty()))?;
@@ -422,8 +425,10 @@ fn main() -> Result<()> {
         return Err("soak authority does not match the selected rules and seed".into());
     }
     println!(
-        "soak rules_profile={profile} rules_version={VERSION} twists={} seed={seed} link_seed={LINK_SEED} edition=headless adapter=none seats={seats} link={} seconds={seconds} arena={map:?} movement={movement}",
-        twists.0, a[2],
+        "soak rules_profile={profile} rules_version={VERSION} twists={} seed={seed} link_seed={LINK_SEED} held_replay={} edition=headless adapter=none seats={seats} link={} seconds={seconds} arena={map:?} movement={movement}",
+        twists.0,
+        if no_held_replay { "off" } else { "narrow" },
+        a[2],
     );
     let deadline = Instant::now() + Duration::from_secs(10);
     let local = loop {
@@ -451,6 +456,9 @@ fn main() -> Result<()> {
         .ok()
         .map(|m| m.parse::<f32>().unwrap_or(3.));
     let tracing = detail_over.is_some();
+    for c in &mut clients {
+        c.view.skip_every_held_tick(no_held_replay);
+    }
     let detail_over = detail_over.unwrap_or(3.);
     let mut birds = VecDeque::<(u32, Vec<(u64, HostBird)>)>::new();
     let mut records = Vec::<RemountRecord>::new();

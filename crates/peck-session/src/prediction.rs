@@ -15,6 +15,8 @@ pub struct ClientView {
     /// steps past, until the next snapshot: `held_ticks`, except that a lone
     /// held tick is replayed for a jockey on foot while the ack advances.
     replay_skip: usize,
+    /// Leave every held tick out, the lone one too: for A/B network soaks.
+    no_held_replay: bool,
     sequence: u32,
     motion: RiderPredictor,
     fired_weapon: Option<Weapon>,
@@ -304,7 +306,11 @@ impl ClientView {
         // off the host's, at rest instead of at the bird's run or the other
         // way round. Replay it then; otherwise leave out every held tick.
         let ack_advancing = previous_wire_frame.is_some_and(|prior| s.own.ack > prior.own.ack);
-        self.replay_skip = if self.held_ticks == 1 && s.own.kit.foot_ticks > 0 && ack_advancing {
+        self.replay_skip = if self.held_ticks == 1
+            && s.own.kit.foot_ticks > 0
+            && ack_advancing
+            && !self.no_held_replay
+        {
             0
         } else {
             self.held_ticks
@@ -537,6 +543,11 @@ impl ClientView {
         self.last_arrival
             .map_or(0., |a| a.elapsed().as_secs_f32() * 1000.)
             + self.rtt_ms * 0.5
+    }
+    /// Turn off the lone held tick's replay for a jockey on foot, for A/B
+    /// network diagnostics only.
+    pub fn skip_every_held_tick(&mut self, on: bool) {
+        self.no_held_replay = on;
     }
     /// Keep a trace of the remount forecast, for network diagnostics.
     pub fn trace_remounts(&mut self, on: bool) {
@@ -853,6 +864,18 @@ mod tests {
         // The skip holds until the next snapshot, past the remount.
         view.queue_input(command(281));
         assert_eq!(view.replay_skip, 0);
+        // The diagnostic switch leaves the held tick out again.
+        let mut off = ClientView {
+            sequence: 270,
+            ..Default::default()
+        };
+        off.skip_every_held_tick(true);
+        off.receive_wire(&wire(&previous));
+        for seq in 271..=280 {
+            off.queue_input(command(seq));
+        }
+        off.receive_wire(&wire(&s));
+        assert_eq!((off.held_ticks, off.replay_skip), (1, 1));
     }
 
     #[test]
