@@ -619,16 +619,22 @@ type Mount = (u32, u32, Vec3);
 
 /// A jockey thrown by the Quarry's boulder walks off and stands, then jumps
 /// every ten ticks from `phase` on once the host calls its bird back, so
-/// the bird comes in at a run. The host misses one input at `stall` and
-/// holds the last one, as on a stalled uplink: from there it plays input
-/// `seq` at tick `seq + 1`. Returns the host's mount and its snapshots.
-fn held_tick_host(phase: u32, stall: u32) -> (Option<Mount>, Vec<Snapshot>, Vec<Input>) {
+/// the bird comes in at a run. The host, under rules `schema`, misses one
+/// input at `stall` and holds the last one, as on a stalled uplink: from
+/// there it plays input `seq` at tick `seq + 1`. Returns the host's mount
+/// and its snapshots.
+fn held_tick_host(
+    phase: u32,
+    stall: u32,
+    schema: u8,
+) -> (Option<Mount>, Vec<Snapshot>, Vec<Input>) {
     let map = ArenaId::Quarry;
     let boulder = the(map, MoverKind::Boulder);
     let Path::Slide { a, b, .. } = boulder.path else {
         panic!()
     };
     let mut game = solo(map, Twists::STANDARD);
+    game.schema = schema;
     {
         let r = &mut game.seats.get_mut(&1).unwrap().r;
         r.pos = ((a + b) / 2.).with_y(a.y - 1.999);
@@ -667,8 +673,8 @@ fn held_tick_host(phase: u32, stall: u32) -> (Option<Mount>, Vec<Snapshot>, Vec<
         if was.kit.foot_ticks > 0 && host.kit.foot_ticks == 0 && host.hp > 0 && down.is_some() {
             mount = mount.or(Some((n, host.ack, host.vel)));
         }
-        // The guest's replay reaches a little past the mount.
-        if mount.is_some_and(|(at, ..)| n >= at + 12) {
+        // The guest's replay reaches past the mount.
+        if mount.is_some_and(|(at, ..)| n >= at + 24) {
             break;
         }
     }
@@ -677,14 +683,21 @@ fn held_tick_host(phase: u32, stall: u32) -> (Option<Mount>, Vec<Snapshot>, Vec<
 
 /// The guest's forecast from the snapshot at `tick`: it replays the inputs
 /// the host has yet to play, leaving out `skip` of them, from the tick after.
-fn held_tick_guest(frames: &[Snapshot], inputs: &[Input], tick: u32, skip: u32) -> Option<Mount> {
+/// Its mount, and the furthest it strays from the host tick by tick.
+fn held_tick_guest(
+    frames: &[Snapshot],
+    inputs: &[Input],
+    tick: u32,
+    skip: u32,
+) -> (Option<Mount>, f32) {
     let current = &frames[tick as usize];
     let older = &frames[tick as usize - 6];
     let mut predictor = predicted_blast::RiderPredictor::default();
     predictor.observe_rivals(current, Some(older));
     let mut guest = current.own;
     let ack = current.own.ack;
-    for (k, seq) in (ack + 1 + skip..=ack + 10).enumerate() {
+    let (mut mount, mut worst) = (None, 0f32);
+    for (k, seq) in (ack + 1 + skip..=ack + 16).enumerate() {
         let at = tick + 1 + k as u32;
         let was = guest.kit.foot_ticks;
         predictor.step_with_rivals(
@@ -697,28 +710,26 @@ fn held_tick_guest(frames: &[Snapshot], inputs: &[Input], tick: u32, skip: u32) 
             &[],
         );
         if was > 0 && guest.kit.foot_ticks == 0 {
-            return Some((at, seq, guest.vel));
+            mount = mount.or(Some((at, seq, guest.vel)));
         }
+        worst = worst.max(guest.pos.distance(frames[at as usize].own.pos));
     }
-    None
+    (mount, worst)
 }
 
-/// The capped Polder miss, on the Quarry: a guest one tick behind the host
-/// after a held input jumped for a returning bird a tick out of step, and
-/// mounted it at rest where the host had it leave at the bird's run, or
-/// the other way round. Replaying the held input as well puts the jump on
-/// the host's tick: the forecast mounts where, when and as fast as the host.
-#[test]
-fn a_guest_one_held_tick_behind_remounts_on_the_hosts_tick() {
-    let (mut checked, mut out_of_step, mut wrong_speed) = (0, 0, 0);
+/// For each jump phase whose remount the host makes a few ticks after a
+/// held input: the host's mount, the guest's that replays the held input,
+/// and the guest's that leaves it out, with how far each strays.
+fn held_tick_remounts(schema: u8) -> Vec<(u32, Mount, (Option<Mount>, f32), (Option<Mount>, f32))> {
+    let mut found = Vec::new();
     for phase in 0..10 {
-        let (Some((free, ..)), ..) = held_tick_host(phase, u32::MAX) else {
+        let (Some((free, ..)), ..) = held_tick_host(phase, u32::MAX, schema) else {
             continue;
         };
         // The host holds one input a few ticks before the mount, and the
         // guest has the snapshot of the tick after.
         let stall = free - 4;
-        let (Some(host), frames, inputs) = held_tick_host(phase, stall) else {
+        let (Some(host), frames, inputs) = held_tick_host(phase, stall, schema) else {
             continue;
         };
         let snapshot = stall + 1;
@@ -732,7 +743,26 @@ fn a_guest_one_held_tick_behind_remounts_on_the_hosts_tick() {
         }
         let narrow = held_tick_guest(&frames, &inputs, snapshot, 0);
         let skipped = held_tick_guest(&frames, &inputs, snapshot, 1);
-        println!("phase {phase}: host {host:?} guest {narrow:?} one held left out {skipped:?}");
+        println!(
+            "v{schema} phase {phase}: host {host:?} guest {narrow:?} one held left out {skipped:?}"
+        );
+        found.push((phase, host, narrow, skipped));
+    }
+    found
+}
+
+/// The capped Polder miss, on the Quarry under rules 72: a guest one tick
+/// behind the host after a held input jumped for a returning bird a tick
+/// out of step, and mounted it at rest where the host had it leave at the
+/// bird's run, or the other way round. Replaying the held input as well
+/// puts the jump on the host's tick: the forecast mounts where, when and
+/// as fast as the host.
+#[test]
+fn a_guest_one_held_tick_behind_remounts_on_the_hosts_tick() {
+    let found = held_tick_remounts(GOOSE_TRAIL_VERSION);
+    assert!(found.len() >= 5, "{}", found.len());
+    let mut wrong_speed = 0;
+    for (phase, host, (narrow, _), (skipped, _)) in found {
         let (tick, seq, velocity) = narrow.expect("the remount was not foreseen");
         assert_eq!((tick, seq), (host.0, host.1), "phase {phase}");
         assert!(
@@ -740,13 +770,48 @@ fn a_guest_one_held_tick_behind_remounts_on_the_hosts_tick() {
             "phase {phase}: {velocity} {}",
             host.2
         );
-        checked += 1;
-        out_of_step += usize::from(skipped.is_none_or(|g| (g.0, g.1) != (host.0, host.1)));
-        wrong_speed += usize::from(skipped.is_some_and(|g| g.2.distance(host.2) > 10.));
+        // Leaving the held input out puts it out of step every time, and
+        // for some phases the jockey leaves at the bird's run, not at rest.
+        let skipped = skipped.expect("no remount");
+        assert_ne!((skipped.0, skipped.1), (host.0, host.1), "phase {phase}");
+        wrong_speed += usize::from(skipped.2.distance(host.2) > 10.);
     }
-    assert!(checked >= 5, "{checked}");
-    // Leaving the held input out reproduces the fault: out of step at every
-    // phase, and for some the jockey leaves at the bird's run, not at rest.
-    assert_eq!(out_of_step, checked);
     assert!(wrong_speed > 0);
+}
+
+/// From v73 a remount leaves at no more than the cap: before, a jockey who
+/// caught a bird at its run left at up to 42 m/s.
+#[test]
+fn a_remount_leaves_at_no_more_than_the_cap_from_v73() {
+    let speed = |schema| {
+        let (Some((_, _, velocity)), ..) = held_tick_host(1, u32::MAX, schema) else {
+            panic!("never back in the saddle");
+        };
+        velocity.length()
+    };
+    let (before, after) = (speed(GOOSE_TRAIL_VERSION), speed(REMOUNT_PACE_VERSION));
+    println!("remount at a run: v72 {before:.2} m/s, v73 {after:.2} m/s");
+    assert!(before > 30., "{before}");
+    assert!(after <= REMOUNT_PACE_CAP + 1e-3, "{after}");
+}
+
+/// The capped Polder slip under rules 73: whether the host catches the bird
+/// on the tick it arrives or a tick later, a guest one held tick out of step
+/// strays no more than 4 m. Under 72 the same slip strayed further.
+#[test]
+fn a_remount_a_tick_out_of_step_strays_less_than_four_metres_from_v73() {
+    let strays = |schema| {
+        let found = held_tick_remounts(schema);
+        // Caught on the arrival tick, at the run, and a tick later, at rest.
+        assert!(found.iter().any(|(_, host, ..)| host.2.length() > 5.));
+        assert!(found.iter().any(|(_, host, ..)| host.2.length() < 1.));
+        found
+            .iter()
+            .map(|(_, _, narrow, skipped)| narrow.1.max(skipped.1))
+            .fold(0f32, f32::max)
+    };
+    let (before, after) = (strays(GOOSE_TRAIL_VERSION), strays(REMOUNT_PACE_VERSION));
+    println!("a tick out of step: v72 strays {before:.2} m, v73 {after:.2} m");
+    assert!(before > 4., "{before}");
+    assert!(after <= 4., "{after}");
 }

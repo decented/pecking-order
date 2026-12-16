@@ -264,6 +264,7 @@ fn foresee_remount(
     own: &mut Option<MovingObject>,
     fling: bool,
     returns: bool,
+    pace: f32,
     r: &mut Rider,
     i: Input,
     edge: u8,
@@ -313,7 +314,7 @@ fn foresee_remount(
     }
     if mounts {
         r.pos = at;
-        r.vel = vel.clamp_length_max(MAX_RIDE_SPEED);
+        r.vel = vel.clamp_length_max(pace);
         r.kit.foot_ticks = 0;
         r.kit.mounting = 0;
         *own = None;
@@ -366,6 +367,8 @@ pub struct RiderPredictor {
     /// how: flung on under Nobody dies, or off to the side.
     throws: bool,
     fling: bool,
+    /// The most a remount carries on of the bird's speed (v73: 20 m/s).
+    remount_pace: f32,
     /// Our own bird as the last snapshot had it, and its speed (v69): a
     /// remount onto it is foreseen as the host will decide it.
     bird: Option<MovingObject>,
@@ -402,6 +405,7 @@ impl RiderPredictor {
         self.weapons = current.version >= crate::matchplay::WEAPONS_VERSION;
         self.throws = current.version >= crate::matchplay::BEAM_VERSION;
         self.fling = current.twists.nobody_dies();
+        self.remount_pace = crate::matchplay::remount_speed(current.version);
         // Any saddle lets a jockey take another bird: leave that to the host.
         self.bird = (self.throws && !current.twists.any_saddle())
             .then(|| {
@@ -694,6 +698,7 @@ impl RiderPredictor {
                 &mut self.bird,
                 fling,
                 returns,
+                self.remount_pace,
                 r,
                 i,
                 edge,

@@ -1424,7 +1424,7 @@ impl Game {
                         .pack();
                     }
                     r.pos = bird.pos;
-                    r.vel = bird.vel.clamp_length_max(MAX_RIDE_SPEED);
+                    r.vel = bird.vel.clamp_length_max(remount_speed(self.schema));
                     r.hp = 100;
                     r.kit.foot_ticks = 0;
                     r.kit.mounting = 0;
