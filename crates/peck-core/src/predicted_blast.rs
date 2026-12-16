@@ -211,6 +211,133 @@ fn foresee_throw(r: &mut Rider, bump: crate::movers::Bump, tick: u32, fling: boo
     companion::throw_off(r, fling);
 }
 
+/// Our own loose bird as a snapshot showed it, and the pace the remount
+/// forecast starts it at. Kept only while remount tracing is on.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct BirdSeen {
+    pub tick: u32,
+    pub ack: u32,
+    pub at: Vec3,
+    pub wire_velocity: Vec3,
+    pub pace: Vec3,
+    pub returning: bool,
+    pub flee_left: u8,
+    /// The previous snapshot's tick, when the pace came from two places.
+    pub paced_from: Option<u32>,
+}
+
+/// One step of the remount forecast, for network diagnostics.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct RemountStep {
+    /// The tick the step was predicted for, and the input it replayed.
+    pub tick: u32,
+    pub seq: u32,
+    pub rider: Vec3,
+    pub bird: Vec3,
+    pub bird_velocity: Vec3,
+    pub returning: bool,
+    pub flee_left: u8,
+    pub foot_ticks: u16,
+    pub mounting: u8,
+    pub grounded: bool,
+    /// Use, a fresh jump or a pending one asked for the saddle.
+    pub wants: bool,
+    pub landed: bool,
+    pub recovering: bool,
+    pub reach: bool,
+    pub mounted: bool,
+}
+
+/// What the remount forecast did since a snapshot: the bird it started
+/// from and each step it took.
+#[derive(Clone, Debug, Default)]
+pub struct RemountTrace {
+    pub seen: Option<BirdSeen>,
+    pub steps: Vec<RemountStep>,
+}
+
+/// A jockey on foot who jumps or holds use with their own bird in reach
+/// is back in the saddle, where the bird is, at its speed. The bird is
+/// carried on from the last snapshot at the speed it had there.
+#[allow(clippy::too_many_arguments)]
+fn foresee_remount(
+    own: &mut Option<MovingObject>,
+    fling: bool,
+    returns: bool,
+    r: &mut Rider,
+    i: Input,
+    edge: u8,
+    map: ArenaId,
+    bodies: &[(Vec3, f32)],
+    trace: Option<(&mut Vec<RemountStep>, u32)>,
+) {
+    let Some(bird) = own else {
+        return;
+    };
+    if r.kit.foot_ticks == 0 || r.hp <= 0 || r.dead != 0 {
+        return;
+    }
+    // Time on foot runs on as the host counts it, before it looks for a bird.
+    r.kit.foot_ticks = r.kit.foot_ticks.saturating_add(1);
+    let jump = edge & JUMP != 0;
+    let pending = r.kit.mounting > 0;
+    r.kit.mounting = if jump {
+        6
+    } else {
+        r.kit.mounting.saturating_sub(1)
+    };
+    let landed = !fling || r.grounded || r.kit.foot_ticks > HZ as u16;
+    // The bird moves after the jockey, as the host moves its field.
+    companion::advance(map, bird, Some(*r));
+    let (at, vel) = (bird.pos, bird.vel);
+    let wants = i.buttons & USE != 0 || jump || pending;
+    let mounts = wants && !r.kit.recovering_on_foot() && landed && map.can_mount(r, at);
+    if let Some((steps, tick)) = trace {
+        steps.push(RemountStep {
+            tick,
+            seq: i.seq,
+            rider: r.pos,
+            bird: at,
+            bird_velocity: vel,
+            returning: bird.kind == ObjectKind::ReturningBird,
+            flee_left: bird.ammo,
+            foot_ticks: r.kit.foot_ticks,
+            mounting: r.kit.mounting,
+            grounded: r.grounded,
+            wants,
+            landed,
+            recovering: r.kit.recovering_on_foot(),
+            reach: map.can_mount(r, at),
+            mounted: mounts,
+        });
+    }
+    if mounts {
+        r.pos = at;
+        r.vel = vel.clamp_length_max(MAX_RIDE_SPEED);
+        r.kit.foot_ticks = 0;
+        r.kit.mounting = 0;
+        *own = None;
+    } else if returns && r.kit.foot_ticks >= RUN_BACK_CAP_TICKS + STRANDED_TICKS {
+        // A second and a half past the cap the host calls no more: a bird
+        // out of reach is set down beside its rider, clear of the bodies
+        // the last snapshot showed, and one in reach stays put.
+        if (bird.kind != ObjectKind::Bird || !map.can_mount(r, bird.pos))
+            && let Some(spot) = beside(map, r, bodies)
+        {
+            bird.kind = ObjectKind::Bird;
+            bird.pos = spot;
+            bird.vel = Vec3::ZERO;
+            bird.launch = Vec3::ZERO;
+            bird.ammo = 0;
+        }
+    } else if returns && r.kit.foot_ticks >= RUN_BACK_CAP_TICKS && bird.kind == ObjectKind::Bird {
+        // The cap: the host calls the bird back to its rider.
+        bird.kind = ObjectKind::ReturningBird;
+        bird.launch = Vec3::ZERO;
+        bird.ammo = 0;
+    }
+}
+
 #[derive(Default)]
 pub struct RiderPredictor {
     blasts: Vec<LocalBlast>,
@@ -239,9 +366,31 @@ pub struct RiderPredictor {
     /// how: flung on under Nobody dies, or off to the side.
     throws: bool,
     fling: bool,
+    /// Our own bird as the last snapshot had it, and its speed (v69): a
+    /// remount onto it is foreseen as the host will decide it.
+    bird: Option<MovingObject>,
+    /// Every other rider and loose bird as the last snapshot placed them:
+    /// where the host will not set a stranded bird down.
+    bodies: Vec<(Vec3, f32)>,
+    /// The loose bird of the last snapshot the forecast has us riding now.
+    ridden: Option<u32>,
+    /// Remount tracing for network diagnostics: what the forecast did since
+    /// the last snapshot, and since the one before. Off unless asked for.
+    tracing: bool,
+    trace: RemountTrace,
+    traced: RemountTrace,
 }
 
 impl RiderPredictor {
+    /// Keep a trace of the remount forecast (diagnostics only).
+    pub fn trace_remounts(&mut self, on: bool) {
+        self.tracing = on;
+    }
+    /// The remount forecast since the snapshot before the last, and since
+    /// the last: the prediction a new snapshot corrects, and its replay.
+    pub fn remount_traces(&self) -> (&RemountTrace, &RemountTrace) {
+        (&self.traced, &self.trace)
+    }
     pub fn observe_rivals(&mut self, current: &Snapshot, previous: Option<&Snapshot>) {
         self.couched = current.couched && current.version >= crate::COUCHED_TURN_VERSION;
         self.charging = self.couched && current.version >= crate::matchplay::WEAPONS_VERSION;
@@ -253,6 +402,93 @@ impl RiderPredictor {
         self.weapons = current.version >= crate::matchplay::WEAPONS_VERSION;
         self.throws = current.version >= crate::matchplay::BEAM_VERSION;
         self.fling = current.twists.nobody_dies();
+        // Any saddle lets a jockey take another bird: leave that to the host.
+        self.bird = (self.throws && !current.twists.any_saddle())
+            .then(|| {
+                current
+                    .arena
+                    .objects
+                    .iter()
+                    .find(|o| o.id == current.arena.own_bird && o.kind.is_bird())
+            })
+            .flatten()
+            .map(|o| {
+                let at = unpack(o.xyz);
+                // Whole metres a second on the wire: the bird's last two
+                // places, a few ticks apart, give its pace far closer.
+                let wire = Vec3::from_array(o.velocity.map(f32::from));
+                let pace = previous
+                    .filter(|p| p.tick < current.tick && current.tick - p.tick <= 12)
+                    .and_then(|p| {
+                        let b = p
+                            .arena
+                            .objects
+                            .iter()
+                            .find(|b| b.id == o.id && b.kind == o.kind)?;
+                        let span = current.tick - p.tick;
+                        // A loose bird loses 6% of its speed each tick, so weigh
+                        // the run to give its pace at the last of them.
+                        let ticks = if o.kind == ObjectKind::Bird && b.life_left == 0 {
+                            (0..span).map(|k| libm::powf(0.94, -(k as f32))).sum()
+                        } else {
+                            span as f32
+                        };
+                        let run = at - unpack(b.xyz);
+                        let pace = (run.with_y(0.) / ticks).with_y(run.y / span as f32) / DT;
+                        // The wire rounds each part to the nearest whole m/s. A
+                        // pace far outside that was a bird set down or knocked
+                        // between the two, and the wire's word is the better one.
+                        let off = (pace - wire).abs().max_element();
+                        (off <= 1.).then(|| pace.clamp(wire - 0.5, wire + 0.5))
+                    })
+                    .unwrap_or(wire);
+                let mut bird = weapons::object(o.kind, current.id, at, pace, 0);
+                bird.id = o.id;
+                bird.ammo = o.life_left;
+                // A fleeing bird runs on the way it was sent; a returning
+                // one finds its own way, as the host's does.
+                bird.launch = if o.life_left > 0 {
+                    pace.with_y(0.) / companion::FLEE_SPEED
+                } else {
+                    Vec3::ZERO
+                };
+                bird
+            });
+        self.bodies.clear();
+        self.ridden = None;
+        if self.bird.is_some() {
+            let riders = current
+                .others
+                .iter()
+                .filter(|o| o.id != current.id && o.hp > 0)
+                .map(|o| (o.position(), if o.mounted { 0.86 } else { RADIUS }));
+            let birds = current
+                .arena
+                .objects
+                .iter()
+                .filter(|o| o.kind.is_bird() && o.id != current.arena.own_bird)
+                .map(|o| (unpack(o.xyz), 0.86));
+            self.bodies.extend(riders.chain(birds));
+        }
+        if self.tracing {
+            self.traced = std::mem::take(&mut self.trace);
+            self.trace.seen = self.bird.as_ref().and_then(|bird| {
+                let o = current.arena.objects.iter().find(|o| o.id == bird.id)?;
+                Some(BirdSeen {
+                    tick: current.tick,
+                    ack: current.own.ack,
+                    at: bird.pos,
+                    wire_velocity: Vec3::from_array(o.velocity.map(f32::from)),
+                    pace: bird.vel,
+                    returning: bird.kind == ObjectKind::ReturningBird,
+                    flee_left: bird.ammo,
+                    // The pace came from two places when it is not the wire's.
+                    paced_from: previous
+                        .filter(|_| bird.vel != Vec3::from_array(o.velocity.map(f32::from)))
+                        .map(|p| p.tick),
+                })
+            });
+        }
         self.laden = current
             .breakaway
             .is_some_and(|b| b.gadget() != breakaway::Gadget::None);
@@ -448,6 +684,27 @@ impl RiderPredictor {
         {
             foresee_throw(r, bump, tick, self.fling);
         }
+        if !practice {
+            // From v57 Breakaway's bird runs back, as under Nobody dies.
+            let (fling, returns) = (self.fling, self.fling || self.breakaway);
+            let trace = self.tracing.then_some((&mut self.trace.steps, tick));
+            let bodies = &self.bodies;
+            let own = self.bird.as_ref().map(|b| b.id);
+            foresee_remount(
+                &mut self.bird,
+                fling,
+                returns,
+                r,
+                i,
+                edge,
+                world.map,
+                bodies,
+                trace,
+            );
+            if self.bird.is_none() && own.is_some() {
+                self.ridden = own;
+            }
+        }
         if let Some((anchor, length)) = self.hook.filter(|_| r.kit.foot_ticks == 0) {
             swing(r, anchor, length);
         }
@@ -483,7 +740,8 @@ impl RiderPredictor {
                     || tick.is_multiple_of(crate::matchplay::ZAP_EVERY)
             });
         // Weapon cues keep the observed rivals.
-        if let Some(rebound) = rider_contact::predict(world, r, contacts, self.breakaway)
+        if let Some(rebound) =
+            rider_contact::predict(world, r, contacts, self.breakaway, self.ridden)
             && let Some(forecast) = &mut self.contact_forecast
         {
             forecast.record_rebound(world.map, tick, rebound);

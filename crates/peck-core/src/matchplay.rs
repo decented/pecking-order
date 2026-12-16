@@ -9,7 +9,7 @@ mod brains;
 mod momentum;
 #[path = "predicted_blast.rs"]
 mod predicted_blast;
-pub use predicted_blast::RiderPredictor;
+pub use predicted_blast::{BirdSeen, RemountStep, RemountTrace, RiderPredictor};
 #[path = "companion.rs"]
 mod companion;
 pub use companion::RETURN_SPEED;
@@ -1740,6 +1740,15 @@ impl Game {
     }
     pub fn rider(&self, id: u64) -> Option<Rider> {
         self.seats.get(&id).map(|s| s.r)
+    }
+    /// A rider's own loose bird as the authority has it, for network
+    /// diagnostics: place, speed, whether it runs back, flee ticks left.
+    pub fn own_loose_bird(&self, id: u64) -> Option<(Vec3, Vec3, bool, u8)> {
+        self.field
+            .objects
+            .iter()
+            .find(|o| o.owner == id && o.kind.is_bird())
+            .map(|o| (o.pos, o.vel, o.kind == ObjectKind::ReturningBird, o.ammo))
     }
     /// Outcomes produced on this tick, without constructing view snapshots.
     pub fn combat_moments(&self) -> impl Iterator<Item = (u64, CombatMoment)> + '_ {

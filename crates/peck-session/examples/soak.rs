@@ -35,6 +35,173 @@ struct ClientMetrics {
     last_frame: (u32, u32),
 }
 
+/// A rider's own loose bird on the host: place, speed, running back, flee ticks.
+type HostBird = Option<(Vec3, Vec3, bool, u8)>;
+
+/// With SOAK_REMOUNT_TRACE set: a remount whose correction the trace waits to
+/// print until the host has played every input the guest's forecast replayed.
+struct RemountRecord {
+    client: usize,
+    rider: u64,
+    snapshot_tick: u32,
+    correction: f32,
+    held: usize,
+    /// The old prediction, its display offset and the new prediction.
+    corrected: (Vec3, Vec3, Vec3),
+    trace: RemountTrace,
+}
+
+fn print_remount_trace(
+    map: ArenaId,
+    detail_over: f32,
+    record: &RemountRecord,
+    history: &VecDeque<(u32, Vec<(u64, Rider)>)>,
+    birds: &VecDeque<(u32, Vec<(u64, HostBird)>)>,
+) {
+    let id = record.rider;
+    let host = |tick: u32| -> Option<(Rider, HostBird)> {
+        let r = history
+            .iter()
+            .find(|(t, _)| *t == tick)?
+            .1
+            .iter()
+            .find(|(who, _)| *who == id)?
+            .1;
+        let b = birds
+            .iter()
+            .find(|(t, _)| *t == tick)
+            .and_then(|(_, all)| all.iter().find(|(who, _)| *who == id))
+            .and_then(|(_, b)| *b);
+        Some((r, b))
+    };
+    // The host tick that played input `seq`, and the host's mount.
+    let played = |seq: u32| {
+        history
+            .iter()
+            .find(|(_, seats)| seats.iter().any(|(who, r)| *who == id && r.ack >= seq))
+            .map(|(t, _)| *t)
+    };
+    let trace = &record.trace;
+    // The host's last step from on foot into the saddle, by the snapshot.
+    let host_mount = history
+        .iter()
+        .zip(history.iter().skip(1))
+        .filter(|(_, (t, _))| *t <= record.snapshot_tick)
+        .filter_map(|((_, before), (t, after))| {
+            let was = before.iter().find(|(who, _)| *who == id)?.1;
+            let r = after.iter().find(|(who, _)| *who == id)?.1;
+            (was.kit.foot_ticks > 0 && r.kit.foot_ticks == 0 && r.hp > 0 && was.hp > 0)
+                .then_some((*t, r))
+        })
+        .last();
+    let guest_mount = trace.steps.iter().find(|s| s.mounted);
+    let big = record.correction > detail_over;
+    let f = |v: Vec3| format!("({:.2},{:.2},{:.2})", v.x, v.y, v.z);
+    let seen = trace.seen.map_or("none".to_string(), |b| {
+        let at_host = host(b.tick).and_then(|(_, hb)| hb);
+        format!(
+            "tick={} ack={} at={} wire_vel={} pace={} paced_from={:?} returning={} flee={} host_at={} host_vel={} host_returning={} host_flee={}",
+            b.tick,
+            b.ack,
+            f(b.at),
+            f(b.wire_velocity),
+            f(b.pace),
+            b.paced_from,
+            b.returning,
+            b.flee_left,
+            at_host.map_or("-".into(), |h| f(h.0)),
+            at_host.map_or("-".into(), |h| f(h.1)),
+            at_host.is_some_and(|h| h.2),
+            at_host.map_or(0, |h| h.3),
+        )
+    });
+    let guest = guest_mount.map_or("never".to_string(), |s| {
+        format!(
+            "seq={} tick={} jockey={} at={}",
+            s.seq,
+            s.tick,
+            f(s.rider),
+            f(s.bird)
+        )
+    });
+    let hosted = host_mount.map_or("never".to_string(), |(t, r)| {
+        let before = host(t - 1);
+        format!(
+            "tick={t} ack={} at={} bird_before={} bird_vel_before={} returning={} foot_ticks_before={}",
+            r.ack,
+            f(r.pos),
+            before.and_then(|b| b.1).map_or("-".into(), |b| f(b.0)),
+            before.and_then(|b| b.1).map_or("-".into(), |b| f(b.1)),
+            before.and_then(|b| b.1).is_some_and(|b| b.2),
+            before.map_or(0, |b| b.0.kit.foot_ticks),
+        )
+    });
+    println!(
+        "rtrace client={} rider={id} snapshot_tick={} correction_m={:.2} held={} steps={} seen[{seen}] guest_mount[{guest}] host_mount[{hosted}] seq_off={:?}",
+        record.client,
+        record.snapshot_tick,
+        record.correction,
+        record.held,
+        trace.steps.len(),
+        guest_mount
+            .zip(host_mount)
+            .map(|(g, (_, h))| i64::from(g.seq) - i64::from(h.ack)),
+    );
+    let (old, offset, new) = record.corrected;
+    // The old prediction against the host once it had played the same inputs.
+    let ack_now = history
+        .back()
+        .and_then(|(_, seats)| seats.iter().find(|(who, _)| *who == id))
+        .map(|(_, r)| r.ack);
+    println!(
+        "rtrace_parts client={} rider={id} snapshot_tick={} old={} offset={} new={} old_moved_m={:.2} offset_m={:.2} host_ack_now={ack_now:?}",
+        record.client,
+        record.snapshot_tick,
+        f(old),
+        f(offset),
+        f(new),
+        old.distance(new),
+        offset.length(),
+    );
+    if !big {
+        return;
+    }
+    for s in &trace.steps {
+        let at = played(s.seq);
+        let h = at.and_then(host);
+        let (hr, hb) = h.map_or((None, None), |(r, b)| (Some(r), b));
+        let host_reach = hr.zip(hb).map(|(r, b)| map.can_mount(&r, b.0));
+        println!(
+            "rtrace_step client={} rider={id} seq={} guest_tick={} host_tick={at:?} g_rider={} h_rider={} g_bird={} h_bird={} g_bird_vel={} h_bird_vel={} g_ret={} h_ret={:?} g_flee={} h_flee={:?} g_foot={} h_foot={:?} g_mounting={} h_mounting={:?} g_grounded={} h_grounded={:?} wants={} landed={} recovering={} g_reach={} h_reach={host_reach:?} g_mounted={} bird_gap_m={:?}",
+            record.client,
+            s.seq,
+            s.tick,
+            f(s.rider),
+            hr.map_or("-".into(), |r| f(r.pos)),
+            f(s.bird),
+            hb.map_or("-".into(), |b| f(b.0)),
+            f(s.bird_velocity),
+            hb.map_or("-".into(), |b| f(b.1)),
+            s.returning,
+            hb.map(|b| b.2),
+            s.flee_left,
+            hb.map(|b| b.3),
+            s.foot_ticks,
+            hr.map(|r| r.kit.foot_ticks),
+            s.mounting,
+            hr.map(|r| r.kit.mounting),
+            s.grounded,
+            hr.map(|r| r.grounded),
+            s.wants,
+            s.landed,
+            s.recovering,
+            s.reach,
+            s.mounted,
+            hb.map(|b| (b.0.distance(s.bird) * 100.).round() / 100.),
+        );
+    }
+}
+
 // The age gate uses the same sample index as the original pooled measurement.
 fn p99_age_ms(ages: &mut [u32]) -> Option<f32> {
     let index = ages.len() * 99 / 100;
@@ -173,6 +340,20 @@ fn main() -> Result<()> {
     let mut metrics: Vec<_> = (0..seats).map(|_| ClientMetrics::default()).collect();
     let mut rider_ids = BTreeSet::new();
     let mut history = VecDeque::<(u32, Vec<(u64, Rider)>)>::new();
+    // SOAK_REMOUNT_TRACE=METRES: a line for every remount, and each step of
+    // the forecast for those corrected by more than METRES (default 3).
+    let detail_over = std::env::var("SOAK_REMOUNT_TRACE")
+        .ok()
+        .map(|m| m.parse::<f32>().unwrap_or(3.));
+    let tracing = detail_over.is_some();
+    let detail_over = detail_over.unwrap_or(3.);
+    let mut birds = VecDeque::<(u32, Vec<(u64, HostBird)>)>::new();
+    let mut records = Vec::<RemountRecord>::new();
+    if tracing {
+        for c in &mut clients {
+            c.view.trace_remounts(true);
+        }
+    }
     let mut initial = 0;
     let interval = Duration::from_secs_f64(1. / f64::from(HZ));
     let mut next = Instant::now();
@@ -234,6 +415,17 @@ fn main() -> Result<()> {
                             host_tick - impact,
                             s.own.ack
                         );
+                        if tracing && !on_foot {
+                            records.push(RemountRecord {
+                                client,
+                                rider: id,
+                                snapshot_tick: tick,
+                                correction: error,
+                                held: view.held_ticks(),
+                                corrected: view.corrected,
+                                trace: view.remount_traces().0.clone(),
+                            });
+                        }
                     }
                     let draining =
                         host.runner.game.tick_no.saturating_sub(initial) + DRAIN_TICKS >= duration;
@@ -336,6 +528,33 @@ fn main() -> Result<()> {
         ));
         while history.len() > 600 {
             history.pop_front();
+        }
+        if tracing {
+            birds.push_back((
+                tick,
+                (1..=seats as u64)
+                    .map(|id| (id, host.runner.game.own_loose_bird(id)))
+                    .collect(),
+            ));
+            while birds.len() > 600 {
+                birds.pop_front();
+            }
+            // Print once the host has played what the forecast replayed.
+            records.retain(|record| {
+                let last = record.trace.steps.last().map_or(0, |s| s.seq);
+                let acked = host
+                    .runner
+                    .game
+                    .rider(record.rider)
+                    .is_some_and(|r| r.ack >= last);
+                if acked && tick >= record.snapshot_tick + 30 || tick >= record.snapshot_tick + 240
+                {
+                    print_remount_trace(map, detail_over, record, &history, &birds);
+                    false
+                } else {
+                    true
+                }
+            });
         }
         starts.push_back((tick, Instant::now()));
         if starts.len() > 600 {

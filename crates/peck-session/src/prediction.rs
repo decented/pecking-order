@@ -35,6 +35,9 @@ pub struct ClientView {
     pub finished: Option<u64>,
     pub gaps: u64,
     pub received: u64,
+    /// The last correction in parts, for network diagnostics: the old
+    /// prediction, the display offset it still carried, and the new one.
+    pub corrected: (Vec3, Vec3, Vec3),
     last_arrival: Option<std::time::Instant>,
     render_tick: f64,
     render_rate: f64,
@@ -186,6 +189,11 @@ impl ClientView {
     pub fn pending_inputs(&self) -> usize {
         self.pending.len()
     }
+    /// Pending commands the replay leaves out as already played on held
+    /// input, for network diagnostics.
+    pub fn held_ticks(&self) -> usize {
+        self.held_ticks
+    }
     pub fn unacknowledged(&self) -> Option<Vec<u8>> {
         let mut frames = [*self.pending.back()?; 4];
         for (dst, src) in frames.iter_mut().zip(self.pending.iter().rev()) {
@@ -317,6 +325,7 @@ impl ClientView {
             self.easing_left = 0.;
         } else if let Some(old) = self.predicted {
             let error = old.pos + self.offset - r.pos;
+            self.corrected = (old.pos, self.offset, r.pos);
             self.correction = error.length();
             self.offset = correction_offset(s.arena.map, r.pos, error);
             self.immediate_correction = error.distance(self.offset);
@@ -511,6 +520,14 @@ impl ClientView {
         self.last_arrival
             .map_or(0., |a| a.elapsed().as_secs_f32() * 1000.)
             + self.rtt_ms * 0.5
+    }
+    /// Keep a trace of the remount forecast, for network diagnostics.
+    pub fn trace_remounts(&mut self, on: bool) {
+        self.motion.trace_remounts(on);
+    }
+    /// The remount forecast the last snapshot corrected, and its replay.
+    pub fn remount_traces(&self) -> (&RemountTrace, &RemountTrace) {
+        self.motion.remount_traces()
     }
     pub fn immediate_correction(&self) -> f32 {
         self.immediate_correction

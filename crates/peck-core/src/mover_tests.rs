@@ -449,3 +449,166 @@ fn a_predicted_guest_is_thrown_by_a_boulder_as_the_host_throws_them() {
         assert!(worst < 0.05, "{twists:?}: {worst}");
     }
 }
+/// A jockey thrown by the Quarry's boulder rides `input` (the tick and when
+/// they were thrown) while a guest, `LAG` ticks behind the host's word as on
+/// a slow link, replays what it sent since. When the host puts the jockey
+/// back in the saddle, the tick it did and the worst gap between host and
+/// guest over the next `LAG` ticks.
+fn remount_forecast(input: impl Fn(u32, Option<u32>) -> Input) -> (Option<u32>, f32) {
+    let map = ArenaId::Quarry;
+    let boulder = the(map, MoverKind::Boulder);
+    let Path::Slide { a, b, .. } = boulder.path else {
+        panic!()
+    };
+    let mut game = solo(map, Twists::STANDARD);
+    {
+        let r = &mut game.seats.get_mut(&1).unwrap().r;
+        r.pos = ((a + b) / 2.).with_y(a.y - 1.999);
+        r.vel = Vec3::ZERO;
+    }
+    const LAG: u32 = 6;
+    let mut frames = std::collections::VecDeque::new();
+    let mut inputs = std::collections::VecDeque::new();
+    let (mut thrown, mut back, mut worst) = (false, None, 0f32);
+    let (mut older, mut down) = (None, None);
+    for n in 1..=boulder.period() + 30 * HZ {
+        let i = input(n, down);
+        step(&mut game, i);
+        frames.push_back(game.snapshot(1).unwrap());
+        inputs.push_back(i);
+        if frames.len() > LAG as usize + 1 {
+            older = frames.pop_front();
+            inputs.pop_front();
+        }
+        let host = game.rider(1).unwrap();
+        thrown |= host.kit.foot_ticks > 0;
+        if thrown && down.is_none() {
+            down = Some(n);
+        }
+        if !thrown || frames.len() <= LAG as usize {
+            continue;
+        }
+        // The guest has the snapshot LAG ticks old and replays what it sent since.
+        let current = &frames[0];
+        let mut predictor = predicted_blast::RiderPredictor::default();
+        predictor.observe_rivals(current, older.as_ref());
+        let mut guest = current.own;
+        for (k, i) in inputs.iter().enumerate().skip(1) {
+            predictor.step_with_rivals(
+                &mut guest,
+                *i,
+                false,
+                current.tick + k as u32,
+                &current.arena,
+                &[],
+                &[],
+            );
+        }
+        let mounted = host.kit.foot_ticks == 0;
+        if mounted && back.is_none() {
+            back = Some(n);
+            assert_eq!(guest.kit.foot_ticks, 0, "the remount was not foreseen");
+        }
+        if back.is_some_and(|at| n <= at + LAG) {
+            worst = worst.max(host.pos.distance(guest.pos));
+        }
+        if back.is_some_and(|at| n > at + LAG) {
+            break;
+        }
+    }
+    (back, worst)
+}
+
+/// From v69 a guest foresees its own remount: thrown by a boulder, it jumps
+/// for its bird once the bird is at rest, and its prediction puts it in the
+/// saddle where the host does.
+#[test]
+fn a_predicted_guest_remounts_where_the_host_remounts_it() {
+    // A fresh jump every ten ticks, from three seconds after the throw,
+    // when the loose bird has come to rest: a bird still running is carried
+    // on at its last pace, which only the network soaks can judge.
+    let (back, worst) = remount_forecast(|n, down| Input {
+        slot: ARENA_MOVEMENT,
+        seq: n,
+        buttons: if down.is_some_and(|d| n > d + 3 * HZ) && n.is_multiple_of(10) {
+            JUMP
+        } else {
+            0
+        },
+        ..Default::default()
+    });
+    println!("remount: back at tick {back:?}, worst prediction error {worst:.3} m");
+    assert!(back.is_some(), "never back in the saddle");
+    assert!(worst < 0.5, "{worst}");
+}
+
+/// A jockey who walks on, away from their bird, past the run-back cap and
+/// a second and a half more: the host stops calling the bird and sets it
+/// down beside them whenever they leave its reach. The guest sets it down
+/// there too, and mounts it at rest, not as a bird sprinting back.
+#[test]
+fn a_predicted_guest_finds_a_stranded_bird_where_the_host_sets_it_down() {
+    let stranded = u32::from(RUN_BACK_CAP_TICKS + STRANDED_TICKS);
+    let (back, worst) = remount_forecast(|n, down| {
+        let late = down.is_some_and(|d| n > d + stranded + HZ);
+        Input {
+            slot: ARENA_MOVEMENT,
+            seq: n,
+            forward: if down.is_some_and(|d| n > d + 2 * HZ) {
+                110
+            } else {
+                0
+            },
+            // A slow turn keeps the walk off the walls.
+            yaw: (n.wrapping_mul(40)) as i16,
+            buttons: if late && n.is_multiple_of(17) {
+                JUMP
+            } else {
+                0
+            },
+            ..Default::default()
+        }
+    });
+    println!("stranded remount: back at tick {back:?}, worst prediction error {worst:.3} m");
+    assert!(back.is_some(), "never back in the saddle");
+    assert!(worst < 0.5, "{worst}");
+}
+
+/// The wire rounds a bird's speed to whole metres a second. Its last two
+/// places give the pace closer, unless it was set down between them: a
+/// bird that leapt two metres in six ticks runs at the wire's speed.
+#[test]
+fn a_loose_birds_pace_keeps_to_the_wire() {
+    let mut game = solo(ArenaId::Quarry, Twists::STANDARD);
+    for _ in 0..10 {
+        step(&mut game, Input::default());
+    }
+    let mut current = game.snapshot(1).unwrap();
+    current.own.kit.foot_ticks = 30;
+    current.arena.own_bird = 77;
+    let at = current.own.pos + Vec3::X * 1.5;
+    current.arena.objects.push(ObjectView {
+        velocity: [3, 0, 0],
+        life_left: 0,
+        id: 77,
+        kind: ObjectKind::Bird,
+        livery: 0,
+        xyz: pack(at),
+        yaw: 0,
+    });
+    let pace = |previous_at: Vec3| {
+        let mut previous = current.clone();
+        previous.tick -= 6;
+        previous.arena.objects.last_mut().unwrap().xyz = pack(previous_at);
+        let mut predictor = predicted_blast::RiderPredictor::default();
+        predictor.trace_remounts(true);
+        predictor.observe_rivals(&current, Some(&previous));
+        predictor.remount_traces().1.seen.unwrap().pace
+    };
+    // Slowing to about 3 m/s: the run gives the pace at the last tick,
+    // a little under its average of 3.55.
+    let slowing = pace(at - Vec3::X * 0.355);
+    assert!(slowing.x > 2.95 && slowing.x < 3.15, "{slowing}");
+    // Set down beside its rider between the two snapshots.
+    assert_eq!(pace(at - Vec3::X * 2.), Vec3::new(3., 0., 0.));
+}
