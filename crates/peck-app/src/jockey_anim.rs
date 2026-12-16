@@ -375,6 +375,18 @@ impl Rig {
     }
 }
 
+/// Where hand `i` reaches to hug a big egg to the chest, and the elbow's
+/// pole, in the hips' space from the two shoulders: round the egg's sides,
+/// low and out in front, elbows wide.
+pub(crate) fn hug_reach(shoulders: [Vec3; 2], i: usize) -> (Vec3, Vec3) {
+    let mid = (shoulders[0] + shoulders[1]) * 0.5;
+    let out = shoulders[i] - mid;
+    let width = out.length().max(1e-4) * 2.;
+    let side = out / (width * 0.5);
+    let target = mid + side * 0.62 * width + Vec3::new(0., -0.95 * width, 1.05 * width);
+    (target, side + Vec3::new(0., -0.2, -0.3))
+}
+
 /// What the snapshot says about a jockey on foot this frame.
 #[derive(Clone, Copy)]
 pub struct Frame {
@@ -411,6 +423,9 @@ pub struct Seat {
     /// Metres per second.
     pub speed: f32,
     pub armed: bool,
+    /// Both arms wrapped round something big held to the chest: the Golden
+    /// Goose's egg (v71). The palms come back as the reins.
+    pub hug: bool,
     pub hp: u8,
     pub hurt_age: u8,
     pub hurt_side: i8,
@@ -1102,7 +1117,17 @@ impl State {
                 * Quat::from_rotation_x(-self.pitch)
                 * Vec3::Z;
             for (i, arm) in arms.iter().enumerate() {
-                if i == 1 && armed > 0.001 {
+                if s.hug {
+                    let (target, pole) = hug_reach(rig.shoulder, i);
+                    arm.solve(
+                        &nodes,
+                        &mut pose,
+                        torso.transform_point3(target),
+                        torso.transform_vector3(pole),
+                        None,
+                        None,
+                    );
+                } else if i == 1 && armed > 0.001 {
                     let hold = rig.hold_in(&base, arm, rig.hips);
                     let shoulder = rig.shoulder[1];
                     let rel = Quat::from_rotation_x(-0.75 * self.pitch) * (hold - shoulder);
@@ -1136,7 +1161,9 @@ impl State {
             pose.set_rotation(head, hips_rot.inverse() * layers.head * base_head);
         }
         let mut solved = self.finish(rig, asset, &pose, nodes, 0.);
-        if arena && let Some(arms) = &rig.arms {
+        if (arena || s.hug)
+            && let Some(arms) = &rig.arms
+        {
             let left = &arms[0];
             let left_palm = left.tip.map_or_else(
                 || left.grip(&solved.nodes),
@@ -1898,6 +1925,7 @@ mod tests {
                     stride: 0.1 * tick as f32,
                     speed: 8.,
                     armed: true,
+                    hug: false,
                     hp: 100,
                     hurt_age: 2,
                     hurt_side: -1,
@@ -2007,6 +2035,7 @@ mod tests {
                         stride: tick as f32 * 0.03,
                         speed: 15.,
                         armed: true,
+                        hug: false,
                         hp: 100,
                         hurt_age: (tick % 50) as u8,
                         hurt_side: -1,
@@ -2037,6 +2066,7 @@ mod tests {
                     stride,
                     speed: 20.,
                     armed: false,
+                    hug: false,
                     hp: 100,
                     hurt_age: u8::MAX,
                     hurt_side: 1,
@@ -2081,6 +2111,7 @@ mod tests {
             stride: 0.,
             speed: 18.,
             armed: false,
+            hug: false,
             hp: 100,
             hurt_age: u8::MAX,
             hurt_side: 1,
@@ -2137,6 +2168,7 @@ mod tests {
                             stride: t * 2.,
                             speed: speed * 4.,
                             armed: true,
+                            hug: false,
                             hp: 100,
                             hurt_age: (frame % 40) as u8,
                             hurt_side: 1,

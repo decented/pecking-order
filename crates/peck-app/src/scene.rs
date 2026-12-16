@@ -6,6 +6,9 @@ mod cake_mesh;
 #[path = "combat_fx.rs"]
 pub(crate) mod combat_fx;
 pub(crate) use combat_fx::MYSTERY as MYSTERY_CRATE;
+#[cfg(test)]
+#[path = "goose_capture.rs"]
+mod goose_capture;
 #[path = "impact.rs"]
 mod impact;
 #[cfg(test)]
@@ -2213,6 +2216,8 @@ pub struct Scene {
     /// How strongly distant scenery is calmed behind riders in play: 1 normally,
     /// 0 for a comparison frame.
     pub backdrop_calm: f32,
+    /// The Golden Goose's pops and runaway chicks (v71).
+    goose: combat_fx::golden_goose::Memory,
 }
 impl Scene {
     /// An arena with the anisotropy that goes with its texture limit.
@@ -2548,6 +2553,7 @@ impl Scene {
             chars,
 
             target_markers: Vec::new(),
+            goose: Default::default(),
             matrix: Mat4::IDENTITY,
             viewpoint: Viewpoint::default(),
             first_person: false,
@@ -3212,9 +3218,15 @@ impl Scene {
                         o,
                         s.tick,
                     ),
-                    peck_session::ObjectKind::Brood => {
-                        combat_fx::golden_goose::brood(&mut dyns, &mut rays, o, s)
-                    }
+                    peck_session::ObjectKind::Brood => combat_fx::golden_goose::brood(
+                        &mut dyns,
+                        &mut rays,
+                        &mut flashes,
+                        &mut self.goose,
+                        combat_fx::golden_goose::Sight(self.matrix),
+                        o,
+                        s,
+                    ),
                     peck_session::ObjectKind::Crate
                     | peck_session::ObjectKind::EmpWarning
                     | peck_session::ObjectKind::EmpBlast
@@ -3526,8 +3538,50 @@ impl Scene {
                 let bridle =
                     rotation * mount.asset.fit * nodes[mount.eye_node] * mount.eye_rest_inverse;
                 let rein_color = crate::garage::paint(livery)[1].map(|c| c * 0.78 + 0.018);
+                // The Golden Goose (v71): both hands off the reins, hugging
+                // the giant egg against the saddle.
+                let hugging = held == Weapon::Goose && first_person && s.own.hp > 0;
+                if hugging {
+                    const TALL: f32 = 0.5;
+                    let foot = frame.transform_point3(Vec3::new(0., -0.6, 0.6));
+                    let egg =
+                        Mat4::from_cols(frame.x_axis, frame.y_axis, frame.z_axis, foot.extend(1.))
+                            * Mat4::from_rotation_x(-0.15);
+                    combat_fx::golden_goose::hugged(
+                        &mut dyns,
+                        &mut rays,
+                        &mut flashes,
+                        egg,
+                        TALL,
+                        s.tick,
+                        s.id as u32,
+                    );
+                    let r = combat_fx::golden_goose::egg_radius(0.) * TALL * 0.5;
+                    for sign in [-1., 1.] {
+                        let mirror = -sign;
+                        let right = sign < 0.;
+                        let grip = egg.transform_point3(Vec3::new(
+                            -(r + 0.02) * mirror,
+                            TALL * 0.52,
+                            -0.03,
+                        ));
+                        let fingers = (frame.z_axis.truncate()
+                            + frame.x_axis.truncate() * mirror * 0.7)
+                            .normalize();
+                        let glove = glove_frame(grip, fingers, sign * 0.9, mirror);
+                        let (glove, shoulder) = saddle.as_ref().map_or_else(
+                            || (glove, view_shoulder(0.32 * mirror)),
+                            |p| p.arm(grip, glove, mirror),
+                        );
+                        props.push(self.gear.glove(right, glove, livery));
+                        riding_sleeve(&mut dyns, glove, shoulder, mirror);
+                    }
+                }
                 for sign in [-1., 1.] {
                     let bit = bridle_ring(&mut dyns, bridle, sign);
+                    if hugging {
+                        continue;
+                    }
                     let right = sign < 0.;
                     if right
                         && !matches!(
@@ -4166,6 +4220,8 @@ impl Scene {
                 shown,
                 Some(Weapon::Egg | Weapon::Seed | Weapon::Zap | Weapon::Sling)
             );
+            // The Golden Goose (v71): the giant egg hugged to the chest.
+            let hug = shown == Some(Weapon::Goose) && remote.is_some_and(|r| r.hp > 0);
             let arena_motion = (arena_pose
                 && f.zip(remote).is_some_and(|(s, r)| mounted_arena_pose(s, r)))
             .then(|| {
@@ -4211,6 +4267,7 @@ impl Scene {
                     stride: self.strides.phase(id).unwrap_or(0.),
                     speed,
                     armed,
+                    hug,
                     hp: remote.map_or(100, |r| r.hp),
                     hurt_age: remote.map_or(u8::MAX, |r| r.hurt_age),
                     hurt_side: remote.map_or(1, |r| r.hurt_side),
@@ -4218,9 +4275,37 @@ impl Scene {
                     level,
                 },
             );
+            if hug && let Some([left, right]) = rider.reins {
+                let mid = (left + right) * 0.5;
+                let width = left.distance(right);
+                let ahead = Vec3::new(heading.sin(), 0., heading.cos());
+                let height = (width * 1.25).clamp(0.6, 1.0);
+                let foot = mid + ahead * width * 0.05 - Vec3::Y * height * 0.5;
+                let frame = Mat4::from_translation(foot)
+                    * Mat4::from_rotation_y(heading)
+                    * Mat4::from_rotation_x(-0.12);
+                combat_fx::golden_goose::hugged(
+                    &mut dyns,
+                    &mut rays,
+                    &mut flashes,
+                    frame,
+                    height,
+                    f.map_or(0, |s| s.tick),
+                    id as u32,
+                );
+                let tail = pose.model.transform_point3(Vec3::ZERO) * 2. - pose.beak.0;
+                combat_fx::golden_goose::glint(
+                    &mut rays,
+                    &mut flashes,
+                    pose.beak.0,
+                    tail.with_y(pose.beak.0.y - 0.4),
+                    f.map_or(0, |s| s.tick),
+                    id as u32,
+                );
+            }
             if let Some([left, right]) = rider
                 .reins
-                .filter(|_| pos.distance_squared(eye) < 24. * 24.)
+                .filter(|_| !hug && pos.distance_squared(eye) < 24. * 24.)
             {
                 let color = crate::garage::paint(livery)[1].map(|c| c * 0.78 + 0.018);
                 for (sign, grip) in [(1., left), (-1., if armed { left } else { right })] {

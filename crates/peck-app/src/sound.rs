@@ -373,6 +373,211 @@ fn zap_clatter() -> Vec<f32> {
     normalised(samples, 0.5)
 }
 
+/// The Golden Goose's parachute (v71): a soft flutter of cloth in the wind.
+fn goose_flutter() -> Vec<f32> {
+    const RATE: u32 = 24000;
+    let len = (RATE as f32 * 0.55) as usize;
+    let mut hiss = hiss_source(0x90_05e1);
+    let mut low = 0_f32;
+    let samples = (0..len)
+        .map(|i| {
+            let t = i as f32 / RATE as f32;
+            low += (hiss() - low) * 0.12;
+            let flap = (std::f32::consts::TAU * 13. * t).sin().max(0.).powi(3);
+            low * flap * (t / 0.05).min(1.) * ((0.55 - t) / 0.15).clamp(0., 1.)
+        })
+        .collect();
+    normalised(samples, 0.35)
+}
+
+/// The golden egg landing (v71): a big hollow cartoon bonk.
+fn goose_bonk() -> Vec<f32> {
+    const RATE: u32 = 24000;
+    let len = (RATE as f32 * 0.6) as usize;
+    let mut hiss = hiss_source(0xb0_4c11);
+    let mut low = 0_f32;
+    let mut phase = 0_f32;
+    let samples = (0..len)
+        .map(|i| {
+            let t = i as f32 / RATE as f32;
+            low += (hiss() - low) * 0.05;
+            phase += std::f32::consts::TAU * (150. + 260. * (-t * 18.).exp()) / RATE as f32;
+            let tone = phase.sin() + 0.35 * (phase * 2.01).sin() + 0.15 * (phase * 3.03).sin();
+            let thud = low * 4. * (-t * 30.).exp();
+            (tone * (-t * 6.5).exp() + thud) * (t / 0.002).min(1.)
+        })
+        .collect();
+    normalised(samples, 0.7)
+}
+
+/// An egg laid (v71): a cartoon plop, a quick upward bloop.
+fn egg_plop() -> Vec<f32> {
+    const RATE: u32 = 24000;
+    let len = (RATE as f32 * 0.14) as usize;
+    let mut phase = 0_f32;
+    let samples = (0..len)
+        .map(|i| {
+            let t = i as f32 / RATE as f32;
+            phase += std::f32::consts::TAU * (240. + 900. * (t / 0.08).min(1.)) / RATE as f32;
+            phase.sin() * (t / 0.004).min(1.) * (-t * 26.).exp()
+        })
+        .collect();
+    normalised(samples, 0.45)
+}
+
+/// An egg cracking open (v71): a dry snap and a crackle of shell.
+fn egg_crack() -> Vec<f32> {
+    const RATE: u32 = 24000;
+    let len = (RATE as f32 * 0.2) as usize;
+    let mut hiss = hiss_source(0xc4_ac4e);
+    let snaps = [0., 0.035, 0.07, 0.11];
+    let samples = (0..len)
+        .map(|i| {
+            let t = i as f32 / RATE as f32;
+            let h = hiss();
+            snaps
+                .iter()
+                .enumerate()
+                .map(|(n, &at)| {
+                    let g = t - at;
+                    if g < 0. {
+                        return 0.;
+                    }
+                    let grit = if h.abs() > 0.6 { h } else { h * 0.2 };
+                    grit * (-g * 90.).exp() * (1. - 0.2 * n as f32)
+                })
+                .sum::<f32>()
+        })
+        .collect();
+    normalised(samples, 0.4)
+}
+
+/// A golden chick (v71): two high little peeps.
+fn chick_peep() -> Vec<f32> {
+    const RATE: u32 = 24000;
+    let len = (RATE as f32 * 0.24) as usize;
+    let mut phase = 0_f32;
+    let samples = (0..len)
+        .map(|i| {
+            let t = i as f32 / RATE as f32;
+            let (g, rise) = if t < 0.1 { (t, 1.) } else { (t - 0.12, 0.85) };
+            if !(0. ..0.08).contains(&g) {
+                return 0.;
+            }
+            let pitch = rise * (2600. + 900. * (std::f32::consts::PI * g / 0.08).sin());
+            phase += std::f32::consts::TAU * pitch / RATE as f32;
+            phase.sin() * (std::f32::consts::PI * g / 0.08).sin()
+        })
+        .collect();
+    normalised(samples, 0.3)
+}
+
+/// A chick's laser shot (v71): a tiny falling pew.
+fn chick_pew() -> Vec<f32> {
+    const RATE: u32 = 24000;
+    let len = (RATE as f32 * 0.09) as usize;
+    let mut phase = 0_f32;
+    let samples = (0..len)
+        .map(|i| {
+            let t = i as f32 / RATE as f32;
+            phase += std::f32::consts::TAU * (2400. * (-t * 22.).exp() + 500.) / RATE as f32;
+            (phase.sin() + 0.3 * (phase * 2.).sin().signum() * 0.3)
+                * (t / 0.002).min(1.)
+                * (-t * 30.).exp()
+        })
+        .collect();
+    normalised(samples, 0.22)
+}
+
+/// A chick popped (v71): a soft pop and a puff of feathers.
+fn feather_pop() -> Vec<f32> {
+    const RATE: u32 = 24000;
+    let len = (RATE as f32 * 0.25) as usize;
+    let mut hiss = hiss_source(0xfe_a7e5);
+    let mut low = 0_f32;
+    let mut phase = 0_f32;
+    let samples = (0..len)
+        .map(|i| {
+            let t = i as f32 / RATE as f32;
+            low += (hiss() - low) * 0.18;
+            phase += std::f32::consts::TAU * (700. * (-t * 40.).exp() + 160.) / RATE as f32;
+            let pop = phase.sin() * (-t * 45.).exp();
+            let puff = low * 1.5 * (t / 0.02).min(1.) * (-t * 14.).exp();
+            pop + puff
+        })
+        .collect();
+    normalised(samples, 0.45)
+}
+
+/// THE GOLDEN GOOSE HAS LANDED (v71): a short brassy fanfare sting.
+fn goose_fanfare() -> Vec<f32> {
+    const RATE: u32 = 24000;
+    let len = (RATE as f32 * 1.35) as usize;
+    // G4, C5, E5 in quick steps, then a held C major chord.
+    let notes: [(f32, f32, &[f32]); 4] = [
+        (0., 0.11, &[392.]),
+        (0.13, 0.11, &[523.25]),
+        (0.26, 0.11, &[659.25]),
+        (0.39, 0.95, &[523.25, 659.25, 783.99]),
+    ];
+    let mut low = 0_f32;
+    let samples = (0..len)
+        .map(|i| {
+            let t = i as f32 / RATE as f32;
+            let raw: f32 = notes
+                .iter()
+                .map(|&(at, long, pitches)| {
+                    let g = t - at;
+                    if !(0. ..long).contains(&g) {
+                        return 0.;
+                    }
+                    let env = (g / 0.015).min(1.) * ((long - g) / 0.08).clamp(0., 1.);
+                    let vibrato = 1. + 0.006 * (g * 32.).sin() * (g / 0.3).min(1.);
+                    pitches
+                        .iter()
+                        .map(|f| {
+                            // A bright, brassy saw.
+                            let x = (f * vibrato * g).fract();
+                            2. * x - 1.
+                        })
+                        .sum::<f32>()
+                        * env
+                })
+                .sum();
+            low += (raw - low) * 0.22;
+            low
+        })
+        .collect();
+    normalised(samples, 0.5)
+}
+
+/// The Golden Goose's clips (v71).
+struct GooseClips {
+    flutter: Clip,
+    bonk: Clip,
+    plop: Clip,
+    crack: Clip,
+    peep: Clip,
+    pew: Clip,
+    pop: Clip,
+    fanfare: Clip,
+}
+impl GooseClips {
+    fn new() -> Self {
+        let clip = |s| SamplesBuffer::new(1, 24000, oneshot(s, 24000));
+        Self {
+            flutter: clip(goose_flutter()),
+            bonk: clip(goose_bonk()),
+            plop: clip(egg_plop()),
+            crack: clip(egg_crack()),
+            peep: clip(chick_peep()),
+            pew: clip(chick_pew()),
+            pop: clip(feather_pop()),
+            fanfare: clip(goose_fanfare()),
+        }
+    }
+}
+
 fn target_ding() -> Clip {
     SamplesBuffer::new(1, 24000, oneshot(target_ping(), 24000))
 }
@@ -2155,6 +2360,13 @@ pub struct Sound {
     zap_clatter: Clip,
     zap_whine: Sink,
     zap_whine_level: f32,
+    /// The Golden Goose (v71): the parachute and landing, the eggs, the
+    /// chicks and their pops, and the landing's fanfare.
+    goose: GooseClips,
+    /// Each golden egg's ticks left falling as last heard.
+    goose_eggs: Vec<(u32, u8)>,
+    /// Each laying's last tick and popped chicks as last heard.
+    goose_broods: Vec<(u32, u32, u16)>,
     seed_pour: Clip,
     seed_refilling: bool,
     motion: AirSounds,
@@ -2385,6 +2597,9 @@ impl Sound {
             zap_clatter: SamplesBuffer::new(1, 24000, oneshot(zap_clatter(), 24000)),
             zap_whine,
             zap_whine_level: 0.,
+            goose: GooseClips::new(),
+            goose_eggs: Vec::new(),
+            goose_broods: Vec::new(),
             seed_pour: SamplesBuffer::new(1, 24000, oneshot(seed_glug(), 24000)),
             seed_refilling: false,
             motion: AirSounds::default(),
@@ -2419,6 +2634,75 @@ impl Sound {
             egg_beat: 0,
             gadget: 0,
         })
+    }
+    /// The Golden Goose (v71): the parachute fluttering down, the bonk and
+    /// fanfare as the egg lands, and a laying's plops, cracks, peeps, pews
+    /// and pops where each happens.
+    fn golden_goose(&mut self, s: &Snapshot, view: Viewpoint, effects: f32, quiet: bool) {
+        use crate::scene::combat_fx::golden_goose::{Cue, cues, targets};
+        use peck_session::{Brood, GoldenEggView};
+        let eggs: Vec<GoldenEggView> = s
+            .arena
+            .objects
+            .iter()
+            .filter_map(GoldenEggView::from_object)
+            .collect();
+        for egg in &eggs {
+            let was = self.goose_eggs.iter().find(|e| e.0 == egg.id).map(|e| e.1);
+            if quiet || egg.carrier.is_some() {
+                continue;
+            }
+            let (levels, cutoff) = arena_stereo(s.arena.map, view, egg.pos, 0.01);
+            match was {
+                // A flutter every half second or so on the way down.
+                Some(w) if egg.falling > 0 && w / 30 != egg.falling / 30 => {
+                    self.in_world(&self.goose.flutter, levels, cutoff, effects * 0.5, 1.);
+                }
+                Some(w) if w > 0 && egg.falling == 0 => {
+                    self.in_world(&self.goose.bonk, levels, cutoff, effects * 0.8, 1.);
+                    self.effect(&self.goose.fanfare, effects * 0.6, 1.);
+                }
+                _ => {}
+            }
+        }
+        self.goose_eggs = eggs.iter().map(|e| (e.id, e.falling)).collect();
+        let mut heard = Vec::new();
+        for o in &s.arena.objects {
+            let Some(brood) = Brood::from_object(o, s.tick) else {
+                continue;
+            };
+            let last = self.goose_broods.iter().find(|b| b.0 == o.id).copied();
+            heard.push((o.id, s.tick, brood.popped));
+            let Some((_, from, was)) = last.filter(|l| !quiet && l.1 < s.tick) else {
+                continue;
+            };
+            let riders = targets(s, &brood);
+            // A swarm of chicks shoots many times a second: a couple of pews
+            // a frame is plenty.
+            let mut pews = 0;
+            for (cue, at) in cues(&brood, s.arena.map, from, s.tick, was, &riders) {
+                if at.distance(s.own.pos) > 70. {
+                    continue;
+                }
+                let (levels, cutoff) = arena_stereo(s.arena.map, view, at, 0.03);
+                let wobble = 0.94 + 0.12 * ((at.x * 7.3 + at.z * 3.1).sin() * 0.5 + 0.5);
+                let (clip, volume) = match cue {
+                    Cue::Plop => (&self.goose.plop, 0.55),
+                    Cue::Crack => (&self.goose.crack, 0.5),
+                    Cue::Peep => (&self.goose.peep, 0.35),
+                    Cue::Pop => (&self.goose.pop, 0.6),
+                    Cue::Pew => {
+                        pews += 1;
+                        if pews > 2 {
+                            continue;
+                        }
+                        (&self.goose.pew, 0.25)
+                    }
+                };
+                self.in_world(clip, levels, cutoff, effects * volume, wobble);
+            }
+        }
+        self.goose_broods = heard;
     }
     fn effect(&self, clip: &Clip, volume: f32, speed: f32) {
         let _ = self.bus.play_raw(
@@ -2863,6 +3147,7 @@ impl Sound {
                 _ => {}
             }
         }
+        self.golden_goose(s, view, effects, discontinuity);
         // A gadget taken from a crate.
         let gadget = s.breakaway.map_or(0, |b| b.gadget);
         if gadget != 0 && self.gadget == 0 && !discontinuity {

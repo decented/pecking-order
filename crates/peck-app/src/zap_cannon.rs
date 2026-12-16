@@ -209,6 +209,34 @@ fn smoke(out: &mut Vec<Vertex>, at: Vec3, count: u32, size: f32, tick: u32, seed
     }
 }
 
+/// How brightly the barrel's metal itself glows at `heat`: nothing while
+/// cool, then rising steeply to white-hot.
+pub(crate) fn glow_strength(heat: f32) -> f32 {
+    let h = ((heat - 0.15) / 0.85).clamp(0., 1.);
+    h * (0.5 + 2.6 * h)
+}
+
+/// The barrel's metal glowing in its heat colour, hottest toward the
+/// muzzle, just over the skin and under any tape.
+fn glow_sleeve(out: &mut Vec<Vertex>, gun: Mat4, heat: f32) {
+    const RINGS: u32 = 5;
+    const SIDES: u32 = 8;
+    let strength = glow_strength(heat);
+    let colour = heat_colour(heat);
+    for k in 0..RINGS {
+        let z0 = BREECH_Z + (MUZZLE_Z - BREECH_Z) * (0.25 + 0.75 * k as f32 / RINGS as f32);
+        let z1 = BREECH_Z + (MUZZLE_Z - BREECH_Z) * (0.25 + 0.75 * (k + 1) as f32 / RINGS as f32);
+        let hot = strength * (0.6 + 0.4 * (k + 1) as f32 / RINGS as f32);
+        let rgb = colour.map(|c| c * hot);
+        for j in 0..SIDES {
+            let a = TAU * j as f32 / SIDES as f32;
+            let b = TAU * (j + 1) as f32 / SIDES as f32;
+            let p = |z, t| gun.transform_point3(skin(z, t, 0.003));
+            paint(out, [p(z0, a), p(z0, b), p(z1, b), p(z1, a)], rgb);
+        }
+    }
+}
+
 /// A held cannon's heat, placed by `gun`: the barrel glowing blue to orange
 /// to white, sparks off it once hot, and smoke when hotter or worn.
 pub(in crate::scene) fn heat(
@@ -221,6 +249,9 @@ pub(in crate::scene) fn heat(
 ) {
     let h = gauge.heat();
     let scale = gun.x_axis.truncate().length();
+    if h > 0.15 {
+        glow_sleeve(out, gun, h);
+    }
     if h > 0. {
         let colour = heat_colour(h);
         for k in 0..4 {
@@ -393,6 +424,10 @@ pub(in crate::scene) fn wreck(
     let (how, worn) = ZapWreck::from_yaw(o.yaw);
     let age = peck_session::ZAP_WRECK_TICKS.saturating_sub(u32::from(o.life_left));
     let fade = f32::from(o.life_left) / peck_session::ZAP_WRECK_TICKS as f32;
+    if how == ZapWreck::Exploded {
+        bang(out, at + Vec3::Y * 1.2, age, o.id);
+        smoke_ring(out, at + Vec3::Y * 1.2, age, o.id);
+    }
     match how {
         ZapWreck::Exploded if age < 30 => {
             let t = age as f32 / 30.;
@@ -448,4 +483,117 @@ pub(in crate::scene) fn wreck(
         tick,
         o.id,
     );
+}
+
+/// How big a cartoon bang is `age` ticks after it went off, 0 to 1: it
+/// pops out at once, holds a beat and snaps away.
+pub(crate) fn bang_size(age: u32) -> f32 {
+    match age {
+        0..3 => 0.45 + 0.25 * age as f32,
+        3..10 => 1.2 - 0.03 * (age - 3) as f32,
+        10..16 => 1. - (age - 10) as f32 / 6.,
+        _ => 0.,
+    }
+}
+
+/// A cartoon BANG: a jagged burst of spikes, white-hot in the middle and
+/// orange at the tips.
+fn bang(out: &mut Vec<Vertex>, at: Vec3, age: u32, seed: u32) {
+    let size = bang_size(age);
+    if size <= 0. {
+        return;
+    }
+    const CORE: [f32; 3] = [3., 2.8, 1.8];
+    const TIP: [f32; 3] = [2.6, 1.0, 0.15];
+    for k in 0..18 {
+        // Spread over the sphere, jittered, long and short in turn.
+        let y = 1. - 2. * (k as f32 + 0.5) / 18.;
+        let a = k as f32 * 2.399 + hash(seed, k) * 0.5;
+        let r = (1. - y * y).sqrt();
+        let dir = Vec3::new(a.cos() * r, y * 0.8, a.sin() * r).normalize();
+        let long = if k % 2 == 0 { 1.5 } else { 0.95 } * (0.85 + 0.3 * hash(k, seed));
+        let tip = at + dir * long * size;
+        let side = dir.any_orthonormal_vector() * 0.22 * size;
+        let up = dir.cross(side);
+        let root = at + dir * 0.25 * size;
+        for (p, q) in [(side, up), (up, -side), (-side, -up), (-up, side)] {
+            paint(out, [root + p, root + q, tip, tip], mix(CORE, TIP, 0.6));
+        }
+    }
+    // The hot puffy middle.
+    for k in 0..6 {
+        let a = TAU * k as f32 / 6.;
+        let c = at + Vec3::new(a.cos(), (k % 2) as f32 - 0.5, a.sin()) * 0.25 * size;
+        let r = 0.38 * size;
+        paint(
+            out,
+            [
+                c - Vec3::X * r,
+                c - Vec3::Y * r,
+                c + Vec3::X * r,
+                c + Vec3::Y * r,
+            ],
+            CORE,
+        );
+        paint(
+            out,
+            [
+                c - Vec3::Z * r,
+                c - Vec3::Y * r,
+                c + Vec3::Z * r,
+                c + Vec3::Y * r,
+            ],
+            CORE,
+        );
+    }
+}
+
+/// The smoke ring a bang leaves `age` ticks on: a fat grey hoop rolling out
+/// and up, thinning as it goes.
+fn smoke_ring(out: &mut Vec<Vertex>, at: Vec3, age: u32, seed: u32) {
+    const RING_TICKS: u32 = 110;
+    if !(6..RING_TICKS).contains(&age) {
+        return;
+    }
+    let t = (age - 6) as f32 / (RING_TICKS - 6) as f32;
+    let reach = 0.5 + 2.6 * (1. - (1. - t).powi(3));
+    let centre = at + Vec3::Y * (0.2 + 1.4 * t);
+    let puff = 0.32 * (1. - t * t) + 0.05;
+    let colour = mix(SMOKE, SMOKE_PALE, t);
+    for k in 0..16 {
+        let a = TAU * k as f32 / 16. + t * 0.6;
+        let roll = t * 9. + hash(seed, k) * TAU;
+        let c =
+            centre + Vec3::new(a.cos(), 0., a.sin()) * reach + Vec3::Y * roll.sin() * puff * 0.3;
+        let r = puff * (0.8 + 0.4 * hash(k, seed));
+        let (x, z) = (
+            Vec3::new(a.cos(), 0., a.sin()) * r,
+            Vec3::new(-a.sin(), 0., a.cos()) * r,
+        );
+        let y = Vec3::Y * r;
+        paint(out, [c - x - y, c + x - y, c + x + y, c - x + y], colour);
+        paint(out, [c - z - y, c + z - y, c + z + y, c - z + y], colour);
+        paint(out, [c - x - z, c + x - z, c + x + z, c - x + z], colour);
+    }
+}
+
+#[cfg(test)]
+mod bang_tests {
+    use super::*;
+
+    #[test]
+    fn a_bang_pops_out_big_then_snaps_away() {
+        assert!(bang_size(0) > 0.3);
+        assert!(bang_size(4) > 1.);
+        assert!(bang_size(12) < bang_size(5));
+        assert_eq!(bang_size(16), 0.);
+        assert_eq!(bang_size(200), 0.);
+    }
+
+    #[test]
+    fn the_barrel_glows_only_once_warm_and_most_when_white_hot() {
+        assert_eq!(glow_strength(0.1), 0.);
+        assert!(glow_strength(0.5) > 0.);
+        assert!(glow_strength(1.) > 2. * glow_strength(0.5));
+    }
 }
