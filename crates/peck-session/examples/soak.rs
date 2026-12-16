@@ -1014,14 +1014,14 @@ mod tests {
         }
         // A hundred ordinary events: one jump over 4 m leaves the p99 within.
         for k in 0..100 {
-            calm.add(Cause::Ordinary, if k == 0 { 9. } else { 1. });
+            calm.add(Cause::Ordinary, if k == 0 { 7. } else { 1. });
         }
         for _ in 0..20 {
             calm.add(Cause::Rival, 11.);
         }
         assert_eq!(
             cause_figures(calm.events(Cause::Ordinary)),
-            (100, 1, 1., 9.)
+            (100, 1, 1., 7.)
         );
         // Sixteen seats for 120 s: about half a player-hour.
         let hours = 16. * 120. / 3600.;
@@ -1044,11 +1044,21 @@ mod tests {
             assert!(failed[0].contains("worst"), "{failed:?}");
         }
         let mut wild = calm.clone();
-        wild.add(Cause::Ordinary, 9.);
-        wild.add(Cause::Ordinary, 9.);
+        wild.add(Cause::Ordinary, 7.);
+        wild.add(Cause::Ordinary, 7.);
         let failed = correction_gate(&wild, hours, None);
         assert!(
             failed.len() == 1 && failed[0].contains("ordinary immediate correction p99"),
+            "{failed:?}"
+        );
+        // One snap at the ceiling fails a room whatever its p99.
+        let mut snap = calm.clone();
+        snap.add(Cause::Ordinary, 8.5);
+        let failed = correction_gate(&snap, hours, None);
+        assert!(
+            failed
+                .iter()
+                .any(|f| f.contains("ordinary immediate correction 8.50 m at or over 8 m")),
             "{failed:?}"
         );
         let mut hard = calm.clone();
