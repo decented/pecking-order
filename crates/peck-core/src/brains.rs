@@ -10,6 +10,19 @@ const SPRING_LANDING: f32 = 22.4;
 // These are decision delays. The rider and bird still use normal movement,
 // protection, damage and remount rules, whoever is riding against them.
 const ROOKIE_REFOCUS: u16 = 80;
+/// v71: the share of full heat at which a Rookie, Club or Pro bot puts the
+/// Zap Cannon away, and the share it lets it cool to before taking it up.
+const ZAP_RELEASE: [f32; 3] = [0.75, 0.7, 0.8];
+const ZAP_COOLED: f32 = 0.35;
+/// v71: a Rookie forgets the heat for one ten-second spell in this many,
+/// and may hold on until the cannon blows.
+const ZAP_MISJUDGE: u32 = 11;
+/// v71: how much more a bot likes the Zap for each other rival in reach of
+/// the chain.
+const ZAP_CROWD: f32 = 0.25;
+/// v71: from this speed a Rookie bot leaves a Zap Cannon holstered
+/// against a lone rival; Club and Pro bots have no such limit.
+const ZAP_LONE_SPEED: [f32; 1] = [BEAM_SPEED];
 const CLUB_STARTER_REFOCUS: u16 = 27;
 // Earliest remount is the next tick after this delay for Rookie, Club and Pro.
 const REMOUNT_DELAY: [u16; 3] = [108, 45, 35];
@@ -1139,6 +1152,46 @@ impl Game {
         // Past the arc's reach a Zap (v68) has nothing to bite.
         let arcs = Balance::at(self.schema).zap_arcs();
         let zap_reach = crate::matchplay::zap_reach(r.speed());
+        // v71: the Zap Cannon heats and wears. A bot lets it cool before
+        // taking it up again and puts it away before it blows (a Rookie, now
+        // and then, too late), and likes it best into a crowd.
+        let heats = self.schema >= GOOSE_VERSION && s.zap.is_some();
+        let zap = s.zap.unwrap_or_default();
+        let zap_slot = r
+            .kit
+            .slots
+            .iter()
+            .position(|x| x.weapon == Weapon::Zap && x.ammo > 0);
+        let zap_worn = zap_slot.map_or(0, |i| crate::zap_wear(r.kit.slots[i].ammo));
+        let zap_heat = f32::from(zap.heat) / f32::from(crate::ZAP_HEAT_FULL);
+        let misjudged = skill == 0 && (t / 600 + phase).is_multiple_of(ZAP_MISJUDGE);
+        let zap_cool = !heats
+            || zap_worn >= crate::ZAP_WRECK
+            || if zap.burst > 0 {
+                misjudged || zap_heat < ZAP_RELEASE[skill_at]
+            } else {
+                zap_heat < ZAP_COOLED
+            };
+        let crowd = if heats && knows {
+            self.seats
+                .iter()
+                .filter(|&(&other, o)| {
+                    other != id
+                        && other != mind.opponent
+                        && !self.allies(id, other)
+                        && o.r.hp > 0
+                        && o.r.kit.foot_ticks == 0
+                        && o.r.pos.distance(mind.aim) <= crate::ZAP_CHAIN_REACH
+                })
+                .count()
+        } else {
+            0
+        };
+        // An arc coming back at the bot: it found nobody, so let go.
+        let backfiring = heats
+            && zap.burst > 0
+            && r.kit.handheld() == Weapon::Zap
+            && r.beam.distance(r.pos) < 2.2;
         let mut slot = 0;
         let mut best = 0.;
         // A Club rider carrying a crate pickup can use it through a mid-range
@@ -1166,18 +1219,32 @@ impl Game {
         // bot takes it up at a canter or once it has grown, and keeps Laser
         // Eyes for slow moments.
         let charged_eggs = self.schema >= SPEED_KILLS_VERSION && self.breakaway_on();
-        let grown = r.kit.charge >= 50;
+        // From v71 a Zap Cannon in hand keeps its heat in the charge byte.
+        let grown = r.kit.charge >= 50 && !(heats && r.kit.handheld() == Weapon::Zap);
         let cold_egg = charged_eggs && !finishing && !grown && r.speed() < 14.;
         // Changing slots discards the charge. Keep a grown egg for the next pass.
         let keep_egg = club_eggs && grown && r.kit.handheld() == Weapon::Egg;
         for (i, item) in r.kit.slots.iter().enumerate() {
             let value = match item.weapon {
+                // v71: an arc that found nobody comes back at the bot.
+                Weapon::Zap if heats && backfiring => 0.,
                 Weapon::Egg if cold_egg => 0.,
                 Weapon::Zap if finishing && zap_clear => 3.6,
                 Weapon::Zap if zap_hold && !zap_needs_alignment => 3.4,
                 // Club riders snipe with a full charge from range. Pros unseat
                 // with the starter and keep the Zap Cannon for the finish.
                 Weapon::Zap if arcs && range > zap_reach => 0.,
+                Weapon::Zap if !zap_cool => 0.,
+                // On a lone rival at a gallop the full beam bites harder:
+                // Rookies keep the Zap for a crowd or a slower moment.
+                Weapon::Zap
+                    if heats
+                        && crowd == 0
+                        && r.speed()
+                            >= ZAP_LONE_SPEED.get(skill_at).copied().unwrap_or(f32::MAX) =>
+                {
+                    0.
+                }
                 Weapon::Zap
                     if modern
                         && !arcs
@@ -1197,7 +1264,7 @@ impl Game {
                     if charging_zap {
                         3.4
                     } else {
-                        3.0
+                        3.0 + ZAP_CROWD * crowd.min(3) as f32
                     }
                 }
                 _ => 0.,
@@ -1725,6 +1792,20 @@ impl Game {
             // A bot can run back to the saddle, but won't take it on the
             // first legal tick. Both Use and a jump tap can mount.
             buttons &= !(USE | JUMP);
+        }
+        // v71: a wreck with nobody in reach for its last burst is thrown
+        // away, with the double press of Cycle a player would use.
+        if heats
+            && let Some(wreck) = zap_slot
+            && zap_worn >= crate::ZAP_WRECK
+            && !(knows && range < zap_reach)
+            && buttons & FIRE == 0
+        {
+            match (t + phase) % 8 {
+                0 | 1 => slot = wreck as u8 + 1,
+                2 | 4 => buttons |= CYCLE,
+                _ => {}
+            }
         }
         if trainer {
             // Basic training's Rookie: a steady trot a newcomer can catch,

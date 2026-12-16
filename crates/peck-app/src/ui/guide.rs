@@ -439,7 +439,7 @@ fn gear(p: &mut Panel<'_>, x: f32, base: f32, width: f32, settings: &Settings) -
         183.,
         "WEAPONS",
         &cycle,
-        "Laser Eyes stays in slot 1. Crates fill slots 2–4. Hold Zap to arc: speed reaches further.",
+        "Laser Eyes stays in slot 1. Crates fill slots 2–4. Zap chains rider to rider but heats: let go before it blows.",
     );
     let tile = (room - 3. * 10.) / 4.;
     for (i, weapon) in [Weapon::Laser, Weapon::Egg, Weapon::Seed, Weapon::Zap]

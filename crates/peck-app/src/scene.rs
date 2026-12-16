@@ -158,10 +158,18 @@ fn a_thrown_bird_reels_and_ends_up_square_on_the_ground() {
     assert!(most > 0.4 && most < 0.85 && high > 0.25, "{most} {high}");
 }
 
-/// Where each arcing Zap (v68) has hold of a rider this tick, game space.
+/// Where each arcing Zap (v68) has hold of a rider this tick, game space:
+/// from v71 every rider down its chain, or its own shooter.
 fn zapped_points(s: &Snapshot) -> Vec<Vec3> {
     if s.version < peck_session::WEAPONS_VERSION {
         return Vec::new();
+    }
+    if peck_session::Balance::at(s.version).zap_heats() {
+        return combat_fx::zap_cannon::chains(s, s.arena.map)
+            .into_iter()
+            .flatten()
+            .map(|at| at - Vec3::Y * 1.3)
+            .collect();
     }
     let me = peck_session::Remote::from_rider(s.id, s.own, s.tick);
     let riders: Vec<_> = s
@@ -3012,6 +3020,7 @@ impl Scene {
                             combat_fx::zap_charge(
                                 &mut rays,
                                 &mut flashes,
+                                &mut dyns,
                                 item.model,
                                 other.charge,
                                 s.tick,
@@ -3085,6 +3094,11 @@ impl Scene {
                 }
             }
             // Sparks where an arcing Zap has hold of someone.
+            for chain in combat_fx::zap_cannon::chains(s, self.map) {
+                let chain: Vec<Vec3> = chain.into_iter().map(graphics).collect();
+                let tick = if reduce_flashes { 0 } else { s.tick };
+                combat_fx::zap_cannon::links(&mut rays, &mut flashes, &chain, tick);
+            }
             let zapped = zapped_points(s);
             for &point in &zapped {
                 // Held still with reduced flashes.
@@ -3188,6 +3202,9 @@ impl Scene {
                         ));
                     }
                     peck_session::ObjectKind::Bunting => combat_fx::bunting(&mut dyns, o, clock),
+                    peck_session::ObjectKind::ZapWreck => {
+                        combat_fx::zap_cannon::wreck(&mut dyns, &mut rays, &mut flashes, o, s.tick)
+                    }
                     peck_session::ObjectKind::Crate
                     | peck_session::ObjectKind::EmpWarning
                     | peck_session::ObjectKind::EmpBlast
@@ -3601,6 +3618,7 @@ impl Scene {
                         combat_fx::zap_charge(
                             &mut rays,
                             &mut flashes,
+                            &mut dyns,
                             item.model,
                             s.own.kit.charge,
                             s.tick,
@@ -4243,6 +4261,7 @@ impl Scene {
                         combat_fx::zap_charge(
                             &mut rays,
                             &mut flashes,
+                            &mut dyns,
                             item.model,
                             remote.charge,
                             s.tick,

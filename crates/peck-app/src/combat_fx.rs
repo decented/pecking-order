@@ -4,6 +4,9 @@ use super::{Vertex, graphics};
 use glam::Vec3;
 use peck_session::{ArenaId, Balance, ObjectKind, ObjectView, Snapshot, SpeedBand, Weapon};
 
+#[path = "zap_cannon.rs"]
+pub(crate) mod zap_cannon;
+
 /// Ticks a laser beam stays live, then the ticks of its cooling afterglow.
 const LASER_LIVE: u32 = 7;
 const LASER_AFTERGLOW: u32 = 5;
@@ -560,16 +563,28 @@ impl Ray {
 }
 
 /// Bridge the two physical fork tips; the charge swells and flickers before discharge.
+/// From v71 the charge byte is the cannon's heat and wear instead
+/// ([`peck_session::ZapGauge`]): its knocks, its glow and, while it warms,
+/// the forks crackling.
+#[allow(clippy::too_many_arguments)]
 pub(super) fn zap_charge(
     rays: &mut Vec<Ray>,
     flashes: &mut Vec<Flash>,
+    paint: &mut Vec<Vertex>,
     gun: glam::Mat4,
     charge: u8,
     tick: u32,
     speed: f32,
     rules: Balance,
 ) {
-    if charge == 0 {
+    let gauge = rules
+        .zap_heats()
+        .then(|| peck_session::ZapGauge::unpack(charge));
+    if let Some(gauge) = gauge {
+        zap_cannon::wear(paint, flashes, gun, gauge.wear, tick);
+        zap_cannon::heat(rays, flashes, paint, gun, gauge, tick);
+    }
+    if charge == 0 || gauge.is_some_and(|g| g.heat == 0) {
         return;
     }
     // Full at the charge length of the rules being played or replayed.
@@ -579,7 +594,9 @@ pub(super) fn zap_charge(
             .max(1),
     );
     // An arcing Zap (v68) has no charge to show, only that it has a mark.
-    let t = if rules.zap_arcs() {
+    let t = if let Some(gauge) = gauge {
+        0.3 + 0.5 * gauge.heat()
+    } else if rules.zap_arcs() {
         0.6
     } else {
         (f32::from(charge) / max).min(1.)

@@ -38,7 +38,12 @@ pub use bunting::{
 mod joust;
 #[path = "zap.rs"]
 mod zap;
-pub use zap::{ZAP_BITE, ZAP_EVERY, ZAP_FAR, ZAP_NEAR, zap_live, zap_reach};
+pub use zap::{
+    ZAP_BITE, ZAP_BLAST_DAMAGE, ZAP_CHAIN, ZAP_CHAIN_REACH, ZAP_COOL, ZAP_DISCARD_TICKS, ZAP_EVERY,
+    ZAP_FAR, ZAP_FINAL_TICKS, ZAP_HEAT_FULL, ZAP_LIFE, ZAP_NEAR, ZAP_SELF_BITE, ZAP_STAGE_SECONDS,
+    ZAP_USE, ZAP_USE_TICKS, ZAP_WRECK, ZAP_WRECK_TICKS, ZapGauge, ZapWreck, zap_chain,
+    zap_chain_damage, zap_live, zap_reach, zap_rise, zap_wear,
+};
 #[path = "mischief.rs"]
 mod mischief;
 pub use furthest::{
@@ -68,7 +73,12 @@ pub use cake::{
 pub use weapons::{PECK_DAMAGE, shot_damage};
 /// Current wire protocol and deterministic match rules. New recordings
 /// carry this value. Old recordings use the rules in their own header.
-pub const VERSION: u8 = 70;
+pub const VERSION: u8 = 71;
+/// Rules v71, the one gate for both of its changes: the Zap Cannon chains
+/// from rider to mounted rider, heats while held and wears with use until it
+/// explodes or sputters out (see `zap`), and the Golden Goose drops once a
+/// match.
+pub const GOOSE_VERSION: u8 = 71;
 /// Rules v70, the brawler: the Bag of Seed has the bird blast mouthfuls of
 /// instant pellets for close scraps ([`crate::SEED_PELLETS`]), and a bot fires
 /// only at what lies ahead of where it is going, after a moment to react
@@ -973,6 +983,9 @@ struct Seat {
     // stagger this rider again (a stagger, then a second of immunity).
     #[serde(skip_serializing_if = "Option::is_none")]
     stagger_free: Option<u32>,
+    // From v71 in every mode: the Zap Cannon's heat, burst and discard.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    zap: Option<zap::ZapHeat>,
     // Diagnostics only: a bot that never attacks. Outside the checkpoint.
     #[serde(skip)]
     holding_fire: bool,
@@ -1054,6 +1067,7 @@ impl Seat {
             gear: Some(Default::default()),
             sight: Some(Default::default()),
             stagger_free: Some(0),
+            zap: Some(Default::default()),
             holding_fire: false,
             skill: None,
         }
@@ -1377,6 +1391,7 @@ impl Game {
         seat.gear = (self.schema >= BREAKAWAY_VERSION).then(Default::default);
         seat.sight = (self.schema >= BRAWL_VERSION).then(Default::default);
         seat.stagger_free = (self.schema >= BRAWL_VERSION).then_some(0);
+        seat.zap = (self.schema >= GOOSE_VERSION).then(Default::default);
         if self.gallery() {
             self.gallery_seat(&mut seat, bot);
             return seat;
@@ -2398,6 +2413,7 @@ impl Game {
         }
         let mut jumps = Vec::new();
         let mut shots = Vec::new();
+        let mut zap_firing = Vec::new();
         self.couch();
         for (id, input, edge) in triggers {
             if edge & JUMP != 0 && self.seats[&id].r.kit.foot_ticks > 0 {
@@ -2419,7 +2435,14 @@ impl Game {
                 .view
                 .min(seat.seen)
                 .clamp(tick.saturating_sub(MAX_REWIND_TICKS), tick);
-            let close = if weapons::prepare_attack(&mut seat.r, input, edge, self.schema) {
+            let before = (seat.r.kit.selected, seat.r.kit.handheld());
+            let attack = weapons::prepare_attack(&mut seat.r, input, edge, self.schema);
+            // v71: Cycle twice quickly with the Zap Cannon in hand throws it.
+            if edge & crate::CYCLE != 0 && seat.zap.is_some() {
+                self.zap_cycle(id, before.0, before.1);
+            }
+            let seat = self.seats.get_mut(&id).unwrap();
+            let close = if attack {
                 let eye = seat.r.eye();
                 let bodies = &self
                     .history
@@ -2460,6 +2483,13 @@ impl Game {
             } else {
                 LaserTier::Classic
             };
+            if !unarmed
+                && seat.zap.is_some()
+                && input.buttons & FIRE != 0
+                && seat.r.kit.handheld() == Weapon::Zap
+            {
+                zap_firing.push(id);
+            }
             if let Some(shot) = (!unarmed)
                 .then(|| {
                     // Basic training's Rookie has Laser Eyes only: no sling
@@ -2499,6 +2529,7 @@ impl Game {
         for shot in shots {
             self.shoot(shot);
         }
+        self.zap_upkeep(&zap_firing);
         if (18..22).contains(&self.schema) {
             rider_contact::resolve(self.rules.map, &mut self.seats, &mut []);
         }
@@ -2921,3 +2952,6 @@ mod round_13_tests;
 #[cfg(test)]
 #[path = "team_tests.rs"]
 mod team_tests;
+#[cfg(test)]
+#[path = "zap_tests.rs"]
+mod zap_tests;
