@@ -174,7 +174,15 @@ This plan proposes a premium desktop release on Linux and Windows. Apple Silicon
     - Bots now kill far less, measured on the Coop: Rookie fields 48 kills to 20, Club 178 to 70, Pro 135 to 115. Is Club now too soft?
     - Does the seed blast feel funny and strong up close?
     - Does the whole body at a wall get in the way of the view?
-- [ ] **W10 · Golden Goose and a dangerous Zap** (15 December, at your request; next after 0.9.65, rules 71):
+- [ ] **W10 · Golden Goose and a dangerous Zap** (15 December, at your request; built in 0.9.66, rules 71, with riders that lean hard into turns):
+  - **What to judge:**
+    - Is the goose's chick storm fun or too much? Do chicks live long enough?
+    - Can you read the Zap's heat and wear in time?
+    - Is the lean natural now? At 45° the inside wing comes close to the ground.
+  - **Known:**
+    - A chick's laser can pass through a stack of bales: its sight test sees walls but not props.
+    - Eggs follow the line the bird was running when it started laying.
+    - The balance probes pass with no spare at ramp step 5 (93 of 96).
   - **Golden Goose** (the rare super weapon):
     - A big golden egg parachutes in once a match, announced to everyone. You grab it by riding over it.
     - Firing makes your ostrich lay a stream of golden eggs: about 4 a second for 3 s, 12 eggs. Each egg rolls, cracks, and a golden chick tumbles out.
