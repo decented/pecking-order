@@ -246,6 +246,7 @@ pub(super) fn race_program(
     if p.fullscreen_button(screen, m.settings) {
         selected = Some(Choice::Fullscreen);
     }
+    version_corner(p, screen);
     if !m.status.is_empty() {
         let bounds = p.rect(40., base + 607., 309., 55.);
         let painter = p.ui.painter().with_clip_rect(bounds);
@@ -260,6 +261,26 @@ pub(super) fn race_program(
         p.announce(bounds, egui::Id::new("programme status"), m.status);
     }
     selected
+}
+
+/// The build's version, small in Home's bottom-right corner.
+fn version_corner(p: &mut Panel<'_>, screen: Rect) {
+    let line = super::version_corner();
+    let galley = p.line_galley(0., 13., &line, PAPER, false, None);
+    let size = galley.size() / p.scale;
+    let (right, bottom) = (
+        screen.width() / p.scale - 18.,
+        screen.height() / p.scale - 10.,
+    );
+    let at = p.xy(right - size.x, bottom - size.y);
+    let back = Rect::from_min_size(at, galley.size()).expand(4. * p.scale);
+    p.ui.painter().rect_filled(back, 3., INK);
+    p.ui.painter().galley(at, galley, PAPER);
+    p.announce(
+        back,
+        egui::Id::new("version corner"),
+        &format!("Version {line}"),
+    );
 }
 
 fn still_crop(screen: Rect, art: Rect, source_aspect: f32) -> Rect {
@@ -490,5 +511,31 @@ mod tests {
                 assert!((left..right).contains(&(x / size.x)), "{size:?} {x}");
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod version_tests {
+    use super::super::account::tests::{shot, texts};
+    use super::*;
+
+    /// Home's corner and Settings both say which build this is.
+    #[test]
+    fn home_and_settings_show_the_version() {
+        let this = crate::update::THIS;
+        let rules = peck_session::VERSION.to_string();
+        let home = texts(&mut shot(Page::Home, AccountView::default()));
+        assert!(
+            home.iter()
+                .any(|t| t == &format!("Version {this} · rules {rules}")),
+            "{home:?}"
+        );
+        let settings = texts(&mut shot(Page::Settings, AccountView::default()));
+        assert!(
+            settings
+                .iter()
+                .any(|t| t == &format!("Version {this} (rules {rules})")),
+            "{settings:?}"
+        );
     }
 }

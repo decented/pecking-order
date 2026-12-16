@@ -309,11 +309,14 @@ pub(super) struct Rebound {
     pub height: f32,
 }
 
+/// `ridden`: a loose bird in `world` the prediction has already put its
+/// jockey on, which is under them now and no body to meet.
 pub(super) fn predict(
     world: &ArenaView,
     rider: &mut Rider,
     others: &[Remote],
     breakaway: bool,
+    ridden: Option<u32>,
 ) -> Option<Rebound> {
     let map = world.map;
     let mut a = Body::rider(rider);
@@ -348,7 +351,11 @@ pub(super) fn predict(
             }
         }
     }
-    for o in world.objects.iter().filter(|o| o.kind.is_bird()) {
+    for o in world
+        .objects
+        .iter()
+        .filter(|o| o.kind.is_bird() && Some(o.id) != ridden)
+    {
         if o.id != world.own_bird || !rider.kit.recovering_on_foot() {
             a.meet_bird(
                 map,
@@ -385,7 +392,8 @@ mod coupled_contact_tests {
         let mut b = a;
         b.pos.x = 0.65;
         b.vel = Vec3::NEG_X * 6.;
-        let contact = predict(&world, &mut a, &[Remote::from_rider(2, b, 100)], true).unwrap();
+        let contact =
+            predict(&world, &mut a, &[Remote::from_rider(2, b, 100)], true, None).unwrap();
         assert!((a.vel.x - 12.5).abs() < 0.02);
         assert!(a.vel.distance(contact.velocity) < 0.02);
         assert!((contact.start.x - a.pos.x) > 1.70);
@@ -400,7 +408,7 @@ mod coupled_contact_tests {
         b.pos = Vec3::new(0.65, 0.001, -32.);
         b.vel = Vec3::NEG_X * 6.;
         b.grounded = true;
-        assert!(predict(&world, &mut a, &[Remote::from_rider(2, b, 100)], true).is_some());
+        assert!(predict(&world, &mut a, &[Remote::from_rider(2, b, 100)], true, None).is_some());
         assert!((a.vel.x - 12.5).abs() < 0.02, "{}", a.vel);
     }
 
@@ -408,13 +416,22 @@ mod coupled_contact_tests {
     fn an_unseen_or_receding_rival_does_not_start_a_shared_rebound() {
         let (world, mut a) = template();
         let before = a;
-        assert!(predict(&world, &mut a, &[], true).is_none());
+        assert!(predict(&world, &mut a, &[], true, None).is_none());
         assert_eq!(before, a);
 
         let mut leader = a;
         leader.pos.x = 0.65;
         leader.vel = Vec3::X * 6.;
-        assert!(predict(&world, &mut a, &[Remote::from_rider(2, leader, 100)], true).is_none());
+        assert!(
+            predict(
+                &world,
+                &mut a,
+                &[Remote::from_rider(2, leader, 100)],
+                true,
+                None
+            )
+            .is_none()
+        );
         assert!((a.vel.x - 18.5).abs() < 0.02, "{}", a.vel);
     }
 
@@ -428,7 +445,7 @@ mod coupled_contact_tests {
         let before = a;
         assert!(Body::rider(&a).contact(Body::rider(&b)).is_some());
         assert!(Body::rider(&a).separated_by_wall(world.map, Body::rider(&b)));
-        assert!(predict(&world, &mut a, &[Remote::from_rider(2, b, 100)], true).is_none());
+        assert!(predict(&world, &mut a, &[Remote::from_rider(2, b, 100)], true, None).is_none());
         assert_eq!(a, before);
     }
 }

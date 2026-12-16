@@ -2,7 +2,7 @@
 use super::*;
 
 pub const RETURN_SPEED: f32 = 72.;
-const FLEE_SPEED: f32 = 12.;
+pub(super) const FLEE_SPEED: f32 = 12.;
 
 /// Throw a rider off their bird. With `fling` (nobody dies), the bird pulls up
 /// where it happened and the rider flies on ahead, further the faster they

@@ -9,7 +9,7 @@ mod brains;
 mod momentum;
 #[path = "predicted_blast.rs"]
 mod predicted_blast;
-pub use predicted_blast::RiderPredictor;
+pub use predicted_blast::{BirdSeen, RemountStep, RemountTrace, RiderPredictor};
 #[path = "companion.rs"]
 mod companion;
 pub use companion::RETURN_SPEED;
@@ -81,7 +81,25 @@ pub use cake::{
 pub use weapons::{PECK_DAMAGE, shot_damage};
 /// Current wire protocol and deterministic match rules. New recordings
 /// carry this value. Old recordings use the rules in their own header.
-pub const VERSION: u8 = 72;
+pub const VERSION: u8 = 73;
+/// Rules v73: a jockey back in the saddle leaves at no more than
+/// [`REMOUNT_PACE_CAP`] ([`remount_speed`]). Catching a bird at its full run sent the jockey off
+/// at up to 42 m/s, and a guest whose forecast caught it a tick apart from
+/// the host's was corrected by metres.
+pub const REMOUNT_PACE_VERSION: u8 = 73;
+/// From v73 the most a remount carries on of the bird's speed. A trot
+/// (10 m/s) cost the newcomer's Ride ramp its first step on the design
+/// probe's wide seeds; 20 m/s keeps the ramp, and a guest whose forecast
+/// catches the bird a tick apart from the host strays under 4 m.
+pub const REMOUNT_PACE_CAP: f32 = 20.;
+/// The most a remount carries on of the bird's speed under rules `schema`.
+pub fn remount_speed(schema: u8) -> f32 {
+    if schema >= REMOUNT_PACE_VERSION {
+        REMOUNT_PACE_CAP
+    } else {
+        MAX_RIDE_SPEED
+    }
+}
 /// Rules v71, the one gate for both of its changes: the Zap Cannon chains
 /// from rider to mounted rider, heats while held and wears with use until it
 /// explodes or sputters out (see `zap`), and the Golden Goose drops once a
@@ -1740,6 +1758,15 @@ impl Game {
     }
     pub fn rider(&self, id: u64) -> Option<Rider> {
         self.seats.get(&id).map(|s| s.r)
+    }
+    /// A rider's own loose bird as the authority has it, for network
+    /// diagnostics: place, speed, whether it runs back, flee ticks left.
+    pub fn own_loose_bird(&self, id: u64) -> Option<(Vec3, Vec3, bool, u8)> {
+        self.field
+            .objects
+            .iter()
+            .find(|o| o.owner == id && o.kind.is_bird())
+            .map(|o| (o.pos, o.vel, o.kind == ObjectKind::ReturningBird, o.ammo))
     }
     /// Outcomes produced on this tick, without constructing view snapshots.
     pub fn combat_moments(&self) -> impl Iterator<Item = (u64, CombatMoment)> + '_ {
