@@ -1,6 +1,6 @@
 # Pecking Order
 
-This README covers **Pecking Order 0.9.67 (rules 72)**. Choose an arena in **Arena skirmish** or **Host a match**. Click an arena or use Up and Down to preview it. Press Enter from the arena list or use the launch button. There are eight arenas, all built for speed: ride along a banking to build speed beyond a gallop and carry it onto the flat.
+This README covers **Pecking Order 0.9.68 (rules 73)**. Choose an arena in **Arena skirmish** or **Host a match**. Click an arena or use Up and Down to preview it. Press Enter from the arena list or use the launch button. There are eight arenas, all built for speed: ride along a banking to build speed beyond a gallop and carry it onto the flat.
 
 - **The Coop** is the bird-racing stadium rebuilt for speed: a steep plywood oval with a wall to ride, two henhouses with a tin roof run and a gap to jump between them, and blowers at each end that throw you up to glide.
 - **Clover Downs** has four banked loops round an open crossing in a meadow.
@@ -17,13 +17,13 @@ The retired arenas (the Classic Coop, Coop XL, Red Gorge, Thornwatch and Mirage 
 
 ## Download and play
 
-Check **[Releases](https://github.com/decented/pecking-order/releases/latest)** for the published downloads. The 0.9.67 packages use these filenames.
+Check **[Releases](https://github.com/decented/pecking-order/releases/latest)** for the published downloads. The 0.9.68 packages use these filenames.
 
 | System | Download | How to install |
 |---|---|---|
-| Linux (Debian, Ubuntu or Mint, 64-bit) | `pecking-order_0.9.67_amd64.deb` | Open it in your software installer, or run `sudo apt install ./pecking-order_0.9.67_amd64.deb`. Then open **Pecking Order** from Games in the menu. |
-| Windows 10 and 11 (64-bit) | `Pecking-Order-0.9.67-Windows-x64-Setup.exe` | Run setup under your own account. It adds **Pecking Order** to the Start menu and can add a desktop shortcut. |
-| Windows, no install | `Pecking-Order-0.9.67-Windows-x64.zip` | Unzip it and run the `.exe`. |
+| Linux (Debian, Ubuntu or Mint, 64-bit) | `pecking-order_0.9.68_amd64.deb` | Open it in your software installer, or run `sudo apt install ./pecking-order_0.9.68_amd64.deb`. Then open **Pecking Order** from Games in the menu. |
+| Windows 10 and 11 (64-bit) | `Pecking-Order-0.9.68-Windows-x64-Setup.exe` | Run setup under your own account. It adds **Pecking Order** to the Start menu and can add a desktop shortcut. |
+| Windows, no install | `Pecking-Order-0.9.68-Windows-x64.zip` | Unzip it and run the `.exe`. |
 
 **Windows upgrades.** Never run the 0.9.61 or earlier uninstaller, including through Settings → Apps. It can delete unrelated files in the install folder. Upgrade an official 0.9.61 installation in place under the same account. For 0.9.60 or earlier, use the portable ZIP in a separate folder. Read the [Windows upgrade guidance](docs/windows-upgrade.md) before changing an older install.
 
@@ -37,11 +37,11 @@ echo "deb [arch=amd64 signed-by=/usr/share/keyrings/pecking-order.gpg] https://d
 sudo apt update && sudo apt install pecking-order
 ```
 
-The Windows packages are unsigned. Check the SHA-256 digest against `SHA256SUMS-0.9.67.txt` from the same release. Windows saves settings and recordings under `%LOCALAPPDATA%\pecking-order`.
+The Windows packages are unsigned. Check the SHA-256 digest against `SHA256SUMS-0.9.68.txt` from the same release. Windows saves settings and recordings under `%LOCALAPPDATA%\pecking-order`.
 
 **Update check.** To see when a newer release is available, turn on **Check for new versions** in **Settings → Game options → Gameplay**. It is off by default. With the check on, the game sends one HTTPS request per session to `api.github.com` for this repository's latest release with a generic `pecking-order/<version>` User-Agent. A newer build shows as a quiet chip on Home that opens the release page (or, on an apt install, says to run your software updates). Public rooms show their build.
 
-`pecking-order --version` prints the build and its rules version (in this build, `pecking-order 0.9.67 (rules 72)`), and `pecking-order --help` lists every launch option, the `PECK_DATA_DIR` and `PECK_RELAYS` environment variables and where the data folder is.
+`pecking-order --version` prints the build and its rules version (in this build, `pecking-order 0.9.68 (rules 73)`), and `pecking-order --help` lists every launch option, the `PECK_DATA_DIR` and `PECK_RELAYS` environment variables and where the data folder is.
 
 On Apple Silicon Macs, build from source using the steps below. Earlier builds were smoke-tested on macOS 14.6.1.
 
