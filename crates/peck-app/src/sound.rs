@@ -2668,7 +2668,7 @@ impl Sound {
         self.goose_eggs = eggs.iter().map(|e| (e.id, e.falling)).collect();
         let mut heard = Vec::new();
         for o in &s.arena.objects {
-            let Some(brood) = Brood::from_object(o, s.tick) else {
+            let Some(brood) = Brood::from_objects(o, &s.arena.objects, s.tick, s.version) else {
                 continue;
             };
             let last = self.goose_broods.iter().find(|b| b.0 == o.id).copied();
@@ -2680,7 +2680,15 @@ impl Sound {
             // A swarm of chicks shoots many times a second: a couple of pews
             // a frame is plenty.
             let mut pews = 0;
-            for (cue, at) in cues(&brood, s.arena.map, from, s.tick, was, &riders) {
+            for (cue, at) in cues(
+                &brood,
+                s.arena.map,
+                &s.arena.sign_damage,
+                from,
+                s.tick,
+                was,
+                &riders,
+            ) {
                 if at.distance(s.own.pos) > 70. {
                     continue;
                 }

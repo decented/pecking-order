@@ -467,15 +467,14 @@ pub(in crate::scene) fn brood(
     o: &ObjectView,
     s: &Snapshot,
 ) {
-    let Some(brood) = Brood::from_object(o, s.tick) else {
+    let Some(brood) = Brood::from_objects(o, &s.arena.objects, s.tick, s.version) else {
         return;
     };
     let map = s.arena.map;
     let tick = s.tick;
     memory.age(tick);
-    let (along, _) = brood.axes();
-    let ahead = graphics(along);
     for e in brood.eggs(map, tick) {
+        let ahead = graphics(e.ahead);
         let age = tick - brood.laid(usize::from(e.index));
         let (lift, squash) = plop(age);
         let at = graphics(e.pos) + Vec3::Y * lift;
@@ -528,7 +527,7 @@ pub(in crate::scene) fn brood(
             }
         }
     }
-    let lasers = brood.lasers(map, tick, targets(s, &brood));
+    let lasers = brood.lasers(map, &s.arena.sign_damage, tick, targets(s, &brood));
     for c in brood.chicks(map, tick) {
         let key = (o.id, c.index);
         if memory.gone.contains(&key) {
@@ -860,6 +859,7 @@ pub(crate) enum Cue {
 pub(crate) fn cues(
     brood: &Brood,
     map: ArenaId,
+    signs: &[u8; 6],
     from: u32,
     to: u32,
     was: u16,
@@ -898,7 +898,7 @@ pub(crate) fn cues(
                 && (tick - brood.hatched(index)).is_multiple_of(CHICK_EVERY)
                 && brood.chick(map, index, tick).is_some_and(|c| !c.scattering)
                 && let Some(l) = brood
-                    .lasers(map, tick, riders.iter().copied())
+                    .lasers(map, signs, tick, riders.iter().copied())
                     .into_iter()
                     .find(|l| usize::from(l.index) == index)
             {
@@ -999,6 +999,7 @@ mod tests {
             yaw: 0,
             length: 12,
             popped: 0,
+            trail: None,
         }
     }
 
@@ -1008,7 +1009,11 @@ mod tests {
         let map = ArenaId::Coop;
         let mut all = Vec::new();
         for t in 100..100 + peck_session::BROOD_TICKS {
-            all.extend(cues(&b, map, t - 1, t, 0, &[]).into_iter().map(|c| c.0));
+            all.extend(
+                cues(&b, map, &[0; 6], t - 1, t, 0, &[])
+                    .into_iter()
+                    .map(|c| c.0),
+            );
         }
         let count = |cue| all.iter().filter(|&&c| c == cue).count();
         assert_eq!(count(Cue::Plop), peck_session::GOOSE_EGGS);
@@ -1024,9 +1029,9 @@ mod tests {
         let mut b = laying();
         let t = b.hatched(3) + 30;
         b.popped = 1 << 3;
-        let heard = cues(&b, ArenaId::Coop, t - 1, t, 0, &[]);
+        let heard = cues(&b, ArenaId::Coop, &[0; 6], t - 1, t, 0, &[]);
         assert!(heard.iter().any(|c| c.0 == Cue::Pop));
-        let again = cues(&b, ArenaId::Coop, t, t + 1, 1 << 3, &[]);
+        let again = cues(&b, ArenaId::Coop, &[0; 6], t, t + 1, 1 << 3, &[]);
         assert!(again.iter().all(|c| c.0 != Cue::Pop));
     }
 
@@ -1039,7 +1044,7 @@ mod tests {
             panic!("chick 0 about");
         };
         let rival = [(9, c.pos + Vec3::new(2., 0., 0.))];
-        let heard = cues(&b, map, t - 1, t, 0, &rival);
+        let heard = cues(&b, map, &[0; 6], t - 1, t, 0, &rival);
         assert!(heard.iter().any(|c| c.0 == Cue::Pew), "{heard:?}");
     }
 }

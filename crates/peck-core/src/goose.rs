@@ -23,6 +23,14 @@
 //! id and owner, and which chicks have popped. That is all the wire carries
 //! (one object, [`ObjectKind::Brood`]); clients derive every egg and chick
 //! with the same code the authority uses.
+//!
+//! Rules v72 ([`GOOSE_TRAIL_VERSION`]) put two things right:
+//! - Each egg falls where the bird is as it lays it, so a turning bird's
+//!   eggs follow its own path: the brood keeps a compact [`Trail`] of the
+//!   drop points, sent as two more objects ([`ObjectKind::BroodTrail`]), and
+//!   the chicks run about that path.
+//! - A chick's laser is stopped by whatever stops a rider's: walls and
+//!   cover such as bales, what moves, and a standing sign.
 use super::*;
 
 /// The earliest tick of play the golden egg starts to fall, and the span of
@@ -50,9 +58,13 @@ pub const BROOD_TICKS: u32 = (GOOSE_EGGS as u32 - 1) * GOOSE_LAY_EVERY
 /// A chick's mini laser: its reach, its bite and how often it bites
 /// (5 damage a second a chick).
 pub const CHICK_REACH: f32 = 10.;
+/// From v72, a little further: cover now stops more of their lines, and each
+/// chick keeps to the stretch of trail laid by the time it hatched.
+pub const CHICK_REACH_TRAIL: f32 = 12.;
 pub const CHICK_BITE: i16 = 1;
 pub const CHICK_EVERY: u32 = 12;
-/// The longest trail a laying leaves, in metres.
+/// The longest trail a laying leaves, in metres: v71's straight trail, and
+/// from v72 the wire's length byte only.
 pub const GOOSE_TRAIL_MAX: f32 = 40.;
 /// How far a shot's line, a blast's edge or a rival's feet reach to pop a
 /// chick, and how fast a scattering chick runs.
@@ -87,6 +99,82 @@ pub struct Brood {
     pub length: u8,
     /// One bit a chick, set once it has popped.
     pub popped: u16,
+    /// From v72: where the bird ran while it laid. Older broods run along
+    /// `yaw` for `length` metres.
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub trail: Option<Trail>,
+}
+
+/// v72: where a laying's eggs fall. Egg 0 falls at the brood's origin and
+/// each one after it a step on from the one before, in tenths of a metre
+/// (east, up, north), recorded as the bird passes. Steps not yet laid are 0.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct Trail {
+    pub steps: [[i8; 3]; GOOSE_EGGS - 1],
+}
+/// A trail step's unit, in metres.
+const TRAIL_STEP: f32 = 0.1;
+/// Steps in each of the two [`ObjectKind::BroodTrail`] objects.
+const TRAIL_PART: usize = 6;
+/// The bytes of an object a trail part rides in: all but its id, kind and
+/// life byte (which says which part it is).
+fn part_bytes(o: &ObjectView) -> [u8; 19] {
+    let mut b = [0; 19];
+    for (k, v) in o.velocity.iter().enumerate() {
+        b[k] = *v as u8;
+    }
+    b[3..11].copy_from_slice(&o.livery.to_le_bytes());
+    for (k, v) in o.xyz.iter().enumerate() {
+        b[11 + 2 * k..13 + 2 * k].copy_from_slice(&v.to_le_bytes());
+    }
+    b[17..19].copy_from_slice(&o.yaw.to_le_bytes());
+    b
+}
+
+/// v72: the first drop points of a trail, the ground covered to each and
+/// which way the path runs there, level.
+struct Path {
+    at: [Vec3; GOOSE_EGGS],
+    arc: [f32; GOOSE_EGGS],
+    ahead: [Vec3; GOOSE_EGGS],
+    /// How many of the points it holds: 1 to [`GOOSE_EGGS`].
+    n: usize,
+}
+impl Path {
+    /// The point `s` metres along, which way the path runs there, and the
+    /// last drop point before it. Before the first point and past the last
+    /// it carries straight on.
+    fn place(&self, s: f32) -> (Vec3, Vec3, Vec3) {
+        let end = self.n - 1;
+        if s <= 0. || end == 0 {
+            return (self.at[0] + self.ahead[0] * s, self.ahead[0], self.at[0]);
+        }
+        if s >= self.arc[end] {
+            return (
+                self.at[end] + self.ahead[end] * (s - self.arc[end]),
+                self.ahead[end],
+                self.at[end],
+            );
+        }
+        let k = (1..=end).find(|&k| self.arc[k] >= s).unwrap_or(end);
+        let span = self.arc[k] - self.arc[k - 1];
+        let f = if span > 1e-6 {
+            (s - self.arc[k - 1]) / span
+        } else {
+            1.
+        };
+        let ahead = self.ahead[k - 1].lerp(self.ahead[k], f).normalize_or_zero();
+        let ahead = if ahead == Vec3::ZERO {
+            self.ahead[k]
+        } else {
+            ahead
+        };
+        (self.at[k - 1].lerp(self.at[k], f), ahead, self.at[k - 1])
+    }
+}
+/// Across a level heading, to the right.
+fn right_of(ahead: Vec3) -> Vec3 {
+    Vec3::new(ahead.z, 0., -ahead.x)
 }
 
 /// A golden egg rolling after it was laid, until it cracks.
@@ -98,6 +186,8 @@ pub struct EggView {
     pub wobble: f32,
     /// 0 when laid, 1 as it cracks open.
     pub crack: f32,
+    /// Which way it rolls, level: the bird's way as it was laid.
+    pub ahead: Vec3,
 }
 
 /// One chick of a brood on one tick.
@@ -202,7 +292,128 @@ impl Brood {
             yaw: o.yaw,
             length: o.life_left,
             popped: (packed & 0xfff) as u16,
+            trail: None,
         })
+    }
+    /// From v72, the trail's two halves as the wire carries them, under the
+    /// brood's own id.
+    pub fn trail_objects(&self) -> Vec<ObjectView> {
+        let Some(trail) = self.trail else {
+            return Vec::new();
+        };
+        trail
+            .steps
+            .chunks(TRAIL_PART)
+            .enumerate()
+            .map(|(part, steps)| {
+                let mut b = [0u8; 19];
+                for (k, step) in steps.iter().enumerate() {
+                    for (a, v) in step.iter().enumerate() {
+                        b[3 * k + a] = *v as u8;
+                    }
+                }
+                let pair = |at: usize| i16::from_le_bytes([b[at], b[at + 1]]);
+                let mut livery = [0; 8];
+                livery.copy_from_slice(&b[3..11]);
+                ObjectView {
+                    velocity: [b[0] as i8, b[1] as i8, b[2] as i8],
+                    life_left: part as u8,
+                    id: self.id,
+                    kind: ObjectKind::BroodTrail,
+                    livery: u64::from_le_bytes(livery),
+                    xyz: [pair(11), pair(13), pair(15)],
+                    yaw: pair(17),
+                }
+            })
+            .collect()
+    }
+    /// The brood `o` among the objects `all` of a snapshot of `tick` under
+    /// rules `version`: from v72 with its trail.
+    pub fn from_objects(
+        o: &ObjectView,
+        all: &[ObjectView],
+        tick: u32,
+        version: u8,
+    ) -> Option<Self> {
+        let mut brood = Self::from_object(o, tick)?;
+        if version >= GOOSE_TRAIL_VERSION {
+            let mut trail = Trail::default();
+            for part in all
+                .iter()
+                .filter(|p| p.kind == ObjectKind::BroodTrail && p.id == o.id)
+            {
+                let b = part_bytes(part);
+                let first = usize::from(part.life_left) * TRAIL_PART;
+                for (k, step) in trail
+                    .steps
+                    .iter_mut()
+                    .skip(first)
+                    .take(TRAIL_PART)
+                    .enumerate()
+                {
+                    *step = [b[3 * k] as i8, b[3 * k + 1] as i8, b[3 * k + 2] as i8];
+                }
+            }
+            brood.trail = Some(trail);
+        }
+        Some(brood)
+    }
+    /// v72: where every egg of `trail` falls, laid or not.
+    fn drops(&self, trail: &Trail) -> [Vec3; GOOSE_EGGS] {
+        let mut at = [self.origin; GOOSE_EGGS];
+        for k in 1..GOOSE_EGGS {
+            let [x, y, z] = trail.steps[k - 1];
+            at[k] = at[k - 1] + Vec3::new(f32::from(x), f32::from(y), f32::from(z)) * TRAIL_STEP;
+        }
+        at
+    }
+    /// v72: the trail's first `n` drop points.
+    fn path(&self, trail: &Trail, n: usize) -> Path {
+        let n = n.clamp(1, GOOSE_EGGS);
+        let at = self.drops(trail);
+        let (start, _) = self.axes();
+        let mut arc = [0.; GOOSE_EGGS];
+        let mut chord = [start; GOOSE_EGGS];
+        let mut way = start;
+        for k in 1..n {
+            let step = (at[k] - at[k - 1]).with_y(0.);
+            let length = step.length();
+            arc[k] = arc[k - 1] + length;
+            if length > 1e-3 {
+                way = step / length;
+            }
+            chord[k - 1] = way;
+        }
+        let mut ahead = [start; GOOSE_EGGS];
+        for k in 1..n {
+            ahead[k] = if k + 1 < n {
+                let mean = (chord[k - 1] + chord[k]).normalize_or_zero();
+                if mean == Vec3::ZERO { chord[k] } else { mean }
+            } else {
+                chord[k - 1]
+            };
+        }
+        Path { at, arc, ahead, n }
+    }
+    /// v72: the part of the trail chick `index` runs about, all of it laid
+    /// by the time it hatches.
+    fn chick_path(&self, trail: &Trail, index: usize) -> Path {
+        let hatch = (GOOSE_HATCH_TICKS / GOOSE_LAY_EVERY) as usize;
+        self.path(trail, index + hatch + 1)
+    }
+    /// v72: the step to egg `index` of the bird now at `bird`, from where
+    /// the egg before it fell.
+    fn record(&mut self, index: usize, bird: Vec3) {
+        let Some(mut trail) = self.trail else {
+            return;
+        };
+        if !(1..GOOSE_EGGS).contains(&index) {
+            return;
+        }
+        let step = (bird - self.drops(&trail)[index - 1]) / TRAIL_STEP;
+        let unit = |v: f32| v.round().clamp(-127., 127.) as i8;
+        trail.steps[index - 1] = [unit(step.x), unit(step.y), unit(step.z)];
+        self.trail = Some(trail);
     }
     /// Along the trail, and across it to the right.
     pub fn axes(&self) -> (Vec3, Vec3) {
@@ -251,16 +462,26 @@ impl Brood {
             return None;
         }
         let t = (tick - self.laid(index)) as f32 / GOOSE_HATCH_TICKS as f32;
-        let (along, across) = self.axes();
         // Out with the bird's way, slowing to a stop as it cracks.
-        let s = self.laid_at(index) + 2. * (t - t * t / 2.);
+        let roll = 2. * (t - t * t / 2.);
         let d = 0.6 * self.egg_side(index) * t + 0.15 * libm::sinf(12. * t) * (1. - t);
-        let flat = self.origin + along * s + across * d;
+        let (pos, ahead) = if let Some(trail) = &self.trail {
+            // v72: from where the bird was as it laid, its way then.
+            let path = self.path(trail, index + 1);
+            let (at, ahead) = (path.at[index], path.ahead[index]);
+            let flat = at + ahead * roll + right_of(ahead) * d;
+            (floor_at(map, flat, at.y), ahead)
+        } else {
+            let (along, across) = self.axes();
+            let flat = self.origin + along * (self.laid_at(index) + roll) + across * d;
+            (floor_at(map, flat, self.origin.y), along)
+        };
         Some(EggView {
             index: index as u8,
-            pos: floor_at(map, flat, self.origin.y),
+            pos,
             wobble: 0.35 * libm::sinf(14. * t) * (1. - 0.5 * t),
             crack: t,
+            ahead,
         })
     }
     /// Every egg rolling on `tick`.
@@ -272,23 +493,47 @@ impl Brood {
     /// The chick's place on the trail `u` seconds after hatching: along it
     /// (unfolded) and across it.
     fn run(&self, index: usize, u: f32) -> (f32, f32) {
+        self.run_from(index, u, self.laid_at(index), self.length())
+    }
+    /// [`Self::run`] for a chick hatched `laid_at` metres along a trail
+    /// `length` metres long.
+    fn run_from(&self, index: usize, u: f32, laid_at: f32, length: f32) -> (f32, f32) {
         let r = |n| self.unit(index, n);
         let tau = std::f32::consts::TAU;
         let wave = |a: f32, w: f32, p: f32| a * (libm::sinf(w * u + p) - libm::sinf(p));
-        let s = self.laid_at(index)
+        let s = laid_at
             + 1.
-            + wave(
-                (self.length() * 0.35).clamp(2., 6.),
-                0.5 + 0.5 * r(0),
-                tau * r(1),
-            )
+            + wave((length * 0.35).clamp(2., 6.), 0.5 + 0.5 * r(0), tau * r(1))
             + wave(1.5, 1.5 + r(2), tau * r(3));
         let d = 0.6 * self.egg_side(index)
             + wave(2.5, 0.6 + 0.6 * r(5), tau * r(6))
             + wave(0.8, 2. + 1.5 * r(7), tau * r(8));
         (s, d)
     }
+    /// v72: chick `index` on `trail` `u` seconds after hatching, before the
+    /// walls have their say: the drop point it runs out from, where the bird
+    /// was and so clear of walls, and where it would be.
+    fn spot(&self, trail: &Trail, index: usize, u: f32) -> (Vec3, Vec3) {
+        let path = self.chick_path(trail, index);
+        let length = path.arc[path.n - 1];
+        let (s, d) = self.run_from(index, u, path.arc[index], length);
+        let s = fold(s, -2., length + 2.);
+        let d = fold(d, -4.5, 4.5);
+        let on = s.clamp(0., length);
+        let (base, ahead, from) = path.place(on);
+        (from, base + ahead * (s - on) + right_of(ahead) * d)
+    }
     fn running(&self, map: ArenaId, index: usize, u: f32) -> Vec3 {
+        let lift = Vec3::Y * CHICK_EYE;
+        if let Some(trail) = &self.trail {
+            let (from, want) = self.spot(trail, index, u);
+            let reach = want - from;
+            let flat = match map.trace(from + lift, reach, 0., 0.) {
+                Some((t, _)) => from + reach * (t * 0.9),
+                None => want,
+            };
+            return floor_at(map, flat, from.y);
+        }
         let (along, across) = self.axes();
         let (s, d) = self.run(index, u);
         let length = self.length();
@@ -296,7 +541,6 @@ impl Brood {
         let d = fold(d, -4.5, 4.5);
         let base = self.origin + along * s.clamp(0., length);
         let want = self.origin + along * s + across * d;
-        let lift = Vec3::Y * CHICK_EYE;
         let reach = want - base;
         let flat = match map.trace(base + lift, reach, 0., 0.) {
             Some((t, _)) => base + reach * (t * 0.9),
@@ -316,10 +560,15 @@ impl Brood {
         let age = tick - self.hatched(index);
         if tick < self.scatters(index) {
             let u = age as f32 / HZ as f32;
-            let (along, across) = self.axes();
-            let (s0, d0) = self.run(index, u);
-            let (s1, d1) = self.run(index, u + 0.05);
-            let step = along * (s1 - s0) + across * (d1 - d0);
+            let step = if let Some(trail) = &self.trail {
+                let ahead = self.spot(trail, index, u + 0.05).1 - self.spot(trail, index, u).1;
+                ahead.with_y(0.)
+            } else {
+                let (along, across) = self.axes();
+                let (s0, d0) = self.run(index, u);
+                let (s1, d1) = self.run(index, u + 0.05);
+                along * (s1 - s0) + across * (d1 - d0)
+            };
             return Some(ChickView {
                 index: index as u8,
                 pos: self.running(map, index, u),
@@ -347,14 +596,23 @@ impl Brood {
             .collect()
     }
     /// The lasers of the hunting chicks on `tick` at the nearest of `riders`
-    /// (id and feet) within [`CHICK_REACH`] in clear sight. The owner is left
-    /// out here; leave the owner's teammates out of `riders`.
+    /// (id and feet) within [`CHICK_REACH`] ([`CHICK_REACH_TRAIL`] from v72)
+    /// in clear sight. The owner is left
+    /// out here; leave the owner's teammates out of `riders`. From v72 clear
+    /// sight is a clear shot, as for a rider's laser: `signs` is the arena's
+    /// sign damage.
     pub fn lasers(
         &self,
         map: ArenaId,
+        signs: &[u8; 6],
         tick: u32,
         riders: impl IntoIterator<Item = (u64, Vec3)>,
     ) -> Vec<ChickLaser> {
+        let reach = if self.trail.is_some() {
+            CHICK_REACH_TRAIL
+        } else {
+            CHICK_REACH
+        };
         let riders: Vec<(u64, Vec3)> = riders
             .into_iter()
             .filter(|&(id, _)| id != self.owner)
@@ -368,7 +626,14 @@ impl Brood {
                 riders
                     .iter()
                     .map(|&(id, to)| (id, to, from.distance(to)))
-                    .filter(|&(_, to, d)| d <= CHICK_REACH && !map.occluded(from, to))
+                    .filter(|&(_, to, d)| {
+                        d <= reach
+                            && if self.trail.is_some() {
+                                super::weapons::clear_shot((map, tick), signs, from, to)
+                            } else {
+                                !map.occluded(from, to)
+                            }
+                    })
                     .min_by(|a, b| a.2.total_cmp(&b.2))
                     .map(|(target, to, _)| ChickLaser {
                         index: c.index,
@@ -439,6 +704,7 @@ impl Game {
         }
         if let Some(brood) = goose.brood {
             views.push(brood.object());
+            views.extend(brood.trail_objects());
         }
         views
     }
@@ -590,6 +856,25 @@ impl Game {
                 }
             }
         }
+        // v72: each egg falls where the bird is as it is laid.
+        if let Some(brood) = &mut goose.brood
+            && brood.trail.is_some()
+        {
+            let since = tick.wrapping_sub(brood.start);
+            if since > 0 && since.is_multiple_of(GOOSE_LAY_EVERY) {
+                let index = (since / GOOSE_LAY_EVERY) as usize;
+                // Unseated or down, the bird lays the rest where it laid the
+                // last: the step stays 0.
+                if let Some(r) = self
+                    .seats
+                    .get(&brood.owner)
+                    .map(|s| s.r)
+                    .filter(|r| r.hp > 0 && r.dead == 0 && r.kit.foot_ticks == 0)
+                {
+                    brood.record(index, floor_at(map, r.pos, r.pos.y));
+                }
+            }
+        }
         self.goose = Some(goose);
         if goose.brood.is_some_and(|b| b.over(tick)) {
             if let Some(g) = &mut self.goose {
@@ -621,6 +906,7 @@ impl Game {
             yaw,
             length: 0,
             popped: 0,
+            trail: (self.schema >= GOOSE_TRAIL_VERSION).then(Trail::default),
         };
         let (along, _) = brood.axes();
         let run = (r.speed() * (GOOSE_EGGS as u32 - 1) as f32 * GOOSE_LAY_EVERY as f32 / HZ as f32)
@@ -705,7 +991,12 @@ impl Game {
             return;
         };
         let biting: Vec<ChickLaser> = brood
-            .lasers(map, tick, rivals.iter().map(|(id, r)| (*id, r.pos)))
+            .lasers(
+                map,
+                &self.field.sign_damage,
+                tick,
+                rivals.iter().map(|(id, r)| (*id, r.pos)),
+            )
             .into_iter()
             .filter(|l| (tick - brood.hatched(usize::from(l.index))).is_multiple_of(CHICK_EVERY))
             .collect();

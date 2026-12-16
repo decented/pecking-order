@@ -142,8 +142,19 @@ fn goose_capture() -> Result<()> {
         shots.push(("carrier-own", own, Camera::Rider(None), Vec::new()));
     }
 
-    // A laying: the trail runs +z from `origin`.
+    // A laying from `origin`, set off along +z.
     let origin = pos + Vec3::new(0., 0., 6.);
+    // Rules v72: the eggs fall every 1.6 m, the bird bearing off east
+    // (clear of the hay stack ahead) as it lays.
+    let mut steps = [[0i8; 3]; peck_session::GOOSE_EGGS - 1];
+    for (k, step) in steps.iter_mut().enumerate() {
+        let a = k as f32 * 0.1;
+        *step = [
+            (16. * a.sin()).round() as i8,
+            0,
+            (16. * a.cos()).round() as i8,
+        ];
+    }
     let laying = |age: u32, popped: u16| Brood {
         id: 31,
         owner: 77,
@@ -152,12 +163,19 @@ fn goose_capture() -> Result<()> {
         yaw: 0,
         length: 18,
         popped,
+        trail: Some(peck_session::Trail { steps }),
+    };
+    // The brood and its trail, as the wire carries them.
+    let sent = |b: Brood| {
+        let mut objects = vec![b.object()];
+        objects.extend(b.trail_objects());
+        objects
     };
     {
         let mut s = snap.clone();
         away(&mut s);
         let b = laying(80, 0);
-        s.arena.objects.push(b.object());
+        s.arena.objects.extend(sent(b));
         // The layer runs on ahead of its last egg.
         let mut r = rider(
             &template,
@@ -181,7 +199,7 @@ fn goose_capture() -> Result<()> {
         let mut s = snap.clone();
         away(&mut s);
         let b = laying(400, 0);
-        s.arena.objects.push(b.object());
+        s.arena.objects.extend(sent(b));
         let near = b.chick(s.arena.map, 5, s.tick).ok_or("chick 5")?.pos;
         let target = near + Vec3::new(3.5, 0., 1.);
         s.others
@@ -206,13 +224,13 @@ fn goose_capture() -> Result<()> {
         let mut before = snap.clone();
         away(&mut before);
         before.tick -= 6;
-        before.arena.objects.push(laying(394, 0).object());
+        before.arena.objects.extend(sent(laying(394, 0)));
         let mut burst = before.clone();
         burst.tick += 1;
         burst.arena.objects[0] = laying(395, 0b1111_0000).object();
         let mut s = snap.clone();
         away(&mut s);
-        s.arena.objects.push(laying(400, 0b1111_0000).object());
+        s.arena.objects.extend(sent(laying(400, 0b1111_0000)));
         let at = origin + Vec3::new(0., 0.5, 9.);
         shots.push((
             "pop",
@@ -225,7 +243,7 @@ fn goose_capture() -> Result<()> {
     {
         let mut s = snap.clone();
         away(&mut s);
-        s.arena.objects.push(laying(705, 0).object());
+        s.arena.objects.extend(sent(laying(705, 0)));
         let at = origin + Vec3::new(0., 0.5, 7.);
         shots.push((
             "scatter",

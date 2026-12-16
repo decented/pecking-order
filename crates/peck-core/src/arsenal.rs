@@ -573,6 +573,9 @@ pub enum ObjectKind {
     /// Rules v71: a Golden Goose's laying, eggs and chicks
     /// ([`crate::Brood`]).
     Brood,
+    /// Rules v72: half of a brood's trail, where its bird ran while it
+    /// laid ([`crate::Trail`]). Its id is the brood's.
+    BroodTrail,
 }
 impl ObjectKind {
     pub fn is_bird(self) -> bool {
