@@ -17,6 +17,9 @@ const JUMP_METRES: f32 = 4.;
 const RIVAL_SLACK_TICKS: u32 = 4;
 /// A rival impact's immediate correction must stay under this many metres.
 const RIVAL_CEILING_METRES: f32 = 12.;
+/// No single remount, rebound, ordinary or unknown jump may reach this,
+/// whatever the p99: a rare large snap still fails the room.
+const CEILING_METRES: f32 = 8.;
 /// A cause with fewer events is judged on its worst, not its p99.
 const P99_EVENTS: usize = 100;
 /// A change of horizontal speed in one tick past this, with no blow to
@@ -202,13 +205,20 @@ fn rival_impact(history: &History, id: u64, from: u32, to: u32) -> bool {
 
 /// The acceptance gate on immediate corrections: for a remount, a rebound,
 /// an ordinary or an unknown cause the p99 (the worst under P99_EVENTS
-/// events) must stay within JUMP_METRES. Rival impacts must stay under
+/// events) must stay within JUMP_METRES, and no single one reach
+/// CEILING_METRES. Rival impacts must stay under
 /// RIVAL_CEILING_METRES, and their jumps over JUMP_METRES a player-hour
 /// within `rival_budget` when one is set.
 fn correction_gate(causes: &Causes, player_hours: f64, rival_budget: Option<f64>) -> Vec<String> {
     let mut failures = Vec::new();
     for cause in Cause::ALL.into_iter().filter(|&c| c != Cause::Rival) {
-        let (events, _, gated, _) = cause_figures(causes.events(cause));
+        let (events, _, gated, worst) = cause_figures(causes.events(cause));
+        if worst >= CEILING_METRES {
+            failures.push(format!(
+                "{} immediate correction {worst:.2} m at or over {CEILING_METRES} m",
+                cause.name()
+            ));
+        }
         if gated > JUMP_METRES {
             let figure = if events >= P99_EVENTS { "p99" } else { "worst" };
             failures.push(format!(
