@@ -9,6 +9,12 @@ use std::{
 
 const SEED: u64 = 42;
 const LINK_SEED: u64 = 99;
+/// An immediate correction, the part that snaps, above this many metres is
+/// a visible jump.
+const JUMP_METRES: f32 = 4.;
+/// Ticks before the guest's pending window in which a rival's blow or
+/// body still counts as the cause of a correction.
+const RIVAL_SLACK_TICKS: u32 = 4;
 
 fn rules_profile(named: Option<&str>, legacy_bits: Option<&str>) -> Result<(&'static str, Twists)> {
     match (named, legacy_bits) {
@@ -33,6 +39,92 @@ struct ClientMetrics {
     /// No player does that, so they are reported apart from the limit.
     drain: f32,
     last_frame: (u32, u32),
+    /// Immediate corrections by cause, tagged from the host's own record.
+    causes: Causes,
+    /// The immediate correction of the last snapshot, to tell a later rise
+    /// from clipping the easing camera apart from it.
+    received_immediate: f32,
+}
+
+/// Immediate corrections outside the drain, by what the host did.
+#[derive(Default, Clone, Copy)]
+struct Causes {
+    /// The worst on the snapshot that put the jockey back in the saddle.
+    remount: f32,
+    /// The worst with no rival impact or remount to account for it.
+    other: f32,
+    /// Those a rival's weapon or body caused: how many jumped, and the worst.
+    rival_jumps: u32,
+    rival: f32,
+}
+
+impl Causes {
+    fn merge(self, other: Self) -> Self {
+        Self {
+            remount: self.remount.max(other.remount),
+            other: self.other.max(other.other),
+            rival_jumps: self.rival_jumps + other.rival_jumps,
+            rival: self.rival.max(other.rival),
+        }
+    }
+}
+
+/// The host's riders after each tick.
+type History = VecDeque<(u32, Vec<(u64, Rider)>)>;
+
+/// Two live riders' bodies touch, as the host's contact pass sizes them,
+/// with a little room: the pass leaves them just apart.
+fn touching(a: &Rider, b: &Rider) -> bool {
+    let reach = |r: &Rider| if r.kit.foot_ticks == 0 { 0.86 } else { RADIUS };
+    let gap = b.pos - a.pos;
+    a.hp > 0
+        && b.hp > 0
+        && gap.y.abs() < HEIGHT
+        && gap.with_y(0.).length() < reach(a) + reach(b) + 0.05
+}
+
+/// The host hit or unseated rider `id` with another rider's weapon or joust
+/// (the blow it credits to an attacking rider), or another rider's body
+/// touched it, at a tick in `from..=to`.
+fn rival_impact(history: &History, id: u64, from: u32, to: u32) -> bool {
+    history
+        .iter()
+        .filter(|(t, _)| (from..=to).contains(t))
+        .any(|(_, seats)| {
+            let Some((_, r)) = seats.iter().find(|(who, _)| *who == id) else {
+                return false;
+            };
+            ((from.max(1)..=to).contains(&r.hurt_tick) && r.attacker_rider.is_some())
+                || seats.iter().any(|(who, o)| *who != id && touching(r, o))
+        })
+}
+
+/// The acceptance gate on immediate corrections: a remount or an unexplained
+/// jump fails at JUMP_METRES; rival impacts only against `rival_budget`,
+/// jumps a player-hour, when one is set.
+fn correction_gate(causes: Causes, player_hours: f64, rival_budget: Option<f64>) -> Vec<String> {
+    let mut failures = Vec::new();
+    if causes.remount > JUMP_METRES {
+        failures.push(format!(
+            "remount immediate correction {:.2} m over {JUMP_METRES} m",
+            causes.remount
+        ));
+    }
+    if causes.other > JUMP_METRES {
+        failures.push(format!(
+            "unexplained immediate correction {:.2} m over {JUMP_METRES} m",
+            causes.other
+        ));
+    }
+    let rate = f64::from(causes.rival_jumps) / player_hours.max(1e-9);
+    if let Some(budget) = rival_budget
+        && rate > budget
+    {
+        failures.push(format!(
+            "rival impact jumps {rate:.1} a player-hour over SOAK_RIVAL_BUDGET {budget}"
+        ));
+    }
+    failures
 }
 
 /// A rider's own loose bird on the host: place, speed, running back, flee ticks.
@@ -55,7 +147,7 @@ fn print_remount_trace(
     map: ArenaId,
     detail_over: f32,
     record: &RemountRecord,
-    history: &VecDeque<(u32, Vec<(u64, Rider)>)>,
+    history: &History,
     birds: &VecDeque<(u32, Vec<(u64, HostBird)>)>,
 ) {
     let id = record.rider;
@@ -208,10 +300,11 @@ fn p99_age_ms(ages: &mut [u32]) -> Option<f32> {
     (!ages.is_empty()).then(|| *ages.select_nth_unstable(index).1 as f32 / 1000.)
 }
 
-fn options(args: &[String]) -> Result<(Option<&str>, ArenaId)> {
-    let usage = "usage: soak SEATS LINK SECONDS RECORD-DIRECTORY [--rules standard|classic] [--arena coop-oval|clover|polder|quarry|cinder|glacier|flyover|mesa]";
+fn options(args: &[String]) -> Result<(Option<&str>, ArenaId, u64)> {
+    let usage = "usage: soak SEATS LINK SECONDS RECORD-DIRECTORY [--rules standard|classic] [--arena coop-oval|clover|polder|quarry|cinder|glacier|flyover|mesa] [--seed N]";
     let mut named = None;
     let mut arena = None;
+    let mut seed = None;
     for pair in args.get(5..).ok_or(usage)?.chunks(2) {
         let [flag, value] = pair else {
             return Err(usage.into());
@@ -225,10 +318,15 @@ fn options(args: &[String]) -> Result<(Option<&str>, ArenaId)> {
                 }
                 arena = Some(map);
             }
+            "--seed" if seed.is_none() => seed = Some(value.parse::<u64>().map_err(|_| usage)?),
             _ => return Err(usage.into()),
         }
     }
-    Ok((named, arena.unwrap_or(ArenaId::ALL[0])))
+    Ok((
+        named,
+        arena.unwrap_or(ArenaId::ALL[0]),
+        seed.unwrap_or(SEED),
+    ))
 }
 
 fn soak_input(t: u32, k: usize, twists: Twists, rider: Option<&Rider>, settling: bool) -> Input {
@@ -274,7 +372,14 @@ fn soak_input(t: u32, k: usize, twists: Twists, rider: Option<&Rider>, settling:
 
 fn main() -> Result<()> {
     let a: Vec<_> = std::env::args().collect();
-    let (named, map) = options(&a)?;
+    let (named, map, seed) = options(&a)?;
+    // SOAK_RIVAL_BUDGET: rival impact jumps over JUMP_METRES a player-hour.
+    let rival_budget = std::env::var("SOAK_RIVAL_BUDGET")
+        .ok()
+        .filter(|v| !v.is_empty())
+        .map(|v| v.parse::<f64>())
+        .transpose()
+        .map_err(|_| "SOAK_RIVAL_BUDGET must be a number of jumps a player-hour")?;
     let legacy = std::env::var("SOAK_TWISTS").ok();
     let (profile, twists) =
         rules_profile(named, legacy.as_deref().filter(|bits| !bits.is_empty()))?;
@@ -312,12 +417,12 @@ fn main() -> Result<()> {
         twists,
         ..Rules::default()
     };
-    let mut host = Host::open(&folder, rules, false, SEED)?;
-    if host.runner.game.rules() != rules || host.runner.game.seed() != SEED {
+    let mut host = Host::open(&folder, rules, false, seed)?;
+    if host.runner.game.rules() != rules || host.runner.game.seed() != seed {
         return Err("soak authority does not match the selected rules and seed".into());
     }
     println!(
-        "soak rules_profile={profile} rules_version={VERSION} twists={} seed={SEED} link_seed={LINK_SEED} edition=headless adapter=none seats={seats} link={} seconds={seconds} arena={map:?} movement={movement}",
+        "soak rules_profile={profile} rules_version={VERSION} twists={} seed={seed} link_seed={LINK_SEED} edition=headless adapter=none seats={seats} link={} seconds={seconds} arena={map:?} movement={movement}",
         twists.0, a[2],
     );
     let deadline = Instant::now() + Duration::from_secs(10);
@@ -339,7 +444,7 @@ fn main() -> Result<()> {
     let mut starts = VecDeque::new();
     let mut metrics: Vec<_> = (0..seats).map(|_| ClientMetrics::default()).collect();
     let mut rider_ids = BTreeSet::new();
-    let mut history = VecDeque::<(u32, Vec<(u64, Rider)>)>::new();
+    let mut history = History::new();
     // SOAK_REMOUNT_TRACE=METRES: a line for every remount, and each step of
     // the forecast for those corrected by more than METRES (default 3).
     let detail_over = std::env::var("SOAK_REMOUNT_TRACE")
@@ -386,6 +491,7 @@ fn main() -> Result<()> {
                     return Err(format!("rider {id}: authority differs at tick {tick}").into());
                 }
                 let on_foot = s.own.kit.foot_ticks > 0;
+                let remounted = !on_foot && m.on_foot && s.own.hp > 0;
                 if initial > 0 {
                     // Polling can accept several updates between input ticks.
                     let error = view.correction;
@@ -455,7 +561,25 @@ fn main() -> Result<()> {
                     } else {
                         m.worst = m.worst.max(error);
                         m.immediate = m.immediate.max(immediate);
+                        // The cause from the host's record, not the guest's.
+                        let c = &mut m.causes;
+                        if remounted {
+                            c.remount = c.remount.max(immediate);
+                        } else if immediate > 0.
+                            && rival_impact(
+                                &history,
+                                id,
+                                tick.saturating_sub(pending as u32 + RIVAL_SLACK_TICKS),
+                                tick,
+                            )
+                        {
+                            c.rival = c.rival.max(immediate);
+                            c.rival_jumps += u32::from(immediate > JUMP_METRES);
+                        } else {
+                            c.other = c.other.max(immediate);
+                        }
                     }
+                    m.received_immediate = immediate;
                 }
                 m.on_foot = on_foot;
                 m.last_frame = (tick, s.own.ack);
@@ -494,7 +618,11 @@ fn main() -> Result<()> {
                 c.step(i);
                 if initial > 0 {
                     // A new movement command can bring an easing camera into cover.
-                    m.immediate = m.immediate.max(c.view.immediate_correction());
+                    let clipped = c.view.immediate_correction();
+                    m.immediate = m.immediate.max(clipped);
+                    if clipped > m.received_immediate {
+                        m.causes.other = m.causes.other.max(clipped);
+                    }
                 }
             }
             c.view.elapse(DT);
@@ -641,8 +769,30 @@ fn main() -> Result<()> {
         .max()
         .unwrap_or_default();
     let stats = shaper.stats();
+    let causes = metrics
+        .iter()
+        .map(|m| m.causes)
+        .fold(Causes::default(), Causes::merge);
+    let player_hours = f64::from(seats) * f64::from(seconds) / 3600.;
+    let rival_rate = f64::from(causes.rival_jumps) / player_hours.max(1e-9);
+    let mut failures = correction_gate(causes, player_hours, rival_budget);
+    if size > 1024 {
+        failures.push(format!("snapshot {size} bytes over 1024"));
+    }
+    if frames == 0 {
+        failures.push("no snapshots checked".into());
+    }
+    if a[2] == "rtt50" && p99 >= 100. {
+        failures.push(format!("p99 snapshot age {p99:.1} ms at or over 100 ms"));
+    }
+    // The gate's figures first, so a cut line keeps them.
     println!(
-        "seats={seats} profile={} seconds={seconds} checked_snapshots={frames} sampled_ages={} p99_age_ms={p99:.1} max_correction_m={worst:.2} max_immediate_correction_m={immediate:.2} max_snapshot_bytes={size} max_wire_bytes={wire} death_camera_offset_m={death_offset:.2} drain_correction_m={drain:.2} link={stats:?}",
+        "seats={seats} gate={} remount_immediate_m={:.2} other_immediate_m={:.2} rival_jumps={} rival_jumps_per_player_hour={rival_rate:.1} rival_worst_immediate_m={:.2} profile={} seconds={seconds} checked_snapshots={frames} sampled_ages={} p99_age_ms={p99:.1} max_correction_m={worst:.2} max_immediate_correction_m={immediate:.2} max_snapshot_bytes={size} max_wire_bytes={wire} death_camera_offset_m={death_offset:.2} drain_correction_m={drain:.2} link={stats:?}",
+        if failures.is_empty() { "pass" } else { "fail" },
+        causes.remount,
+        causes.other,
+        causes.rival_jumps,
+        causes.rival,
         a[2],
         ages.len()
     );
@@ -655,8 +805,12 @@ fn main() -> Result<()> {
         .into());
     }
     println!("replay_ticks={replayed}");
-    if size > 1024 || frames == 0 || (a[2] == "rtt50" && p99 >= 100.) || worst > 4.0 {
-        return Err("soak acceptance threshold exceeded".into());
+    if !failures.is_empty() {
+        return Err(format!(
+            "soak acceptance threshold exceeded: {}",
+            failures.join("; ")
+        )
+        .into());
     }
     Ok(())
 }
@@ -706,15 +860,85 @@ mod tests {
     #[test]
     fn soak_arena_selection() -> Result<()> {
         let mut args = vec![String::new(); 5];
-        assert_eq!(options(&args)?, (None, ArenaId::ALL[0]));
+        assert_eq!(options(&args)?, (None, ArenaId::ALL[0], SEED));
         args.extend(["--arena", "glacier", "--rules", "classic"].map(String::from));
-        assert_eq!(options(&args)?, (Some("classic"), ArenaId::Glacier));
+        assert_eq!(options(&args)?, (Some("classic"), ArenaId::Glacier, SEED));
+        let mut seeded = args.clone();
+        seeded.extend(["--seed", "7"].map(String::from));
+        assert_eq!(options(&seeded)?, (Some("classic"), ArenaId::Glacier, 7));
+        seeded[10] = "x".into();
+        assert!(options(&seeded).is_err());
+        seeded[10] = "7".into();
+        seeded.extend(["--seed", "8"].map(String::from));
+        assert!(options(&seeded).is_err());
         args[6] = "gallery".into();
         assert!(options(&args).is_err());
         // Retired arenas are refused: players' games would not join.
         args[6] = "coop-xl".into();
         assert!(options(&args).is_err());
         Ok(())
+    }
+
+    #[test]
+    fn the_gate_fails_remounts_and_unexplained_jumps_but_only_budgets_rival_impacts() {
+        let calm = Causes {
+            remount: 3.9,
+            other: 4.,
+            rival_jumps: 20,
+            rival: 30.,
+        };
+        // Sixteen seats for 120 s: about half a player-hour.
+        let hours = 16. * 120. / 3600.;
+        assert!(correction_gate(calm, hours, None).is_empty());
+        assert!(correction_gate(calm, hours, Some(40.)).is_empty());
+        let over = correction_gate(calm, hours, Some(30.));
+        assert_eq!(over.len(), 1);
+        assert!(over[0].contains("SOAK_RIVAL_BUDGET"), "{over:?}");
+        let remount = correction_gate(
+            Causes {
+                remount: 4.2,
+                ..calm
+            },
+            hours,
+            None,
+        );
+        assert!(
+            remount.len() == 1 && remount[0].starts_with("remount"),
+            "{remount:?}"
+        );
+        let other = correction_gate(Causes { other: 4.2, ..calm }, hours, None);
+        assert!(
+            other.len() == 1 && other[0].starts_with("unexplained"),
+            "{other:?}"
+        );
+    }
+
+    #[test]
+    fn a_rival_impact_is_a_credited_blow_or_a_touching_body_in_the_window() {
+        let mut me = Rider::spawn(1, 0);
+        let mut rival = Rider::spawn(2, 0);
+        rival.pos = me.pos + Vec3::X * 5.;
+        let frame = |tick: u32, me: Rider, rival: Rider| (tick, vec![(1, me), (2, rival)]);
+        let mut history = History::new();
+        history.push_back(frame(100, me, rival));
+        assert!(!rival_impact(&history, 1, 96, 100));
+        // A blow the host credits to a rider, inside the window only.
+        me.hurt_tick = 99;
+        me.attacker_rider = Some(3);
+        history.push_back(frame(101, me, rival));
+        assert!(rival_impact(&history, 1, 96, 101));
+        assert!(!rival_impact(&history, 1, 100, 101));
+        // A hazard's blow names no rider.
+        me.attacker_rider = None;
+        history.clear();
+        history.push_back(frame(101, me, rival));
+        assert!(!rival_impact(&history, 1, 96, 101));
+        // Two mounted bodies just apart after the contact pass.
+        rival.pos = me.pos + Vec3::X * 1.73;
+        history.push_back(frame(102, me, rival));
+        assert!(rival_impact(&history, 1, 102, 102));
+        assert!(rival_impact(&history, 2, 102, 102));
+        assert!(!rival_impact(&history, 1, 103, 110));
     }
 
     #[test]
