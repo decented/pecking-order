@@ -2425,6 +2425,20 @@ impl Menu<'_> {
             .then(|| crate::cup::def(self.settings.pick()).heat_ticks())
     }
 }
+/// The build's version for Home's corner: `0.9.67 · rules 73`.
+pub fn version_corner() -> String {
+    format!("{} · rules {}", crate::update::THIS, peck_session::VERSION)
+}
+
+/// The build's version for Settings: `Version 0.9.67 (rules 73)`.
+pub fn version_row() -> String {
+    format!(
+        "Version {} (rules {})",
+        crate::update::THIS,
+        peck_session::VERSION
+    )
+}
+
 /// Seconds Join a match searches with nothing heard before it says why.
 pub const JOIN_HELP_SECONDS: f32 = 8.;
 
@@ -3758,6 +3772,14 @@ fn paint_page_body(ui: &mut Ui, m: Menu<'_>) -> Option<Choice> {
                     if p.fullscreen_button(screen, m.settings) {
                         return Some(Choice::Fullscreen);
                     }
+                    // Under the heading: which build this is.
+                    let version = version_row();
+                    p.text(40., base + 138., 14., &version, PAPER, false);
+                    p.announce(
+                        p.rect(40., base + 138., bw, 20.),
+                        egui::Id::new("settings version"),
+                        &version,
+                    );
                     use widgets::{ON_INK, percent, slider_at};
                     type Row<'a> = (
                         &'a str,
