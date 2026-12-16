@@ -3205,6 +3205,16 @@ impl Scene {
                     peck_session::ObjectKind::ZapWreck => {
                         combat_fx::zap_cannon::wreck(&mut dyns, &mut rays, &mut flashes, o, s.tick)
                     }
+                    peck_session::ObjectKind::GoldenEgg => combat_fx::golden_goose::golden_egg(
+                        &mut dyns,
+                        &mut rays,
+                        &mut flashes,
+                        o,
+                        s.tick,
+                    ),
+                    peck_session::ObjectKind::Brood => {
+                        combat_fx::golden_goose::brood(&mut dyns, &mut rays, o, s)
+                    }
                     peck_session::ObjectKind::Crate
                     | peck_session::ObjectKind::EmpWarning
                     | peck_session::ObjectKind::EmpBlast

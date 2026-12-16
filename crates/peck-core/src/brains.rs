@@ -23,6 +23,12 @@ const ZAP_CROWD: f32 = 0.25;
 /// v71: from this speed a Rookie bot leaves a Zap Cannon holstered
 /// against a lone rival; Club and Pro bots have no such limit.
 const ZAP_LONE_SPEED: [f32; 1] = [BEAM_SPEED];
+/// v71: how far a Rookie, Club or Pro bot rides out of its way for a
+/// golden egg lying loose, and the reach of the rivals that make a bot lay
+/// the Golden Goose: one close behind, or a crowd around.
+const GOOSE_SEEK: [f32; 3] = [25., 40., 55.];
+const GOOSE_BEHIND: f32 = 18.;
+const GOOSE_CROWD: f32 = 14.;
 const CLUB_STARTER_REFOCUS: u16 = 27;
 // Earliest remount is the next tick after this delay for Rookie, Club and Pro.
 const REMOUNT_DELAY: [u16; 3] = [108, 45, 35];
@@ -1036,7 +1042,13 @@ impl Game {
         let power_run = power_run && !chasing_cake && !carrying_cake;
         // Breakaway (v52): flee the siren, fetch crates, pass the hot egg.
         // Basic training's Rookie leaves crates and the egg to the newcomer.
-        if !trainer && let Some(g) = self.bot_breakaway_goal(id, &r, skill) {
+        // v71: a golden egg lying near is worth the detour.
+        let golden_egg = (!trainer && r.hp > 0 && r.kit.foot_ticks == 0)
+            .then(|| self.golden_egg_near(r.pos, GOOSE_SEEK[skill_at]))
+            .flatten();
+        if let Some(egg) = golden_egg {
+            goal = egg;
+        } else if !trainer && let Some(g) = self.bot_breakaway_goal(id, &r, skill) {
             goal = g;
         } else if turn_round && !chasing_cake {
             // Nothing more pressing: come round for the rival (v70).
@@ -1805,6 +1817,36 @@ impl Game {
                 0 | 1 => slot = wreck as u8 + 1,
                 2 | 4 => buttons |= CYCLE,
                 _ => {}
+            }
+        }
+        // v71: lay the Golden Goose with a rival close behind, or in a crowd.
+        if let Some(goose) = r
+            .kit
+            .slots
+            .iter()
+            .position(|x| x.weapon == Weapon::Goose && x.ammo > 0)
+            .filter(|_| r.kit.foot_ticks == 0 && !trainer)
+        {
+            let travel = horizontal(r.vel).normalize_or_zero();
+            let (mut behind, mut around) = (0, 0);
+            for (&other, o) in &self.seats {
+                if other == id || self.allies(id, other) || o.r.hp <= 0 || o.r.dead > 0 {
+                    continue;
+                }
+                let offset = horizontal(o.r.pos - r.pos);
+                let distance = offset.length();
+                if distance < GOOSE_BEHIND && offset.dot(travel) < 0. {
+                    behind += 1;
+                }
+                if distance < GOOSE_CROWD {
+                    around += 1;
+                }
+            }
+            if (behind > 0 && r.speed() > 8.) || around >= 3 {
+                slot = goose as u8 + 1;
+                if r.kit.handheld() == Weapon::Goose {
+                    buttons |= FIRE;
+                }
             }
         }
         if trainer {

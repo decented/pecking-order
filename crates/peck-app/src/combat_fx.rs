@@ -7,6 +7,9 @@ use peck_session::{ArenaId, Balance, ObjectKind, ObjectView, Snapshot, SpeedBand
 #[path = "zap_cannon.rs"]
 pub(crate) mod zap_cannon;
 
+#[path = "golden_goose.rs"]
+pub(crate) mod golden_goose;
+
 /// Ticks a laser beam stays live, then the ticks of its cooling afterglow.
 const LASER_LIVE: u32 = 7;
 const LASER_AFTERGLOW: u32 = 5;

@@ -92,6 +92,45 @@ impl KillRecord {
     pub fn by_obstacle(&self) -> bool {
         self.weapon == Weapon::Hazard
     }
+    /// A Zap Cannon that blew up in its rider's hands (v71): the rider is
+    /// named twice and nobody scores.
+    pub(crate) fn backfire(tick: u32, (rider, r): (u64, &Rider)) -> Self {
+        Self::between(
+            tick,
+            (rider, r),
+            (rider, r),
+            Weapon::Zap,
+            kill_flags::UNSEAT,
+        )
+    }
+    /// The Zap Cannon of the record's rider went bang (v71).
+    pub fn backfired(&self) -> bool {
+        self.weapon == Weapon::Zap && self.killer == self.victim
+    }
+    /// The call of the golden egg's landing (v71): no rider at all.
+    pub(crate) fn goose_landed(tick: u32) -> Self {
+        Self {
+            seq: 0,
+            tick,
+            killer: 0,
+            victim: 0,
+            killer_rider: 0,
+            victim_rider: 0,
+            weapon: Weapon::Goose,
+            flags: kill_flags::UNSEAT,
+            speed: 0,
+            distance: 0,
+        }
+    }
+    /// "THE GOLDEN GOOSE HAS LANDED" (v71).
+    pub fn goose_landing(&self) -> bool {
+        self.weapon == Weapon::Goose && self.killer == 0 && self.victim == 0
+    }
+    /// A line of the feed nobody scored or lost by a rival's hand: an
+    /// obstacle's blow, a Zap Cannon's backfire or the Golden Goose's landing.
+    pub fn notice(&self) -> bool {
+        self.by_obstacle() || self.backfired() || self.goose_landing()
+    }
     /// An obstacle's record of `victim`, thrown or killed by a `kind`.
     pub(crate) fn obstacle(
         tick: u32,
@@ -186,8 +225,8 @@ impl KillFeed {
                 .records
                 .iter()
                 // From v49 every flag bit has a meaning, so any flags are valid.
-                // Only an obstacle's record names one rider twice.
-                .all(|r| (r.killer == r.victim) == r.by_obstacle()))
+                // Only a notice names one rider twice (or none, as 0).
+                .all(|r| (r.killer == r.victim) == r.notice()))
         .then_some(feed)
     }
 }

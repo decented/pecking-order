@@ -30,7 +30,7 @@ pub(super) fn tab_id() -> egui::Id {
 
 /// The weapons a frag is counted for, in the order the HUD cycles them,
 /// then the Breakaway gadgets.
-const WEAPONS: [Weapon; 10] = [
+const WEAPONS: [Weapon; 11] = [
     Weapon::Laser,
     Weapon::Egg,
     Weapon::Seed,
@@ -41,6 +41,7 @@ const WEAPONS: [Weapon; 10] = [
     Weapon::Hook,
     Weapon::HotEgg,
     Weapon::Rod,
+    Weapon::Goose,
 ];
 
 /// One line of the record: a name on the left, its value on the right.

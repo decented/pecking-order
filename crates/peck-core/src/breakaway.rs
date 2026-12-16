@@ -1169,7 +1169,7 @@ impl Game {
     }
 
     /// Ground the crates can land on: pads, grid and the Coop racing lines.
-    fn drop_sites(&self) -> Vec<Vec3> {
+    pub(super) fn drop_sites(&self) -> Vec<Vec3> {
         let map = self.rules.map;
         let mut sites: Vec<Vec3> = map.pads().iter().map(|(_, p)| *p).collect();
         sites.extend((0..16).map(|life| Rider::grid_start(map, 0, life).pos));

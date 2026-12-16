@@ -44,6 +44,14 @@ pub use zap::{
     ZAP_USE, ZAP_USE_TICKS, ZAP_WRECK, ZAP_WRECK_TICKS, ZapGauge, ZapWreck, zap_chain,
     zap_chain_damage, zap_live, zap_reach, zap_rise, zap_wear,
 };
+#[path = "goose.rs"]
+mod goose;
+pub use goose::{
+    BROOD_TICKS, Brood, CHICK_AIM, CHICK_BITE, CHICK_EVERY, CHICK_EYE, CHICK_LIFE_TICKS,
+    CHICK_REACH, CHICK_SCATTER_TICKS, ChickLaser, ChickView, EggView, GOOSE_DROP_FROM,
+    GOOSE_DROP_HEIGHT, GOOSE_DROP_SPAN, GOOSE_EGGS, GOOSE_FALL_TICKS, GOOSE_HATCH_TICKS,
+    GOOSE_LAY_EVERY, GOOSE_REACH, GOOSE_TRAIL_MAX, GoldenEggView,
+};
 #[path = "mischief.rs"]
 mod mischief;
 pub use furthest::{
@@ -1134,6 +1142,9 @@ pub struct Game {
     // From v55 in every mode: the Gallery's course, present only there.
     #[serde(skip_serializing_if = "Option::is_none")]
     gallery: Option<Option<gallery::Course>>,
+    // From v71 in every mode: the Golden Goose, idle where there is none.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    goose: Option<goose::Goose>,
 }
 /// Friendly-fire diagnostics for Team Frag tests and tools. Not hashed.
 #[derive(Clone, Default, Debug)]
@@ -1245,6 +1256,7 @@ impl Game {
                     gallery::Course::new(rules.map, gallery::Setup::from_byte(rules.difficulty))
                 })
             }),
+            goose: (schema >= GOOSE_VERSION).then(Default::default),
         };
         for n in 0..rules.bots {
             let id = 1001 + n as u64;
@@ -1824,9 +1836,15 @@ impl Game {
             }
         }
         nearby.sort_unstable_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)));
-        let arena = self
+        let mut arena = self
             .field
             .view(self.rules.map, self.tick_no, s.r.pos, id, self.schema);
+        // v71: the golden egg and the brood go first, never trimmed.
+        let goose = self.goose_objects();
+        if !goose.is_empty() {
+            let objects = std::mem::take(&mut arena.objects);
+            arena.objects = goose.into_iter().chain(objects).take(18).collect();
+        }
         let mut snapshot = self.snapshot_with_arena(id, s, arena);
         let base_bytes = bincode::serialized_size(&snapshot).unwrap();
         let rider_bytes =
@@ -1846,6 +1864,8 @@ impl Game {
                             | ObjectKind::EmpWarning
                             | ObjectKind::EmpBlast
                             | ObjectKind::HotEgg
+                            | ObjectKind::GoldenEgg
+                            | ObjectKind::Brood
                     )
                 })
                 .map_or(4, |i| (i + 1).max(4))
@@ -1902,6 +1922,8 @@ impl Game {
                             | ObjectKind::EmpWarning
                             | ObjectKind::EmpBlast
                             | ObjectKind::HotEgg
+                            | ObjectKind::GoldenEgg
+                            | ObjectKind::Brood
                     )
                 })
                 && spare >= reserved
@@ -1958,9 +1980,10 @@ impl Game {
     /// An in-process camera can follow the full field without the network packet budget.
     pub fn broadcast_frame(&self, subject: u64) -> Option<Snapshot> {
         let seat = self.seats.get(&subject)?;
-        let arena = self
-            .field
-            .broadcast_view(self.rules.map, self.tick_no, subject, self.schema);
+        let mut arena =
+            self.field
+                .broadcast_view(self.rules.map, self.tick_no, subject, self.schema);
+        arena.objects.splice(0..0, self.goose_objects());
         let mut frame = self.snapshot_with_arena(subject, seat, arena);
         frame.others = self
             .seats
@@ -2414,6 +2437,7 @@ impl Game {
         let mut jumps = Vec::new();
         let mut shots = Vec::new();
         let mut zap_firing = Vec::new();
+        let mut layers = Vec::new();
         self.couch();
         for (id, input, edge) in triggers {
             if edge & JUMP != 0 && self.seats[&id].r.kit.foot_ticks > 0 {
@@ -2490,6 +2514,14 @@ impl Game {
             {
                 zap_firing.push(id);
             }
+            // v71: the Golden Goose lays when fired.
+            if !unarmed
+                && input.buttons & FIRE != 0
+                && seat.r.kit.handheld() == Weapon::Goose
+                && seat.r.kit.foot_ticks == 0
+            {
+                layers.push(id);
+            }
             if let Some(shot) = (!unarmed)
                 .then(|| {
                     // Basic training's Rookie has Laser Eyes only: no sling
@@ -2541,6 +2573,7 @@ impl Game {
             self.string_bunting();
             self.run_breakaway();
             self.ride_for_metres();
+            self.goose_upkeep(&layers);
         }
         if self.schema >= 22 {
             // A remount places the rider at the saddle and changes their body size.

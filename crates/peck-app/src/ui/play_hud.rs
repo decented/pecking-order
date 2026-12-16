@@ -1906,7 +1906,7 @@ pub(super) fn death_record<'k>(
         .iter()
         .rev()
         // An obstacle's record names no rival: the card words that itself.
-        .find(|r| r.victim == s.id && r.tick <= s.tick && r.tick + 30 >= down && !r.by_obstacle())
+        .find(|r| r.victim == s.id && r.tick <= s.tick && r.tick + 30 >= down && !r.notice())
 }
 
 /// What the arena did to the rider of frame `s`, in the words of the

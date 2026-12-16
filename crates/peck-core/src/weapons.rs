@@ -328,7 +328,12 @@ pub(super) fn trigger(
         Weapon::Egg => 80,
         Weapon::Seed if brawl => SEED_PELLET_DAMAGE,
         Weapon::Seed => 9,
-        Weapon::Lasso | Weapon::Hook | Weapon::HotEgg | Weapon::Rod | Weapon::Hazard => {
+        Weapon::Lasso
+        | Weapon::Hook
+        | Weapon::HotEgg
+        | Weapon::Rod
+        | Weapon::Hazard
+        | Weapon::Goose => {
             return None;
         }
     };
@@ -483,7 +488,8 @@ impl Game {
                     && weapon != Weapon::Laser
                     && !(weapon == Weapon::Zap
                         && self.schema >= crate::matchplay::WEAPONS_VERSION)
-                    && !(weapon == Weapon::Seed && Balance::at(self.schema).seed_brawl()) =>
+                    && !(weapon == Weapon::Seed && Balance::at(self.schema).seed_brawl())
+                    && weapon != Weapon::Goose =>
             {
                 libm::roundf(f32::from(damage) * hit_scale(k.speed())) as i16
             }
@@ -760,6 +766,7 @@ impl Game {
                 self.field.sign_damage[index].saturating_add(damage as u8);
         }
         let end = hit.end;
+        self.goose_pop_line(id, eye, end);
         self.seats.get_mut(&id).unwrap().r.beam = end;
         self.cut_by_line(id, eye, end);
         if let Some(AimTarget::LooseBird(bird_id)) = hit.target {
@@ -870,6 +877,7 @@ impl Game {
                 bodies.iter().cloned(),
                 birds.iter().copied(),
             );
+            self.goose_pop_line(id, eye, hit.end);
             let distance = hit.end.distance(eye);
             let damage = seed_pellet_damage(distance);
             if let Some(index) = hit.sign {
@@ -958,6 +966,7 @@ impl Game {
         let (base_radius, base_peak) = Balance::at(self.schema).egg_splash();
         let (radius, peak) = (base_radius * reach, base_peak * strength);
         self.cut_by_blast(o.owner, o.pos, 2.);
+        self.goose_pop_blast(o.owner, o.pos, radius);
         for (i, p) in self.rules.map.signs().iter().enumerate() {
             if p.distance_squared(o.pos) < 5. {
                 self.field.sign_damage[i] = 100;

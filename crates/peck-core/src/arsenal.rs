@@ -30,6 +30,8 @@ pub enum Weapon {
     Rod,
     /// A moving obstacle of the arena (v68): nobody's weapon.
     Hazard,
+    /// Rules v71: the Golden Goose, and the chicks of its brood.
+    Goose,
 }
 impl Weapon {
     /// The weapons counted in the match's shot and kill tallies.
@@ -47,6 +49,7 @@ impl Weapon {
             Self::HotEgg => "Hot Potato Egg",
             Self::Rod => "Lightning Rod",
             Self::Hazard => "Obstacle",
+            Self::Goose => "Golden Goose",
         }
     }
     /// Whether firing spends a round from the selected slot.
@@ -61,7 +64,7 @@ impl Weapon {
             Self::Zap => 90,
             Self::Peck => 42,
             Self::Sling => 27,
-            Self::Lasso | Self::Hook | Self::HotEgg | Self::Rod | Self::Hazard => 30,
+            Self::Lasso | Self::Hook | Self::HotEgg | Self::Rod | Self::Hazard | Self::Goose => 30,
         }
     }
     pub fn projectile_speed(self) -> Option<f32> {
@@ -84,6 +87,7 @@ impl Weapon {
             Self::HotEgg => "HOT EGG",
             Self::Rod => "EMP",
             Self::Hazard => "OBSTACLE",
+            Self::Goose => "GOLDEN GOOSE",
         }
     }
 }
@@ -468,6 +472,7 @@ impl Balance {
             Weapon::Egg => 6,
             Weapon::Seed => 8,
             Weapon::Zap => 3,
+            Weapon::Goose => 1,
             _ => 0,
         }
     }
@@ -563,6 +568,11 @@ pub enum ObjectKind {
     /// Rules v71: a Zap Cannon thrown away, sputtered out or blown up. Its
     /// yaw says which and how worn ([`crate::ZapWreck`]); nobody can take it.
     ZapWreck,
+    /// Rules v71: the big golden egg ([`crate::GoldenEggView`]).
+    GoldenEgg,
+    /// Rules v71: a Golden Goose's laying, eggs and chicks
+    /// ([`crate::Brood`]).
+    Brood,
 }
 impl ObjectKind {
     pub fn is_bird(self) -> bool {

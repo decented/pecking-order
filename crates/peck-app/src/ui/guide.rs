@@ -80,6 +80,10 @@ const CHAPTERS: &[Chapter] = &[
                 "EMP! RIDE OUT OF THE RING before the countdown ends.",
             ),
             (
+                "GOLDEN GOOSE",
+                "Once a match a giant golden egg parachutes in. Follow the gold beacon and ride over it. FIRE to lay twelve eggs behind you: the chicks laser nearby rivals for 10 s. Any hit pops a chick.",
+            ),
+            (
                 "HOT EGG",
                 "Pass the egg to a nearby rival before it goes off.",
             ),

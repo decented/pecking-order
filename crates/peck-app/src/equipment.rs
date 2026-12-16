@@ -760,6 +760,8 @@ pub fn weapon_color(weapon: Weapon) -> [f32; 3] {
         Weapon::Rod => [0.45, 0.85, 1.],
         // Safety yellow.
         Weapon::Hazard => [0.95, 0.74, 0.08],
+        // Gold.
+        Weapon::Goose => [1., 0.82, 0.2],
     }
 }
 

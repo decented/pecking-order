@@ -489,6 +489,11 @@ impl Game {
         if how == ZapWreck::Exploded {
             let pos = self.rider(id).map_or(floor, |r| r.pos);
             self.damage(id, id, ZAP_BLAST_DAMAGE, true, Weapon::Zap, pos, false);
+            // The feed: "<name>'s Zap Cannon went BANG".
+            if let Some(r) = self.rider(id) {
+                self.feed
+                    .push(crate::KillRecord::backfire(self.tick_no, (id, &r)));
+            }
         }
     }
 
