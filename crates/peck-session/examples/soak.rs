@@ -292,7 +292,7 @@ fn print_remount_trace(
             (was.kit.foot_ticks > 0 && r.kit.foot_ticks == 0 && r.hp > 0 && was.hp > 0)
                 .then_some((*t, r))
         })
-        .last();
+        .next_back();
     let guest_mount = trace.steps.iter().find(|s| s.mounted);
     let big = record.correction > detail_over;
     let f = |v: Vec3| format!("({:.2},{:.2},{:.2})", v.x, v.y, v.z);

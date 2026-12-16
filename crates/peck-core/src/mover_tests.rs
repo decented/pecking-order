@@ -717,10 +717,13 @@ fn held_tick_guest(
     (mount, worst)
 }
 
+/// A jump phase, the host's mount, and each guest's mount and furthest stray.
+type HeldTickRemount = (u32, Mount, (Option<Mount>, f32), (Option<Mount>, f32));
+
 /// For each jump phase whose remount the host makes a few ticks after a
 /// held input: the host's mount, the guest's that replays the held input,
 /// and the guest's that leaves it out, with how far each strays.
-fn held_tick_remounts(schema: u8) -> Vec<(u32, Mount, (Option<Mount>, f32), (Option<Mount>, f32))> {
+fn held_tick_remounts(schema: u8) -> Vec<HeldTickRemount> {
     let mut found = Vec::new();
     for phase in 0..10 {
         let (Some((free, ..)), ..) = held_tick_host(phase, u32::MAX, schema) else {
