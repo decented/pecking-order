@@ -651,6 +651,7 @@ pub(crate) fn move_drafting(
         }
     };
     let modern = schema >= 14;
+    let bevel = schema >= crate::HULL_BEVEL_VERSION;
     let limit_speed = if modern { MAX_RIDE_SPEED } else { 30. };
     let taper_range = if modern {
         MAX_RIDE_SPEED - GALLOP_SPEED
@@ -697,7 +698,7 @@ pub(crate) fn move_drafting(
     r.crouched = i.buttons & SLIDE != 0
         || (r.crouched
             && map
-                .trace(r.pos, Vec3::Y * (HEIGHT - 1.1), RADIUS, 1.1)
+                .sweep(bevel, r.pos, Vec3::Y * (HEIGHT - 1.1), RADIUS, 1.1)
                 .is_some());
     let height = if r.crouched {
         1.1
@@ -707,7 +708,7 @@ pub(crate) fn move_drafting(
         HEIGHT
     };
     let support = map
-        .trace(r.pos, Vec3::NEG_Y * 0.035, RADIUS, height)
+        .sweep(bevel, r.pos, Vec3::NEG_Y * 0.035, RADIUS, height)
         .map(|(_, n)| n);
     r.grounded = support.is_some_and(|n| n.y > 0.68) && r.vel.y <= 0.5;
     // What the ground is made of (v69, arenas built from data).
@@ -912,13 +913,13 @@ pub(crate) fn move_drafting(
     let mut remaining = DT;
     for _ in 0..4 {
         let delta = r.vel * remaining;
-        if let Some((t, n)) = map.trace(r.pos, delta, RADIUS, height) {
+        if let Some((t, n)) = map.sweep(bevel, r.pos, delta, RADIUS, height) {
             // Adjacent convex pieces meet at an edge. A rounded foot can clear a
             // low lip at walking height, including the top of an access ramp.
             if n.y.abs() < 0.05
                 && support.is_some_and(|ground| ground.y > 0.68)
                 && i.buttons & JUMP == 0
-                && let Some(landing) = step_up(map, r.pos, delta, height)
+                && let Some(landing) = step_up(map, bevel, r.pos, delta, height)
             {
                 r.pos = landing;
                 r.vel.y = 0.;
@@ -951,7 +952,7 @@ pub(crate) fn move_drafting(
         }
     }
     let unseparated = r.vel;
-    map.separate(&mut r.pos, &mut r.vel, RADIUS, height);
+    map.separate_with(bevel, &mut r.pos, &mut r.vel, RADIUS, height);
     if glance && r.kit.foot_ticks == 0 {
         // A wall met by pushing out of it rather than by the sweep.
         let lost = (unseparated - r.vel).with_y(0.);
@@ -969,7 +970,16 @@ pub(crate) fn move_drafting(
         }
     }
     if arena && crate::coop_return::has_oval(map) && r.kit.foot_ticks == 0 {
-        hold_to_oval(map, r, start, wish, pushing, height, speed_before_contact);
+        hold_to_oval(
+            map,
+            bevel,
+            r,
+            start,
+            wish,
+            pushing,
+            height,
+            speed_before_contact,
+        );
     }
     let horizontal = r.speed();
     let limit = if horizontal > speed_before_contact {
@@ -1064,8 +1074,10 @@ fn glance_off(
 /// from `start` inside it, is put back on the lip and glances along it like
 /// any wall. The service lane stays for riders on foot and for the springs
 /// that throw a mounted bird back in.
+#[allow(clippy::too_many_arguments)]
 fn hold_to_oval(
     map: ArenaId,
+    bevel: bool,
     r: &mut Rider,
     start: Vec3,
     wish: Vec3,
@@ -1106,7 +1118,7 @@ fn hold_to_oval(
     // running on it on the ground, so it can still drive along the lip.
     let lift = Vec3::Y * 0.6;
     if r.vel.y <= 0.5
-        && let Some((t, ground)) = map.trace(r.pos + lift, -lift * 2., RADIUS, height)
+        && let Some((t, ground)) = map.sweep(bevel, r.pos + lift, -lift * 2., RADIUS, height)
         && ground.y > 0.68
     {
         r.pos.y += 0.6 - 1.2 * t + 0.001;
@@ -1115,18 +1127,20 @@ fn hold_to_oval(
     }
 }
 
-fn step_up(map: ArenaId, origin: Vec3, delta: Vec3, height: f32) -> Option<Vec3> {
+fn step_up(map: ArenaId, bevel: bool, origin: Vec3, delta: Vec3, height: f32) -> Option<Vec3> {
     const STEP: f32 = 0.34;
     let lift = Vec3::Y * STEP;
     let across = Vec3::new(delta.x, 0., delta.z);
     if across.length_squared() < 0.00000001
-        || map.trace(origin, lift, RADIUS, height).is_some()
-        || map.trace(origin + lift, across, RADIUS, height).is_some()
+        || map.sweep(bevel, origin, lift, RADIUS, height).is_some()
+        || map
+            .sweep(bevel, origin + lift, across, RADIUS, height)
+            .is_some()
     {
         return None;
     }
     let high = origin + lift + across;
-    let (t, n) = map.trace(high, -lift * 1.1, RADIUS, height)?;
+    let (t, n) = map.sweep(bevel, high, -lift * 1.1, RADIUS, height)?;
     let landed = high - lift * (1.1 * t) + n * 0.001;
     (n.y > 0.68 && landed.y > origin.y + 0.002).then_some(landed)
 }

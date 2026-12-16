@@ -341,8 +341,19 @@ fn hulls(output: &mut String, symbol: &str, data: &[Value]) {
             })
         };
         let (lo, hi) = (bounds(true), bounds(false));
+        // A hull with no face looking straight up gets a top bevel at its
+        // highest vertex, used from rules v73 (see `HULL_BEVEL_VERSION`).
+        let flat_top = h["planes"].as_array().unwrap().iter().any(|p| {
+            let n = |axis: usize| p[axis].as_f64().unwrap() as f32;
+            n(1) > 0.9999 && n(0).abs() < 0.0001 && n(2).abs() < 0.0001
+        });
+        let bevel = if flat_top {
+            "None".to_string()
+        } else {
+            format!("Some({:?})", hi[1])
+        };
         *output += &format!(
-            "Hull{{min:Vec3::from_array({lo:?}),max:Vec3::from_array({hi:?}),name:{},kind:{},planes:&[{planes}],vertices:&[{vertices}],triangles:&{}}},\n",
+            "Hull{{min:Vec3::from_array({lo:?}),max:Vec3::from_array({hi:?}),name:{},kind:{},planes:&[{planes}],bevel:{bevel},vertices:&[{vertices}],triangles:&{}}},\n",
             h["name"], h["kind"], h["triangles"]
         );
     }
