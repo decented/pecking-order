@@ -1,11 +1,16 @@
-//! Rules v71: the Golden Goose.
+//! Rules v71: the Golden Goose, and v72's trail and clear shots.
 use super::*;
 
 const FIELD: Vec3 = Vec3::new(0., 0.001, 0.);
 
-/// Riders 1 onwards at `at`, mounted and well, in a v71 match under way.
+/// Riders 1 onwards at `at`, mounted and well, in a match under way.
 fn field(at: &[Vec3]) -> Game {
-    let mut game = Game::new(Rules::default(), 19);
+    field_in(VERSION, at)
+}
+
+/// [`field`] under the rules of `schema`.
+fn field_in(schema: u8, at: &[Vec3]) -> Game {
+    let mut game = Game::new_for_schema(Rules::default(), 19, schema);
     game.tick_no = 1000;
     game.started = Some(0);
     for (n, p) in at.iter().enumerate() {
@@ -55,12 +60,18 @@ fn upkeep(game: &mut Game, layers: &[u64]) {
     game.goose_upkeep(layers);
 }
 
-/// Rider 1 takes a golden egg and lays it running along +Z at `speed`.
+/// Rider 1 takes a golden egg and lays it running along +Z at `speed`,
+/// under v71: the whole trail runs straight on from the start.
 fn laid(rivals: &[Vec3], speed: f32) -> Game {
+    laid_in(GOOSE_VERSION, rivals, speed)
+}
+
+/// [`laid`] under the rules of `schema`.
+fn laid_in(schema: u8, rivals: &[Vec3], speed: f32) -> Game {
     let at: Vec<Vec3> = std::iter::once(Vec3::ZERO)
         .chain(rivals.iter().copied())
         .collect();
-    let mut game = field(&at);
+    let mut game = field_in(schema, &at);
     egg_at(&mut game, Vec3::ZERO);
     upkeep(&mut game, &[]);
     assert!(holds_goose(&game, 1));
@@ -81,10 +92,34 @@ fn a_brood_travels_as_one_object_and_comes_back_whole() {
                 yaw: -12345,
                 length: 33,
                 popped: 0b1010_0000_0101,
+                trail: None,
             };
             let view = brood.object();
             let wire: ObjectView = decode(&encode(&view), 64).unwrap();
             assert_eq!(Brood::from_object(&wire, start + age), Some(brood));
+            assert!(brood.trail_objects().is_empty());
+            // v72: with its trail, in two more objects.
+            let mut steps = [[0i8; 3]; GOOSE_EGGS - 1];
+            for (k, step) in steps.iter_mut().enumerate() {
+                *step = [k as i8 * 11 - 60, 5 - k as i8, 60 - k as i8 * 11];
+            }
+            steps[0] = [-128, 127, -127];
+            let trailed = Brood {
+                trail: Some(Trail { steps }),
+                ..brood
+            };
+            let mut objects = vec![trailed.object()];
+            objects.extend(trailed.trail_objects());
+            assert_eq!(objects.len(), 3);
+            let wire: Vec<ObjectView> = decode(&encode(&objects), 256).unwrap();
+            assert_eq!(
+                Brood::from_objects(&wire[0], &wire, start + age, GOOSE_TRAIL_VERSION),
+                Some(trailed)
+            );
+            assert_eq!(
+                Brood::from_objects(&wire[0], &wire, start + age, GOOSE_VERSION),
+                Some(brood)
+            );
         }
     }
 }
@@ -241,7 +276,7 @@ fn chicks_laser_a_rival_near_the_trail_and_the_owner_scores_with_the_goose() {
         ..goose(&laid(&[], 16.)).brood.unwrap()
     };
     let map = game.rules.map;
-    let owner_only = brood.lasers(map, brood.start + 4 * HZ, [(1, brood.origin)]);
+    let owner_only = brood.lasers(map, &[0; 6], brood.start + 4 * HZ, [(1, brood.origin)]);
     assert!(owner_only.is_empty());
 }
 
@@ -252,10 +287,10 @@ fn a_dozen_chicks_kill_in_seconds_but_a_rival_can_ride_out() {
     let map = game.rules.map;
     let tick = brood.start + 11 * GOOSE_LAY_EVERY + HZ + 30;
     let centre = brood.origin + brood.axes().0 * f32::from(brood.length) * 0.5;
-    let lasers = brood.lasers(map, tick, [(9, centre)]);
+    let lasers = brood.lasers(map, &[0; 6], tick, [(9, centre)]);
     // Most of them, from the middle of a short trail.
     assert!(lasers.len() >= 8, "{}", lasers.len());
-    let far = brood.lasers(map, tick, [(9, centre + brood.axes().1 * 16.)]);
+    let far = brood.lasers(map, &[0; 6], tick, [(9, centre + brood.axes().1 * 16.)]);
     assert!(far.is_empty());
 }
 
@@ -295,7 +330,7 @@ fn a_crowded_snapshot_with_a_full_brood_fits_one_datagram() {
     let at: Vec<Vec3> = std::iter::once(Vec3::ZERO)
         .chain((0..30).map(|n| Vec3::new((n % 6) as f32 * 3. - 8., 0., 6. + (n / 6) as f32 * 3.)))
         .collect();
-    let mut game = laid(&at[1..], 14.);
+    let mut game = laid_in(VERSION, &at[1..], 14.);
     for id in 1..=at.len() as u64 {
         let r = &mut game.seats.get_mut(&id).unwrap().r;
         r.kit.slots = [Slot {
@@ -331,9 +366,10 @@ fn a_crowded_snapshot_with_a_full_brood_fits_one_datagram() {
             .arena
             .objects
             .iter()
-            .find_map(|o| Brood::from_object(o, wire.tick))
+            .find_map(|o| Brood::from_objects(o, &wire.arena.objects, wire.tick, wire.version))
             .unwrap();
         assert_eq!(sent, brood);
+        assert!(sent.trail.is_some());
         assert!(
             wire.arena
                 .objects
@@ -376,4 +412,245 @@ fn a_bot_rides_for_a_near_egg_and_lays_it_with_a_rival_behind() {
     let bot = game.seats[&1].clone();
     let (input, _) = game.think(1, &bot);
     assert_ne!(input.buttons & FIRE, 0);
+}
+
+/// How far `p` lies from the path through `points`, on the level.
+fn off_path(points: &[Vec3], p: Vec3) -> f32 {
+    let p = p.with_y(0.);
+    points
+        .windows(2)
+        .map(|w| {
+            let (a, b) = (w[0].with_y(0.), w[1].with_y(0.));
+            let line = b - a;
+            let t = ((p - a).dot(line) / line.length_squared().max(1e-6)).clamp(0., 1.);
+            (a + line * t).distance(p)
+        })
+        .fold(f32::INFINITY, f32::min)
+}
+
+/// Rider 1 takes the golden egg running along +Z at `speed`, lays it, and
+/// rides a circle of `radius` metres to the right, through the laying and
+/// until the last chick has hatched. Returns the game and the bird's path.
+fn laid_turning(schema: u8, speed: f32, radius: f32) -> (Game, Vec<Vec3>) {
+    let mut game = field_in(schema, &[Vec3::ZERO, Vec3::new(-30., 0., -30.)]);
+    egg_at(&mut game, Vec3::ZERO);
+    upkeep(&mut game, &[]);
+    assert!(holds_goose(&game, 1));
+    let centre = FIELD + Vec3::X * radius;
+    let mut path = vec![FIELD];
+    game.seats.get_mut(&1).unwrap().r.vel = Vec3::Z * speed;
+    upkeep(&mut game, &[1]);
+    let start = goose(&game).brood.unwrap().start;
+    let mut ticks = 0;
+    while game.tick_no < start + 11 * GOOSE_LAY_EVERY + GOOSE_HATCH_TICKS {
+        ticks += 1;
+        let a = speed * ticks as f32 / HZ as f32 / radius;
+        let r = &mut game.seats.get_mut(&1).unwrap().r;
+        r.pos = centre + Vec3::new(-libm::cosf(a), 0., libm::sinf(a)) * radius;
+        r.vel = Vec3::new(libm::sinf(a), 0., libm::cosf(a)) * speed;
+        path.push(r.pos);
+        upkeep(&mut game, &[]);
+    }
+    (game, path)
+}
+
+#[test]
+fn a_turning_bird_lays_its_eggs_along_its_own_path() {
+    // Hard round: a quarter turn in well under a second.
+    let (game, path) = laid_turning(VERSION, 14., 8.);
+    let brood = goose(&game).brood.unwrap();
+    let map = game.rules.map;
+    let mut worst: f32 = 0.;
+    for index in 0..GOOSE_EGGS {
+        for tick in [brood.laid(index), brood.hatched(index) - 1] {
+            let egg = brood.egg(map, index, tick).unwrap();
+            worst = worst.max(off_path(&path, egg.pos));
+        }
+    }
+    assert!(worst <= 1., "an egg {worst} m off the bird's path");
+    // Each chick hatches near its egg, by the path.
+    for index in 0..GOOSE_EGGS {
+        let chick = brood.chick(map, index, brood.hatched(index)).unwrap();
+        assert!(off_path(&path, chick.pos) <= 1.2, "chick {index}");
+    }
+    // The client derives the same eggs and chicks from the wire.
+    let s = game.snapshot(2).unwrap();
+    let wire = Snapshot::read(&encode(&s)).unwrap();
+    let sent = wire
+        .arena
+        .objects
+        .iter()
+        .find_map(|o| Brood::from_objects(o, &wire.arena.objects, wire.tick, wire.version))
+        .unwrap();
+    assert_eq!(sent, brood);
+    assert_eq!(sent.chicks(map, wire.tick), brood.chicks(map, wire.tick));
+    // v71 laid the lot along the way the bird was going when it began.
+    let (old, path) = laid_turning(GOOSE_VERSION, 14., 8.);
+    let brood = goose(&old).brood.unwrap();
+    let last = brood.egg(map, 11, brood.laid(11)).unwrap();
+    assert!(off_path(&path, last.pos) > 4.);
+}
+
+#[test]
+fn eggs_laid_between_two_ticks_are_on_the_wire_at_once() {
+    let (mut game, _) = laid_turning(VERSION, 20., 12.);
+    let brood = goose(&game).brood.unwrap();
+    // An egg is laid on the very tick a snapshot is sent.
+    game.tick_no = brood.laid(7);
+    let s = game.snapshot(2).unwrap();
+    let wire = Snapshot::read(&encode(&s)).unwrap();
+    let sent = wire
+        .arena
+        .objects
+        .iter()
+        .find_map(|o| Brood::from_objects(o, &wire.arena.objects, wire.tick, wire.version))
+        .unwrap();
+    let map = game.rules.map;
+    assert_eq!(sent.egg(map, 7, wire.tick), brood.egg(map, 7, wire.tick));
+}
+
+/// A v72 brood on `map` laid straight along +Z from `origin`, 1.5 m an egg.
+fn straight_brood(origin: Vec3) -> Brood {
+    Brood {
+        id: 40,
+        owner: 1,
+        start: 1000,
+        origin,
+        yaw: 0,
+        length: 16,
+        popped: 0,
+        trail: Some(Trail {
+            steps: [[0, 0, 15]; GOOSE_EGGS - 1],
+        }),
+    }
+}
+
+#[test]
+fn a_bale_stack_stops_a_chicks_laser_and_clear_sight_does_not() {
+    let map = ArenaId::Clover;
+    let bale = map
+        .hulls()
+        .iter()
+        .find(|h| h.name.starts_with("COVER_Bale"))
+        .unwrap();
+    let centre = ((bale.min + bale.max) * 0.5).with_y(0.);
+    // Along the west face of the stack, two metres out.
+    let origin = Vec3::new(bale.min.x - 2., 0.02, centre.z - 8.);
+    let brood = straight_brood(origin);
+    let mut blocked = 0;
+    let mut clear = 0;
+    for tick in brood.hatched(GOOSE_EGGS - 1)..brood.scatters(0) {
+        for c in brood.chicks(map, tick) {
+            let eye = c.pos + Vec3::Y * CHICK_EYE;
+            let across = centre - eye.with_y(0.);
+            if across.length() > 5. || c.scattering {
+                continue;
+            }
+            let way = across.normalize();
+            // Beyond the stack, in reach.
+            let behind = (eye + way * (across.length() + 3.)).with_y(0.02);
+            if eye.distance(behind + Vec3::Y * CHICK_AIM) <= CHICK_REACH {
+                assert!(map.occluded(eye, behind + Vec3::Y * CHICK_AIM));
+                let shots = brood.lasers(map, &[0; 6], tick, [(9, behind)]);
+                assert!(
+                    shots.iter().all(|l| l.index != c.index),
+                    "through the bales"
+                );
+                blocked += 1;
+            }
+            // In the open on the chick's own side.
+            let open = (eye - way * 4.).with_y(0.02);
+            if !map.occluded(eye, open + Vec3::Y * CHICK_AIM) {
+                let shots = brood.lasers(map, &[0; 6], tick, [(9, open)]);
+                assert!(shots.iter().any(|l| l.index == c.index && l.target == 9));
+                clear += 1;
+            }
+        }
+    }
+    assert!(
+        blocked > 20 && clear > 20,
+        "{blocked} blocked, {clear} clear"
+    );
+}
+
+#[test]
+fn what_moves_stops_a_chicks_laser_from_v72() {
+    // Quarry Run's boulders and gate: cover for a rider's shot since v68.
+    let map = ArenaId::Quarry;
+    let mut blocked = 0;
+    for mover in map.movers() {
+        let brood_at = |tick: u32| {
+            let pose = mover.pose(tick, 0.);
+            Brood {
+                start: tick - 2 * HZ,
+                ..straight_brood(pose.pos.with_y(pose.pos.y - 1.) - Vec3::new(4., 0., 9.))
+            }
+        };
+        for tick in (5000..9000).step_by(7) {
+            let brood = brood_at(tick);
+            let pose = mover.pose(tick, 0.);
+            for c in brood.chicks(map, tick).iter().filter(|c| !c.scattering) {
+                let eye = c.pos + Vec3::Y * CHICK_EYE;
+                let toward = pose.pos - eye;
+                let behind = eye + toward.normalize_or_zero() * (toward.length() + 2.5);
+                let feet = behind - Vec3::Y * CHICK_AIM;
+                if eye.distance(behind) > CHICK_REACH
+                    || map.occluded(eye, behind)
+                    || !crate::movers::shields(map, tick, eye, behind)
+                {
+                    continue;
+                }
+                // Under v71's walls-only sight it would have fired.
+                let shots = brood.lasers(map, &[0; 6], tick, [(9, feet)]);
+                assert!(shots.iter().all(|l| l.index != c.index));
+                blocked += 1;
+            }
+        }
+    }
+    assert!(blocked > 0);
+}
+
+#[test]
+fn chicks_stay_out_of_cover_the_bird_cut_close_round() {
+    let map = ArenaId::Clover;
+    let inside = |p: Vec3| {
+        map.hulls().iter().any(|h| {
+            h.planes
+                .iter()
+                .all(|&[x, y, z, d]| Vec3::new(x, y, z).dot(p) - d < -0.01)
+        })
+    };
+    // Round the end of a bale stack, the line between two drops cutting
+    // across it.
+    let drops = [
+        Vec3::new(17.5, 0.02, 28.5),
+        Vec3::new(21., 0.02, 25.),
+        Vec3::new(25., 0.02, 21.),
+        Vec3::new(28.5, 0.02, 17.5),
+    ];
+    assert!(drops.iter().all(|&p| !inside(p + Vec3::Y * CHICK_EYE)));
+    assert!(inside(Vec3::new(23., CHICK_EYE, 23.)));
+    let mut steps = [[0i8; 3]; GOOSE_EGGS - 1];
+    for (k, step) in steps.iter_mut().enumerate() {
+        let way = drops[(k + 1).min(3)] - drops[k.min(3)];
+        let way = if k < 3 { way } else { Vec3::X * 2. };
+        *step = [(way.x * 10.) as i8, 0, (way.z * 10.) as i8];
+    }
+    let brood = Brood {
+        origin: drops[0],
+        yaw: 3 * 8192,
+        trail: Some(Trail { steps }),
+        ..straight_brood(drops[0])
+    };
+    for tick in brood.hatched(0)..brood.scatters(GOOSE_EGGS - 1) {
+        for c in brood.chicks(map, tick).iter().filter(|c| !c.scattering) {
+            // Neither in the stack nor up on top of it: on the field.
+            assert!(
+                !inside(c.pos + Vec3::Y * CHICK_EYE) && c.pos.y < 0.3,
+                "chick {} at {} on {tick}",
+                c.index,
+                c.pos
+            );
+        }
+    }
 }

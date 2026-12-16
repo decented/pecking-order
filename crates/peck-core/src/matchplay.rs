@@ -48,9 +48,9 @@ pub use zap::{
 mod goose;
 pub use goose::{
     BROOD_TICKS, Brood, CHICK_AIM, CHICK_BITE, CHICK_EVERY, CHICK_EYE, CHICK_LIFE_TICKS,
-    CHICK_REACH, CHICK_SCATTER_TICKS, ChickLaser, ChickView, EggView, GOOSE_DROP_FROM,
-    GOOSE_DROP_HEIGHT, GOOSE_DROP_SPAN, GOOSE_EGGS, GOOSE_FALL_TICKS, GOOSE_HATCH_TICKS,
-    GOOSE_LAY_EVERY, GOOSE_REACH, GOOSE_TRAIL_MAX, GoldenEggView,
+    CHICK_REACH, CHICK_REACH_TRAIL, CHICK_SCATTER_TICKS, ChickLaser, ChickView, EggView,
+    GOOSE_DROP_FROM, GOOSE_DROP_HEIGHT, GOOSE_DROP_SPAN, GOOSE_EGGS, GOOSE_FALL_TICKS,
+    GOOSE_HATCH_TICKS, GOOSE_LAY_EVERY, GOOSE_REACH, GOOSE_TRAIL_MAX, GoldenEggView, Trail,
 };
 #[path = "mischief.rs"]
 mod mischief;
@@ -81,12 +81,17 @@ pub use cake::{
 pub use weapons::{PECK_DAMAGE, shot_damage};
 /// Current wire protocol and deterministic match rules. New recordings
 /// carry this value. Old recordings use the rules in their own header.
-pub const VERSION: u8 = 71;
+pub const VERSION: u8 = 72;
 /// Rules v71, the one gate for both of its changes: the Zap Cannon chains
 /// from rider to mounted rider, heats while held and wears with use until it
 /// explodes or sputters out (see `zap`), and the Golden Goose drops once a
 /// match.
 pub const GOOSE_VERSION: u8 = 71;
+/// Rules v72, the Golden Goose put right: a chick's laser is stopped by
+/// whatever stops a rider's shot (walls and cover, what moves, a standing
+/// sign), and the eggs fall where the bird really ran while it laid, not
+/// along the line it was running when it began (see `goose`).
+pub const GOOSE_TRAIL_VERSION: u8 = 72;
 /// Rules v70, the brawler: the Bag of Seed has the bird blast mouthfuls of
 /// instant pellets for close scraps ([`crate::SEED_PELLETS`]), and a bot fires
 /// only at what lies ahead of where it is going, after a moment to react
@@ -1866,6 +1871,7 @@ impl Game {
                             | ObjectKind::HotEgg
                             | ObjectKind::GoldenEgg
                             | ObjectKind::Brood
+                            | ObjectKind::BroodTrail
                     )
                 })
                 .map_or(4, |i| (i + 1).max(4))
@@ -1924,6 +1930,7 @@ impl Game {
                             | ObjectKind::HotEgg
                             | ObjectKind::GoldenEgg
                             | ObjectKind::Brood
+                            | ObjectKind::BroodTrail
                     )
                 })
                 && spare >= reserved

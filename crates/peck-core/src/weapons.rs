@@ -98,6 +98,25 @@ pub(super) fn fire_line_within(
     }
 }
 
+/// Whether a shot from `from` to `to` at `tick` gets there: nothing that
+/// stops a rider's laser in [`fire_line_within`] stands between them, no wall
+/// or cover, nothing that moves and no standing sign.
+pub(super) fn clear_shot(
+    (map, tick): (ArenaId, u32),
+    signs: &[u8; 6],
+    from: Vec3,
+    to: Vec3,
+) -> bool {
+    let line = to - from;
+    let range = line.length();
+    if range < 1e-4 {
+        return true;
+    }
+    map.trace(from, line, 0., 0.).is_none()
+        && crate::movers::stop_shot(map, tick, from, line).is_none()
+        && sign_intersection(map, signs, from, line / range, range).is_none()
+}
+
 pub(super) fn peck_line(
     map: ArenaId,
     signs: &[u8; 6],
